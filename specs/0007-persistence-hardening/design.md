@@ -130,12 +130,36 @@ A per-store batcher coalesces appends that arrive while a flush is in
 flight (and optionally up to a linger bound):
 
 - `max_linger`: upper bound a batch waits for more appends before flushing
-  (configurable, default sub-millisecond; exact value fixed in M5-T2 with
-  measurement).
-- `max_batch_bytes`: flush immediately when the buffered bytes exceed the
-  bound.
+  (configurable; default `DEFAULT_GROUP_COMMIT_MAX_LINGER = 250 µs`, fixed
+  in M5-T2).
+- `max_batch_bytes`: flush immediately when the buffered bytes reach or
+  exceed the bound (configurable; default
+  `DEFAULT_GROUP_COMMIT_MAX_BATCH_BYTES = 4 MiB`).
 - Fairness: appends are flushed in arrival order; a slow batch does not
   starve later batches beyond one linger window.
+
+M5-T2 default-linger characterization (non-authoritative regression/design
+data per `requirements.md` §9 honesty rule; measured on `Intel(R) Xeon(R)
+CPU @ 2.30GHz`, 2 vCPUs, 7.8 GiB RAM, Linux 6.18.65, overlayfs, `rustc
+1.98.1`, base commit `7f809d8` + M5-T2 release build; 100 sequential `c=1`
+appends and 40 waves of 8 concurrent `c=8` appends with 64 B values):
+
+- `0 µs`: `c=1` p50 `16,907 µs` (`57.8 ops/s`); `c=8` wave p50 `32,876 µs`
+  (`290.4 ops/s`, `62` batches / `62` WAL syncs across `40` 8-way waves,
+  `258/320` coalesced, avg queue wait `5,694 µs`) because the first arrival
+  flushes before peers finish queuing.
+- `100 µs`: `c=1` p50 `17,507 µs` (`56.5 ops/s`); `c=8` wave p50 `18,292 µs`
+  (`431.2 ops/s`, `40` batches / `40` WAL syncs, `280/320` coalesced, avg
+  wait `179 µs`).
+- `250 µs` (chosen default): `c=1` p50 `17,516 µs` (`54.2 ops/s`, within
+  `~0.6 ms` / `~3.6%` of `0 µs`); `c=8` wave p50 `18,420 µs` (`423.3 ops/s`,
+  `+46%` over `0 µs`, `41` batches / `41` WAL syncs, `279/320` coalesced, avg
+  wait `529 µs`). Gives a slightly wider sub-millisecond window for multi-task
+  scheduling jitter than `100 µs` while keeping isolated-append overhead
+  small compared to `500–1,000 µs`.
+- `500 µs` / `1,000 µs`: `c=8` stays `40` batches (`431.6`–`435.3 ops/s`),
+  while `c=1` drops to `51.2 ops/s` (`p50 ~18.9 ms`) and `c=8` avg wait
+  rises to `631`–`1,100 µs`.
 
 Failure semantics: the batch is the unit of durability. If the fsync or
 the follow-on metadata write fails, the whole batch fails — every
