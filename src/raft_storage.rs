@@ -460,9 +460,17 @@ struct StoreInner {
     #[cfg(test)]
     fail_next_wal_write: Arc<AtomicBool>,
     #[cfg(test)]
+    fail_next_wal_partial_write: Arc<AtomicBool>,
+    #[cfg(test)]
     fail_next_wal_sync: Arc<AtomicBool>,
     #[cfg(test)]
     fail_next_meta_write: Arc<AtomicBool>,
+    #[cfg(test)]
+    fail_next_meta_before_rename: Arc<AtomicBool>,
+    #[cfg(test)]
+    fail_next_meta_after_rename: Arc<AtomicBool>,
+    #[cfg(test)]
+    last_meta_renamed_before_error: bool,
 }
 
 type FlushCallback = Box<dyn FnOnce(io::Result<()>) + Send + 'static>;
@@ -525,17 +533,26 @@ struct GroupCommitBatcher {
     #[cfg(test)]
     fail_next_wal_write: Arc<AtomicBool>,
     #[cfg(test)]
+    fail_next_wal_partial_write: Arc<AtomicBool>,
+    #[cfg(test)]
     fail_next_wal_sync: Arc<AtomicBool>,
     #[cfg(test)]
     fail_next_meta_write: Arc<AtomicBool>,
+    #[cfg(test)]
+    fail_next_meta_before_rename: Arc<AtomicBool>,
+    #[cfg(test)]
+    fail_next_meta_after_rename: Arc<AtomicBool>,
 }
 
 impl GroupCommitBatcher {
     fn new(
         config: RaftWalConfig,
         #[cfg(test)] fail_next_wal_write: Arc<AtomicBool>,
+        #[cfg(test)] fail_next_wal_partial_write: Arc<AtomicBool>,
         #[cfg(test)] fail_next_wal_sync: Arc<AtomicBool>,
         #[cfg(test)] fail_next_meta_write: Arc<AtomicBool>,
+        #[cfg(test)] fail_next_meta_before_rename: Arc<AtomicBool>,
+        #[cfg(test)] fail_next_meta_after_rename: Arc<AtomicBool>,
     ) -> Self {
         Self {
             config,
@@ -556,9 +573,15 @@ impl GroupCommitBatcher {
             #[cfg(test)]
             fail_next_wal_write,
             #[cfg(test)]
+            fail_next_wal_partial_write,
+            #[cfg(test)]
             fail_next_wal_sync,
             #[cfg(test)]
             fail_next_meta_write,
+            #[cfg(test)]
+            fail_next_meta_before_rename,
+            #[cfg(test)]
+            fail_next_meta_after_rename,
         }
     }
 }
@@ -645,8 +668,11 @@ impl HomeKvRaftLogStore {
         let batcher = GroupCommitBatcher::new(
             config,
             inner.fail_next_wal_write.clone(),
+            inner.fail_next_wal_partial_write.clone(),
             inner.fail_next_wal_sync.clone(),
             inner.fail_next_meta_write.clone(),
+            inner.fail_next_meta_before_rename.clone(),
+            inner.fail_next_meta_after_rename.clone(),
         );
         #[cfg(not(test))]
         let batcher = GroupCommitBatcher::new(config);
@@ -761,6 +787,12 @@ impl HomeKvRaftLogStore {
         let mut previous_first: Option<u64> = None;
         let mut max_seq = 0u64;
         for segment in &meta.segments {
+            if segment.seq == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Raft WAL segment sequence must be positive",
+                ));
+            }
             if let Some(previous) = previous_first {
                 if segment.first_index <= previous {
                     return Err(io::Error::new(
@@ -777,6 +809,25 @@ impl HomeKvRaftLogStore {
                 io::ErrorKind::InvalidData,
                 "Raft WAL rotation counter regressed",
             ));
+        }
+        if !meta.segments.is_empty() && meta.last_log_id.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Raft WAL inventory present without durable tail",
+            ));
+        }
+        if let Some(purged) = meta.last_purged_log_id {
+            match meta.last_log_id {
+                Some(tail)
+                    if tail.index > purged.index
+                        || (tail.index == purged.index && tail == purged) => {}
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "purged Raft prefix exceeds or conflicts with durable tail",
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -823,8 +874,11 @@ impl HomeKvRaftLogStore {
         let started = Instant::now();
         let result = (|| -> io::Result<()> {
             #[cfg(test)]
-            if inner.fail_next_meta_write.swap(false, Ordering::SeqCst) {
-                return Err(io::Error::other("injected Raft metadata write failure"));
+            {
+                inner.last_meta_renamed_before_error = false;
+                if inner.fail_next_meta_write.swap(false, Ordering::SeqCst) {
+                    return Err(io::Error::other("injected Raft metadata write failure"));
+                }
             }
 
             Self::validate_metadata(meta)?;
@@ -834,6 +888,8 @@ impl HomeKvRaftLogStore {
 
             let mut temp = inner.meta_path.clone();
             temp.set_extension("tmp");
+            #[cfg(test)]
+            let mut keep_temp_for_crash = false;
             let write_result = (|| -> io::Result<()> {
                 let mut file = OpenOptions::new()
                     .create(true)
@@ -843,14 +899,42 @@ impl HomeKvRaftLogStore {
                 file.write_all(&image)?;
                 file.sync_all()?;
                 drop(file);
+                #[cfg(test)]
+                if inner
+                    .fail_next_meta_before_rename
+                    .swap(false, Ordering::SeqCst)
+                {
+                    keep_temp_for_crash = true;
+                    return Err(io::Error::other(
+                        "injected Raft metadata failure before rename",
+                    ));
+                }
                 fs::rename(&temp, &inner.meta_path)?;
                 File::open(&inner.dir)?.sync_all()?;
                 Ok(())
             })();
             if write_result.is_err() {
-                let _ = fs::remove_file(&temp);
+                #[cfg(test)]
+                let remove_temp = !keep_temp_for_crash;
+                #[cfg(not(test))]
+                let remove_temp = true;
+                if remove_temp {
+                    let _ = fs::remove_file(&temp);
+                }
             }
-            write_result
+            write_result?;
+            #[cfg(test)]
+            if inner
+                .fail_next_meta_after_rename
+                .swap(false, Ordering::SeqCst)
+            {
+                inner.last_meta_renamed_before_error = true;
+                inner.write_poisoned = true;
+                return Err(io::Error::other(
+                    "injected Raft metadata failure after rename",
+                ));
+            }
+            Ok(())
         })();
         metrics.record_persist(started.elapsed(), result.is_err());
         result
@@ -879,9 +963,17 @@ impl HomeKvRaftLogStore {
             #[cfg(test)]
             fail_next_wal_write: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
+            fail_next_wal_partial_write: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
             fail_next_wal_sync: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             fail_next_meta_write: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            fail_next_meta_before_rename: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            fail_next_meta_after_rename: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            last_meta_renamed_before_error: false,
         }
     }
 
@@ -996,10 +1088,22 @@ impl HomeKvRaftLogStore {
             // (acknowledged) record, and the highest replayed index.
             let mut replayed_end = 0u64;
             let mut max_replayed: Option<u64> = None;
+            let mut first_record_index: Option<u64> = None;
+            let mut prev_in_segment: Option<u64> = None;
+            let mut segment_records = 0usize;
             while offset < buf.len() {
                 match scan_record(&buf, offset) {
                     RecordScan::Ok((entry, consumed)) => {
                         let index = entry.log_id.index;
+                        if !is_last && tail_index.map(|tail| index > tail).unwrap_or(true) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "sealed WAL segment {} exceeds durable tail",
+                                    path.display()
+                                ),
+                            ));
+                        }
                         if is_last {
                             match tail_index {
                                 // Records past the durable tail were never
@@ -1014,8 +1118,35 @@ impl HomeKvRaftLogStore {
                         }
                         if let Some(purged) = meta.last_purged_log_id {
                             if index <= purged.index {
+                                if first_record_index.is_none() {
+                                    if index != segment.first_index {
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            format!(
+                                                "WAL segment {} starts at index {index}, expected {}",
+                                                path.display(),
+                                                segment.first_index
+                                            ),
+                                        ));
+                                    }
+                                    first_record_index = Some(index);
+                                }
+                                if let Some(prev) = prev_in_segment {
+                                    if index != prev + 1 {
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "non-consecutive WAL record index in segment",
+                                        ));
+                                    }
+                                }
+                                prev_in_segment = Some(index);
+                                segment_records += 1;
                                 offset += consumed;
                                 last_index = last_index.max(index);
+                                if is_last {
+                                    replayed_end = offset as u64;
+                                    max_replayed = Some(index);
+                                }
                                 continue;
                             }
                         }
@@ -1038,6 +1169,29 @@ impl HomeKvRaftLogStore {
                             }
                             _ => {}
                         }
+                        if first_record_index.is_none() {
+                            if index != segment.first_index {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "WAL segment {} starts at index {index}, expected {}",
+                                        path.display(),
+                                        segment.first_index
+                                    ),
+                                ));
+                            }
+                            first_record_index = Some(index);
+                        }
+                        if let Some(prev) = prev_in_segment {
+                            if index != prev + 1 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "non-consecutive WAL record index in segment",
+                                ));
+                            }
+                        }
+                        prev_in_segment = Some(index);
+                        segment_records += 1;
                         logs.insert(index, entry);
                         last_index = last_index.max(index);
                         expected = Some(index + 1);
@@ -1073,6 +1227,15 @@ impl HomeKvRaftLogStore {
                     }
                 }
             }
+            if segment_records == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "inventoried WAL segment {} contains no valid records",
+                        path.display()
+                    ),
+                ));
+            }
             if is_last {
                 // The durable tail must be recoverable: every inventoried
                 // segment's first record was fsync'd before the metadata
@@ -1103,6 +1266,26 @@ impl HomeKvRaftLogStore {
                 first_index: segment.first_index,
                 last_index,
             });
+        }
+
+        if let Some(tail) = meta.last_log_id {
+            let tail_purged = meta
+                .last_purged_log_id
+                .map(|purged| tail.index <= purged.index)
+                .unwrap_or(false);
+            if tail_purged {
+                if meta.last_purged_log_id != Some(tail) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "durable WAL tail conflicts with purged Raft identity",
+                    ));
+                }
+            } else if logs.get(&tail.index).map(|entry| entry.log_id) != Some(tail) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "durable WAL tail identity mismatch",
+                ));
+            }
         }
 
         Self::validate_committed(meta.committed, &logs, meta.last_purged_log_id)?;
@@ -1543,6 +1726,8 @@ impl HomeKvRaftLogStore {
                 && inner.active_len + chunks[0].2.len() as u64 <= inner.segment_max_bytes;
             let mut new_segments: Vec<(SegmentRef, File)> = Vec::new();
             let pre_len = inner.active_len;
+            #[cfg(test)]
+            let mut skip_rollback_for_crash = false;
 
             // WAL write + single batched fsync + atomic metadata image. Any
             // failure before the metadata write succeeds rolls the WAL files
@@ -1558,6 +1743,24 @@ impl HomeKvRaftLogStore {
                 #[cfg(test)]
                 if inner.fail_next_wal_write.swap(false, Ordering::SeqCst) {
                     return Err(io::Error::other("injected Raft WAL write failure"));
+                }
+                #[cfg(test)]
+                if inner
+                    .fail_next_wal_partial_write
+                    .swap(false, Ordering::SeqCst)
+                {
+                    let target: &mut File = if first_reuses_active {
+                        inner
+                            .active_file
+                            .as_mut()
+                            .ok_or_else(|| io::Error::other("no active WAL segment"))?
+                    } else {
+                        &mut new_segments[0].1
+                    };
+                    Self::write_partial_wal_prefix(target, &chunks[0].2)?;
+                    skip_rollback_for_crash = true;
+                    inner.write_poisoned = true;
+                    return Err(io::Error::other("injected Raft WAL partial write crash"));
                 }
                 for (i, (_, _, bytes)) in chunks.iter().enumerate() {
                     let file: &mut File = if i == 0 && first_reuses_active {
@@ -1612,7 +1815,11 @@ impl HomeKvRaftLogStore {
                 Ok(())
             })();
 
-            if persist_outcome.is_err() {
+            #[cfg(test)]
+            let skip_rollback = skip_rollback_for_crash || inner.last_meta_renamed_before_error;
+            #[cfg(not(test))]
+            let skip_rollback = false;
+            if persist_outcome.is_err() && !skip_rollback {
                 for (segment, file) in new_segments.drain(..) {
                     drop(file);
                     let path = inner
@@ -2076,6 +2283,18 @@ impl HomeKvRaftLogStore {
     }
 
     #[cfg(test)]
+    fn write_partial_wal_prefix(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+        let prefix = if bytes.len() > WAL_RECORD_HEADER_LEN + 4 {
+            WAL_RECORD_HEADER_LEN + 4
+        } else {
+            bytes.len().min(WAL_RECORD_HEADER_LEN / 2)
+        };
+        file.seek(SeekFrom::End(0))?;
+        let _ = file.write(&bytes[..prefix])?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn inject_next_wal_write_failure(&self) {
         self.batcher
             .fail_next_wal_write
@@ -2083,9 +2302,30 @@ impl HomeKvRaftLogStore {
     }
 
     #[cfg(test)]
+    fn inject_next_wal_partial_write_crash(&self) {
+        self.batcher
+            .fail_next_wal_partial_write
+            .store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
     fn inject_next_wal_sync_failure(&self) {
         self.batcher
             .fail_next_wal_sync
+            .store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn inject_next_meta_before_rename_failure(&self) {
+        self.batcher
+            .fail_next_meta_before_rename
+            .store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn inject_next_meta_after_rename_failure(&self) {
+        self.batcher
+            .fail_next_meta_after_rename
             .store(true, Ordering::SeqCst);
     }
 
@@ -3824,6 +4064,288 @@ mod tests {
         let indexes: Vec<u64> = logs.iter().map(|e| e.log_id.index).collect();
         assert_eq!(indexes, (1..=40).collect::<Vec<u64>>());
         drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wal_partial_write_crash_hook_leaves_torn_tail_and_reopen_truncates_cleanly() {
+        let dir = test_dir("wal-partial-crash");
+        let metrics = HomeKvRaftStorageMetrics::default();
+        let store =
+            HomeKvRaftLogStore::open_with_config_and_metrics(&dir, small_config(), metrics.clone())
+                .unwrap();
+        store
+            .append_entries(vec![entry(1), entry(2), entry(3)])
+            .unwrap();
+        let newest = wal_segment_files(&dir).pop().unwrap();
+        let len_before = fs::metadata(&newest).unwrap().len();
+
+        store.inject_next_wal_partial_write_crash();
+        assert!(store.append_entries(vec![entry(4)]).is_err());
+        assert_eq!(
+            store
+                .clone()
+                .try_get_log_entries(..)
+                .await
+                .unwrap()
+                .iter()
+                .map(|e| e.log_id.index)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        // Partial crash poisoned further writes and left the torn prefix on disk.
+        assert!(store.append_entries(vec![entry(4)]).is_err());
+        assert!(fs::metadata(&newest).unwrap().len() > len_before);
+        drop(store);
+
+        let reopened =
+            HomeKvRaftLogStore::open_with_config_and_metrics(&dir, small_config(), metrics.clone())
+                .unwrap();
+        assert_eq!(metrics.snapshot().torn_tail_truncations, 1);
+        assert_eq!(fs::metadata(&newest).unwrap().len(), len_before);
+        assert_eq!(
+            reopened
+                .clone()
+                .try_get_log_entries(..)
+                .await
+                .unwrap()
+                .iter()
+                .map(|e| e.log_id.index)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        reopened.append_entries(vec![entry(4)]).unwrap();
+        assert_eq!(
+            reopened
+                .clone()
+                .try_get_log_entries(..)
+                .await
+                .unwrap()
+                .len(),
+            4
+        );
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wal_meta_before_rename_crash_hook_leaves_staging_file_and_preserves_prior_meta() {
+        let dir = test_dir("meta-before-rename");
+        let store = HomeKvRaftLogStore::open(&dir).unwrap();
+        store.append_entries(vec![entry(1), entry(2)]).unwrap();
+        let prior_meta = fs::read(meta_path(&dir)).unwrap();
+
+        store.inject_next_meta_before_rename_failure();
+        assert!(store.append_entries(vec![entry(3)]).is_err());
+        assert!(meta_path(&dir).with_extension("tmp").exists());
+        assert_eq!(fs::read(meta_path(&dir)).unwrap(), prior_meta);
+        assert_eq!(
+            store
+                .clone()
+                .try_get_log_entries(..)
+                .await
+                .unwrap()
+                .iter()
+                .map(|e| e.log_id.index)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        drop(store);
+
+        let reopened = HomeKvRaftLogStore::open(&dir).unwrap();
+        assert!(!meta_path(&dir).with_extension("tmp").exists());
+        assert_eq!(
+            reopened
+                .clone()
+                .try_get_log_entries(..)
+                .await
+                .unwrap()
+                .iter()
+                .map(|e| e.log_id.index)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        reopened.append_entries(vec![entry(3)]).unwrap();
+        assert_eq!(
+            reopened
+                .clone()
+                .try_get_log_entries(..)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wal_meta_after_rename_crash_hook_recovers_complete_committed_batch_without_torn_state()
+    {
+        let dir = test_dir("meta-after-rename");
+        let cfg = RaftWalConfig {
+            segment_max_bytes: 300,
+            ..RaftWalConfig::default()
+        };
+        let store = HomeKvRaftLogStore::open_with_config(&dir, cfg).unwrap();
+        store.append_entries(vec![entry(1), entry(2)]).unwrap();
+
+        store.inject_next_meta_after_rename_failure();
+        assert!(store.append_entries((3..=8).map(entry).collect()).is_err());
+        assert_eq!(
+            store
+                .clone()
+                .try_get_log_entries(..)
+                .await
+                .unwrap()
+                .iter()
+                .map(|e| e.log_id.index)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(store.append_entries(vec![entry(9)]).is_err());
+        drop(store);
+
+        let reopened = HomeKvRaftLogStore::open_with_config(&dir, cfg).unwrap();
+        let indexes: Vec<u64> = reopened
+            .clone()
+            .try_get_log_entries(..)
+            .await
+            .unwrap()
+            .iter()
+            .map(|e| e.log_id.index)
+            .collect();
+        assert_eq!(indexes, (1..=8).collect::<Vec<u64>>());
+        assert!(reopened.segment_inventory_for_test().len() >= 2);
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wal_empty_sealed_segment_fails_closed() {
+        let dir = test_dir("empty-sealed-seg");
+        let store = HomeKvRaftLogStore::open_with_config(&dir, small_config()).unwrap();
+        append_batched(&store, 20, 5);
+        drop(store);
+
+        let segments = wal_segment_files(&dir);
+        assert!(segments.len() > 1);
+        fs::write(&segments[0], b"").unwrap();
+
+        let err = HomeKvRaftLogStore::open(&dir).unwrap_err();
+        assert!(
+            err.to_string().contains("contains no valid records"),
+            "unexpected error: {err}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wal_segment_first_index_mismatch_and_tail_identity_mismatch_fail_closed() {
+        // Subcase A: valid CRC record inside segment starts at a mismatched first_index.
+        let dir_a = test_dir("first-index-mismatch");
+        let store_a = HomeKvRaftLogStore::open(&dir_a).unwrap();
+        store_a.append_entries(vec![entry(1), entry(2)]).unwrap();
+        drop(store_a);
+        let seg_a = wal_segment_files(&dir_a).pop().unwrap();
+        let rec2 = encode_record(&entry(2)).unwrap();
+        fs::write(&seg_a, rec2).unwrap();
+        let err_a = HomeKvRaftLogStore::open(&dir_a).unwrap_err();
+        assert!(
+            err_a.to_string().contains("starts at index 2, expected 1"),
+            "unexpected error: {err_a}"
+        );
+        fs::remove_dir_all(&dir_a).unwrap();
+
+        // Subcase B: valid CRC record at tail has wrong term/leader identity vs meta.last_log_id.
+        let dir_b = test_dir("tail-id-mismatch");
+        let store_b = HomeKvRaftLogStore::open(&dir_b).unwrap();
+        store_b.append_entries(vec![entry(1), entry(2)]).unwrap();
+        drop(store_b);
+        let seg_b = wal_segment_files(&dir_b).pop().unwrap();
+        let mut altered = entry(2);
+        altered.log_id = LogId::new(CommittedLeaderId::new(9, 1), 2);
+        let mut combined = encode_record(&entry(1)).unwrap();
+        combined.extend_from_slice(&encode_record(&altered).unwrap());
+        fs::write(&seg_b, combined).unwrap();
+        let err_b = HomeKvRaftLogStore::open(&dir_b).unwrap_err();
+        assert!(
+            err_b.to_string().contains("tail identity mismatch"),
+            "unexpected error: {err_b}"
+        );
+        fs::remove_dir_all(&dir_b).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn group_commit_crash_matrix_hooks_fail_batches_atomically() {
+        let dir = test_dir("gc-crash-matrix");
+        let batch_bytes: usize = (2..=5)
+            .map(|i| encode_record(&entry(i)).unwrap().len())
+            .sum();
+        let cfg = RaftWalConfig {
+            max_linger: Duration::from_millis(100),
+            max_batch_bytes: batch_bytes,
+            ..RaftWalConfig::default()
+        };
+        let store = HomeKvRaftLogStore::open_with_config(&dir, cfg).unwrap();
+        store.append_entries(vec![entry(1)]).unwrap();
+
+        for inject in [
+            HomeKvRaftLogStore::inject_next_wal_write_failure,
+            HomeKvRaftLogStore::inject_next_wal_sync_failure,
+            HomeKvRaftLogStore::inject_next_meta_before_rename_failure,
+            HomeKvRaftLogStore::inject_next_wal_partial_write_crash,
+        ] {
+            inject(&store);
+            let cb_errs = Arc::new(AtomicU64::new(0));
+            let futs = (2..=5)
+                .map(|idx| {
+                    let s = store.clone();
+                    let errs = cb_errs.clone();
+                    let fut: std::pin::Pin<
+                        Box<dyn std::future::Future<Output = io::Result<()>> + Send>,
+                    > = Box::pin(async move {
+                        s.submit_append_async(
+                            vec![entry(idx)],
+                            Some(Box::new(move |res| {
+                                assert!(res.is_err());
+                                errs.fetch_add(1, Ordering::SeqCst);
+                            })),
+                        )
+                        .await
+                    });
+                    fut
+                })
+                .collect();
+
+            let results = join_all_ordered(futs).await;
+            assert!(results.iter().all(|r| r.is_err()));
+            assert_eq!(cb_errs.load(Ordering::SeqCst), 4);
+            assert_eq!(
+                store
+                    .clone()
+                    .try_get_log_entries(..)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|e| e.log_id.index)
+                    .collect::<Vec<_>>(),
+                vec![1]
+            );
+            let reopened = HomeKvRaftLogStore::open_with_config(&dir, cfg).unwrap();
+            assert_eq!(
+                reopened
+                    .clone()
+                    .try_get_log_entries(..)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|e| e.log_id.index)
+                    .collect::<Vec<_>>(),
+                vec![1]
+            );
+        }
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }
