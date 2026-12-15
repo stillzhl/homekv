@@ -132,6 +132,11 @@ pub struct RaftStorageMetricsSnapshot {
     pub group_commit_max_batch_size: u64,
     pub group_commit_wal_syncs: u64,
     pub group_commit_wait_latency: LatencyHistogramSnapshot,
+    // M5-T5 recovery and truncation/purge counters (REQ-M5-OPS-003, Spec 0007 §9).
+    pub truncations: u64,
+    pub purges: u64,
+    pub recovered_records: u64,
+    pub recovered_segments: u64,
 }
 
 #[derive(Debug, Default)]
@@ -159,6 +164,10 @@ struct RaftStorageMetricsInner {
     group_commit_max_batch_size: AtomicU64,
     group_commit_wal_syncs: AtomicU64,
     group_commit_wait_latency: LatencyHistogram,
+    truncations: AtomicU64,
+    purges: AtomicU64,
+    recovered_records: AtomicU64,
+    recovered_segments: AtomicU64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -198,6 +207,15 @@ impl HomeKvRaftStorageMetrics {
         self.inner.recovery_latency.record(duration);
     }
 
+    fn record_recovered(&self, segments: u64, records: u64) {
+        self.inner
+            .recovered_segments
+            .store(segments, Ordering::Relaxed);
+        self.inner
+            .recovered_records
+            .store(records, Ordering::Relaxed);
+    }
+
     fn record_rotation(&self) {
         self.inner.segment_rotations.fetch_add(1, Ordering::Relaxed);
     }
@@ -206,6 +224,14 @@ impl HomeKvRaftStorageMetrics {
         self.inner
             .segment_deletions
             .fetch_add(count, Ordering::Relaxed);
+    }
+
+    fn record_truncation(&self) {
+        self.inner.truncations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_purge(&self) {
+        self.inner.purges.fetch_add(1, Ordering::Relaxed);
     }
 
     fn record_torn_tail_truncation(&self) {
@@ -302,6 +328,10 @@ impl HomeKvRaftStorageMetrics {
                 .load(Ordering::Relaxed),
             group_commit_wal_syncs: self.inner.group_commit_wal_syncs.load(Ordering::Relaxed),
             group_commit_wait_latency: self.inner.group_commit_wait_latency.snapshot(),
+            truncations: self.inner.truncations.load(Ordering::Relaxed),
+            purges: self.inner.purges.load(Ordering::Relaxed),
+            recovered_records: self.inner.recovered_records.load(Ordering::Relaxed),
+            recovered_segments: self.inner.recovered_segments.load(Ordering::Relaxed),
         }
     }
 }
@@ -1298,6 +1328,7 @@ impl HomeKvRaftLogStore {
         inner.segments = segment_states;
         inner.next_seq = meta.next_seq.max(1);
         Self::refresh_active(&mut inner)?;
+        metrics.record_recovered(inner.segments.len() as u64, inner.logs.len() as u64);
         Ok(inner)
     }
 
@@ -2035,6 +2066,7 @@ impl HomeKvRaftLogStore {
         // Commit in-memory state only after the durable advance.
         inner.logs = candidate_logs;
         inner.segments = candidate_segments;
+        self.metrics.record_truncation();
 
         // Physical phase: shorten the file, delete dropped segments,
         // reopen the active handle. Deletions are best-effort (leftovers
@@ -2161,6 +2193,7 @@ impl HomeKvRaftLogStore {
         inner.logs = candidate_logs;
         inner.last_purged_log_id = candidate_purged;
         inner.segments = candidate_segments;
+        self.metrics.record_purge();
 
         // Best-effort deletion after the durable advance; leftovers are
         // reconciled as orphans on the next open.
@@ -2506,6 +2539,485 @@ impl RaftLogStorage<HomeKvRaftConfig> for HomeKvRaftLogStore {
             .await
             .map_err(|e| Self::log_write_error(&e))
     }
+}
+
+/// Per-segment checksum and framing status reported by [`inspect_wal_dir`].
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WalSegmentChecksumStatus {
+    Ok,
+    TornTail,
+    Corrupt,
+    Missing,
+}
+
+/// Overall WAL directory verification status reported by [`inspect_wal_dir`].
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WalVerifyStatus {
+    Ok,
+    TornTail,
+    Corrupt,
+}
+
+/// Read-only inspection summary for one inventoried WAL segment file (`REQ-M5-OPS-001`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WalSegmentReport {
+    pub file_name: String,
+    pub seq: u64,
+    pub expected_first_index: u64,
+    pub first_index: Option<u64>,
+    pub last_index: Option<u64>,
+    pub record_count: u64,
+    pub unacknowledged_records: u64,
+    pub size_bytes: u64,
+    pub valid_bytes: u64,
+    pub trailing_bytes: u64,
+    pub sealed: bool,
+    pub checksum_status: WalSegmentChecksumStatus,
+    pub detail: Option<String>,
+}
+
+/// Read-only inspection view of the atomic WAL metadata image (`REQ-M5-OPS-001`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WalMetadataSummary {
+    pub exists: bool,
+    pub valid: bool,
+    pub size_bytes: u64,
+    pub vote: Option<Vote<RaftNodeId>>,
+    pub committed: Option<LogId<RaftNodeId>>,
+    pub last_purged_log_id: Option<LogId<RaftNodeId>>,
+    pub last_log_id: Option<LogId<RaftNodeId>>,
+    pub inventory_count: usize,
+    pub next_seq: Option<u64>,
+    pub error: Option<String>,
+}
+
+/// Complete read-only inspection and verification report for a group WAL directory
+/// (`REQ-M5-OPS-001`, `REQ-M5-OPS-002`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WalInspectionReport {
+    pub directory: String,
+    pub status: WalVerifyStatus,
+    pub metadata: WalMetadataSummary,
+    pub segments: Vec<WalSegmentReport>,
+    pub orphan_segments: Vec<String>,
+    pub staging_files: Vec<String>,
+    pub torn_tail_candidates: Vec<String>,
+    pub corruption_findings: Vec<String>,
+}
+
+fn collect_staging_files_read_only(dir: &Path, wal_dir: &Path) -> io::Result<Vec<String>> {
+    let mut staging = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str() {
+            if name.ends_with(SEGMENT_TMP_SUFFIX) {
+                staging.push(name.to_string());
+            }
+        }
+    }
+    if wal_dir.is_dir() {
+        for entry in fs::read_dir(wal_dir)? {
+            let entry = entry?;
+            if let Some(name) = entry.file_name().to_str() {
+                if name.ends_with(SEGMENT_TMP_SUFFIX) {
+                    staging.push(format!("{WAL_DIR_NAME}/{name}"));
+                }
+            }
+        }
+    }
+    staging.sort();
+    Ok(staging)
+}
+
+/// Inspect and verify an M5 segmented-WAL directory without opening files for
+/// writing, deleting staging/orphan files, or truncating torn tails
+/// (`REQ-M5-OPS-001`, `REQ-M5-OPS-002`).
+pub fn inspect_wal_dir(path: impl AsRef<Path>) -> io::Result<WalInspectionReport> {
+    let dir = path.as_ref();
+    if !dir.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("WAL directory {} does not exist", dir.display()),
+        ));
+    }
+    let directory = dir.display().to_string();
+    if !dir.is_dir() {
+        let finding = "existing single-file Raft store layout is not a segmented M5 WAL directory"
+            .to_string();
+        return Ok(WalInspectionReport {
+            directory,
+            status: WalVerifyStatus::Corrupt,
+            metadata: WalMetadataSummary {
+                exists: false,
+                valid: false,
+                size_bytes: fs::metadata(dir).map(|m| m.len()).unwrap_or(0),
+                vote: None,
+                committed: None,
+                last_purged_log_id: None,
+                last_log_id: None,
+                inventory_count: 0,
+                next_seq: None,
+                error: Some(finding.clone()),
+            },
+            segments: Vec::new(),
+            orphan_segments: Vec::new(),
+            staging_files: Vec::new(),
+            torn_tail_candidates: Vec::new(),
+            corruption_findings: vec![finding],
+        });
+    }
+
+    let wal_dir = dir.join(WAL_DIR_NAME);
+    let meta_path = dir.join(META_FILE_NAME);
+    let staging_files = collect_staging_files_read_only(dir, &wal_dir)?;
+
+    let mut on_disk: Vec<(u64, u64, String)> = Vec::new();
+    if wal_dir.is_dir() {
+        for entry in fs::read_dir(&wal_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if let Some((first_index, seq)) = parse_segment_file_name(name) {
+                on_disk.push((first_index, seq, name.to_string()));
+            }
+        }
+    }
+    on_disk.sort();
+
+    let mut corruption_findings = Vec::new();
+    let mut torn_tail_candidates = Vec::new();
+
+    let (meta, metadata) = if meta_path.exists() {
+        let size_bytes = fs::metadata(&meta_path)?.len();
+        match HomeKvRaftLogStore::read_meta_image(&meta_path) {
+            Ok(meta) => {
+                let summary = WalMetadataSummary {
+                    exists: true,
+                    valid: true,
+                    size_bytes,
+                    vote: meta.vote,
+                    committed: meta.committed,
+                    last_purged_log_id: meta.last_purged_log_id,
+                    last_log_id: meta.last_log_id,
+                    inventory_count: meta.segments.len(),
+                    next_seq: Some(meta.next_seq),
+                    error: None,
+                };
+                (meta, summary)
+            }
+            Err(err) => {
+                let msg = format!("metadata image error: {err}");
+                corruption_findings.push(msg.clone());
+                let orphan_segments = on_disk.into_iter().map(|(_, _, name)| name).collect();
+                return Ok(WalInspectionReport {
+                    directory,
+                    status: WalVerifyStatus::Corrupt,
+                    metadata: WalMetadataSummary {
+                        exists: true,
+                        valid: false,
+                        size_bytes,
+                        vote: None,
+                        committed: None,
+                        last_purged_log_id: None,
+                        last_log_id: None,
+                        inventory_count: 0,
+                        next_seq: None,
+                        error: Some(msg),
+                    },
+                    segments: Vec::new(),
+                    orphan_segments,
+                    staging_files,
+                    torn_tail_candidates,
+                    corruption_findings,
+                });
+            }
+        }
+    } else {
+        let meta = WalMetadata {
+            next_seq: 1,
+            ..WalMetadata::default()
+        };
+        let summary = WalMetadataSummary {
+            exists: false,
+            valid: true,
+            size_bytes: 0,
+            vote: None,
+            committed: None,
+            last_purged_log_id: None,
+            last_log_id: None,
+            inventory_count: 0,
+            next_seq: Some(1),
+            error: None,
+        };
+        (meta, summary)
+    };
+
+    let inventory: HashSet<(u64, u64)> = meta
+        .segments
+        .iter()
+        .map(|s| (s.first_index, s.seq))
+        .collect();
+    let orphan_segments: Vec<String> = on_disk
+        .into_iter()
+        .filter(|(first, seq, _)| !inventory.contains(&(*first, *seq)))
+        .map(|(_, _, name)| name)
+        .collect();
+
+    let mut segments = Vec::with_capacity(meta.segments.len());
+    let mut logs: BTreeMap<u64, Entry<HomeKvRaftConfig>> = BTreeMap::new();
+    let mut expected: Option<u64> = None;
+    let segment_count = meta.segments.len();
+    let tail_index = meta.last_log_id.map(|id| id.index);
+
+    for (position, segment) in meta.segments.iter().enumerate() {
+        let is_last = position + 1 == segment_count;
+        let sealed = !is_last;
+        let file_name = segment_file_name(segment.first_index, segment.seq);
+        let seg_path = wal_dir.join(&file_name);
+        if !seg_path.is_file() {
+            let detail = format!("WAL segment {file_name} of the durable inventory is missing");
+            corruption_findings.push(detail.clone());
+            segments.push(WalSegmentReport {
+                file_name,
+                seq: segment.seq,
+                expected_first_index: segment.first_index,
+                first_index: None,
+                last_index: None,
+                record_count: 0,
+                unacknowledged_records: 0,
+                size_bytes: 0,
+                valid_bytes: 0,
+                trailing_bytes: 0,
+                sealed,
+                checksum_status: WalSegmentChecksumStatus::Missing,
+                detail: Some(detail),
+            });
+            continue;
+        }
+
+        let buf = fs::read(&seg_path)?;
+        let size_bytes = buf.len() as u64;
+        let mut offset = 0usize;
+        let mut first_index: Option<u64> = None;
+        let mut last_index: Option<u64> = None;
+        let mut record_count = 0u64;
+        let mut unacknowledged_records = 0u64;
+        let mut valid_bytes = 0u64;
+        let mut max_replayed: Option<u64> = None;
+        let mut first_record_index: Option<u64> = None;
+        let mut prev_in_segment: Option<u64> = None;
+        let mut past_tail = false;
+        let mut saw_torn = false;
+        let mut segment_error: Option<String> = None;
+
+        while offset < buf.len() {
+            match scan_record(&buf, offset) {
+                RecordScan::Ok((entry, consumed)) => {
+                    let index = entry.log_id.index;
+                    if !past_tail {
+                        if !is_last && tail_index.map(|tail| index > tail).unwrap_or(true) {
+                            segment_error = Some(format!(
+                                "sealed WAL segment {file_name} exceeds durable tail"
+                            ));
+                            break;
+                        }
+                        if is_last && tail_index.map(|tail| index > tail).unwrap_or(true) {
+                            past_tail = true;
+                            unacknowledged_records += 1;
+                            offset += consumed;
+                            continue;
+                        }
+                        if let Some(purged) = meta.last_purged_log_id {
+                            if index <= purged.index {
+                                if first_record_index.is_none() {
+                                    if index != segment.first_index {
+                                        segment_error = Some(format!(
+                                            "WAL segment {file_name} starts at index {index}, expected {}",
+                                            segment.first_index
+                                        ));
+                                        break;
+                                    }
+                                    first_record_index = Some(index);
+                                }
+                                if let Some(prev) = prev_in_segment {
+                                    if index != prev + 1 {
+                                        segment_error = Some(
+                                            "non-consecutive WAL record index in segment"
+                                                .to_string(),
+                                        );
+                                        break;
+                                    }
+                                }
+                                prev_in_segment = Some(index);
+                                first_index.get_or_insert(index);
+                                last_index = Some(last_index.map_or(index, |m| m.max(index)));
+                                record_count += 1;
+                                offset += consumed;
+                                valid_bytes = offset as u64;
+                                if is_last {
+                                    max_replayed = Some(index);
+                                }
+                                continue;
+                            }
+                        }
+                        match expected {
+                            Some(next) if index != next => {
+                                segment_error = Some("hole in persisted Raft log".to_string());
+                                break;
+                            }
+                            None => {
+                                if let Some(purged) = meta.last_purged_log_id {
+                                    if index != purged.index + 1 {
+                                        segment_error =
+                                            Some("hole after purged Raft prefix".to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        if first_record_index.is_none() {
+                            if index != segment.first_index {
+                                segment_error = Some(format!(
+                                    "WAL segment {file_name} starts at index {index}, expected {}",
+                                    segment.first_index
+                                ));
+                                break;
+                            }
+                            first_record_index = Some(index);
+                        }
+                        if let Some(prev) = prev_in_segment {
+                            if index != prev + 1 {
+                                segment_error =
+                                    Some("non-consecutive WAL record index in segment".to_string());
+                                break;
+                            }
+                        }
+                        prev_in_segment = Some(index);
+                        logs.insert(index, entry);
+                        first_index.get_or_insert(index);
+                        last_index = Some(last_index.map_or(index, |m| m.max(index)));
+                        expected = Some(index + 1);
+                        record_count += 1;
+                        offset += consumed;
+                        valid_bytes = offset as u64;
+                        if is_last {
+                            max_replayed = Some(index);
+                        }
+                    } else {
+                        unacknowledged_records += 1;
+                        offset += consumed;
+                    }
+                }
+                RecordScan::Torn => {
+                    if !is_last {
+                        segment_error = Some(format!(
+                            "truncated WAL record in sealed segment {file_name}"
+                        ));
+                    } else {
+                        saw_torn = true;
+                    }
+                    break;
+                }
+                RecordScan::Corrupt(message) => {
+                    segment_error = Some(format!(
+                        "corrupt WAL record in segment {file_name} at offset {offset}: {message}"
+                    ));
+                    break;
+                }
+            }
+        }
+
+        let trailing_bytes = size_bytes.saturating_sub(valid_bytes);
+        if segment_error.is_none() && record_count == 0 {
+            segment_error = Some(format!(
+                "inventoried WAL segment {file_name} contains no valid records"
+            ));
+        }
+        if segment_error.is_none() && is_last {
+            if let Some(tail) = tail_index {
+                if max_replayed.map(|max| max < tail).unwrap_or(true) {
+                    segment_error = Some(format!(
+                        "durable WAL tail {tail} not recoverable from newest segment {file_name}"
+                    ));
+                }
+            }
+        }
+
+        let (checksum_status, detail) = if let Some(err) = segment_error {
+            corruption_findings.push(err.clone());
+            (WalSegmentChecksumStatus::Corrupt, Some(err))
+        } else if is_last && (saw_torn || trailing_bytes > 0) {
+            torn_tail_candidates.push(file_name.clone());
+            (
+                WalSegmentChecksumStatus::TornTail,
+                Some(format!(
+                    "{trailing_bytes} trailing unacknowledged/torn byte(s) past durable tail"
+                )),
+            )
+        } else {
+            (WalSegmentChecksumStatus::Ok, None)
+        };
+
+        segments.push(WalSegmentReport {
+            file_name,
+            seq: segment.seq,
+            expected_first_index: segment.first_index,
+            first_index,
+            last_index,
+            record_count,
+            unacknowledged_records,
+            size_bytes,
+            valid_bytes,
+            trailing_bytes,
+            sealed,
+            checksum_status,
+            detail,
+        });
+    }
+
+    if corruption_findings.is_empty() {
+        if let Some(tail) = meta.last_log_id {
+            let tail_purged = meta
+                .last_purged_log_id
+                .map(|purged| tail.index <= purged.index)
+                .unwrap_or(false);
+            if tail_purged {
+                if meta.last_purged_log_id != Some(tail) {
+                    corruption_findings
+                        .push("durable WAL tail conflicts with purged Raft identity".to_string());
+                }
+            } else if logs.get(&tail.index).map(|entry| entry.log_id) != Some(tail) {
+                corruption_findings.push("durable WAL tail identity mismatch".to_string());
+            }
+        }
+        if let Err(err) =
+            HomeKvRaftLogStore::validate_committed(meta.committed, &logs, meta.last_purged_log_id)
+        {
+            corruption_findings.push(err.to_string());
+        }
+    }
+
+    let status = if !corruption_findings.is_empty() {
+        WalVerifyStatus::Corrupt
+    } else if !torn_tail_candidates.is_empty() {
+        WalVerifyStatus::TornTail
+    } else {
+        WalVerifyStatus::Ok
+    };
+
+    Ok(WalInspectionReport {
+        directory,
+        status,
+        metadata,
+        segments,
+        orphan_segments,
+        staging_files,
+        torn_tail_candidates,
+        corruption_findings,
+    })
 }
 
 #[cfg(test)]
@@ -4345,6 +4857,113 @@ mod tests {
                 vec![1]
             );
         }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inspect_wal_dir_classifies_healthy_torn_tail_and_corrupt_read_only() {
+        let dir = test_dir("inspect-classify");
+        let store = HomeKvRaftLogStore::open_with_config(&dir, small_config()).unwrap();
+        append_batched(&store, 20, 5);
+        drop(store);
+
+        let healthy = inspect_wal_dir(&dir).unwrap();
+        assert_eq!(healthy.status, WalVerifyStatus::Ok);
+        assert!(healthy.metadata.exists && healthy.metadata.valid);
+        assert!(healthy.segments.len() >= 2);
+        assert_eq!(
+            healthy.segments.iter().map(|s| s.record_count).sum::<u64>(),
+            20
+        );
+        assert!(healthy
+            .segments
+            .iter()
+            .all(|s| s.checksum_status == WalSegmentChecksumStatus::Ok));
+
+        // Append torn tail past durable tail: must report TornTail without mutating size.
+        let segments = wal_segment_files(&dir);
+        let newest = segments.last().unwrap().clone();
+        let rec21 = encode_record(&entry(21)).unwrap();
+        let mut bytes = fs::read(&newest).unwrap();
+        bytes.extend_from_slice(&rec21[..10]);
+        fs::write(&newest, &bytes).unwrap();
+        let expected_size = bytes.len() as u64;
+
+        let torn = inspect_wal_dir(&dir).unwrap();
+        assert_eq!(torn.status, WalVerifyStatus::TornTail);
+        assert_eq!(torn.torn_tail_candidates.len(), 1);
+        assert!(torn.corruption_findings.is_empty());
+        assert_eq!(fs::metadata(&newest).unwrap().len(), expected_size);
+        assert_eq!(torn.segments.last().unwrap().trailing_bytes, 10);
+
+        // Corrupt a sealed segment body bit: must report Corrupt.
+        let mut sealed = fs::read(&segments[0]).unwrap();
+        let mid = sealed.len() / 2;
+        sealed[mid] ^= 0x20;
+        fs::write(&segments[0], &sealed).unwrap();
+
+        let corrupt = inspect_wal_dir(&dir).unwrap();
+        assert_eq!(corrupt.status, WalVerifyStatus::Corrupt);
+        assert!(!corrupt.corruption_findings.is_empty());
+        assert_eq!(
+            corrupt.segments[0].checksum_status,
+            WalSegmentChecksumStatus::Corrupt
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn metrics_track_truncations_purges_and_recovered_counts() {
+        let dir = test_dir("metrics-rec-trunc-purge");
+        let metrics = HomeKvRaftStorageMetrics::default();
+        let mut store =
+            HomeKvRaftLogStore::open_with_config_and_metrics(&dir, small_config(), metrics.clone())
+                .unwrap();
+        append_batched(&store, 20, 4);
+        store.purge(log_id(8)).await.unwrap();
+        store.truncate(log_id(16)).await.unwrap();
+        let live_snap = metrics.snapshot();
+        assert_eq!(live_snap.purges, 1);
+        assert_eq!(live_snap.truncations, 1);
+        drop(store);
+
+        let reopened =
+            HomeKvRaftLogStore::open_with_config_and_metrics(&dir, small_config(), metrics.clone())
+                .unwrap();
+        let reopened_snap = reopened.metrics();
+        assert_eq!(reopened_snap.recovered_records, 7);
+        assert!(reopened_snap.recovered_segments > 0);
+        assert_eq!(
+            reopened_snap.recovered_segments,
+            reopened_snap.segments_current
+        );
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn inspect_wal_dir_handles_empty_and_legacy_file_paths() {
+        let dir = test_dir("inspect-empty-legacy");
+        let missing = dir.join("does-not-exist");
+        assert_eq!(
+            inspect_wal_dir(&missing).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        let empty_dir = dir.join("empty");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let empty = inspect_wal_dir(&empty_dir).unwrap();
+        assert_eq!(empty.status, WalVerifyStatus::Ok);
+        assert!(!empty.metadata.exists);
+        assert!(empty.segments.is_empty());
+
+        let legacy_file = dir.join("legacy-file");
+        fs::write(&legacy_file, b"single-file-layout").unwrap();
+        let legacy = inspect_wal_dir(&legacy_file).unwrap();
+        assert_eq!(legacy.status, WalVerifyStatus::Corrupt);
+        assert!(!legacy.corruption_findings.is_empty());
 
         fs::remove_dir_all(&dir).unwrap();
     }
