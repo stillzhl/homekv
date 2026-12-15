@@ -1,0 +1,155 @@
+# Executable architecture for HomeKV
+
+Axiom chooses eligible work and supervises a candidate patch. This directory
+defines what HomeKV may do. The EDN models are the specification for these
+checks. The Rust probes produce observations. A separate Clojure checker
+evaluates those observations, and the supervised run gives each relation its
+own Nomos obligation. Production builds have no JVM dependency.
+
+## Start here
+
+Use a trusted checkout containing this directory. The controller reads
+committed Git objects and ignores uncommitted candidate changes. It needs
+Bash, Git, tar, Java 17+, curl, sha256sum, HomeKV's pinned Rust toolchain
+with rustfmt and Clippy, and protoc with its standard includes. The first
+run downloads checksum-pinned jars and locked Cargo dependencies.
+
+```bash
+# From the HomeKV root, with Axiom next to it
+git clone https://github.com/stillzhl/Axiom.git ../Axiom
+bash symbolics/run test
+bash symbolics/run next main
+bash symbolics/run check main
+```
+
+Set `AXIOM_DIR` to use a different local Axiom clone. The launcher exports
+Axiom commit `5f687048c722d4290927f6902fac551859add842`, regardless of
+which version is checked out. It uses Axiom's bounded EDN reader, canonical
+digests, Nomos dependency and evidence evaluation, process supervisor and
+patch admission. The finite predicate language in [relation.clj](relation.clj)
+is a HomeKV extension. No changes to Axiom are required.
+
+`check` runs all four models on a commit. It prints the path to a fresh
+evidence directory, then the decision. Exit 0 means complete and allowed,
+2 means a counterexample, and 3 means insufficient coverage. Invalid data,
+setup failures and failed commands also return nonzero. Inspect
+`relations.edn` for the violated rule and its witness. Re-evaluate the raw
+observations with the controller's current rules using
+`bash symbolics/run replay DIRECTORY`. Replay does not rerun Rust or
+authenticate the files.
+
+## How authority flows
+
+```mermaid
+flowchart TD
+    Request["Replicated request"] --> Route{"Shard and leader valid?"}
+    Route -->|No| Fail["Reject or redirect"]
+    Route -->|SET| Consensus["OpenRaft client_write"]
+    Consensus --> WAL["Durable voter logs"]
+    WAL --> Quorum{"Quorum committed?"}
+    Quorum -->|No| Wait["No success reply"]
+    Quorum -->|Yes| Apply["Leader applies the entry"]
+    Apply --> Ack["Acknowledge"]
+    Route -->|GET| Barrier{"Read barrier succeeded?"}
+    Barrier -->|No| Fail
+    Barrier -->|Yes| Read["Read applied state"]
+    Apply --> Stage["Stage a snapshot"]
+    Stage --> Persist["Persist and publish"]
+    Persist --> Recovery["Reopen complete state"]
+```
+
+The diagram describes the intended protocol. The rules below check specific
+necessary conditions. The source requirements remain in
+[0001](../specs/0001-homekv-v1/requirements.md),
+[0005](../specs/0005-three-node-openraft/requirements.md),
+[0006](../specs/0006-multi-raft-placement/requirements.md) and
+[0007](../specs/0007-persistence-hardening/requirements.md).
+
+| Model | Observations | What it constrains |
+| --- | --- | --- |
+| [Component boundaries](models/architecture.edn) | Direct crate and OpenRaft references in 14 modules | Separate routing, placement, membership, transport, state application and persistence. The replicated handler cannot directly depend on the WAL. Gossip supplies no direct authority in these modules. |
+| [Method contracts](models/structure.edn) | Six impl methods parsed with syn | Check owners and call sites for leader detection, read barriers, client writes, append completion, snapshot staging and publication order. |
+| [Requests](models/requests.edn) | 12 real RF=3 clusters | Cross leader/follower, one/two/three reachable voters, and correct/wrong shard. Issue a SET followed by GET. Inspect applied state at reply and each WAL after shutdown. |
+| [Snapshot installation](models/snapshot.edn) | 72 generated Rust transitions | Vary term, index, payload equality, metadata and byte budget. Compare live state, prior snapshot, installed state and reopened state. An exact retry must succeed. |
+
+### One rule in use
+
+```clojure
+{:id "REQ-CONS-005/minority"
+ :assert [:implies :ack [:majority #{1 2 3} :reachable]]}
+```
+
+If a write succeeds with only voter 1 reachable, this predicate fails even
+when the Rust test process exits successfully. The majority operator counts
+distinct members of the specified voter set. A separate rule examines the
+reopened logs. Positive controls keep an implementation that rejects all
+requests from passing.
+
+For the snapshot fixture the persisted position is term 2, index 5 and live
+application has advanced to term 2, index 6. The model requires a successful
+install to preserve or advance **both** coordinates. A higher term alone
+cannot justify decreasing the applied index. A rejected install must retain
+the pre-call live view, prior snapshot pointer and prior recovered view.
+
+### Extending the contract
+
+1. Choose an accepted requirement and specify the possible input values and
+   required observations in a model. Keep safety requirements and additional
+   design constraints distinguishable by rule ID.
+2. Express the decision in EDN. Keywords name columns. Values can be `:nat`,
+   `:bool`, `:text`, `:ids` or `:names`. Operators are `:=`, `:<`, `:<=`,
+   `:member`, `:majority`, `:and`, `:or`, `:not` and `:implies`. No arbitrary
+   code is evaluated from a model.
+3. Add a violating witness to [the tests](tests/relation_test.clj). Collect
+   facts through [the Rust probe](probes/observations.rs) or the
+   [syntax visitor](probes/structure/src/main.rs). The probe should report
+   outcomes without deciding their legality.
+4. For a new model, register it in [models.clj](models.clj) and include its
+   file and probe in the recipe digest in [drive.clj](drive.clj). Rerun the
+   old and proposed implementations. Review model changes separately from
+   the candidate they are used to judge.
+
+A complete run has exactly one row per Cartesian input tuple. Duplicate
+tuples, unknown fields, type errors and unknown predicates cannot pass.
+A model is limited to 4,096 cases and Axiom's strict EDN limits. A missing
+tuple defers unless an observed violation already denies the model.
+
+## Supervised first task
+
+[plan.edn](plan.edn) pins the accepted Spec 0007 directory and its task
+dependencies. The first candidate addresses install admission in M5-T3
+for REQ-M5-SNAP-003 and REQ-M5-SNAP-006. M5-T2 proceeds separately.
+A change to the pinned spec tree requires reviewing the updated contract.
+Refresh merge references from actual merged commits. A local pass never
+counts as a merge or marks the parent complete.
+
+```bash
+bash symbolics/run verify M5-T3-install BASE CANDIDATE
+```
+
+Use a base that is an ancestor of the candidate. The pilot permits exactly
+`src/raft.rs` and `tests/m5_snapshot_admission.rs`. The one-shot process
+worker replays those committed blobs in a disposable copy of the base.
+Axiom checks the proposal, content digests and actual patch. The trusted
+recipe pins the regression corpus, runs formatting, the four models,
+focused tests, the complete locked Rust suite and Clippy. The controller
+recomputes the relations from raw evidence before calling Nomos. The
+directory also contains `report.edn`, `scenario.edn` and verification logs.
+Clippy warnings are visible and do not fail the command by default.
+
+## Trust and limits
+
+Run the controller outside the proposed changes in a disposable environment
+without credentials. Compiling a Rust candidate executes its build scripts
+and tests. The process adapter is not a security sandbox. The checker uses
+a fresh Cargo target per run to prevent stale cross-checkout binaries.
+These checks are local and advisory. They grant no permission to merge.
+
+The syntax visitor sees selected source paths and call names before macro
+expansion. It cannot resolve every alias, prove control flow or establish
+fsync timing. Rust runtime checks cover fixed three-voter groups and one
+SET/GET pair per case. The WAL check verifies the same entry after clean
+shutdown. It cannot establish when each fsync finished. The snapshot probe
+checks normal reopen, not power loss. Arbitrary concurrent histories, joint
+consensus, liveness, crash injection and full M5 verification remain separate
+obligations. Keep the existing history and failure tests enabled.

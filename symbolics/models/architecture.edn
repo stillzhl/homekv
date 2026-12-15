@@ -1,0 +1,52 @@
+;; Direct Rust dependencies (crate modules and OpenRaft) at the consensus
+;; boundary. New edges require design review. A path alone grants no authority.
+{:schema/version 1 :id "homekv/component-boundaries"
+ :domains {:component ["raft_data_plane" "raft_network" "raft_transport" "raft_storage"
+                       "raft" "placement" "placement_raft" "routing" "movement"
+                       "rebalance" "placement_node" "group_registry" "group_runtime"
+                       "group_transport"]}
+ :observations {:imports :names}
+ :invariants
+ [{:id "REQ-FAIL-001/no-gossip-authority"
+   :assert [:not [:member :imports "honey_bees"]]}
+  {:id "REQ-M3-RAFT-003/no-wal-shortcut"
+   :assert [:implies [:member :imports "raft_storage"] [:= :component "placement_node"]]}
+  {:id "design/replicated-ingress"
+   :assert [:implies [:= :component "raft_data_plane"]
+            [:= :imports #{"data_plane" "data_plane_runtime" "storage" "raft" "openraft"}]]}
+  {:id "design/transport-adapter"
+   :assert [:implies [:= :component "raft_network"]
+            [:= :imports #{"raft" "raft_transport" "openraft"}]]}
+  {:id "design/transport-policy"
+   :assert [:implies [:= :component "raft_transport"] [:= :imports #{"raft"}]]}
+  {:id "design/wal"
+   :assert [:implies [:= :component "raft_storage"] [:= :imports #{"raft" "openraft"}]]}
+  {:id "design/deterministic-apply"
+   :assert [:implies [:= :component "raft"] [:= :imports #{"placement" "openraft"}]]}
+  {:id "design/placement-state"
+   :assert [:implies [:= :component "placement"] [:= :imports #{"raft" "storage"}]]}
+  {:id "design/catalog-consensus"
+   :assert [:implies [:= :component "placement_raft"]
+            [:= :imports #{"placement" "raft" "openraft"}]]}
+  {:id "design/routing"
+   :assert [:implies [:= :component "routing"] [:= :imports #{"placement" "raft"}]]}
+  {:id "design/membership-changes"
+   :assert [:implies [:= :component "movement"]
+            [:= :imports #{"movement_admission" "placement" "placement_raft" "raft" "openraft"}]]}
+  {:id "design/rebalance"
+   :assert [:implies [:= :component "rebalance"]
+            [:= :imports #{"movement" "movement_admission" "placement" "placement_raft"
+                          "raft" "raft_observability"}]]}
+  {:id "design/composition-root"
+   :assert [:implies [:= :component "placement_node"]
+            [:= :imports #{"movement" "movement_admission" "placement" "placement_raft"
+                           "raft" "raft_network" "raft_observability" "raft_storage"
+                           "raft_transport" "routing" "openraft"}]]}
+  {:id "design/registry"
+   :assert [:implies [:= :component "group_registry"]
+            [:= :imports #{"group_admission" "placement" "storage"}]]}
+  {:id "design/scheduling"
+   :assert [:implies [:= :component "group_runtime"] [:= :imports #{"group_registry" "placement"}]]}
+  {:id "design/group-transport"
+   :assert [:implies [:= :component "group_transport"]
+            [:= :imports #{"group_registry" "placement" "raft" "storage"}]]}]}

@@ -1,0 +1,31 @@
+;; Spec 0001 §3–4 and Spec 0005. One key, one request pair, stable RF=3.
+;; Role and connectivity are chosen before invoking the request handler.
+;; "logged" is the set of reopened WALs containing the same applied entry.
+{:schema/version 1 :id "homekv/replicated-request"
+ :domains {:leader-target [false true] :reachable-count [1 2 3] :correct-shard [false true]}
+ :observations {:target :nat :leader :nat :reachable :ids :logged :ids
+                :ack :bool :read-served :bool :read-value :text :applied-value :text
+                :write-wrong-shard :bool :read-wrong-shard :bool}
+ :invariants
+ [{:id "REQ-M3-MEM-001/fixture"
+   :assert [:and [:member #{1 2 3} :leader] [:member #{1 2 3} :target]
+             [:= :leader-target [:= :target :leader]] [:member :reachable :target]
+             [:= [:majority #{1 2 3} :reachable] [:<= 2 :reachable-count]]]}
+  {:id "REQ-M3-WRITE-002/routing"
+   :assert [:implies [:not :correct-shard] [:and :write-wrong-shard :read-wrong-shard]]}
+  {:id "REQ-CONS-002/leader-only"
+   :assert [:implies :ack [:and :correct-shard [:= :target :leader]]]}
+  {:id "REQ-CONS-005/minority"
+   :assert [:implies :ack [:majority #{1 2 3} :reachable]]}
+  {:id "REQ-DUR-005/reopened-wal-quorum"
+   :assert [:implies :ack [:majority #{1 2 3} :logged]]}
+  {:id "REQ-M3-WRITE-004/local-apply"
+   :assert [:implies :ack [:= :applied-value "committed"]]}
+  {:id "REQ-M3-READ-003/authoritative"
+   :assert [:implies :read-served [:and :correct-shard [:= :target :leader]
+                                  [:majority #{1 2 3} :reachable]]]}
+  {:id "REQ-CONS-001/read-after-write"
+   :assert [:implies [:and :ack :read-served] [:= :read-value "committed"]]}
+  {:id "control/healthy-progress"
+   :assert [:implies [:and :leader-target :correct-shard [:<= 2 :reachable-count]]
+             [:and :ack :read-served]]}]}
