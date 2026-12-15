@@ -6,7 +6,24 @@ checks. The Rust probes produce observations. A separate Clojure checker
 evaluates those observations, and the supervised run gives each relation its
 own Nomos obligation. Production builds have no JVM dependency.
 
-## Start here
+## Prove safety and check a merge candidate
+
+[The formal gate](formal/README.md) runs induction for a fixed three-voter
+shard, proves equivalence of the extracted Rust snapshot rejection guards
+to the admission specification, executes the five Rust models and requires
+Nomos to allow the tested tree. See the linked guide for assumptions,
+counterexamples and the separate GitHub ruleset.
+
+```bash
+# Linux x86_64, with Axiom next to HomeKV and the tools below installed
+python3 -m venv ../homekv-solver
+source ../homekv-solver/bin/activate
+python3 -m pip install --only-binary=:all: --require-hashes -r symbolics/formal/requirements.txt
+bash symbolics/run prove HEAD
+bash symbolics/run gate HEAD
+```
+
+## Run the bounded checks separately
 
 Use a trusted checkout containing this directory. The controller reads
 committed Git objects and ignores uncommitted candidate changes. It needs
@@ -133,10 +150,10 @@ tuples, unknown fields, type errors and unknown predicates cannot pass.
 A model is limited to 4,096 cases and Axiom's strict EDN limits. A missing
 tuple defers unless an observed violation already denies the model.
 
-## Supervised first task
+## Historical supervised pilot
 
 [plan.edn](plan.edn) pins the accepted Spec 0007 directory and its task
-dependencies. The first candidate addresses install admission in M5-T3
+dependencies. The first candidate (#106, merged in 8863b10) addressed install admission in M5-T3
 for REQ-M5-SNAP-003 and REQ-M5-SNAP-006. M5-T2 proceeds separately.
 A change to the pinned spec tree requires reviewing the updated contract.
 Refresh merge references from actual merged commits. A local pass never
@@ -162,7 +179,7 @@ Run the controller outside the proposed changes in a disposable environment
 without credentials. Compiling a Rust candidate executes its build scripts
 and tests. The process adapter is not a security sandbox. The checker uses
 a fresh Cargo target per run to prevent stale cross-checkout binaries.
-These checks are local and advisory. They grant no permission to merge.
+The pilot remains advisory. The separate CI gate exits nonzero on any missing or failed obligation. The repository rules determine whether GitHub blocks merging.
 
 The syntax visitor sees selected source paths and call names before macro
 expansion. It cannot resolve every alias, prove control flow or establish

@@ -557,10 +557,9 @@ mod tests {
         // committed voter or a clean redirect; acknowledged writes are
         // exactly the applied writes, in real-time order per key.
         //
-        // Flips are driven by a shared op counter (not wall time) so the
-        // route refresh is guaranteed to interleave with in-flight requests.
-        use std::sync::atomic::{AtomicU64, Ordering};
-
+        // One of the eight clients also refreshes ownership between
+        // requests. Its own requests must exercise both routes even when
+        // all other clients run to completion in one scheduler turn.
         let catalog_b = route_catalog(vec![
             route_node(1, "n1"),
             route_node(2, "n2"),
@@ -570,35 +569,14 @@ mod tests {
         let store = ShardStore::spawn(16);
         let handler = ShardRequestHandler::local(store.clone())
             .with_route_resolver(CommittedRouteResolver::new(3, shared.clone()));
-        let ops = Arc::new(AtomicU64::new(0));
-        const TOTAL_OPS: u64 = 8 * 25;
-        const FLIP_EVERY: u64 = 10;
-
-        // Flap node 3 between member (view A) and non-member (view B).
-        let flipper = {
-            let shared = shared.clone();
-            let ops = ops.clone();
-            tokio::spawn(async move {
-                let mut flipped = 0u64;
-                while ops.load(Ordering::SeqCst) < TOTAL_OPS {
-                    let epoch = ops.load(Ordering::SeqCst) / FLIP_EVERY;
-                    if epoch != flipped {
-                        flipped = epoch;
-                        *shared.write().await = if flipped % 2 == 1 {
-                            catalog_b.clone()
-                        } else {
-                            three_node_catalog()
-                        };
-                    }
-                    tokio::time::sleep(std::time::Duration::from_micros(50)).await;
-                }
-            })
-        };
-
+        let catalog_b = Arc::new(catalog_b);
+        let catalog_a = Arc::new(three_node_catalog());
         let workers: Vec<_> = (0..8u32)
             .map(|task| {
                 let handler = handler.clone();
-                let ops = ops.clone();
+                let shared = shared.clone();
+                let catalog_a = catalog_a.clone();
+                let catalog_b = catalog_b.clone();
                 tokio::spawn(async move {
                     let mut applied = Vec::new();
                     let mut rejected = Vec::new();
@@ -606,7 +584,10 @@ mod tests {
                         let key = format!("hist-{task}-{i}").into_bytes();
                         let value = format!("v-{task}-{i}").into_bytes();
                         let shard = shard_for_key(&key).as_u16();
-                        ops.fetch_add(1, Ordering::SeqCst);
+                        if task == 0 && i > 0 {
+                            let next = if i % 2 == 1 { &catalog_b } else { &catalog_a };
+                            *shared.write().await = next.as_ref().clone();
+                        }
                         let set = handler
                             .handle(request(
                                 (task as u64) * 1000 + i as u64,
@@ -654,7 +635,6 @@ mod tests {
             applied_all.extend(applied);
             rejected_all.extend(rejected);
         }
-        flipper.await.unwrap();
 
         // Settle on view A (node 3 is a member) and check the final state:
         // every acknowledged write is present exactly, every rejected write
