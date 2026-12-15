@@ -9,10 +9,10 @@ trap 'rm -rf "$tmp"' EXIT
 export GIT_NO_REPLACE_OBJECTS=1
 cd "$root"
 case "${1-}:$#" in
-  next:2|check:2) base=$2; head=$base ;;
+  next:2|check:2|prove:2|gate:2) base=$2; head=$base ;;
   verify:4) base=$3; head=$4 ;;
   test:1|replay:2) ;;
-  *) echo 'usage: bash symbolics/run test | next BASE | check REF | replay DIR | verify M5-T3-install BASE HEAD' >&2; exit 4 ;;
+  *) echo 'usage: bash symbolics/run test | next BASE | prove REF | gate REF | check REF | replay DIR | verify M5-T3-install BASE HEAD' >&2; exit 4 ;;
 esac
 
 # Ignore edits in the evaluator working tree and use the pinned jar checksums.
@@ -43,12 +43,36 @@ if [[ $1 != next ]]; then
   export CARGO_TARGET_DIR="$tmp/build"
   export CARGO_INCREMENTAL=0
 fi
-if [[ $1 == check ]]; then
+if [[ $1 == check || $1 == prove || $1 == gate ]]; then
   out=$(mktemp -d "$root/target/axiom-XXXXXXXX")
   echo "Local evidence: $out" >&2
   printf '%s\n' "$pin" "$head" "$(git rev-parse "$head^{tree}")" > "$out/identity"
+  checker="$root/symbolics"
+  if [[ $1 != check ]]; then
+    # Use only committed controller code, independent of the target export.
+    controller=$(git rev-parse HEAD:symbolics)
+    mkdir "$tmp/controller"
+    git archive "$controller" | tar -x -C "$tmp/controller"
+    checker="$tmp/controller"
+    {
+      echo '{'
+      for spec in specs/{0001-homekv-v1,0005-three-node-openraft,0006-multi-raft-placement,0007-persistence-hardening}/requirements.md; do
+        blob=$(git rev-parse --verify "$head:$spec")
+        printf '"%s" "%s"\n' "$spec" "$blob"
+      done
+      echo '}'
+    } >"$out/requirements.edn"
+  fi
   cd "$tmp/base"
-  bash "$root/symbolics/probe" "$out" "$clj"
+  if [[ $1 != check ]]; then
+    bash "$checker/formal/check" "$out"
+    if [[ $1 == prove ]]; then exit 0; fi
+    "$clj" "$checker/check.clj" test
+  fi
+  bash "$checker/probe" "$out" "$clj"
+  if [[ $1 == gate ]]; then
+    "$clj" "$checker/formal/gate.clj" "$out" "$controller"
+  fi
 else
   "$clj" "$root/symbolics/drive.clj" "$root" "$tmp/base" "$pin" "$base" "$head" "$1" "$2" "$clj"
 fi

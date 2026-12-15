@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+out=$1
+# Check the actual resolved OpenRaft configuration assumed by the translation.
+cargo tree --locked -p openraft --depth 0 -e normal --format '{p}|{f}' >"$out/openraft"
+if ! grep -Fxq 'openraft v0.9.25|serde,storage-v2' "$out/openraft"; then
+  echo "Review LogId ordering against this OpenRaft build" >&2
+  exit 4
+fi
+cargo run --quiet --locked --manifest-path "$here/../probes/structure/Cargo.toml" \
+  --example admission -- "$PWD/src/raft.rs" >"$out/admission.ast"
+python3 -B "$here/prove.py" "$out/admission.ast" | tee "$out/proofs.edn"

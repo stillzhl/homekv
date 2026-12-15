@@ -33,7 +33,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use homekv::movement::CatalogPort;
+use homekv::movement::{CatalogPort, MovementOutcome};
 use homekv::placement::{
     CatalogCommand, CatalogResponse, CatalogState, EligibleNode, PlacementCatalog,
 };
@@ -117,6 +117,34 @@ async fn observe_topology(
         }
     }
     build_topology_view(state, &BTreeSet::new(), health, groups, None)
+}
+
+/// Wait (bounded) for every hosted voter replica of `shards` to finish
+/// initial Raft bootstrap: each replica has entered term >= 1 and applied
+/// its initial membership log entry (`!voters.is_empty()`).
+///
+/// `PlacementNode::start` invokes `Raft::initialize`, which returns once the
+/// initial membership entry is accepted locally rather than after quorum
+/// commit and state-machine apply across voters. Waiting for non-empty
+/// applied membership does not assume which voters were applied —
+/// `assert_view_consistent` still checks exact placement equality.
+async fn wait_for_bootstrap_stabilized(
+    node: &PlacementNode,
+    state: &CatalogState,
+    shards: &[u16],
+) -> TopologyView {
+    wait_for(
+        || async {
+            let view = observe_topology(node, state, shards, CatalogHealth::Healthy).await;
+            view.groups
+                .iter()
+                .all(|g| g.term >= 1 && !g.voters.is_empty())
+                .then_some(view)
+        },
+        Duration::from_secs(30),
+        "replicas to reach term >= 1 and apply initial membership",
+    )
+    .await
 }
 
 /// The §9 internal-consistency contract for one topology snapshot.
@@ -217,7 +245,7 @@ async fn topology_view_stable_through_bootstrap() {
     let state = node.committed_state().await.expect("catalog readable");
     assert_eq!(state.placement_epoch, 1);
 
-    let first = observe_topology(&node, &state, &SHARDS, CatalogHealth::Healthy).await;
+    let first = wait_for_bootstrap_stabilized(&node, &state, &SHARDS).await;
     assert_view_consistent(&first, &state, &SHARDS);
     assert!(
         first.voter_skew <= 1 && first.leader_skew <= 1,
@@ -274,6 +302,9 @@ async fn per_group_views_agree_on_one_leader_after_election() {
                 let replicas: Vec<&GroupRaftView> =
                     view.groups.iter().filter(|g| g.shard_id == shard).collect();
                 let expected = node.group_leader(shard);
+                if !replicas.iter().all(|g| g.term >= 1 && !g.voters.is_empty()) {
+                    ok = false;
+                }
                 if !replicas.iter().all(|g| g.leader_id == expected) {
                     ok = false;
                 }
@@ -315,19 +346,12 @@ async fn catalog_health_transitions_keep_view_well_formed() {
     let state = node.committed_state().await.expect("catalog readable");
 
     // Stabilize: every hosted replica must have voted at least once
-    // (term >= 1) before the well-formedness assertions below, which
-    // require it. Under parallel-suite load the first election can lag
-    // behind node startup; a term-0 replica is legitimate transient
-    // state, not a malformed view.
-    wait_for(
-        || async {
-            let view = observe_topology(&node, &state, &SHARDS, CatalogHealth::Healthy).await;
-            view.groups.iter().all(|g| g.term >= 1).then_some(())
-        },
-        Duration::from_secs(30),
-        "replicas to reach term >= 1",
-    )
-    .await;
+    // (term >= 1) and applied its initial membership before the
+    // well-formedness assertions below, which require both. Under load,
+    // initial election and membership apply can lag behind node startup;
+    // unapplied initial membership is transient bootstrap state, not a
+    // malformed view.
+    let _ = wait_for_bootstrap_stabilized(&node, &state, &SHARDS).await;
 
     let degraded = build_topology_view(
         &state,
@@ -499,7 +523,7 @@ async fn route_errors_leave_observations_stable() {
     .await
     .expect("node starts");
     let state = node.committed_state().await.expect("catalog readable");
-    let before = observe_topology(&node, &state, &SHARDS, CatalogHealth::Healthy).await;
+    let before = wait_for_bootstrap_stabilized(&node, &state, &SHARDS).await;
 
     // A non-voter resolves to a redirect at the committed epoch.
     let committed = node.committed_state().await.expect("catalog readable");
@@ -1058,7 +1082,24 @@ async fn movement_driver_metrics_surfaced_per_driver() {
     )
     .await;
 
-    let snap = node.metrics_snapshot().await.expect("snapshot");
+    // Catalog publication precedes awaited cleanup and driver completion.
+    // Sample a terminal observation for this operation, retaining all
+    // per-driver assertions, the ring bound and the duration check below.
+    let snap = wait_for(
+        || async {
+            let snap = node.metrics_snapshot().await.expect("snapshot");
+            let completed =
+                snap.movement.iter().any(|driver| {
+                    driver.metrics.recent.iter().any(|op| {
+                        op.operation_id == op_id && op.outcome == MovementOutcome::Completed
+                    })
+                });
+            completed.then_some(snap)
+        },
+        Duration::from_secs(5),
+        "terminal metric for published movement",
+    )
+    .await;
     assert_eq!(snap.movement.len(), 4, "one view per hosted driver");
     let mut saw_phase_activity = false;
     let mut saw_completed_operation = false;
