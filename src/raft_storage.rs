@@ -1,16 +1,21 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(test)]
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use openraft::storage::{LogFlushed, LogState, RaftLogStorage};
 use openraft::{Entry, LogId, OptionalSend, RaftLogReader, StorageError, StorageIOError, Vote};
 use serde_derive::{Deserialize, Serialize};
+use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify};
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::raft::{HomeKvRaftConfig, RaftNodeId};
@@ -36,6 +41,14 @@ const SEGMENT_TMP_SUFFIX: &str = ".tmp";
 
 /// Default bound for one WAL segment file (M5-T1; see Spec 0007 §10 open question 1).
 pub const DEFAULT_SEGMENT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Default group-commit maximum linger window before flushing a partial batch
+/// (M5-T2; see Spec 0007 §4 and §10 open question 1).
+pub const DEFAULT_GROUP_COMMIT_MAX_LINGER: Duration = Duration::from_micros(250);
+
+/// Default group-commit byte bound; buffered appends at or above this size
+/// flush immediately without waiting for `max_linger` (M5-T2; Spec 0007 §4).
+pub const DEFAULT_GROUP_COMMIT_MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 const LATENCY_UPPER_BOUNDS_MICROS: [u64; 7] = [100, 500, 1_000, 5_000, 10_000, 50_000, 250_000];
 
@@ -110,6 +123,15 @@ pub struct RaftStorageMetricsSnapshot {
     pub torn_tail_truncations: u64,
     pub orphan_segment_deletions: u64,
     pub segments_current: u64,
+    // M5-T2 group-commit batch metrics (REQ-M5-OPS-003, Spec 0007 §9).
+    pub group_commit_batches: u64,
+    pub group_commit_batch_failures: u64,
+    pub group_commit_batched_entries: u64,
+    pub group_commit_batch_bytes: u64,
+    pub group_commit_coalesced_appends: u64,
+    pub group_commit_max_batch_size: u64,
+    pub group_commit_wal_syncs: u64,
+    pub group_commit_wait_latency: LatencyHistogramSnapshot,
 }
 
 #[derive(Debug, Default)]
@@ -129,6 +151,14 @@ struct RaftStorageMetricsInner {
     torn_tail_truncations: AtomicU64,
     orphan_segment_deletions: AtomicU64,
     segments_current: AtomicU64,
+    group_commit_batches: AtomicU64,
+    group_commit_batch_failures: AtomicU64,
+    group_commit_batched_entries: AtomicU64,
+    group_commit_batch_bytes: AtomicU64,
+    group_commit_coalesced_appends: AtomicU64,
+    group_commit_max_batch_size: AtomicU64,
+    group_commit_wal_syncs: AtomicU64,
+    group_commit_wait_latency: LatencyHistogram,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -194,6 +224,47 @@ impl HomeKvRaftStorageMetrics {
         self.inner.segments_current.store(count, Ordering::Relaxed);
     }
 
+    fn record_group_commit_wait(&self, wait: Duration) {
+        self.inner.group_commit_wait_latency.record(wait);
+    }
+
+    fn record_group_commit_batch(
+        &self,
+        append_count: usize,
+        entries: usize,
+        bytes: usize,
+        wal_syncs: u64,
+        failed: bool,
+    ) {
+        self.inner
+            .group_commit_batches
+            .fetch_add(1, Ordering::Relaxed);
+        if failed {
+            self.inner
+                .group_commit_batch_failures
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner
+            .group_commit_batched_entries
+            .fetch_add(entries as u64, Ordering::Relaxed);
+        self.inner
+            .group_commit_batch_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+        if append_count > 1 {
+            self.inner
+                .group_commit_coalesced_appends
+                .fetch_add((append_count - 1) as u64, Ordering::Relaxed);
+        }
+        self.inner
+            .group_commit_max_batch_size
+            .fetch_max(append_count as u64, Ordering::Relaxed);
+        if wal_syncs > 0 {
+            self.inner
+                .group_commit_wal_syncs
+                .fetch_add(wal_syncs, Ordering::Relaxed);
+        }
+    }
+
     pub fn snapshot(&self) -> RaftStorageMetricsSnapshot {
         RaftStorageMetricsSnapshot {
             append_attempts: self.inner.append_attempts.load(Ordering::Relaxed),
@@ -211,6 +282,26 @@ impl HomeKvRaftStorageMetrics {
             torn_tail_truncations: self.inner.torn_tail_truncations.load(Ordering::Relaxed),
             orphan_segment_deletions: self.inner.orphan_segment_deletions.load(Ordering::Relaxed),
             segments_current: self.inner.segments_current.load(Ordering::Relaxed),
+            group_commit_batches: self.inner.group_commit_batches.load(Ordering::Relaxed),
+            group_commit_batch_failures: self
+                .inner
+                .group_commit_batch_failures
+                .load(Ordering::Relaxed),
+            group_commit_batched_entries: self
+                .inner
+                .group_commit_batched_entries
+                .load(Ordering::Relaxed),
+            group_commit_batch_bytes: self.inner.group_commit_batch_bytes.load(Ordering::Relaxed),
+            group_commit_coalesced_appends: self
+                .inner
+                .group_commit_coalesced_appends
+                .load(Ordering::Relaxed),
+            group_commit_max_batch_size: self
+                .inner
+                .group_commit_max_batch_size
+                .load(Ordering::Relaxed),
+            group_commit_wal_syncs: self.inner.group_commit_wal_syncs.load(Ordering::Relaxed),
+            group_commit_wait_latency: self.inner.group_commit_wait_latency.snapshot(),
         }
     }
 }
@@ -219,17 +310,24 @@ impl HomeKvRaftStorageMetrics {
 // Configuration, framing, metadata
 // ---------------------------------------------------------------------------
 
-/// Segmented-WAL configuration (Spec 0007 §3).
+/// Segmented-WAL and group-commit configuration (Spec 0007 §3–§4).
 #[derive(Clone, Copy, Debug)]
 pub struct RaftWalConfig {
     /// A segment is rotated before an append would push it past this size.
     pub segment_max_bytes: u64,
+    /// Upper bound an append waits for concurrent arrivals before flushing.
+    pub max_linger: Duration,
+    /// Buffered record-byte threshold at which the batcher flushes immediately
+    /// and caps individual coalesced batches.
+    pub max_batch_bytes: usize,
 }
 
 impl Default for RaftWalConfig {
     fn default() -> Self {
         Self {
             segment_max_bytes: DEFAULT_SEGMENT_MAX_BYTES,
+            max_linger: DEFAULT_GROUP_COMMIT_MAX_LINGER,
+            max_batch_bytes: DEFAULT_GROUP_COMMIT_MAX_BATCH_BYTES,
         }
     }
 }
@@ -360,11 +458,125 @@ struct StoreInner {
     /// durable tail); reads are unaffected.
     write_poisoned: bool,
     #[cfg(test)]
-    fail_next_wal_write: bool,
+    fail_next_wal_write: Arc<AtomicBool>,
     #[cfg(test)]
-    fail_next_wal_sync: bool,
+    fail_next_wal_sync: Arc<AtomicBool>,
     #[cfg(test)]
-    fail_next_meta_write: bool,
+    fail_next_meta_write: Arc<AtomicBool>,
+}
+
+type FlushCallback = Box<dyn FnOnce(io::Result<()>) + Send + 'static>;
+
+fn clone_io_error(err: &io::Error) -> io::Error {
+    io::Error::new(err.kind(), err.to_string())
+}
+
+enum CallerReply {
+    Async(oneshot::Sender<io::Result<()>>),
+    #[cfg(test)]
+    Sync(std_mpsc::SyncSender<io::Result<()>>),
+}
+
+impl CallerReply {
+    fn send(self, result: io::Result<()>) {
+        match self {
+            Self::Async(tx) => {
+                let _ = tx.send(result);
+            }
+            #[cfg(test)]
+            Self::Sync(tx) => {
+                let _ = tx.send(result);
+            }
+        }
+    }
+}
+
+struct PendingAppend {
+    entries: Vec<Entry<HomeKvRaftConfig>>,
+    encoded_records: Vec<Vec<u8>>,
+    encoded_bytes: usize,
+    started_at: Instant,
+    enqueued_at: Instant,
+    expected_prev_index: Option<u64>,
+    on_flushed: Option<FlushCallback>,
+    reply: CallerReply,
+}
+
+struct BatcherQueue {
+    pending: VecDeque<PendingAppend>,
+    pending_bytes: usize,
+    flushing: bool,
+    force_flush: bool,
+    pipeline_last_index: Option<u64>,
+    #[cfg(test)]
+    peak_pending_bytes: usize,
+}
+
+struct GroupCommitBatcher {
+    config: RaftWalConfig,
+    queue: Mutex<BatcherQueue>,
+    cv: Condvar,
+    /// FIFO gate ensuring async callers preserve arrival order across
+    /// backpressure waits.
+    async_enqueue_gate: AsyncMutex<()>,
+    space_or_idle_notify: Notify,
+    #[cfg(test)]
+    wal_sync_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    fail_next_wal_write: Arc<AtomicBool>,
+    #[cfg(test)]
+    fail_next_wal_sync: Arc<AtomicBool>,
+    #[cfg(test)]
+    fail_next_meta_write: Arc<AtomicBool>,
+}
+
+impl GroupCommitBatcher {
+    fn new(
+        config: RaftWalConfig,
+        #[cfg(test)] fail_next_wal_write: Arc<AtomicBool>,
+        #[cfg(test)] fail_next_wal_sync: Arc<AtomicBool>,
+        #[cfg(test)] fail_next_meta_write: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            config,
+            queue: Mutex::new(BatcherQueue {
+                pending: VecDeque::new(),
+                pending_bytes: 0,
+                flushing: false,
+                force_flush: false,
+                pipeline_last_index: None,
+                #[cfg(test)]
+                peak_pending_bytes: 0,
+            }),
+            cv: Condvar::new(),
+            async_enqueue_gate: AsyncMutex::new(()),
+            space_or_idle_notify: Notify::new(),
+            #[cfg(test)]
+            wal_sync_hook: Mutex::new(None),
+            #[cfg(test)]
+            fail_next_wal_write,
+            #[cfg(test)]
+            fail_next_wal_sync,
+            #[cfg(test)]
+            fail_next_meta_write,
+        }
+    }
+}
+
+impl std::fmt::Debug for GroupCommitBatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (pending_len, pending_bytes, flushing) = self
+            .queue
+            .lock()
+            .map(|q| (q.pending.len(), q.pending_bytes, q.flushing))
+            .unwrap_or((0, 0, false));
+        f.debug_struct("GroupCommitBatcher")
+            .field("config", &self.config)
+            .field("pending_len", &pending_len)
+            .field("pending_bytes", &pending_bytes)
+            .field("flushing", &flushing)
+            .finish()
+    }
 }
 
 /// M5 segmented-WAL Raft log store (Spec 0007).
@@ -372,14 +584,17 @@ struct StoreInner {
 /// Raft log entries live in append-only, per-record-checksummed WAL
 /// segments under `<dir>/wal/`; vote, committed position, purged prefix,
 /// and the segment inventory live in the small atomic `<dir>/meta` image.
-/// All durable mutations are serialized by one mutex. The per-append
-/// completion callback fires only after the entry's bytes are flushed and
-/// the metadata image is durably advanced, preserving the M3 acknowledgement
-/// boundary (REQ-M5-BASE-001/002).
+/// Durable appends coalesce through a per-store [`GroupCommitBatcher`] into
+/// a single WAL fsync + atomic metadata advance while keeping all durable
+/// mutations serialized by one mutex. The per-append completion callback fires
+/// only after the batch's bytes are flushed and the metadata image is durably
+/// advanced, preserving the M3 acknowledgement boundary (REQ-M5-BASE-001/002,
+/// REQ-M5-GC-001..004).
 #[derive(Clone, Debug)]
 pub struct HomeKvRaftLogStore {
     inner: Arc<Mutex<StoreInner>>,
     metrics: HomeKvRaftStorageMetrics,
+    batcher: Arc<GroupCommitBatcher>,
 }
 
 impl HomeKvRaftLogStore {
@@ -407,6 +622,12 @@ impl HomeKvRaftLogStore {
         config: RaftWalConfig,
         metrics: HomeKvRaftStorageMetrics,
     ) -> io::Result<Self> {
+        if config.segment_max_bytes == 0 || config.max_batch_bytes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Raft WAL segment_max_bytes and max_batch_bytes must be positive",
+            ));
+        }
         let dir = path.as_ref().to_path_buf();
         let wal_dir = dir.join(WAL_DIR_NAME);
         let meta_path = dir.join(META_FILE_NAME);
@@ -420,9 +641,19 @@ impl HomeKvRaftLogStore {
         }
         let inner = recovered?;
         metrics.set_segments_current(inner.segments.len() as u64);
+        #[cfg(test)]
+        let batcher = GroupCommitBatcher::new(
+            config,
+            inner.fail_next_wal_write.clone(),
+            inner.fail_next_wal_sync.clone(),
+            inner.fail_next_meta_write.clone(),
+        );
+        #[cfg(not(test))]
+        let batcher = GroupCommitBatcher::new(config);
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
             metrics,
+            batcher: Arc::new(batcher),
         })
     }
 
@@ -449,7 +680,7 @@ impl HomeKvRaftLogStore {
     fn lock(&self) -> io::Result<MutexGuard<'_, StoreInner>> {
         self.inner
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "Raft storage mutex poisoned"))
+            .map_err(|_| io::Error::other("Raft storage mutex poisoned"))
     }
 
     /// Lock for a mutating operation: fails fast if a previous truncation's
@@ -459,8 +690,7 @@ impl HomeKvRaftLogStore {
     fn lock_for_write(&self) -> io::Result<MutexGuard<'_, StoreInner>> {
         let inner = self.lock()?;
         if inner.write_poisoned {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
+            return Err(io::Error::other(
                 "Raft WAL store needs reopen after a failed truncation",
             ));
         }
@@ -593,11 +823,8 @@ impl HomeKvRaftLogStore {
         let started = Instant::now();
         let result = (|| -> io::Result<()> {
             #[cfg(test)]
-            if std::mem::take(&mut inner.fail_next_meta_write) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "injected Raft metadata write failure",
-                ));
+            if inner.fail_next_meta_write.swap(false, Ordering::SeqCst) {
+                return Err(io::Error::other("injected Raft metadata write failure"));
             }
 
             Self::validate_metadata(meta)?;
@@ -650,11 +877,11 @@ impl HomeKvRaftLogStore {
             active_len: 0,
             write_poisoned: false,
             #[cfg(test)]
-            fail_next_wal_write: false,
+            fail_next_wal_write: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
-            fail_next_wal_sync: false,
+            fail_next_wal_sync: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
-            fail_next_meta_write: false,
+            fail_next_meta_write: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -980,9 +1207,134 @@ impl HomeKvRaftLogStore {
 }
 
 impl HomeKvRaftLogStore {
-    /// Durable append: validate, write framed records to the active segment,
-    /// fsync, advance the metadata image, then advance the in-memory view.
-    /// (M5-T1 uses per-append fsync; group commit batching arrives in M5-T2.)
+    fn pre_validate_and_encode(
+        entries: &[Entry<HomeKvRaftConfig>],
+    ) -> io::Result<(Vec<Vec<u8>>, usize)> {
+        for window in entries.windows(2) {
+            if window[1].log_id.index != window[0].log_id.index + 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "non-consecutive Raft append batch",
+                ));
+            }
+        }
+        let mut encoded_records = Vec::with_capacity(entries.len());
+        let mut encoded_bytes = 0usize;
+        for entry in entries {
+            let record = encode_record(entry)?;
+            encoded_bytes = encoded_bytes.saturating_add(record.len());
+            encoded_records.push(record);
+        }
+        Ok((encoded_records, encoded_bytes))
+    }
+
+    fn spawn_flush_driver(&self) {
+        let store = self.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || store.run_flush_loop());
+        } else {
+            std::thread::spawn(move || store.run_flush_loop());
+        }
+    }
+
+    async fn drain_pending_appends_async(&self) {
+        loop {
+            let notified = self.batcher.space_or_idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut q = self.batcher.queue.lock().unwrap_or_else(|e| e.into_inner());
+                if !q.flushing && q.pending.is_empty() {
+                    return;
+                }
+                q.force_flush = true;
+                self.batcher.cv.notify_all();
+            }
+            notified.await;
+        }
+    }
+
+    async fn submit_append_async(
+        &self,
+        entries: Vec<Entry<HomeKvRaftConfig>>,
+        on_flushed: Option<FlushCallback>,
+    ) -> io::Result<()> {
+        let started = Instant::now();
+        let entry_count = entries.len();
+        if entries.is_empty() {
+            self.metrics.record_append(0, started.elapsed(), false);
+            if let Some(cb) = on_flushed {
+                cb(Ok(()));
+            }
+            return Ok(());
+        }
+        let (encoded_records, encoded_bytes) = match Self::pre_validate_and_encode(&entries) {
+            Ok(encoded) => encoded,
+            Err(err) => {
+                self.metrics
+                    .record_append(entry_count, started.elapsed(), true);
+                if let Some(cb) = on_flushed {
+                    cb(Err(clone_io_error(&err)));
+                }
+                return Err(err);
+            }
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let gate = self.batcher.async_enqueue_gate.lock().await;
+        let spawn_driver = loop {
+            let notified = self.batcher.space_or_idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut q = self.batcher.queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.pending.is_empty() || q.pending_bytes < self.batcher.config.max_batch_bytes {
+                    let expected_prev_index = if q.flushing || !q.pending.is_empty() {
+                        q.pipeline_last_index
+                    } else {
+                        None
+                    };
+                    q.pipeline_last_index = entries.last().map(|e| e.log_id.index);
+                    q.pending_bytes += encoded_bytes;
+                    #[cfg(test)]
+                    {
+                        q.peak_pending_bytes = q.peak_pending_bytes.max(q.pending_bytes);
+                    }
+                    q.pending.push_back(PendingAppend {
+                        entries,
+                        encoded_records,
+                        encoded_bytes,
+                        started_at: started,
+                        enqueued_at: Instant::now(),
+                        expected_prev_index,
+                        on_flushed,
+                        reply: CallerReply::Async(reply_tx),
+                    });
+                    let need_spawn = !q.flushing;
+                    if need_spawn {
+                        q.flushing = true;
+                    }
+                    self.batcher.cv.notify_all();
+                    break need_spawn;
+                }
+            }
+            notified.await;
+        };
+        drop(gate);
+
+        if spawn_driver {
+            self.spawn_flush_driver();
+        }
+        reply_rx
+            .await
+            .map_err(|_| io::Error::other("group-commit worker stopped"))?
+    }
+
+    /// Durable append through the per-store group-commit batcher: coalesces
+    /// concurrent appends within `max_linger` (or immediately on
+    /// `max_batch_bytes`), executes a single WAL fsync + atomic metadata
+    /// advance, and wakes callers only after durability completes.
+    #[cfg(test)]
     fn append_entries(&self, entries: Vec<Entry<HomeKvRaftConfig>>) -> io::Result<()> {
         let started = Instant::now();
         let entry_count = entries.len();
@@ -990,24 +1342,153 @@ impl HomeKvRaftLogStore {
             self.metrics.record_append(0, started.elapsed(), false);
             return Ok(());
         }
-        let result = (|| -> io::Result<()> {
-            let mut inner = self.lock_for_write()?;
-            for window in entries.windows(2) {
-                if window[1].log_id.index != window[0].log_id.index + 1 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "non-consecutive Raft append batch",
-                    ));
-                }
+        let (encoded_records, encoded_bytes) = match Self::pre_validate_and_encode(&entries) {
+            Ok(encoded) => encoded,
+            Err(err) => {
+                self.metrics
+                    .record_append(entry_count, started.elapsed(), true);
+                return Err(err);
             }
+        };
+
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        let spawn_driver = {
+            let mut q = self.batcher.queue.lock().unwrap_or_else(|e| e.into_inner());
+            while !q.pending.is_empty() && q.pending_bytes >= self.batcher.config.max_batch_bytes {
+                q = self.batcher.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+            let expected_prev_index = if q.flushing || !q.pending.is_empty() {
+                q.pipeline_last_index
+            } else {
+                None
+            };
+            q.pipeline_last_index = entries.last().map(|e| e.log_id.index);
+            q.pending_bytes += encoded_bytes;
+            #[cfg(test)]
+            {
+                q.peak_pending_bytes = q.peak_pending_bytes.max(q.pending_bytes);
+            }
+            q.pending.push_back(PendingAppend {
+                entries,
+                encoded_records,
+                encoded_bytes,
+                started_at: started,
+                enqueued_at: Instant::now(),
+                expected_prev_index,
+                on_flushed: None,
+                reply: CallerReply::Sync(reply_tx),
+            });
+            let need_spawn = !q.flushing;
+            if need_spawn {
+                q.flushing = true;
+            }
+            self.batcher.cv.notify_all();
+            need_spawn
+        };
+        if spawn_driver {
+            self.spawn_flush_driver();
+        }
+        reply_rx
+            .recv()
+            .map_err(|_| io::Error::other("group-commit worker stopped"))?
+    }
+
+    fn run_flush_loop(&self) {
+        loop {
+            let batch: Vec<PendingAppend> = {
+                let mut q = self.batcher.queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.pending.is_empty() {
+                    q.flushing = false;
+                    q.force_flush = false;
+                    q.pipeline_last_index = None;
+                    drop(q);
+                    self.batcher.cv.notify_all();
+                    self.batcher.space_or_idle_notify.notify_waiters();
+                    return;
+                }
+                while !q.force_flush
+                    && self.batcher.config.max_linger > Duration::ZERO
+                    && q.pending_bytes < self.batcher.config.max_batch_bytes
+                {
+                    let Some(front) = q.pending.front() else {
+                        break;
+                    };
+                    let deadline = front.enqueued_at + self.batcher.config.max_linger;
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let remaining = deadline - now;
+                    let (guard, wait_res) = self
+                        .batcher
+                        .cv
+                        .wait_timeout(q, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    q = guard;
+                    if wait_res.timed_out() {
+                        break;
+                    }
+                }
+                let mut batch = Vec::new();
+                let mut batch_bytes = 0usize;
+                while let Some(front) = q.pending.front() {
+                    if !batch.is_empty()
+                        && batch_bytes.saturating_add(front.encoded_bytes)
+                            > self.batcher.config.max_batch_bytes
+                    {
+                        break;
+                    }
+                    let item = q.pending.pop_front().expect("checked front");
+                    q.pending_bytes -= item.encoded_bytes;
+                    batch_bytes += item.encoded_bytes;
+                    batch.push(item);
+                }
+                if q.pending.is_empty() {
+                    q.force_flush = false;
+                }
+                batch
+            };
+            self.batcher.cv.notify_all();
+            self.batcher.space_or_idle_notify.notify_waiters();
+
+            let flush_started = Instant::now();
+            for item in &batch {
+                self.metrics.record_group_commit_wait(
+                    flush_started.saturating_duration_since(item.enqueued_at),
+                );
+            }
+            self.flush_batch(batch);
+        }
+    }
+
+    fn flush_batch(&self, batch: Vec<PendingAppend>) {
+        let append_count = batch.len();
+        let total_entries: usize = batch.iter().map(|item| item.entries.len()).sum();
+        let total_bytes: usize = batch.iter().map(|item| item.encoded_bytes).sum();
+        let mut wal_syncs = 0u64;
+
+        let persist_result: io::Result<()> = (|| {
+            let mut inner = self.lock_for_write()?;
+
             let tail_index = inner
                 .logs
                 .keys()
                 .next_back()
                 .copied()
                 .or_else(|| inner.last_purged_log_id.map(|id| id.index));
+
+            if let Some(expected_prev) = batch[0].expected_prev_index {
+                if tail_index != Some(expected_prev) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "prior pipelined Raft append failed",
+                    ));
+                }
+            }
+
+            let first_index = batch[0].entries[0].log_id.index;
             if let Some(tail) = tail_index {
-                if entries[0].log_id.index != tail + 1 {
+                if first_index != tail + 1 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "Raft append would create a hole or overwrite without truncate",
@@ -1015,24 +1496,42 @@ impl HomeKvRaftLogStore {
                 }
             }
 
-            // Split the batch into per-segment chunks so no segment exceeds
-            // the size bound (REQ-M5-WAL-003). A single record larger than
-            // the bound gets its own (oversized) segment — records are never
-            // split across segments.
-            let mut chunks: Vec<(u64, u64, Vec<u8>)> = Vec::new();
-            for entry in &entries {
-                let record = encode_record(entry)?;
-                let index = entry.log_id.index;
-                match chunks.last_mut() {
-                    Some((_, last_index, bytes))
-                        if !bytes.is_empty()
-                            && bytes.len() as u64 + record.len() as u64
-                                <= inner.segment_max_bytes =>
-                    {
-                        *last_index = index;
-                        bytes.extend_from_slice(&record);
+            let mut prev_index: Option<u64> = None;
+            for item in &batch {
+                for entry in &item.entries {
+                    if let Some(prev) = prev_index {
+                        if entry.log_id.index != prev + 1 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Raft batch append would create a hole or overwrite without truncate",
+                            ));
+                        }
                     }
-                    _ => chunks.push((index, index, record)),
+                    prev_index = Some(entry.log_id.index);
+                }
+            }
+
+            // Split the coalesced batch into per-segment chunks so no sealed
+            // segment exceeds the size bound (REQ-M5-WAL-003). A single record
+            // larger than the bound gets its own (oversized) segment — records
+            // are never split across segments.
+            let mut chunks: Vec<(u64, u64, Vec<u8>)> = Vec::new();
+            let mut last_log_id = None;
+            for item in &batch {
+                for (entry, record) in item.entries.iter().zip(item.encoded_records.iter()) {
+                    let index = entry.log_id.index;
+                    last_log_id = Some(entry.log_id);
+                    match chunks.last_mut() {
+                        Some((_, chunk_last, bytes))
+                            if !bytes.is_empty()
+                                && bytes.len() as u64 + record.len() as u64
+                                    <= inner.segment_max_bytes =>
+                        {
+                            *chunk_last = index;
+                            bytes.extend_from_slice(record);
+                        }
+                        _ => chunks.push((index, index, record.clone())),
+                    }
                 }
             }
 
@@ -1043,79 +1542,77 @@ impl HomeKvRaftLogStore {
             let first_reuses_active = inner.active_file.is_some()
                 && inner.active_len + chunks[0].2.len() as u64 <= inner.segment_max_bytes;
             let mut new_segments: Vec<(SegmentRef, File)> = Vec::new();
-
-            // Length of the previous active segment before this append: the
-            // rollback point if anything fails before the metadata write.
             let pre_len = inner.active_len;
-            // WAL write + fsync + atomic metadata image. Any failure before
-            // the metadata write succeeds must roll the WAL files back: the
-            // records were never acknowledged, and leaving them would let a
-            // retry write duplicate log indices, poisoning the next recovery
-            // (REQ-M5-WAL-005).
+
+            // WAL write + single batched fsync + atomic metadata image. Any
+            // failure before the metadata write succeeds rolls the WAL files
+            // back and fails every append in the batch (REQ-M5-GC-002).
             let persist_outcome: io::Result<()> = (|| {
                 if !first_reuses_active {
                     new_segments.push(Self::create_segment_file(&mut inner, chunks[0].0)?);
                 }
-                for (first_index, _, _) in chunks.iter().skip(1) {
-                    new_segments.push(Self::create_segment_file(&mut inner, *first_index)?);
+                for (chunk_first, _, _) in chunks.iter().skip(1) {
+                    new_segments.push(Self::create_segment_file(&mut inner, *chunk_first)?);
                 }
 
                 #[cfg(test)]
-                if std::mem::take(&mut inner.fail_next_wal_write) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Other,
-                        "injected Raft WAL write failure",
-                    ));
+                if inner.fail_next_wal_write.swap(false, Ordering::SeqCst) {
+                    return Err(io::Error::other("injected Raft WAL write failure"));
                 }
-                // Write every chunk at the true end of its file.
                 for (i, (_, _, bytes)) in chunks.iter().enumerate() {
                     let file: &mut File = if i == 0 && first_reuses_active {
-                        inner.active_file.as_mut().ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::Other, "no active WAL segment")
-                        })?
+                        inner
+                            .active_file
+                            .as_mut()
+                            .ok_or_else(|| io::Error::other("no active WAL segment"))?
                     } else {
                         let seg_idx = if first_reuses_active { i - 1 } else { i };
                         &mut new_segments[seg_idx].1
                     };
-                    // Defensive: always append at the true end of the file.
                     file.seek(SeekFrom::End(0))?;
                     file.write_all(bytes)?;
                 }
+
                 #[cfg(test)]
-                if std::mem::take(&mut inner.fail_next_wal_sync) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Other,
-                        "injected Raft WAL sync failure",
-                    ));
+                {
+                    let hook = self
+                        .batcher
+                        .wal_sync_hook
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
+
+                #[cfg(test)]
+                if inner.fail_next_wal_sync.swap(false, Ordering::SeqCst) {
+                    return Err(io::Error::other("injected Raft WAL sync failure"));
                 }
                 if first_reuses_active {
                     inner
                         .active_file
                         .as_mut()
-                        .ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::Other, "no active WAL segment")
-                        })?
+                        .ok_or_else(|| io::Error::other("no active WAL segment"))?
                         .sync_all()?;
+                    wal_syncs += 1;
                 }
                 for (_, file) in new_segments.iter_mut() {
                     file.sync_all()?;
+                    wal_syncs += 1;
                 }
 
                 let mut meta = Self::current_metadata(&inner);
                 for (segment, _) in &new_segments {
                     meta.segments.push(segment.clone());
                 }
-                // The durable tail advances with this append: the entries are
-                // not yet in `inner.logs` (they are inserted after the
-                // metadata write succeeds), so set it explicitly.
-                meta.last_log_id = entries.last().map(|entry| entry.log_id);
+                meta.last_log_id = last_log_id;
                 Self::write_meta_image(&mut inner, &meta, &self.metrics)?;
                 Ok(())
             })();
+
             if persist_outcome.is_err() {
-                // None of the new segments were inventoried: remove them
-                // outright. `next_seq` stays bumped — sequence numbers are
-                // never reused, so the names cannot collide later.
                 for (segment, file) in new_segments.drain(..) {
                     drop(file);
                     let path = inner
@@ -1125,10 +1622,6 @@ impl HomeKvRaftLogStore {
                 }
                 if first_reuses_active {
                     if let Some(file) = inner.active_file.as_mut() {
-                        // Truncate the active segment back to its pre-append
-                        // length; best effort. A crash before this rollback
-                        // is durable is still safe: recovery truncates
-                        // everything past the durable tail.
                         if file.set_len(pre_len).is_ok() {
                             let _ = file.seek(SeekFrom::End(0));
                             let _ = file.sync_all();
@@ -1138,13 +1631,11 @@ impl HomeKvRaftLogStore {
             }
             persist_outcome?;
 
-            for entry in entries {
-                let index = entry.log_id.index;
-                inner.logs.insert(index, entry);
+            for item in &batch {
+                for entry in &item.entries {
+                    inner.logs.insert(entry.log_id.index, entry.clone());
+                }
             }
-            // Commit the segment inventory: chunk 0 may have extended the
-            // previous active segment; every new segment is appended in
-            // order and the last one becomes active.
             if first_reuses_active {
                 let chunk_last = chunks[0].1;
                 inner.active_len += chunks[0].2.len() as u64;
@@ -1153,18 +1644,18 @@ impl HomeKvRaftLogStore {
                 }
             }
             let mut new_segments = new_segments.into_iter();
-            for (i, (first_index, last_index, bytes)) in chunks.into_iter().enumerate() {
+            for (i, (chunk_first, chunk_last, bytes)) in chunks.into_iter().enumerate() {
                 if i == 0 && first_reuses_active {
                     continue;
                 }
                 let (segment, file) = new_segments
                     .next()
                     .expect("one new segment file per new chunk");
-                debug_assert_eq!(segment.first_index, first_index);
+                debug_assert_eq!(segment.first_index, chunk_first);
                 inner.segments.push(SegmentState {
                     seq: segment.seq,
                     first_index: segment.first_index,
-                    last_index,
+                    last_index: chunk_last,
                 });
                 inner.active_file = Some(file);
                 inner.active_len = bytes.len() as u64;
@@ -1174,9 +1665,35 @@ impl HomeKvRaftLogStore {
                 .set_segments_current(inner.segments.len() as u64);
             Ok(())
         })();
-        self.metrics
-            .record_append(entry_count, started.elapsed(), result.is_err());
-        result
+
+        // Release `StoreInner` lock before recording metrics and firing callbacks.
+        let outcome = persist_result.as_ref().map(|_| ()).map_err(clone_io_error);
+        self.metrics.record_group_commit_batch(
+            append_count,
+            total_entries,
+            total_bytes,
+            wal_syncs,
+            outcome.is_err(),
+        );
+        for item in batch {
+            self.metrics.record_append(
+                item.entries.len(),
+                item.started_at.elapsed(),
+                outcome.is_err(),
+            );
+            if let Some(cb) = item.on_flushed {
+                let cb_res = match &outcome {
+                    Ok(()) => Ok(()),
+                    Err(err) => Err(clone_io_error(err)),
+                };
+                cb(cb_res);
+            }
+            let reply_res = match &outcome {
+                Ok(()) => Ok(()),
+                Err(err) => Err(clone_io_error(err)),
+            };
+            item.reply.send(reply_res);
+        }
     }
 
     fn save_vote_inner(&self, vote: Vote<RaftNodeId>) -> io::Result<()> {
@@ -1194,6 +1711,263 @@ impl HomeKvRaftLogStore {
         meta.committed = committed;
         Self::write_meta_image(&mut inner, &meta, &self.metrics)?;
         inner.committed = committed;
+        Ok(())
+    }
+
+    async fn run_blocking_io<T, F>(f: F) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> io::Result<T> + Send + 'static,
+    {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle
+                .spawn_blocking(f)
+                .await
+                .map_err(|_| io::Error::other("Raft storage blocking worker stopped"))?
+        } else {
+            f()
+        }
+    }
+
+    fn truncate_inner(&self, log_id: LogId<RaftNodeId>) -> io::Result<()> {
+        let mut inner = self.lock_for_write()?;
+        if inner
+            .last_purged_log_id
+            .map(|id| log_id.index <= id.index)
+            .unwrap_or(false)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot truncate the purged Raft prefix",
+            ));
+        }
+        if inner
+            .committed
+            .map(|id| id.index >= log_id.index)
+            .unwrap_or(false)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot truncate committed Raft progress",
+            ));
+        }
+
+        // Partition segments: drop those at/after the truncation point,
+        // shorten the one containing it.
+        let mut drop_seqs: Vec<u64> = Vec::new();
+        let mut rewrite: Option<SegmentState> = None;
+        for segment in &inner.segments {
+            if segment.first_index >= log_id.index {
+                drop_seqs.push(segment.seq);
+            } else if segment.last_index >= log_id.index {
+                rewrite = Some(segment.clone());
+            }
+        }
+
+        // Candidate state: nothing durable or in-memory changes until
+        // the metadata write below succeeds.
+        let mut candidate_logs = inner.logs.clone();
+        candidate_logs.split_off(&log_id.index);
+        let mut candidate_segments: Vec<SegmentState> = inner
+            .segments
+            .iter()
+            .filter(|s| !drop_seqs.contains(&s.seq))
+            .cloned()
+            .collect();
+        let mut dropped_names: Vec<String> = inner
+            .segments
+            .iter()
+            .filter(|s| drop_seqs.contains(&s.seq))
+            .map(|s| s.file_name())
+            .collect();
+        // (segment to shorten, keep records with index < keep_below)
+        let mut shorten: Option<(SegmentState, u64)> = None;
+        if let Some(segment) = rewrite {
+            // The shortened segment is the last one remaining: every
+            // surviving record at/after its first_index belongs to it.
+            let new_last = candidate_logs
+                .keys()
+                .next_back()
+                .copied()
+                .filter(|last| *last >= segment.first_index);
+            match new_last {
+                Some(last) => {
+                    if let Some(state) =
+                        candidate_segments.iter_mut().find(|s| s.seq == segment.seq)
+                    {
+                        state.last_index = last;
+                    }
+                    shorten = Some((segment, log_id.index));
+                }
+                None => {
+                    // The shorten keeps no records; drop the segment.
+                    // Its file is deleted after the metadata write, so
+                    // a crash in between only leaves an uninventoried
+                    // orphan, which recovery deletes.
+                    dropped_names.push(segment.file_name());
+                    candidate_segments.retain(|s| s.seq != segment.seq);
+                }
+            }
+        }
+
+        // The metadata write is the durable truncation point: the new
+        // tail and inventory advance BEFORE any physical file shortening
+        // or deletion. A crash in between leaves extra unacknowledged
+        // bytes in the newest segment, which recovery truncates via the
+        // durable tail (REQ-M5-WAL-005).
+        let meta = Self::metadata_for(
+            inner.vote,
+            inner.committed,
+            inner.last_purged_log_id,
+            &candidate_segments,
+            &candidate_logs,
+            inner.next_seq,
+        );
+        Self::write_meta_image(&mut inner, &meta, &self.metrics)?;
+
+        // Commit in-memory state only after the durable advance.
+        inner.logs = candidate_logs;
+        inner.segments = candidate_segments;
+
+        // Physical phase: shorten the file, delete dropped segments,
+        // reopen the active handle. Deletions are best-effort (leftovers
+        // are reconciled as orphans on the next open). If shortening
+        // fails, repair best-effort; if repair also fails the store is
+        // poisoned for writes — continued appends could otherwise write
+        // duplicate log indices past the tail. Recovery on the next open
+        // truncates any leftover via the durable tail.
+        let physical: io::Result<()> = (|| {
+            if let Some((segment, keep_below)) = &shorten {
+                Self::shorten_segment_file(&inner, segment, *keep_below)?;
+            }
+            let mut deleted = 0u64;
+            for name in &dropped_names {
+                if fs::remove_file(inner.wal_dir.join(name)).is_ok() {
+                    deleted += 1;
+                }
+            }
+            if deleted > 0 {
+                self.metrics.record_segment_deletion(deleted);
+            }
+            Self::refresh_active(&mut inner)?;
+            Ok(())
+        })();
+        if let Err(physical_err) = physical {
+            if let Some((segment, keep_below)) = &shorten {
+                let _ = Self::shorten_segment_file(&inner, segment, *keep_below);
+            }
+            let _ = Self::refresh_active(&mut inner);
+            let poisoned = match &shorten {
+                Some((segment, keep_below)) => {
+                    let expected =
+                        Self::retained_prefix_len(&inner.logs, segment.first_index, *keep_below)
+                            .unwrap_or(u64::MAX);
+                    fs::metadata(inner.wal_dir.join(segment.file_name()))
+                        .map(|m| m.len())
+                        .unwrap_or(u64::MAX)
+                        > expected
+                }
+                None => false,
+            };
+            if poisoned {
+                inner.write_poisoned = true;
+            }
+            return Err(physical_err);
+        }
+
+        self.metrics
+            .set_segments_current(inner.segments.len() as u64);
+        Ok(())
+    }
+
+    fn purge_inner(&self, log_id: LogId<RaftNodeId>) -> io::Result<()> {
+        let mut inner = self.lock_for_write()?;
+        if let Some(purged) = inner.last_purged_log_id {
+            if log_id.index <= purged.index {
+                if log_id.index == purged.index && log_id == purged {
+                    return Ok(());
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Raft purge regressed or changed purged identity",
+                ));
+            }
+        }
+        let durable_id = inner.logs.get(&log_id.index).map(|entry| entry.log_id);
+        match durable_id {
+            Some(id) if id == log_id => {}
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Raft purge target identity does not match durable log entry",
+                ));
+            }
+            None => {
+                let last_local = inner.logs.values().next_back().map(|entry| entry.log_id);
+                if last_local
+                    .map(|id| log_id.index <= id.index)
+                    .unwrap_or(false)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Raft purge target is missing inside the durable log range",
+                    ));
+                }
+                // Snapshot installation may advance a lagging follower's purged
+                // prefix beyond every log entry it ever held locally. OpenRaft
+                // supplies the validated snapshot's last log identity here.
+            }
+        }
+
+        // Candidate state: the durable purge point first. Nothing
+        // in-memory changes until the metadata write below succeeds, so
+        // a failed purge can never leave memory ahead of durable state.
+        let mut candidate_logs = inner.logs.clone();
+        candidate_logs.retain(|index, _| *index > log_id.index);
+        let candidate_purged = Some(log_id);
+        let mut dropped: Vec<SegmentState> = Vec::new();
+        let candidate_segments: Vec<SegmentState> = inner
+            .segments
+            .iter()
+            .filter(|segment| {
+                if segment.last_index <= log_id.index {
+                    dropped.push((*segment).clone());
+                    false
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
+        // The metadata write is the durable purge point (REQ-M5-WAL-006).
+        let meta = Self::metadata_for(
+            inner.vote,
+            inner.committed,
+            candidate_purged,
+            &candidate_segments,
+            &candidate_logs,
+            inner.next_seq,
+        );
+        Self::write_meta_image(&mut inner, &meta, &self.metrics)?;
+
+        // Commit in-memory state only after the durable advance.
+        inner.logs = candidate_logs;
+        inner.last_purged_log_id = candidate_purged;
+        inner.segments = candidate_segments;
+
+        // Best-effort deletion after the durable advance; leftovers are
+        // reconciled as orphans on the next open.
+        let mut deleted = 0u64;
+        for segment in &dropped {
+            if fs::remove_file(inner.wal_dir.join(segment.file_name())).is_ok() {
+                deleted += 1;
+            }
+        }
+        if deleted > 0 {
+            self.metrics.record_segment_deletion(deleted);
+        }
+        self.metrics
+            .set_segments_current(inner.segments.len() as u64);
         Ok(())
     }
 
@@ -1275,7 +2049,9 @@ impl HomeKvRaftLogStore {
 
     #[cfg(test)]
     fn inject_next_persist_failure(&self) {
-        self.inner.lock().unwrap().fail_next_meta_write = true;
+        self.batcher
+            .fail_next_meta_write
+            .store(true, Ordering::SeqCst);
     }
 
     /// Test-only: simulate a crash between WAL fsync and the metadata write
@@ -1292,7 +2068,7 @@ impl HomeKvRaftLogStore {
         let file = inner
             .active_file
             .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "no active WAL segment"))?;
+            .ok_or_else(|| io::Error::other("no active WAL segment"))?;
         file.seek(SeekFrom::End(0))?;
         file.write_all(&record_bytes)?;
         file.sync_all()?;
@@ -1301,12 +2077,44 @@ impl HomeKvRaftLogStore {
 
     #[cfg(test)]
     fn inject_next_wal_write_failure(&self) {
-        self.inner.lock().unwrap().fail_next_wal_write = true;
+        self.batcher
+            .fail_next_wal_write
+            .store(true, Ordering::SeqCst);
     }
 
     #[cfg(test)]
     fn inject_next_wal_sync_failure(&self) {
-        self.inner.lock().unwrap().fail_next_wal_sync = true;
+        self.batcher
+            .fail_next_wal_sync
+            .store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn set_wal_sync_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .batcher
+            .wal_sync_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    fn pending_appends_for_test(&self) -> usize {
+        self.batcher
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .len()
+    }
+
+    #[cfg(test)]
+    fn peak_pending_bytes_for_test(&self) -> usize {
+        self.batcher
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peak_pending_bytes
     }
 }
 
@@ -1351,7 +2159,12 @@ impl RaftLogStorage<HomeKvRaftConfig> for HomeKvRaftLogStore {
     }
 
     async fn save_vote(&mut self, vote: &Vote<RaftNodeId>) -> Result<(), StorageError<RaftNodeId>> {
-        self.save_vote_inner(*vote)
+        let vote = *vote;
+        let _gate = self.batcher.async_enqueue_gate.lock().await;
+        self.drain_pending_appends_async().await;
+        let store = self.clone();
+        Self::run_blocking_io(move || store.save_vote_inner(vote))
+            .await
             .map_err(|e| Self::vote_write_error(&e))
     }
 
@@ -1364,7 +2177,11 @@ impl RaftLogStorage<HomeKvRaftConfig> for HomeKvRaftLogStore {
         &mut self,
         committed: Option<LogId<RaftNodeId>>,
     ) -> Result<(), StorageError<RaftNodeId>> {
-        self.save_committed_inner(committed)
+        let _gate = self.batcher.async_enqueue_gate.lock().await;
+        self.drain_pending_appends_async().await;
+        let store = self.clone();
+        Self::run_blocking_io(move || store.save_committed_inner(committed))
+            .await
             .map_err(|e| Self::log_write_error(&e))
     }
 
@@ -1385,282 +2202,36 @@ impl RaftLogStorage<HomeKvRaftConfig> for HomeKvRaftLogStore {
         I::IntoIter: OptionalSend,
     {
         let entries: Vec<_> = entries.into_iter().collect();
-        if entries.is_empty() {
-            callback.log_io_completed(Ok(()));
-            return Ok(());
-        }
-
-        let result = self.append_entries(entries);
-
-        match result {
-            Ok(()) => {
-                // The segment fsync and the metadata image (with parent
-                // directory sync) complete before this callback: the M3
-                // acknowledgement boundary is preserved (REQ-M5-BASE-002).
-                callback.log_io_completed(Ok(()));
-                Ok(())
-            }
-            Err(err) => {
-                let kind = err.kind();
-                let message = err.to_string();
-                callback.log_io_completed(Err(io::Error::new(kind, message.clone())));
-                Err(Self::log_write_error(&io::Error::new(kind, message)))
-            }
-        }
+        // The group-commit batch fsync and atomic metadata advance complete
+        // before `on_flushed` fires, preserving the M3 acknowledgement boundary
+        // (REQ-M5-BASE-002, REQ-M5-GC-001/004).
+        self.submit_append_async(
+            entries,
+            Some(Box::new(move |res| callback.log_io_completed(res))),
+        )
+        .await
+        .map_err(|e| Self::log_write_error(&e))
     }
 
     async fn truncate(
         &mut self,
         log_id: LogId<RaftNodeId>,
     ) -> Result<(), StorageError<RaftNodeId>> {
-        let result = (|| -> io::Result<()> {
-            let mut inner = self.lock_for_write()?;
-            if inner
-                .last_purged_log_id
-                .map(|id| log_id.index <= id.index)
-                .unwrap_or(false)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "cannot truncate the purged Raft prefix",
-                ));
-            }
-            if inner
-                .committed
-                .map(|id| id.index >= log_id.index)
-                .unwrap_or(false)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "cannot truncate committed Raft progress",
-                ));
-            }
-
-            // Partition segments: drop those at/after the truncation point,
-            // shorten the one containing it.
-            let mut drop_seqs: Vec<u64> = Vec::new();
-            let mut rewrite: Option<SegmentState> = None;
-            for segment in &inner.segments {
-                if segment.first_index >= log_id.index {
-                    drop_seqs.push(segment.seq);
-                } else if segment.last_index >= log_id.index {
-                    rewrite = Some(segment.clone());
-                }
-            }
-
-            // Candidate state: nothing durable or in-memory changes until
-            // the metadata write below succeeds.
-            let mut candidate_logs = inner.logs.clone();
-            candidate_logs.split_off(&log_id.index);
-            let mut candidate_segments: Vec<SegmentState> = inner
-                .segments
-                .iter()
-                .filter(|s| !drop_seqs.contains(&s.seq))
-                .cloned()
-                .collect();
-            let mut dropped_names: Vec<String> = inner
-                .segments
-                .iter()
-                .filter(|s| drop_seqs.contains(&s.seq))
-                .map(|s| s.file_name())
-                .collect();
-            // (segment to shorten, keep records with index < keep_below)
-            let mut shorten: Option<(SegmentState, u64)> = None;
-            if let Some(segment) = rewrite {
-                // The shortened segment is the last one remaining: every
-                // surviving record at/after its first_index belongs to it.
-                let new_last = candidate_logs
-                    .keys()
-                    .next_back()
-                    .copied()
-                    .filter(|last| *last >= segment.first_index);
-                match new_last {
-                    Some(last) => {
-                        if let Some(state) =
-                            candidate_segments.iter_mut().find(|s| s.seq == segment.seq)
-                        {
-                            state.last_index = last;
-                        }
-                        shorten = Some((segment, log_id.index));
-                    }
-                    None => {
-                        // The shorten keeps no records; drop the segment.
-                        // Its file is deleted after the metadata write, so
-                        // a crash in between only leaves an uninventoried
-                        // orphan, which recovery deletes.
-                        dropped_names.push(segment.file_name());
-                        candidate_segments.retain(|s| s.seq != segment.seq);
-                    }
-                }
-            }
-
-            // The metadata write is the durable truncation point: the new
-            // tail and inventory advance BEFORE any physical file shortening
-            // or deletion. A crash in between leaves extra unacknowledged
-            // bytes in the newest segment, which recovery truncates via the
-            // durable tail (REQ-M5-WAL-005).
-            let meta = Self::metadata_for(
-                inner.vote,
-                inner.committed,
-                inner.last_purged_log_id,
-                &candidate_segments,
-                &candidate_logs,
-                inner.next_seq,
-            );
-            Self::write_meta_image(&mut inner, &meta, &self.metrics)?;
-
-            // Commit in-memory state only after the durable advance.
-            inner.logs = candidate_logs;
-            inner.segments = candidate_segments;
-
-            // Physical phase: shorten the file, delete dropped segments,
-            // reopen the active handle. Deletions are best-effort (leftovers
-            // are reconciled as orphans on the next open). If shortening
-            // fails, repair best-effort; if repair also fails the store is
-            // poisoned for writes — continued appends could otherwise write
-            // duplicate log indices past the tail. Recovery on the next open
-            // truncates any leftover via the durable tail.
-            let physical: io::Result<()> = (|| {
-                if let Some((segment, keep_below)) = &shorten {
-                    Self::shorten_segment_file(&inner, segment, *keep_below)?;
-                }
-                let mut deleted = 0u64;
-                for name in &dropped_names {
-                    if fs::remove_file(inner.wal_dir.join(name)).is_ok() {
-                        deleted += 1;
-                    }
-                }
-                if deleted > 0 {
-                    self.metrics.record_segment_deletion(deleted);
-                }
-                Self::refresh_active(&mut inner)?;
-                Ok(())
-            })();
-            if let Err(physical_err) = physical {
-                if let Some((segment, keep_below)) = &shorten {
-                    let _ = Self::shorten_segment_file(&inner, segment, *keep_below);
-                }
-                let _ = Self::refresh_active(&mut inner);
-                let poisoned = match &shorten {
-                    Some((segment, keep_below)) => {
-                        let expected = Self::retained_prefix_len(
-                            &inner.logs,
-                            segment.first_index,
-                            *keep_below,
-                        )
-                        .unwrap_or(u64::MAX);
-                        fs::metadata(inner.wal_dir.join(segment.file_name()))
-                            .map(|m| m.len())
-                            .unwrap_or(u64::MAX)
-                            > expected
-                    }
-                    None => false,
-                };
-                if poisoned {
-                    inner.write_poisoned = true;
-                }
-                return Err(physical_err);
-            }
-
-            self.metrics
-                .set_segments_current(inner.segments.len() as u64);
-            Ok(())
-        })();
-        result.map_err(|e| Self::log_write_error(&e))
+        let _gate = self.batcher.async_enqueue_gate.lock().await;
+        self.drain_pending_appends_async().await;
+        let store = self.clone();
+        Self::run_blocking_io(move || store.truncate_inner(log_id))
+            .await
+            .map_err(|e| Self::log_write_error(&e))
     }
 
     async fn purge(&mut self, log_id: LogId<RaftNodeId>) -> Result<(), StorageError<RaftNodeId>> {
-        let result = (|| -> io::Result<()> {
-            let mut inner = self.lock_for_write()?;
-            if let Some(purged) = inner.last_purged_log_id {
-                if log_id.index <= purged.index {
-                    if log_id.index == purged.index && log_id == purged {
-                        return Ok(());
-                    }
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Raft purge regressed or changed purged identity",
-                    ));
-                }
-            }
-            let durable_id = inner.logs.get(&log_id.index).map(|entry| entry.log_id);
-            match durable_id {
-                Some(id) if id == log_id => {}
-                Some(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Raft purge target identity does not match durable log entry",
-                    ));
-                }
-                None => {
-                    let last_local = inner.logs.values().next_back().map(|entry| entry.log_id);
-                    if last_local
-                        .map(|id| log_id.index <= id.index)
-                        .unwrap_or(false)
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "Raft purge target is missing inside the durable log range",
-                        ));
-                    }
-                    // Snapshot installation may advance a lagging follower's purged
-                    // prefix beyond every log entry it ever held locally. OpenRaft
-                    // supplies the validated snapshot's last log identity here.
-                }
-            }
-
-            // Candidate state: the durable purge point first. Nothing
-            // in-memory changes until the metadata write below succeeds, so
-            // a failed purge can never leave memory ahead of durable state.
-            let mut candidate_logs = inner.logs.clone();
-            candidate_logs.retain(|index, _| *index > log_id.index);
-            let candidate_purged = Some(log_id);
-            let mut dropped: Vec<SegmentState> = Vec::new();
-            let candidate_segments: Vec<SegmentState> = inner
-                .segments
-                .iter()
-                .filter(|segment| {
-                    if segment.last_index <= log_id.index {
-                        dropped.push((*segment).clone());
-                        false
-                    } else {
-                        true
-                    }
-                })
-                .cloned()
-                .collect();
-            // The metadata write is the durable purge point (REQ-M5-WAL-006).
-            let meta = Self::metadata_for(
-                inner.vote,
-                inner.committed,
-                candidate_purged,
-                &candidate_segments,
-                &candidate_logs,
-                inner.next_seq,
-            );
-            Self::write_meta_image(&mut inner, &meta, &self.metrics)?;
-
-            // Commit in-memory state only after the durable advance.
-            inner.logs = candidate_logs;
-            inner.last_purged_log_id = candidate_purged;
-            inner.segments = candidate_segments;
-
-            // Best-effort deletion after the durable advance; leftovers are
-            // reconciled as orphans on the next open.
-            let mut deleted = 0u64;
-            for segment in &dropped {
-                if fs::remove_file(inner.wal_dir.join(segment.file_name())).is_ok() {
-                    deleted += 1;
-                }
-            }
-            if deleted > 0 {
-                self.metrics.record_segment_deletion(deleted);
-            }
-            self.metrics
-                .set_segments_current(inner.segments.len() as u64);
-            Ok(())
-        })();
-        result.map_err(|e| Self::log_write_error(&e))
+        let _gate = self.batcher.async_enqueue_gate.lock().await;
+        self.drain_pending_appends_async().await;
+        let store = self.clone();
+        Self::run_blocking_io(move || store.purge_inner(log_id))
+            .await
+            .map_err(|e| Self::log_write_error(&e))
     }
 }
 
@@ -1729,6 +2300,7 @@ mod tests {
     fn small_config() -> RaftWalConfig {
         RaftWalConfig {
             segment_max_bytes: 1024,
+            ..RaftWalConfig::default()
         }
     }
 
@@ -1877,7 +2449,7 @@ mod tests {
     #[test]
     fn meta_checksum_truncation_and_version_corruption_fail_closed() {
         let dir = test_dir("meta-corruption");
-        let mut store = HomeKvRaftLogStore::open(&dir).unwrap();
+        let store = HomeKvRaftLogStore::open(&dir).unwrap();
         store.append_entries((1..=3).map(entry).collect()).unwrap();
         drop(store);
 
@@ -1910,7 +2482,7 @@ mod tests {
     #[tokio::test]
     async fn durable_append_helper_persists_before_return() {
         let dir = test_dir("durable-append-helper");
-        let mut store = HomeKvRaftLogStore::open(&dir).unwrap();
+        let store = HomeKvRaftLogStore::open(&dir).unwrap();
 
         store.append_entries((1..=7).map(entry).collect()).unwrap();
         drop(store);
@@ -1926,7 +2498,7 @@ mod tests {
     fn storage_metrics_cover_append_persist_and_failed_recovery() {
         let dir = test_dir("metrics");
         let metrics = HomeKvRaftStorageMetrics::default();
-        let mut store = HomeKvRaftLogStore::open_with_config_and_metrics(
+        let store = HomeKvRaftLogStore::open_with_config_and_metrics(
             &dir,
             RaftWalConfig::default(),
             metrics.clone(),
@@ -2231,7 +2803,7 @@ mod tests {
     #[test]
     fn wal_inventory_without_file_fails_closed() {
         let dir = test_dir("wal-missing-segment");
-        let mut store = HomeKvRaftLogStore::open(&dir).unwrap();
+        let store = HomeKvRaftLogStore::open(&dir).unwrap();
         store.append_entries((1..=3).map(entry).collect()).unwrap();
         drop(store);
 
@@ -2424,6 +2996,801 @@ mod tests {
         // State untouched by the rejected appends.
         let logs = store.clone().try_get_log_entries(..).await.unwrap();
         assert_eq!(logs.len(), 3);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    async fn join_all_ordered<T>(
+        mut futs: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>>,
+    ) -> Vec<T> {
+        let mut slots: Vec<Option<T>> = (0..futs.len()).map(|_| None).collect();
+        std::future::poll_fn(|cx| {
+            let mut all_done = true;
+            for (idx, fut) in futs.iter_mut().enumerate() {
+                if slots[idx].is_none() {
+                    match fut.as_mut().poll(cx) {
+                        std::task::Poll::Ready(val) => slots[idx] = Some(val),
+                        std::task::Poll::Pending => all_done = false,
+                    }
+                }
+            }
+            if all_done {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        slots.into_iter().map(|s| s.unwrap()).collect()
+    }
+
+    fn one_shot_sync_barrier() -> (
+        Arc<dyn Fn() + Send + Sync>,
+        std_mpsc::Receiver<()>,
+        std_mpsc::SyncSender<()>,
+    ) {
+        let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std_mpsc::sync_channel(1);
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let fired = Arc::new(AtomicBool::new(false));
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if !fired.swap(true, Ordering::SeqCst) {
+                let _ = entered_tx.send(());
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+        });
+        (hook, entered_rx, release_tx)
+    }
+
+    #[test]
+    fn group_commit_rejects_zero_config_bounds() {
+        let dir = test_dir("gc-bad-config");
+        let zero_seg = RaftWalConfig {
+            segment_max_bytes: 0,
+            ..RaftWalConfig::default()
+        };
+        assert_eq!(
+            HomeKvRaftLogStore::open_with_config(&dir, zero_seg)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let zero_batch = RaftWalConfig {
+            max_batch_bytes: 0,
+            ..RaftWalConfig::default()
+        };
+        assert_eq!(
+            HomeKvRaftLogStore::open_with_config(&dir, zero_batch)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn group_commit_concurrent_appends_coalesce_into_fewer_fsyncs() {
+        let dir = test_dir("gc-coalesce");
+        let metrics = HomeKvRaftStorageMetrics::default();
+        let cfg = RaftWalConfig {
+            max_linger: Duration::from_millis(50),
+            ..RaftWalConfig::default()
+        };
+        let store =
+            HomeKvRaftLogStore::open_with_config_and_metrics(&dir, cfg, metrics.clone()).unwrap();
+
+        let (hook, entered_rx, release_tx) = one_shot_sync_barrier();
+        store.set_wal_sync_hook(Some(hook));
+
+        let cb_ok = Arc::new(AtomicU64::new(0));
+        let first_store = store.clone();
+        let first_cb_ok = cb_ok.clone();
+        let first_handle = tokio::spawn(async move {
+            first_store
+                .submit_append_async(
+                    vec![entry(1)],
+                    Some(Box::new(move |res| {
+                        assert!(res.is_ok());
+                        first_cb_ok.fetch_add(1, Ordering::SeqCst);
+                    })),
+                )
+                .await
+        });
+
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        store.set_wal_sync_hook(None);
+
+        let futs = (2..=16)
+            .map(|idx| {
+                let s = store.clone();
+                let ok_count = cb_ok.clone();
+                let fut: std::pin::Pin<
+                    Box<dyn std::future::Future<Output = io::Result<()>> + Send>,
+                > = Box::pin(async move {
+                    s.submit_append_async(
+                        vec![entry(idx)],
+                        Some(Box::new(move |res| {
+                            assert!(res.is_ok());
+                            ok_count.fetch_add(1, Ordering::SeqCst);
+                        })),
+                    )
+                    .await
+                });
+                fut
+            })
+            .collect();
+
+        let controller_store = store.clone();
+        let (results, _) = tokio::join!(join_all_ordered(futs), async move {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while controller_store.pending_appends_for_test() < 15 {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for 15 concurrent appends to queue"
+                );
+                tokio::task::yield_now().await;
+            }
+            let _ = release_tx.send(());
+        });
+
+        first_handle.await.unwrap().unwrap();
+        for res in results {
+            res.unwrap();
+        }
+
+        let snap = metrics.snapshot();
+        assert_eq!(cb_ok.load(Ordering::SeqCst), 16);
+        assert_eq!(snap.append_attempts, 16);
+        assert_eq!(snap.appended_entries, 16);
+        assert!(
+            snap.group_commit_batches < 16,
+            "expected coalescing into <16 batches, got {}",
+            snap.group_commit_batches
+        );
+        assert!(
+            snap.group_commit_wal_syncs < 16,
+            "expected <16 WAL fsyncs, got {}",
+            snap.group_commit_wal_syncs
+        );
+        assert!(snap.group_commit_coalesced_appends >= 14);
+        assert!(snap.group_commit_max_batch_size >= 15);
+        assert_eq!(snap.group_commit_batched_entries, 16);
+        assert!(snap.group_commit_batch_bytes > 0);
+        assert_eq!(snap.group_commit_wait_latency.observations, 16);
+
+        let reopened = HomeKvRaftLogStore::open_with_config(&dir, cfg).unwrap();
+        let logs = reopened.clone().try_get_log_entries(..).await.unwrap();
+        let indexes: Vec<u64> = logs.iter().map(|e| e.log_id.index).collect();
+        assert_eq!(indexes, (1..=16).collect::<Vec<u64>>());
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn group_commit_raft_trait_blocking_append_coalesces() {
+        use openraft::storage::RaftLogStorageExt;
+
+        let dir = test_dir("gc-trait-coalesce");
+        let metrics = HomeKvRaftStorageMetrics::default();
+        let cfg = RaftWalConfig {
+            max_linger: Duration::from_millis(50),
+            ..RaftWalConfig::default()
+        };
+        let store =
+            HomeKvRaftLogStore::open_with_config_and_metrics(&dir, cfg, metrics.clone()).unwrap();
+
+        let (hook, entered_rx, release_tx) = one_shot_sync_barrier();
+        store.set_wal_sync_hook(Some(hook));
+
+        let mut first_store = store.clone();
+        let first_handle =
+            tokio::spawn(async move { first_store.blocking_append(vec![entry(1)]).await });
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        store.set_wal_sync_hook(None);
+
+        let futs = (2..=9)
+            .map(|idx| {
+                let mut s = store.clone();
+                let fut: std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<Output = Result<(), StorageError<RaftNodeId>>>
+                            + Send,
+                    >,
+                > = Box::pin(async move { s.blocking_append(vec![entry(idx)]).await });
+                fut
+            })
+            .collect();
+
+        let controller_store = store.clone();
+        let (results, _) = tokio::join!(join_all_ordered(futs), async move {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while controller_store.pending_appends_for_test() < 8 {
+                assert!(Instant::now() < deadline);
+                tokio::task::yield_now().await;
+            }
+            let _ = release_tx.send(());
+        });
+        first_handle.await.unwrap().unwrap();
+        for res in results {
+            res.unwrap();
+        }
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.group_commit_batches, 2);
+        assert_eq!(snap.group_commit_wal_syncs, 2);
+        assert_eq!(snap.group_commit_coalesced_appends, 7);
+        assert_eq!(snap.group_commit_max_batch_size, 8);
+
+        let reopened = HomeKvRaftLogStore::open_with_config(&dir, cfg).unwrap();
+        let logs = reopened.clone().try_get_log_entries(..).await.unwrap();
+        assert_eq!(logs.len(), 9);
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn group_commit_no_callback_fires_before_batch_fsync_completes() {
+        let dir = test_dir("gc-callback-order");
+        let total_bytes: usize = (1..=8)
+            .map(|i| encode_record(&entry(i)).unwrap().len())
+            .sum();
+        let metrics = HomeKvRaftStorageMetrics::default();
+        let cfg = RaftWalConfig {
+            max_linger: Duration::from_secs(5),
+            max_batch_bytes: total_bytes,
+            ..RaftWalConfig::default()
+        };
+        let store =
+            HomeKvRaftLogStore::open_with_config_and_metrics(&dir, cfg, metrics.clone()).unwrap();
+
+        let (hook, entered_rx, release_tx) = one_shot_sync_barrier();
+        store.set_wal_sync_hook(Some(hook));
+
+        let callbacks_fired = Arc::new(AtomicU64::new(0));
+        let futs = (1..=8)
+            .map(|idx| {
+                let s = store.clone();
+                let fired = callbacks_fired.clone();
+                let fut: std::pin::Pin<
+                    Box<dyn std::future::Future<Output = io::Result<()>> + Send>,
+                > = Box::pin(async move {
+                    s.submit_append_async(
+                        vec![entry(idx)],
+                        Some(Box::new(move |res| {
+                            assert!(res.is_ok());
+                            fired.fetch_add(1, Ordering::SeqCst);
+                        })),
+                    )
+                    .await
+                });
+                fut
+            })
+            .collect();
+
+        let fired_check = callbacks_fired.clone();
+        let (results, _) = tokio::join!(join_all_ordered(futs), async move {
+            tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                fired_check.load(Ordering::SeqCst),
+                0,
+                "callback fired before fsync barrier completed"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert_eq!(
+                fired_check.load(Ordering::SeqCst),
+                0,
+                "callback fired while still blocked at fsync barrier"
+            );
+            let _ = release_tx.send(());
+        });
+
+        for res in results {
+            res.unwrap();
+        }
+        assert_eq!(callbacks_fired.load(Ordering::SeqCst), 8);
+        let snap = metrics.snapshot();
+        assert_eq!(snap.group_commit_batches, 1);
+        assert_eq!(snap.group_commit_wal_syncs, 1);
+        assert_eq!(snap.group_commit_coalesced_appends, 7);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn group_commit_injected_wal_sync_failure_fails_entire_batch_atomically() {
+        let dir = test_dir("gc-sync-fail");
+        let batch_bytes: usize = (2..=7)
+            .map(|i| encode_record(&entry(i)).unwrap().len())
+            .sum();
+        let metrics = HomeKvRaftStorageMetrics::default();
+        let cfg = RaftWalConfig {
+            max_linger: Duration::from_millis(100),
+            max_batch_bytes: batch_bytes,
+            ..RaftWalConfig::default()
+        };
+        let store =
+            HomeKvRaftLogStore::open_with_config_and_metrics(&dir, cfg, metrics.clone()).unwrap();
+        store.append_entries(vec![entry(1)]).unwrap();
+
+        store.inject_next_wal_sync_failure();
+        let cb_errs = Arc::new(AtomicU64::new(0));
+        let cb_oks = Arc::new(AtomicU64::new(0));
+        let futs = (2..=7)
+            .map(|idx| {
+                let s = store.clone();
+                let errs = cb_errs.clone();
+                let oks = cb_oks.clone();
+                let fut: std::pin::Pin<
+                    Box<dyn std::future::Future<Output = io::Result<()>> + Send>,
+                > = Box::pin(async move {
+                    s.submit_append_async(
+                        vec![entry(idx)],
+                        Some(Box::new(move |res| match res {
+                            Ok(()) => {
+                                oks.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Err(_) => {
+                                errs.fetch_add(1, Ordering::SeqCst);
+                            }
+                        })),
+                    )
+                    .await
+                });
+                fut
+            })
+            .collect();
+
+        let results = join_all_ordered(futs).await;
+        assert!(results.iter().all(|r| r.is_err()));
+        assert_eq!(cb_errs.load(Ordering::SeqCst), 6);
+        assert_eq!(cb_oks.load(Ordering::SeqCst), 0);
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.group_commit_batch_failures, 1);
+        assert_eq!(snap.append_failures, 6);
+
+        let live_logs = store.clone().try_get_log_entries(..).await.unwrap();
+        assert_eq!(live_logs.len(), 1);
+        assert_eq!(live_logs[0].log_id, log_id(1));
+
+        let reopened = HomeKvRaftLogStore::open_with_config(&dir, cfg).unwrap();
+        let recovered_logs = reopened.clone().try_get_log_entries(..).await.unwrap();
+        assert_eq!(recovered_logs.len(), 1);
+        assert_eq!(recovered_logs[0].log_id, log_id(1));
+
+        reopened
+            .append_entries((2..=7).map(entry).collect())
+            .unwrap();
+        let final_logs = reopened.clone().try_get_log_entries(..).await.unwrap();
+        assert_eq!(final_logs.len(), 7);
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn group_commit_injected_meta_failure_fails_entire_batch_without_resurrection() {
+        let dir = test_dir("gc-meta-fail");
+        let batch_bytes: usize = (2..=6)
+            .map(|i| encode_record(&entry(i)).unwrap().len())
+            .sum();
+        let cfg = RaftWalConfig {
+            max_linger: Duration::from_millis(100),
+            max_batch_bytes: batch_bytes,
+            ..RaftWalConfig::default()
+        };
+        let store = HomeKvRaftLogStore::open_with_config(&dir, cfg).unwrap();
+        store.append_entries(vec![entry(1)]).unwrap();
+
+        store.inject_next_persist_failure();
+        let cb_errs = Arc::new(AtomicU64::new(0));
+        let futs = (2..=6)
+            .map(|idx| {
+                let s = store.clone();
+                let errs = cb_errs.clone();
+                let fut: std::pin::Pin<
+                    Box<dyn std::future::Future<Output = io::Result<()>> + Send>,
+                > = Box::pin(async move {
+                    s.submit_append_async(
+                        vec![entry(idx)],
+                        Some(Box::new(move |res| {
+                            assert!(res.is_err());
+                            errs.fetch_add(1, Ordering::SeqCst);
+                        })),
+                    )
+                    .await
+                });
+                fut
+            })
+            .collect();
+
+        let results = join_all_ordered(futs).await;
+        assert!(results.iter().all(|r| r.is_err()));
+        assert_eq!(cb_errs.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            store.clone().try_get_log_entries(..).await.unwrap().len(),
+            1
+        );
+
+        let reopened = HomeKvRaftLogStore::open_with_config(&dir, cfg).unwrap();
+        let logs = reopened.clone().try_get_log_entries(..).await.unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].log_id, log_id(1));
+
+        reopened
+            .append_entries((2..=6).map(entry).collect())
+            .unwrap();
+        let after_retry = HomeKvRaftLogStore::open_with_config(&dir, cfg).unwrap();
+        assert_eq!(
+            after_retry
+                .clone()
+                .try_get_log_entries(..)
+                .await
+                .unwrap()
+                .len(),
+            6
+        );
+        drop(reopened);
+        drop(after_retry);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn group_commit_follow_on_batch_behind_failed_empty_store_batch_fails_closed() {
+        let dir = test_dir("gc-followon-fail-closed");
+        let cfg = RaftWalConfig {
+            max_linger: Duration::ZERO,
+            max_batch_bytes: 64 * 1024,
+            ..RaftWalConfig::default()
+        };
+        let store = HomeKvRaftLogStore::open_with_config(&dir, cfg).unwrap();
+
+        let (hook, entered_rx, release_tx) = one_shot_sync_barrier();
+        store.set_wal_sync_hook(Some(hook));
+
+        let cb1_err = Arc::new(AtomicBool::new(false));
+        let s1 = store.clone();
+        let cb1_err_flag = cb1_err.clone();
+        let h1 = tokio::spawn(async move {
+            s1.submit_append_async(
+                (1..=3).map(entry).collect(),
+                Some(Box::new(move |res| {
+                    cb1_err_flag.store(res.is_err(), Ordering::SeqCst);
+                })),
+            )
+            .await
+        });
+
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        store.set_wal_sync_hook(None);
+        store.inject_next_wal_sync_failure();
+
+        let cb2_err = Arc::new(AtomicBool::new(false));
+        let cb2_err_flag = cb2_err.clone();
+        let batch2_fut = store.submit_append_async(
+            (4..=6).map(entry).collect(),
+            Some(Box::new(move |res| {
+                cb2_err_flag.store(res.is_err(), Ordering::SeqCst);
+            })),
+        );
+        let controller_store = store.clone();
+        let (batch2_res, _) = tokio::join!(batch2_fut, async move {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while controller_store.pending_appends_for_test() < 1 {
+                assert!(Instant::now() < deadline);
+                tokio::task::yield_now().await;
+            }
+            let _ = release_tx.send(());
+        });
+
+        assert!(h1.await.unwrap().is_err());
+        assert!(batch2_res.is_err());
+        assert!(cb1_err.load(Ordering::SeqCst));
+        assert!(cb2_err.load(Ordering::SeqCst));
+
+        let reopened = HomeKvRaftLogStore::open_with_config(&dir, cfg).unwrap();
+        assert!(reopened
+            .clone()
+            .try_get_log_entries(..)
+            .await
+            .unwrap()
+            .is_empty());
+
+        reopened
+            .append_entries((1..=3).map(entry).collect())
+            .unwrap();
+        assert_eq!(
+            reopened
+                .clone()
+                .try_get_log_entries(..)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn group_commit_max_linger_flushes_isolated_append_within_bound() {
+        let dir_linger = test_dir("gc-linger-bound");
+        let metrics = HomeKvRaftStorageMetrics::default();
+        let cfg = RaftWalConfig {
+            max_linger: Duration::from_millis(15),
+            max_batch_bytes: 1024 * 1024,
+            ..RaftWalConfig::default()
+        };
+        let store =
+            HomeKvRaftLogStore::open_with_config_and_metrics(&dir_linger, cfg, metrics.clone())
+                .unwrap();
+
+        let started = Instant::now();
+        store
+            .submit_append_async(vec![entry(1)], None)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(10),
+            "isolated append did not linger near configured bound: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "isolated append exceeded max_linger bound excessively: {elapsed:?}"
+        );
+        let snap = metrics.snapshot();
+        assert_eq!(snap.group_commit_batches, 1);
+        assert_eq!(snap.group_commit_wait_latency.observations, 1);
+        assert_eq!(
+            HomeKvRaftLogStore::open_with_config(&dir_linger, cfg)
+                .unwrap()
+                .try_get_log_entries(..)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        fs::remove_dir_all(&dir_linger).unwrap();
+
+        let dir_zero = test_dir("gc-linger-zero");
+        let cfg_zero = RaftWalConfig {
+            max_linger: Duration::ZERO,
+            max_batch_bytes: 1024 * 1024,
+            ..RaftWalConfig::default()
+        };
+        let store_zero = HomeKvRaftLogStore::open_with_config(&dir_zero, cfg_zero).unwrap();
+        let started_zero = Instant::now();
+        store_zero
+            .submit_append_async(vec![entry(1)], None)
+            .await
+            .unwrap();
+        assert!(started_zero.elapsed() < Duration::from_secs(1));
+        fs::remove_dir_all(&dir_zero).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn group_commit_max_batch_bytes_flushes_immediately_and_bounds_buffering() {
+        let dir = test_dir("gc-byte-bound");
+        let max_rec_len = (1..=16)
+            .map(|i| encode_record(&entry(i)).unwrap().len())
+            .max()
+            .unwrap();
+        let max_batch_bytes = 4 * max_rec_len;
+        let metrics = HomeKvRaftStorageMetrics::default();
+        let cfg = RaftWalConfig {
+            // Huge linger proves byte bound triggers immediate flush without waiting.
+            max_linger: Duration::from_secs(10),
+            max_batch_bytes,
+            ..RaftWalConfig::default()
+        };
+        let store =
+            HomeKvRaftLogStore::open_with_config_and_metrics(&dir, cfg, metrics.clone()).unwrap();
+
+        let started = Instant::now();
+        let futs = (1..=16)
+            .map(|idx| {
+                let s = store.clone();
+                let fut: std::pin::Pin<
+                    Box<dyn std::future::Future<Output = io::Result<()>> + Send>,
+                > = Box::pin(async move { s.submit_append_async(vec![entry(idx)], None).await });
+                fut
+            })
+            .collect();
+
+        let results = join_all_ordered(futs).await;
+        let elapsed = started.elapsed();
+        for res in results {
+            res.unwrap();
+        }
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "byte-bound flush waited on 10s max_linger: {elapsed:?}"
+        );
+        let snap = metrics.snapshot();
+        assert!(
+            snap.group_commit_batches >= 4,
+            "expected >=4 byte-bounded batches, got {}",
+            snap.group_commit_batches
+        );
+        assert!(
+            store.peak_pending_bytes_for_test() <= max_batch_bytes + max_rec_len,
+            "pending buffer exceeded bound: peak={} limit={}",
+            store.peak_pending_bytes_for_test(),
+            max_batch_bytes + max_rec_len
+        );
+
+        let reopened = HomeKvRaftLogStore::open_with_config(&dir, cfg).unwrap();
+        assert_eq!(
+            reopened
+                .clone()
+                .try_get_log_entries(..)
+                .await
+                .unwrap()
+                .len(),
+            16
+        );
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn group_commit_ack_boundary_reopen_inside_callback_sees_durable_entries() {
+        let dir = test_dir("gc-ack-boundary");
+        let batch_bytes: usize = (1..=4)
+            .map(|i| encode_record(&entry(i)).unwrap().len())
+            .sum();
+        let cfg = RaftWalConfig {
+            max_linger: Duration::from_secs(5),
+            max_batch_bytes: batch_bytes,
+            ..RaftWalConfig::default()
+        };
+        let store = HomeKvRaftLogStore::open_with_config(&dir, cfg).unwrap();
+
+        let verified_callbacks = Arc::new(AtomicU64::new(0));
+        let futs = (1..=4)
+            .map(|idx| {
+                let s = store.clone();
+                let cb_dir = dir.clone();
+                let verified = verified_callbacks.clone();
+                let fut: std::pin::Pin<
+                    Box<dyn std::future::Future<Output = io::Result<()>> + Send>,
+                > = Box::pin(async move {
+                    s.submit_append_async(
+                        vec![entry(idx)],
+                        Some(Box::new(move |res| {
+                            assert!(res.is_ok());
+                            let reopened =
+                                HomeKvRaftLogStore::open_with_config(&cb_dir, cfg).unwrap();
+                            let recovered_indexes: Vec<u64> =
+                                reopened.lock().unwrap().logs.keys().copied().collect();
+                            assert_eq!(recovered_indexes, vec![1, 2, 3, 4]);
+                            verified.fetch_add(1, Ordering::SeqCst);
+                        })),
+                    )
+                    .await
+                });
+                fut
+            })
+            .collect();
+
+        let results = join_all_ordered(futs).await;
+        for res in results {
+            res.unwrap();
+        }
+        assert_eq!(verified_callbacks.load(Ordering::SeqCst), 4);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn group_commit_arrival_order_fairness_across_batches() {
+        let dir = test_dir("gc-fairness");
+        let max_rec_len = (1..=9)
+            .map(|i| encode_record(&entry(i)).unwrap().len())
+            .max()
+            .unwrap();
+        let cfg = RaftWalConfig {
+            max_linger: Duration::from_millis(5),
+            max_batch_bytes: 3 * max_rec_len,
+            ..RaftWalConfig::default()
+        };
+        let metrics = HomeKvRaftStorageMetrics::default();
+        let store =
+            HomeKvRaftLogStore::open_with_config_and_metrics(&dir, cfg, metrics.clone()).unwrap();
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let futs = (1..=9)
+            .map(|idx| {
+                let s = store.clone();
+                let order_log = order.clone();
+                let fut: std::pin::Pin<
+                    Box<dyn std::future::Future<Output = io::Result<()>> + Send>,
+                > = Box::pin(async move {
+                    s.submit_append_async(
+                        vec![entry(idx)],
+                        Some(Box::new(move |res| {
+                            assert!(res.is_ok());
+                            order_log.lock().unwrap().push(idx);
+                        })),
+                    )
+                    .await
+                });
+                fut
+            })
+            .collect();
+
+        let results = join_all_ordered(futs).await;
+        for res in results {
+            res.unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert!(metrics.snapshot().group_commit_batches >= 3);
+
+        let reopened = HomeKvRaftLogStore::open_with_config(&dir, cfg).unwrap();
+        assert_eq!(
+            reopened
+                .clone()
+                .try_get_log_entries(..)
+                .await
+                .unwrap()
+                .len(),
+            9
+        );
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn group_commit_across_segment_rotation_is_lossless() {
+        let dir = test_dir("gc-rotation");
+        let metrics = HomeKvRaftStorageMetrics::default();
+        let cfg = RaftWalConfig {
+            segment_max_bytes: 300,
+            max_linger: Duration::from_millis(25),
+            max_batch_bytes: 1200,
+        };
+        let store =
+            HomeKvRaftLogStore::open_with_config_and_metrics(&dir, cfg, metrics.clone()).unwrap();
+
+        let futs = (1..=40)
+            .map(|idx| {
+                let s = store.clone();
+                let fut: std::pin::Pin<
+                    Box<dyn std::future::Future<Output = io::Result<()>> + Send>,
+                > = Box::pin(async move { s.submit_append_async(vec![entry(idx)], None).await });
+                fut
+            })
+            .collect();
+
+        let results = join_all_ordered(futs).await;
+        for res in results {
+            res.unwrap();
+        }
+
+        let snap = metrics.snapshot();
+        assert!(snap.group_commit_coalesced_appends > 0);
+        assert!(snap.segment_rotations >= 2);
+        let inventory = store.segment_inventory_for_test();
+        assert!(inventory.len() > 2);
+
+        let files = wal_segment_files(&dir);
+        assert_eq!(files.len(), inventory.len());
+        for path in &files[..files.len() - 1] {
+            assert!(fs::metadata(path).unwrap().len() <= cfg.segment_max_bytes);
+        }
+
+        let reopened = HomeKvRaftLogStore::open_with_config(&dir, cfg).unwrap();
+        let logs = reopened.clone().try_get_log_entries(..).await.unwrap();
+        let indexes: Vec<u64> = logs.iter().map(|e| e.log_id.index).collect();
+        assert_eq!(indexes, (1..=40).collect::<Vec<u64>>());
+        drop(reopened);
         fs::remove_dir_all(&dir).unwrap();
     }
 }
