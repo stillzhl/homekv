@@ -95,3 +95,40 @@
     (is (= "REQ-M5-SNAP-006/limit" (violated "snapshot" (assoc row :fits false))))
     (is (= "REQ-DUR-003/installed-reopen"
            (violated "snapshot" (assoc row :index 7 :reopened "different"))))))
+
+(deftest append-paths
+  (let [spec (models/data (io/file models/here "models/structure.edn"))
+        shared (merge (zipmap (keys (:observations spec)) (repeat 0))
+                      {:method "append" :module "raft_storage" :owner "HomeKvRaftLogStore"
+                       :wal-write 1 :wal-sync 2 :wal-sync-next 3 :wal-meta 4
+                       :meta-write 2 :meta-sync 3 :meta-rename 4 :meta-dir-sync 5})
+        direct (assoc shared :append_entries 3 :last-success 5)
+        batch (assoc shared :submit_append_async 3 :deferred 3 :enqueue 1 :driver 2
+                     :run-loop 1 :flush 1 :batch-callback 5 :batch-reply 6)]
+    (doseq [row [direct batch]]
+      (is (= :defer (:result (relation/check spec [row])))) ; other methods missing
+      (doseq [field [:wal-write :wal-sync :wal-sync-next]]
+        (is (= "REQ-M5-BASE-002/flush-before-publication"
+               (violated "structure" (assoc row field 0)))))
+      (is (= "REQ-M5-WAL-002/atomic-metadata"
+             (violated "structure" (assoc row :meta-dir-sync 2)))))
+    (doseq [row [(assoc direct :last-success 2)
+                 (assoc batch :batch-callback 3) (assoc batch :batch-reply 4)
+                 (assoc batch :last-success 1) (assoc batch :driver 0)
+                 (assoc batch :deferred 0) (assoc batch :flush 0)]]
+      (is (= "REQ-M3-DUR-002/append-callback-sites" (violated "structure" row))))))
+
+(deftest wal-failure-atomicity
+  (let [spec (models/data (io/file models/here "models/wal.edn"))
+        rows (vec (for [fault ["none" "write" "sync" "metadata"] width [1 3]
+                        :let [ok (= "none" fault) after (if ok "ab" "a")]]
+                    {:fault fault :width width :prior "a" :before "a" :proposed "ab"
+                     :accepted ok :live after :reopened after}))]
+    (is (= :allow (:result (relation/check spec rows))))
+    (is (= "control/persisted-prefix" (violated "wal" (assoc (first rows) :before ""))))
+    (is (= "REQ-M5-WAL-004/complete-append" (violated "wal" (assoc (first rows) :reopened "a"))))
+    (doseq [row (remove :accepted rows)]
+      (is (= "REQ-M3-DUR-002/append-outcome" (violated "wal" (assoc row :accepted true))))
+      (doseq [field [:live :reopened]]
+        (is (= "REQ-M5-WAL-005/no-unacknowledged-suffix"
+               (violated "wal" (assoc row field "ab"))))))))

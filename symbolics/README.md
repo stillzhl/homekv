@@ -29,7 +29,7 @@ digests, Nomos dependency and evidence evaluation, process supervisor and
 patch admission. The finite predicate language in [relation.clj](relation.clj)
 is a HomeKV extension. No changes to Axiom are required.
 
-`check` runs all four models on a commit. It prints the path to a fresh
+`check` runs all five models on a commit. It prints the path to a fresh
 evidence directory, then the decision. Exit 0 means complete and allowed,
 2 means a counterexample, and 3 means insufficient coverage. Invalid data,
 setup failures and failed commands also return nonzero. Inspect
@@ -68,9 +68,10 @@ necessary conditions. The source requirements remain in
 | Model | Observations | What it constrains |
 | --- | --- | --- |
 | [Component boundaries](models/architecture.edn) | Direct crate and OpenRaft references in 14 modules | Separate routing, placement, membership, transport, state application and persistence. The replicated handler cannot directly depend on the WAL. Gossip supplies no direct authority in these modules. |
-| [Method contracts](models/structure.edn) | Six impl methods parsed with syn | Check owners and call sites for leader detection, read barriers, client writes, append completion, snapshot staging and publication order. |
+| [Method contracts](models/structure.edn) | Six impl entry points and WAL helpers parsed with syn | Check owners and call sites for leader detection, read barriers, client writes, direct or queued append completion, WAL and metadata sync sites, snapshot staging and publication order. |
 | [Requests](models/requests.edn) | 12 real RF=3 clusters | Cross leader/follower, one/two/three reachable voters, and correct/wrong shard. Issue a SET followed by GET. Inspect applied state at reply and each WAL after shutdown. |
 | [Snapshot installation](models/snapshot.edn) | 72 generated Rust transitions | Vary term, index, payload equality, metadata and byte budget. Compare live state, prior snapshot, installed state and reopened state. An exact retry must succeed. |
+| [WAL append and recovery](models/wal.edn) | 8 append and reopen cases | Append one or three entries to an existing prefix. Inject a write, sync or metadata error, or run without a fault. Compare the result and exact encoded entries in memory and on disk. |
 
 ### One rule in use
 
@@ -90,6 +91,24 @@ application has advanced to term 2, index 6. The model requires a successful
 install to preserve or advance **both** coordinates. A higher term alone
 cannot justify decreasing the applied index. A rejected install must retain
 the pre-call live view, prior snapshot pointer and prior recovered view.
+
+### Allowing group commit without relaxing durability
+
+The direct path must call `append_entries` before its nonempty success
+callback. The queued path must pass a completion closure to
+`submit_append_async`, enqueue work, launch the flush loop and invoke
+`flush_batch`. Within that method the metadata call must precede the batch
+callback and reply. Both paths require WAL writes, sync sites for active
+and new segments, and atomic metadata publication. Ordinals in the model
+are comparable within one method only.
+
+[The WAL probe](probes/wal.rs) compiles the target store source in a
+temporary integration test so its existing test-only failure hooks are
+available. It calls OpenRaft's `blocking_append` on the real storage trait.
+For these specific injected failures, the live and reopened logs must equal
+the original prefix. Recovery after a successful append must reproduce the
+entire proposed sequence. The widths describe entries in one request.
+Concurrent coalescing and per-caller timing need separate tests.
 
 ### Extending the contract
 
@@ -131,7 +150,7 @@ Use a base that is an ancestor of the candidate. The pilot permits exactly
 `src/raft.rs` and `tests/m5_snapshot_admission.rs`. The one-shot process
 worker replays those committed blobs in a disposable copy of the base.
 Axiom checks the proposal, content digests and actual patch. The trusted
-recipe pins the regression corpus, runs formatting, the four models,
+recipe pins the regression corpus, runs formatting, the five models,
 focused tests, the complete locked Rust suite and Clippy. The controller
 recomputes the relations from raw evidence before calling Nomos. The
 directory also contains `report.edn`, `scenario.edn` and verification logs.
@@ -148,8 +167,8 @@ These checks are local and advisory. They grant no permission to merge.
 The syntax visitor sees selected source paths and call names before macro
 expansion. It cannot resolve every alias, prove control flow or establish
 fsync timing. Rust runtime checks cover fixed three-voter groups and one
-SET/GET pair per case. The WAL check verifies the same entry after clean
-shutdown. It cannot establish when each fsync finished. The snapshot probe
+SET/GET pair per case. Reopened voter logs are inspected after clean
+shutdown. The failure hooks simulate specific I/O errors. The snapshot probe
 checks normal reopen, not power loss. Arbitrary concurrent histories, joint
 consensus, liveness, crash injection and full M5 verification remain separate
 obligations. Keep the existing history and failure tests enabled.
