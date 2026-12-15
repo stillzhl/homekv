@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Run this trusted recipe against the worker tree, never from the candidate.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+exec > >(tee "$1/verification.log") 2>&1
+rustc -Vv
+cargo --version
+sha256sum Cargo.lock
+# Pin the test-first corpus separately from the implementation proposal.
+echo '2d94f24027abfccece37720a02f23c9c575768190b107a0b0c98036175a3746e  tests/m5_snapshot_admission.rs' | sha256sum --check
+rustfmt --edition 2021 --check src/raft.rs tests/m5_snapshot_admission.rs
+bash "$here/probe" "$1" "$2"
+cargo test --locked --test m5_snapshot_admission
+cargo test --locked --no-fail-fast
+cargo clippy --locked --all-targets

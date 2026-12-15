@@ -1,0 +1,23 @@
+;; Spec 0007 §6. Prior durable point (2,5), live point (2,6).
+;; State labels are complete StateMachineView values including membership.
+{:schema/version 1 :id "homekv/install-and-reopen"
+ :domains {:term [1 2 3] :index [5 6 7] :same-value [false true]
+           :matching-meta [false true] :fits [false true]}
+ :observations {:live :text :previous :text :proposed :text :after :text
+                :reopened :text :installed :bool :pointer-unchanged :bool}
+ :invariants
+ [{:id "REQ-M5-SNAP-006/limit" :assert [:implies :installed :fits]}
+  {:id "REQ-M5-SNAP-003/meta" :assert [:implies :installed :matching-meta]}
+  {:id "REQ-M5-SNAP-003/monotonic"
+   :assert [:implies :installed [:and [:<= 2 :term] [:<= 6 :index]]]}
+  {:id "REQ-M3-SM-003/same-position"
+   :assert [:implies [:and :installed [:= :index 6]] [:= :proposed :live]]}
+  {:id "REQ-M5-SNAP-003/reject"
+   :assert [:implies [:not :installed] [:and [:= :live :after] [:= :previous :reopened]
+                                        :pointer-unchanged]]}
+  {:id "REQ-DUR-003/installed-reopen"
+   :assert [:implies :installed [:and [:= :after :proposed] [:= :reopened :proposed]]]}
+  {:id "control/valid-install-and-retry"
+   :assert [:implies [:and :matching-meta :fits [:<= 2 :term]
+                     [:or [:< 6 :index] [:and [:= 6 :index] [:= 2 :term] :same-value]]]
+             :installed]}]}

@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Use a trusted HomeKV checkout as the controller and explicit Git revisions as inputs.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+engine=$(cd "${AXIOM_DIR:-"$root/../Axiom"}" && pwd)
+pin=5f687048c722d4290927f6902fac551859add842
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export GIT_NO_REPLACE_OBJECTS=1
+cd "$root"
+case "${1-}:$#" in
+  next:2|check:2) base=$2; head=$base ;;
+  verify:4) base=$3; head=$4 ;;
+  test:1|replay:2) ;;
+  *) echo 'usage: bash symbolics/run test | next BASE | check REF | replay DIR | verify M5-T3-install BASE HEAD' >&2; exit 4 ;;
+esac
+
+# Ignore edits in the evaluator working tree and use the pinned jar checksums.
+mkdir "$tmp/engine" "$tmp/base"
+git -C "$engine" archive "$pin" | tar -x -C "$tmp/engine"
+export AXIOM_JAR_CACHE=${AXIOM_JAR_CACHE:-"$engine/.cache/clojure"}
+clj="$tmp/engine/scripts/clj"
+if [[ $1 == test || $1 == replay ]]; then
+  dir=test
+  if [[ $1 == replay ]]; then dir=$(cd "$2" && pwd); fi
+  "$clj" "$root/symbolics/check.clj" "$dir"
+  exit
+fi
+
+base=$(git rev-parse --verify --end-of-options "$base^{commit}")
+head=$(git rev-parse --verify --end-of-options "$head^{commit}")
+git merge-base --is-ancestor "$base" "$head" || { echo 'Base is not in candidate history' >&2; exit 4; }
+if [[ $1 != next ]]; then
+  git ls-tree -r "$base" > "$tmp/tree"
+  if grep -vE '^100(644|755) blob ' "$tmp/tree" >&2; then
+    echo 'Unsupported file type' >&2
+    exit 4
+  fi
+  git archive "$base" | tar -x -C "$tmp/base"
+  mkdir -p "$root/target"
+  # Cargo freshness is timestamp-based. A newer build in another checkout
+  # can otherwise be reused when git archive restores older source mtimes.
+  export CARGO_TARGET_DIR="$tmp/build"
+  export CARGO_INCREMENTAL=0
+fi
+if [[ $1 == check ]]; then
+  out=$(mktemp -d "$root/target/axiom-XXXXXXXX")
+  echo "Local evidence: $out" >&2
+  printf '%s\n' "$pin" "$head" "$(git rev-parse "$head^{tree}")" > "$out/identity"
+  cd "$tmp/base"
+  bash "$root/symbolics/probe" "$out" "$clj"
+else
+  "$clj" "$root/symbolics/drive.clj" "$root" "$tmp/base" "$pin" "$base" "$head" "$1" "$2" "$clj"
+fi

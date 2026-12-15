@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Axiom's process adapter runs this one-shot worker in a disposable copy
+# of the base. The driver has already checked all names and file modes.
+set -euo pipefail
+repo=$1
+head=$2
+shift 2
+printf '{:proposal/actions ['
+for path in "$@"; do
+  git -C "$repo" cat-file blob "$head:$path" > "$path"
+  sum=$(sha256sum "$path")
+  printf '{:action/kind :action/write-file :action/capability :capability/write-file :action/path "%s" :action/content-digest "sha256:%s"}' "$path" "${sum%% *}"
+done
+printf ']}\n'
