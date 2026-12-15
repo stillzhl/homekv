@@ -7,11 +7,12 @@
          {:id "M5-T2" :depends-on #{"M5-T1"} :merged "7e5d7f90a803387344369595f3218814bceff9a8"}
          {:id "M5-T3" :depends-on #{"M5-T1"} :merged "4a0df51d53ff8ba07eee25813bb306769e62086c"}
          {:id "M5-T4" :depends-on #{"M5-T1" "M5-T2" "M5-T3"} :merged "efb34a00e104274f291e85b1e48241066e7be514"}
-         {:id "M5-T5" :depends-on #{"M5-T1" "M5-T2" "M5-T3" "M5-T4"}}
+         {:id "M5-T5" :depends-on #{"M5-T1" "M5-T2" "M5-T3" "M5-T4"} :merged "c6897c5455b7c42415bf18eb511ae0541eefce38"}
          {:id "M5-T6" :depends-on #{"M5-T1" "M5-T2" "M5-T3" "M5-T4" "M5-T5"}}]
- :pilot {:id "M5-T5-recovery-ops"
-         :parent "M5-T5"
-         :requirements ["REQ-M5-REC-001" "REQ-M5-REC-002" "REQ-M5-REC-003"
-                        "REQ-M5-OPS-001" "REQ-M5-OPS-002" "REQ-M5-OPS-003"]
-         :files #{"Cargo.toml" "src/raft_storage.rs" "src/bin/hkvwal.rs"
-                  "tests/m5_recovery_and_wal_tool.rs"}}}
+ :pilot {:id "M5-T6-verification-handoff"
+         :parent "M5-T6"
+         :requirements ["REQ-M5-BASE-001" "REQ-M5-WAL-001" "REQ-M5-GC-001"
+                        "REQ-M5-SNAP-001" "REQ-M5-COR-001" "REQ-M5-REC-001"
+                        "REQ-M5-OPS-001"]
+         :files #{"docs/m5-verification-evidence.md"
+                  "specs/0007-persistence-hardening/verification.md"}}}

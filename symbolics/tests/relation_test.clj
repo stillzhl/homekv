@@ -210,3 +210,61 @@
            (violated "corruption" (assoc newest-torn :recovered "1..13"))))
     (is (= "REQ-M5-COR-002/sibling-isolation"
            (violated "corruption" (assoc healthy :sibling-ok false))))))
+
+(deftest recovery-ops-read-only-and-classification
+  (let [spec (models/data (io/file models/here "models/recovery_ops.edn"))
+        scenarios ["healthy" "orphan-staging" "torn-tail" "trunc-acked"
+                   "bitflip-sealed" "missing-segment" "corrupt-meta"]
+        rows (vec (for [purge ["none" "purged"]
+                        scenario scenarios
+                        :let [expected (if (= purge "purged") 18 24)
+                              status (case scenario
+                                       ("healthy" "orphan-staging") "ok"
+                                       "torn-tail" "torn_tail"
+                                       "corrupt")
+                              opened (not= status "corrupt")
+                              recovered (if opened expected 0)]]
+                    {:purge purge
+                     :scenario scenario
+                     :read-only true
+                     :inspect-status status
+                     :has-torn-candidate (= scenario "torn-tail")
+                     :has-corrupt-finding (= status "corrupt")
+                     :orphan-reported (= scenario "orphan-staging")
+                     :opened opened
+                     :expected-records expected
+                     :recovered-records recovered
+                     :exact-prefix opened
+                     :metrics-fixed true}))
+        healthy (first rows)
+        orphan (nth rows 1)
+        torn (nth rows 2)
+        bitflip-sealed (nth rows 4)
+        missing (nth rows 5)
+        corrupt-meta (nth rows 6)]
+    (is (= :allow (:result (relation/check spec rows))))
+    (is (= "control/nonempty-fixture"
+           (violated "recovery_ops" (assoc healthy :expected-records 0))))
+    (is (= "REQ-M5-OPS-001/inspect-never-mutates-disk"
+           (violated "recovery_ops" (assoc healthy :read-only false))))
+    (is (= "REQ-M5-OPS-002/status-classification"
+           (violated "recovery_ops" (assoc healthy :inspect-status "corrupt"))))
+    (is (= "REQ-M5-OPS-002/status-classification"
+           (violated "recovery_ops" (assoc torn :inspect-status "ok"))))
+    (is (= "REQ-M5-OPS-002/status-classification"
+           (violated "recovery_ops" (assoc bitflip-sealed :inspect-status "torn_tail"))))
+    (is (= "REQ-M5-OPS-002/torn-tail-distinct-from-corruption"
+           (violated "recovery_ops" (assoc torn :has-torn-candidate false))))
+    (is (= "REQ-M5-OPS-002/torn-tail-distinct-from-corruption"
+           (violated "recovery_ops" (assoc corrupt-meta :has-corrupt-finding false))))
+    (is (= "REQ-M5-OPS-001/orphan-and-staging-reported"
+           (violated "recovery_ops" (assoc orphan :orphan-reported false))))
+    (is (= "REQ-M5-OPS-002/verify-matches-open-admission"
+           (violated "recovery_ops" (assoc missing :opened true))))
+    (is (= "REQ-M5-REC-001/bounded-post-purge-replay"
+           (violated "recovery_ops" (assoc healthy :recovered-records 19))))
+    (is (= "REQ-M5-REC-001/bounded-post-purge-replay"
+           (violated "recovery_ops" (assoc healthy :exact-prefix false))))
+    (is (= "REQ-M5-OPS-003/bounded-metrics-cardinality"
+           (violated "recovery_ops" (assoc healthy :metrics-fixed false))))))
+
