@@ -12,13 +12,13 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use openraft::storage::{LogFlushed, LogState, RaftLogStorage};
+use openraft::storage::{LogFlushed, LogState, RaftLogStorage, RaftStateMachine};
 use openraft::{Entry, LogId, OptionalSend, RaftLogReader, StorageError, StorageIOError, Vote};
 use serde_derive::{Deserialize, Serialize};
 use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify};
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::raft::{HomeKvRaftConfig, RaftNodeId};
+use crate::raft::{HomeKvRaftConfig, HomeKvStateMachine, RaftNodeId};
 
 // ---------------------------------------------------------------------------
 // Layout constants
@@ -2115,6 +2115,39 @@ impl HomeKvRaftLogStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .peak_pending_bytes
+    }
+
+    /// Coordinate WAL purge with a durable state-machine snapshot (`REQ-M5-SNAP-005`).
+    ///
+    /// Refuses to purge past (or without) a snapshot whose durable envelope on
+    /// disk has been cross-checked against its [`SnapshotMeta`], preserving all
+    /// underlying [`RaftLogStorage::purge`] identity and range checks.
+    #[allow(clippy::result_large_err)]
+    pub async fn purge_through_snapshot(
+        &mut self,
+        state_machine: &mut HomeKvStateMachine,
+        target: LogId<RaftNodeId>,
+    ) -> Result<(), StorageError<RaftNodeId>> {
+        let Some(snapshot) = state_machine.get_current_snapshot().await? else {
+            return Err(Self::log_write_error(&io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot purge Raft log before a durable snapshot covers the target",
+            )));
+        };
+        let Some(covered) = snapshot.meta.last_log_id else {
+            return Err(Self::log_write_error(&io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty snapshot cannot cover a Raft log purge",
+            )));
+        };
+        if target.index > covered.index || (target.index == covered.index && target != covered) {
+            return Err(Self::log_write_error(&io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot purge Raft log past durable snapshot coverage",
+            )));
+        }
+        state_machine.verify_durable_snapshot(&snapshot.meta)?;
+        self.purge(target).await
     }
 }
 
