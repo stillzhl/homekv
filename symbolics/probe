@@ -10,13 +10,15 @@ test ! -e tests/nomos_probe.rs
 test ! -e tests/nomos_wal.rs
 test ! -e tests/nomos_snapshot_lifecycle.rs
 test ! -e tests/nomos_corruption.rs
-trap 'rm -f tests/nomos_probe.rs tests/nomos_wal.rs tests/nomos_snapshot_lifecycle.rs tests/nomos_corruption.rs' EXIT
+test ! -e tests/nomos_recovery_ops.rs
+trap 'rm -f tests/nomos_probe.rs tests/nomos_wal.rs tests/nomos_snapshot_lifecycle.rs tests/nomos_corruption.rs tests/nomos_recovery_ops.rs' EXIT
 cp "$here/probes/observations.rs" tests/nomos_probe.rs
 cp "$here/probes/wal.rs" tests/nomos_wal.rs
 cp "$here/probes/snapshot_lifecycle.rs" tests/nomos_snapshot_lifecycle.rs
 cp "$here/probes/corruption.rs" tests/nomos_corruption.rs
+cp "$here/probes/recovery_ops.rs" tests/nomos_recovery_ops.rs
 cargo run --quiet --locked --manifest-path "$here/probes/structure/Cargo.toml" -- "$PWD/src" "$out/architecture.edn" >"$out/structure.edn"
-cargo test --locked --test nomos_probe --test nomos_wal --test nomos_snapshot_lifecycle --test nomos_corruption nomos_ -- --test-threads=1 >"$out/probes.log" 2>&1 || {
+cargo test --locked --test nomos_probe --test nomos_wal --test nomos_snapshot_lifecycle --test nomos_corruption --test nomos_recovery_ops nomos_ -- --test-threads=1 >"$out/probes.log" 2>&1 || {
   tail -40 "$out/probes.log" >&2
   exit 4
 }

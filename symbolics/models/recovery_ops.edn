@@ -1,0 +1,44 @@
+{:schema/version 1 :id "homekv/wal-inspection-and-recovery"
+ :domains {:purge ["none" "purged"]
+           :scenario ["healthy" "orphan-staging" "torn-tail" "trunc-acked"
+                      "bitflip-sealed" "missing-segment" "corrupt-meta"]}
+ :observations {:read-only :bool
+                :inspect-status :text
+                :has-torn-candidate :bool
+                :has-corrupt-finding :bool
+                :orphan-reported :bool
+                :opened :bool
+                :expected-records :nat
+                :recovered-records :nat
+                :exact-prefix :bool
+                :metrics-fixed :bool}
+ :invariants
+ [{:id "control/nonempty-fixture"
+   :assert [:< 0 :expected-records]}
+  {:id "REQ-M5-OPS-001/inspect-never-mutates-disk"
+   :assert [:= :read-only true]}
+  {:id "REQ-M5-OPS-002/status-classification"
+   :assert [:and
+            [:implies [:or [:= :scenario "healthy"] [:= :scenario "orphan-staging"]]
+             [:= :inspect-status "ok"]]
+            [:implies [:= :scenario "torn-tail"]
+             [:= :inspect-status "torn_tail"]]
+            [:implies [:or [:= :scenario "trunc-acked"]
+                           [:= :scenario "bitflip-sealed"]
+                           [:= :scenario "missing-segment"]
+                           [:= :scenario "corrupt-meta"]]
+             [:= :inspect-status "corrupt"]]]}
+  {:id "REQ-M5-OPS-002/torn-tail-distinct-from-corruption"
+   :assert [:and
+            [:= :has-torn-candidate [:= :scenario "torn-tail"]]
+            [:= :has-corrupt-finding [:= :inspect-status "corrupt"]]]}
+  {:id "REQ-M5-OPS-001/orphan-and-staging-reported"
+   :assert [:= :orphan-reported [:= :scenario "orphan-staging"]]}
+  {:id "REQ-M5-OPS-002/verify-matches-open-admission"
+   :assert [:= :opened [:not [:= :inspect-status "corrupt"]]]}
+  {:id "REQ-M5-REC-001/bounded-post-purge-replay"
+   :assert [:implies :opened
+            [:and [:= :recovered-records :expected-records]
+                  [:= :exact-prefix true]]]}
+  {:id "REQ-M5-OPS-003/bounded-metrics-cardinality"
+   :assert [:= :metrics-fixed true]}]}

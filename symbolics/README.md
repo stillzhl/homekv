@@ -10,7 +10,7 @@ own Nomos obligation. Production builds have no JVM dependency.
 
 [The formal gate](formal/README.md) runs induction for a fixed three-voter
 shard, proves equivalence of the extracted Rust snapshot rejection guards
-to the admission specification, executes the seven Rust models and requires
+to the admission specification, executes the eight Rust models and requires
 Nomos to allow the tested tree. See the linked guide for assumptions,
 counterexamples and the separate GitHub ruleset.
 
@@ -46,7 +46,7 @@ digests, Nomos dependency and evidence evaluation, process supervisor and
 patch admission. The finite predicate language in [relation.clj](relation.clj)
 is a HomeKV extension. No changes to Axiom are required.
 
-`check` runs all seven models on a commit. It prints the path to a fresh
+`check` runs all eight models on a commit. It prints the path to a fresh
 evidence directory, then the decision. Exit 0 means complete and allowed,
 2 means a counterexample, and 3 means insufficient coverage. Invalid data,
 setup failures and failed commands also return nonzero. Inspect
@@ -91,6 +91,7 @@ necessary conditions. The source requirements remain in
 | [WAL append and recovery](models/wal.edn) | 8 append and reopen cases | Append one or three entries to an existing prefix. Inject a write, sync or metadata error, or run without a fault. Compare the result and exact encoded entries in memory and on disk. |
 | [Snapshot crash lifecycle](models/snapshot_lifecycle.edn) | 10 build/install and reopen cases | Build or install a distinct snapshot under none, stage-write, before-rename, staged-corrupt and after-rename faults. Verify fail-closed outcomes, in-memory pointer preservation, pre-rename preservation and post-rename non-torn disk recovery. |
 | [Corruption and torn-tail discrimination](models/corruption.edn) | 20 surface × fault cases | Inject none, bitflip, trunc-acked, structural or torn-tail across sealed WAL, newest WAL, metadata and snapshot artifacts alongside a clean sibling store. Verify only newest WAL torn tails truncate and recover while all other corruption fails closed without disturbing siblings. |
+| [WAL inspection and bounded recovery](models/recovery_ops.edn) | 14 purge × scenario cases | Cross unpurged and purged WAL directories across healthy, orphan-staging, torn-tail, trunc-acked, bitflip-sealed, missing-segment and corrupt-meta states. Verify `inspect_wal_dir` never mutates disk, classifies torn tails distinctly from corruption, matches open admission, bounds post-purge replay and keeps storage metric keys fixed. |
 
 ### One rule in use
 
@@ -169,7 +170,7 @@ Use a base that is an ancestor of the candidate. The pilot permits exactly
 `src/raft.rs` and `tests/m5_snapshot_admission.rs`. The one-shot process
 worker replays those committed blobs in a disposable copy of the base.
 Axiom checks the proposal, content digests and actual patch. The trusted
-recipe pins the regression corpus, runs formatting, the seven models,
+recipe pins the regression corpus, runs formatting, the eight models,
 focused tests, the complete locked Rust suite and Clippy. The controller
 recomputes the relations from raw evidence before calling Nomos. The
 directory also contains `report.edn`, `scenario.edn` and verification logs.
