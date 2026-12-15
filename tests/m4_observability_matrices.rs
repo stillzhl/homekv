@@ -33,7 +33,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use homekv::movement::CatalogPort;
+use homekv::movement::{CatalogPort, MovementOutcome};
 use homekv::placement::{
     CatalogCommand, CatalogResponse, CatalogState, EligibleNode, PlacementCatalog,
 };
@@ -1058,7 +1058,24 @@ async fn movement_driver_metrics_surfaced_per_driver() {
     )
     .await;
 
-    let snap = node.metrics_snapshot().await.expect("snapshot");
+    // Catalog publication precedes awaited cleanup and driver completion.
+    // Sample a terminal observation for this operation, retaining all
+    // per-driver assertions, the ring bound and the duration check below.
+    let snap = wait_for(
+        || async {
+            let snap = node.metrics_snapshot().await.expect("snapshot");
+            let completed =
+                snap.movement.iter().any(|driver| {
+                    driver.metrics.recent.iter().any(|op| {
+                        op.operation_id == op_id && op.outcome == MovementOutcome::Completed
+                    })
+                });
+            completed.then_some(snap)
+        },
+        Duration::from_secs(5),
+        "terminal metric for published movement",
+    )
+    .await;
     assert_eq!(snap.movement.len(), 4, "one view per hosted driver");
     let mut saw_phase_activity = false;
     let mut saw_completed_operation = false;

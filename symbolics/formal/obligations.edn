@@ -1,0 +1,18 @@
+;; Only these theorem, reachability and mutation results together can discharge
+;; the proof obligation. The bounded Rust reports are required separately.
+{:proofs ["init" "append" "commit" "write-return" "invoke" "read-index" "read-return"
+          "elect-0" "apply-0" "snapshot-0" "install-0" "reopen-0"
+          "replicate-1" "elect-1" "apply-1" "snapshot-1" "install-1" "reopen-1"
+          "replicate-2" "elect-2" "apply-2" "snapshot-2" "install-2" "reopen-2"
+          "committed-quorum" "leader-completeness" "write-reply" "get-reply"
+          "no-minority-barrier" "quorum-intersection-0" "restart-prefix-0"
+          "quorum-intersection-1" "restart-prefix-1" "apply-agreement-0-1"
+          "quorum-intersection-2" "restart-prefix-2" "apply-agreement-0-2"
+          "apply-agreement-1-2" "rust-install-equivalence" "rust-install-retry"]
+ :witnesses ["reachable" "timeout-then-commit" "timeout-then-replace"]
+ :mutants ["bad-election" "bad-commit" "bad-read" "bad-ack"
+            "bad-restart" "bad-term-only"]
+ :requirements {"specs/0001-homekv-v1/requirements.md" "22f8d4163e3e022e68b1dbb36c376d842e5f7ab8"
+                "specs/0005-three-node-openraft/requirements.md" "22839371d9f513a568609b70e82575c1a2a7211b"
+                "specs/0006-multi-raft-placement/requirements.md" "a96df8cd3a1859ed4a8143982dc3b8c3cdad2492"
+                "specs/0007-persistence-hardening/requirements.md" "89c83db0d74861bbd8ebbaf928b6c2a673297c56"}}

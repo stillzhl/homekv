@@ -546,7 +546,19 @@ async fn catalog_quorum_loss_cannot_publish_movement_intent() {
         "a quorum-less intent must never be applied"
     );
 
-    // Heal, elect a leader, and confirm the intent never landed anywhere.
+    // A client timeout does not cancel an admitted Raft command. Restoring
+    // every link immediately could let the old leader commit *after* quorum
+    // returns. Instead first fence its speculative tail with a new ballot
+    // committed exclusively by the two voters that never received it.
+    cluster.links.heal_bidirectional(others[0], others[1]);
+    let replacement = support::authoritative_leader(&cluster.nodes, Some(leader)).await;
+    let fenced = read_committed(&cluster.group(replacement)).await;
+    assert_eq!(
+        fenced, committed,
+        "replacement must retain the prior catalog"
+    );
+
+    // Now the old leader must not resurrect its conflicting suffix.
     cluster.heal_all();
     let healed_leader = support::authoritative_leader(&cluster.nodes, None).await;
     let healed = read_committed(&cluster.group(healed_leader)).await;

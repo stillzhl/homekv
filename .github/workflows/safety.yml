@@ -1,0 +1,72 @@
+name: Distributed safety
+
+on:
+  pull_request:
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  safety:
+    name: HomeKV Axiom safety
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      AXIOM_DIR: ${{ github.workspace }}/engine
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: stillzhl/Axiom
+          ref: 5f687048c722d4290927f6902fac551859add842
+          path: engine
+          persist-credentials: false
+      - name: Select the controller and install its pinned solver
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
+          if git -C candidate cat-file -e "$BASE_SHA:symbolics/formal/gate.clj"; then
+            git -C candidate worktree add --detach ../controller "$BASE_SHA"
+          else
+            # One-time installation against the pre-gate branch.
+            test "$BASE_SHA" = 8863b104c064a3a4c0dee24756c258e20dd5dfac
+            git -C candidate worktree add --detach ../controller "$GITHUB_SHA"
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y protobuf-compiler
+          python3 -m venv "$RUNNER_TEMP/solver"
+          "$RUNNER_TEMP/solver/bin/python" -m pip install --only-binary=:all: --require-hashes -r controller/symbolics/formal/requirements.txt
+          echo "$RUNNER_TEMP/solver/bin" >> "$GITHUB_PATH"
+      - name: Check merge tree against the base contract
+        working-directory: controller
+        run: bash symbolics/run gate "$GITHUB_SHA"
+      - name: Exercise proposed controller changes too
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          test -f symbolics/formal/gate.clj
+          if [[ "$(git -C ../controller rev-parse HEAD)" != "$GITHUB_SHA" ]] && ! git diff --quiet "$BASE_SHA" HEAD -- symbolics; then
+            bash symbolics/run gate "$GITHUB_SHA"
+          fi
+      - name: Keep proof results and Rust observations
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: homekv-safety-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            controller/target/axiom-*/
+            candidate/target/axiom-*/
+          if-no-files-found: error
+          retention-days: 14
