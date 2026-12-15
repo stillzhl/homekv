@@ -5,8 +5,9 @@
                     "install_snapshot" "persist_snapshot"]}
  :observations {:module :text :owner :text :is_current_leader :nat :ensure_linearizable :nat
                 :get :nat :client_write :nat :apply :nat :append_entries :nat
-                :decode_snapshot :nat :persist_snapshot :nat :write_all :nat
-                :sync_all :nat :rename :nat :last-sync_all :nat
+                :decode_snapshot :nat :cross_check_snapshot :nat :persist_snapshot :nat
+                :write_all :nat :sync_all :nat :rename :nat
+                :last-sync_all :nat :last-decode_snapshot :nat
                 :submit_append_async :nat :last-success :nat :deferred :nat
                 :enqueue :nat :driver :nat :run-loop :nat :flush :nat
                 :wal-write :nat :wal-sync :nat :wal-sync-next :nat :wal-meta :nat
@@ -41,7 +42,8 @@
               [:< :meta-sync :meta-rename] [:< :meta-rename :meta-dir-sync]]]}
   {:id "REQ-M5-SNAP-001/builder"
    :assert [:implies [:= :method "build_snapshot"]
-             [:and [:= :module "raft"] [:= :owner "HomeKvSnapshotBuilder"] [:< 0 :persist_snapshot]]]}
+             [:and [:= :module "raft"] [:= :owner "HomeKvSnapshotBuilder"]
+              [:< 0 :cross_check_snapshot] [:< :cross_check_snapshot :persist_snapshot]]]}
   {:id "REQ-M5-SNAP-003/staging"
    :assert [:implies [:= :method "install_snapshot"]
              [:and [:= :module "raft"] [:= :owner "HomeKvStateMachine"]
@@ -49,5 +51,5 @@
   {:id "REQ-M5-SNAP-001/persistence-order"
    :assert [:implies [:= :method "persist_snapshot"]
              [:and [:= :module "raft"] [:= :owner "HomeKvStateMachine"]
-              [:< 0 :write_all] [:< :write_all :sync_all] [:< :sync_all :rename]
-              [:< :rename :last-sync_all]]]}]}
+              [:< 0 :write_all] [:< :write_all :sync_all] [:< :sync_all :last-decode_snapshot]
+              [:< :last-decode_snapshot :rename] [:< :rename :last-sync_all]]]}]}

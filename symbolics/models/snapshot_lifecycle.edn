@@ -1,0 +1,34 @@
+{:schema/version 1 :id "homekv/snapshot-crash-lifecycle"
+ :domains {:op ["build" "install"]
+           :fault ["none" "stage-write" "before-rename" "staged-corrupt" "after-rename"]}
+ :observations {:prior :text :before-live :text :target :text :accepted :bool
+                :live-snap :text :live-applied :text
+                :reopened-snap :text :reopened-applied :text}
+ :invariants
+ [{:id "control/distinct-states"
+   :assert [:and [:not [:= :prior :target]]
+                 [:not [:= :prior ""]]
+                 [:not [:= :prior "none"]]
+                 [:not [:= :target "none"]]
+                 [:implies [:= :op "build"] [:= :before-live :target]]
+                 [:implies [:= :op "install"] [:= :before-live :prior]]]}
+  {:id "REQ-M5-SNAP-001/crash-outcome"
+   :assert [:= :accepted [:= :fault "none"]]}
+  {:id "REQ-M5-SNAP-001/complete-advance"
+   :assert [:implies :accepted
+             [:and [:= :live-snap :target]
+                   [:= :live-applied :target]
+                   [:= :reopened-snap :target]
+                   [:= :reopened-applied :target]]]}
+  {:id "REQ-M5-SNAP-001/no-pointer-advance-on-error"
+   :assert [:implies [:not :accepted]
+             [:and [:= :live-snap :prior]
+                   [:= :live-applied :before-live]]]}
+  {:id "REQ-M5-SNAP-001/pre-rename-preserves-prior"
+   :assert [:implies [:member #{"stage-write" "before-rename" "staged-corrupt"} :fault]
+             [:and [:= :reopened-snap :prior]
+                   [:= :reopened-applied :prior]]]}
+  {:id "REQ-M5-SNAP-001/no-torn-state-after-rename"
+   :assert [:implies [:= :fault "after-rename"]
+             [:and [:= :reopened-snap :reopened-applied]
+                   [:= :reopened-snap :target]]]}]}

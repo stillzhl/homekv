@@ -173,6 +173,7 @@ fn main() {
                 "append_entries",
                 "submit_append_async",
                 "decode_snapshot",
+                "cross_check_snapshot",
                 "persist_snapshot",
                 "write_all",
                 "sync_all",
@@ -181,6 +182,7 @@ fn main() {
                 print!(" :{call} {}", calls.first(call));
             }
             print!(" :last-sync_all {}", calls.last("sync_all"));
+            print!(" :last-decode_snapshot {}", calls.last("decode_snapshot"));
             observe_store(&store, &calls);
             println!("}}");
         }

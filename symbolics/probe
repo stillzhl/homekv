@@ -8,11 +8,13 @@ clj=$2
 export NOMOS_OUTPUT="$out"
 test ! -e tests/nomos_probe.rs
 test ! -e tests/nomos_wal.rs
-trap 'rm -f tests/nomos_probe.rs tests/nomos_wal.rs' EXIT
+test ! -e tests/nomos_snapshot_lifecycle.rs
+trap 'rm -f tests/nomos_probe.rs tests/nomos_wal.rs tests/nomos_snapshot_lifecycle.rs' EXIT
 cp "$here/probes/observations.rs" tests/nomos_probe.rs
 cp "$here/probes/wal.rs" tests/nomos_wal.rs
+cp "$here/probes/snapshot_lifecycle.rs" tests/nomos_snapshot_lifecycle.rs
 cargo run --quiet --locked --manifest-path "$here/probes/structure/Cargo.toml" -- "$PWD/src" "$out/architecture.edn" >"$out/structure.edn"
-cargo test --locked --test nomos_probe --test nomos_wal nomos_ -- --test-threads=1 >"$out/probes.log" 2>&1 || {
+cargo test --locked --test nomos_probe --test nomos_wal --test nomos_snapshot_lifecycle nomos_ -- --test-threads=1 >"$out/probes.log" 2>&1 || {
   tail -40 "$out/probes.log" >&2
   exit 4
 }
