@@ -99,8 +99,8 @@
         recipe (model/digest [pin (mapv #(file-hash (path %))
                                        ["plan.edn" "drive.clj" "run" "propose" "verify"
                                         "check.clj" "models.clj" "relation.clj" "probe"
-                                        "models/architecture.edn" "models/structure.edn" "models/requests.edn" "models/snapshot.edn" "models/snapshot_lifecycle.edn" "models/wal.edn"
-                                        "probes/observations.rs" "probes/wal.rs" "probes/snapshot_lifecycle.rs" "probes/structure/Cargo.toml"
+                                        "models/architecture.edn" "models/structure.edn" "models/requests.edn" "models/snapshot.edn" "models/snapshot_lifecycle.edn" "models/wal.edn" "models/corruption.edn"
+                                        "probes/observations.rs" "probes/wal.rs" "probes/snapshot_lifecycle.rs" "probes/corruption.rs" "probes/structure/Cargo.toml"
                                         "probes/structure/Cargo.lock" "probes/structure/src/imports.rs" "probes/structure/src/main.rs"])])
         policy {:schema/version 1 :accepted-states #{:accepted} :producers #{"homekv-local"}
                 :recipe-digest recipe :max-age-seconds 3600}
