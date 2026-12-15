@@ -1,15 +1,15 @@
 ;; Issue #99, Spec 0007 tasks.md. Only reviewed merge commits are
 ;; prerequisites. An open PR or a passing local check never counts as one.
 {:spec "specs/0007-persistence-hardening"
- :tree "8945e4f34e0a3917e863a63a2df34306d04b8ad8"
+ :tree "fe4f4d170b5e4a8dabda24801e1e68fcd4d651dc"
  :approval "stillzhl/homekv/pull/100"
  :tasks [{:id "M5-T1" :depends-on #{} :merged "7f809d88797960596b395efe27966125c2c9284a"}
-         {:id "M5-T2" :depends-on #{"M5-T1"} :review 104}
-         {:id "M5-T3" :depends-on #{"M5-T1"}}
+         {:id "M5-T2" :depends-on #{"M5-T1"} :merged "7e5d7f90a803387344369595f3218814bceff9a8"}
+         {:id "M5-T3" :depends-on #{"M5-T1"} :merged "4a0df51d53ff8ba07eee25813bb306769e62086c"}
          {:id "M5-T4" :depends-on #{"M5-T1" "M5-T2" "M5-T3"}}
          {:id "M5-T5" :depends-on #{"M5-T1" "M5-T2" "M5-T3" "M5-T4"}}
          {:id "M5-T6" :depends-on #{"M5-T1" "M5-T2" "M5-T3" "M5-T4" "M5-T5"}}]
- :pilot {:id "M5-T3-install"
-         :parent "M5-T3"
-         :requirements ["REQ-M5-SNAP-003" "REQ-M5-SNAP-006"]
-         :files #{"src/raft.rs" "tests/m5_snapshot_admission.rs"}}}
+ :pilot {:id "M5-T4-corruption"
+         :parent "M5-T4"
+         :requirements ["REQ-M5-COR-001" "REQ-M5-COR-002" "REQ-M5-COR-003" "REQ-M5-COR-004"]
+         :files #{"src/raft.rs" "src/raft_storage.rs" "tests/m5_corruption.rs"}}}

@@ -132,3 +132,54 @@
       (doseq [field [:live :reopened]]
         (is (= "REQ-M5-WAL-005/no-unacknowledged-suffix"
                (violated "wal" (assoc row field "ab"))))))))
+
+(deftest snapshot-structure-and-lifecycle
+  (let [zero-structure {:method "build_snapshot" :module "raft" :owner "HomeKvSnapshotBuilder"
+                        :is_current_leader 0 :ensure_linearizable 0 :get 0 :client_write 0
+                        :apply 0 :append_entries 0 :submit_append_async 0
+                        :decode_snapshot 0 :cross_check_snapshot 0 :persist_snapshot 0
+                        :write_all 0 :sync_all 0 :rename 0 :last-sync_all 0
+                        :last-decode_snapshot 0 :last-success 0 :deferred 0 :enqueue 0
+                        :driver 0 :run-loop 0 :flush 0 :wal-write 0 :wal-sync 0
+                        :wal-sync-next 0 :wal-meta 0 :batch-callback 0 :batch-reply 0
+                        :meta-write 0 :meta-sync 0 :meta-rename 0 :meta-dir-sync 0}
+        persist-ok (assoc zero-structure
+                          :method "persist_snapshot"
+                          :owner "HomeKvStateMachine"
+                          :write_all 10 :sync_all 20 :last-decode_snapshot 30
+                          :rename 40 :last-sync_all 50)
+        spec (models/data (io/file models/here "models/snapshot_lifecycle.edn"))
+        rows (vec (for [op ["build" "install"]
+                        fault ["none" "stage-write" "before-rename" "staged-corrupt" "after-rename"]
+                        :let [ok (= "none" fault)
+                              before-live (if (= op "build") "2:v2" "1:v1")
+                              live-snap (if ok "2:v2" "1:v1")
+                              live-applied (if ok "2:v2" before-live)
+                              reopened (if (or ok (= fault "after-rename")) "2:v2" "1:v1")]]
+                    {:op op :fault fault :prior "1:v1" :before-live before-live :target "2:v2"
+                     :accepted ok :live-snap live-snap :live-applied live-applied
+                     :reopened-snap reopened :reopened-applied reopened}))
+        build-err (nth rows 1)
+        install-err (nth rows 6)
+        build-after (nth rows 4)]
+    (is (= "REQ-M5-SNAP-001/builder"
+           (violated "structure" (assoc zero-structure :persist_snapshot 8))))
+    (is (= "REQ-M5-SNAP-001/persistence-order"
+           (violated "structure" (assoc persist-ok :last-decode_snapshot 0))))
+    (is (= "REQ-M5-SNAP-001/persistence-order"
+           (violated "structure" (assoc persist-ok :last-decode_snapshot 45))))
+    (is (= :allow (:result (relation/check spec rows))))
+    (is (= "control/distinct-states"
+           (violated "snapshot_lifecycle" (assoc (first rows) :target "1:v1"))))
+    (is (= "REQ-M5-SNAP-001/crash-outcome"
+           (violated "snapshot_lifecycle" (assoc build-err :accepted true))))
+    (is (= "REQ-M5-SNAP-001/complete-advance"
+           (violated "snapshot_lifecycle" (assoc (first rows) :reopened-snap "1:v1"))))
+    (is (= "REQ-M5-SNAP-001/no-pointer-advance-on-error"
+           (violated "snapshot_lifecycle" (assoc build-after :live-snap "2:v2"))))
+    (is (= "REQ-M5-SNAP-001/no-pointer-advance-on-error"
+           (violated "snapshot_lifecycle" (assoc install-err :live-applied "2:v2"))))
+    (is (= "REQ-M5-SNAP-001/pre-rename-preserves-prior"
+           (violated "snapshot_lifecycle" (assoc build-err :reopened-snap "2:v2"))))
+    (is (= "REQ-M5-SNAP-001/no-torn-state-after-rename"
+           (violated "snapshot_lifecycle" (assoc build-after :reopened-applied "2:v1"))))))
