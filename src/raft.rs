@@ -853,6 +853,19 @@ impl HomeKvStateMachine {
         if image.format_version != SNAPSHOT_VERSION || image.shard_id != M3_SHARD_ID {
             return Err(Self::storage_error("snapshot version or shard mismatch"));
         }
+        if let Some(membership_id) = image.membership.log_id() {
+            match image.last_applied {
+                Some(last_applied) if membership_id.index <= last_applied.index => {}
+                _ => {
+                    return Err(Self::storage_error(
+                        "snapshot membership exceeds last applied",
+                    ));
+                }
+            }
+        }
+        if image.last_applied.is_none() && !image.data.is_empty() {
+            return Err(Self::storage_error("empty snapshot contains state data"));
+        }
         Ok(image)
     }
 
@@ -2404,5 +2417,110 @@ mod catalog_mutation_tests {
             bincode::deserialize::<RaftResponse>(&bytes).unwrap(),
             response
         );
+    }
+
+    #[tokio::test]
+    async fn decode_snapshot_rejects_ordering_violation_and_empty_with_data() {
+        let log_id = |index| LogId::new(openraft::CommittedLeaderId::new(1, 1), index);
+        let mut voters = std::collections::BTreeSet::new();
+        voters.insert(1);
+        voters.insert(2);
+        voters.insert(3);
+        let membership =
+            openraft::Membership::new(vec![voters], BTreeMap::<RaftNodeId, RaftNode>::new());
+
+        let dir = std::env::temp_dir().join(format!(
+            "homekv-snap-decode-inv-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let snap_path = dir.join("replica.snapshot");
+
+        // Build valid prior state at index 2 so failed install preserves both live and durable state.
+        let mut sm = HomeKvStateMachine::open(&snap_path).unwrap();
+        sm.apply(vec![
+            normal(
+                1,
+                RaftCommand::Set {
+                    key: b"k".to_vec(),
+                    value: b"prior".to_vec(),
+                },
+            ),
+            normal(
+                2,
+                RaftCommand::Set {
+                    key: b"k2".to_vec(),
+                    value: b"keep".to_vec(),
+                },
+            ),
+        ])
+        .await
+        .unwrap();
+        let prior_snap = sm
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
+        let prior_view = sm.view().await;
+        let prior_disk = fs::read(&snap_path).unwrap();
+
+        // Case 1: membership.log_id() exceeds last_applied.
+        let ordering_image = SnapshotImage {
+            format_version: SNAPSHOT_VERSION,
+            shard_id: M3_SHARD_ID,
+            last_applied: Some(log_id(3)),
+            membership: StoredMembership::new(Some(log_id(5)), membership.clone()),
+            data: BTreeMap::from([(b"k".to_vec(), b"bad".to_vec())]),
+        };
+        let ordering_bytes = HomeKvStateMachine::encode_snapshot(&ordering_image).unwrap();
+        let ordering_meta = HomeKvStateMachine::snapshot_meta(&ordering_image);
+        assert!(sm
+            .install_snapshot(
+                &ordering_meta,
+                Box::new(HomeKvSnapshotData::from(ordering_bytes.clone())),
+            )
+            .await
+            .is_err());
+        assert_eq!(sm.view().await, prior_view);
+        assert_eq!(fs::read(&snap_path).unwrap(), prior_disk);
+
+        // Case 2: empty last_applied with non-empty data.
+        let empty_with_data = SnapshotImage {
+            format_version: SNAPSHOT_VERSION,
+            shard_id: M3_SHARD_ID,
+            last_applied: None,
+            membership: StoredMembership::new(None, membership),
+            data: BTreeMap::from([(b"k".to_vec(), b"ghost".to_vec())]),
+        };
+        let empty_bytes = HomeKvStateMachine::encode_snapshot(&empty_with_data).unwrap();
+        let empty_meta = HomeKvStateMachine::snapshot_meta(&empty_with_data);
+        assert!(sm
+            .install_snapshot(
+                &empty_meta,
+                Box::new(HomeKvSnapshotData::from(empty_bytes.clone())),
+            )
+            .await
+            .is_err());
+        assert_eq!(sm.view().await, prior_view);
+        let live_snap = sm.get_current_snapshot().await.unwrap().unwrap();
+        assert_eq!(live_snap.meta, prior_snap.meta);
+        assert_eq!(fs::read(&snap_path).unwrap(), prior_disk);
+
+        // Both invalid images must also fail closed at rest via open().
+        let bad_open_a = dir.join("bad-order.snapshot");
+        fs::write(&bad_open_a, &ordering_bytes).unwrap();
+        assert!(HomeKvStateMachine::open(&bad_open_a).is_err());
+
+        let bad_open_b = dir.join("bad-empty.snapshot");
+        fs::write(&bad_open_b, &empty_bytes).unwrap();
+        assert!(HomeKvStateMachine::open(&bad_open_b).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
