@@ -4,6 +4,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+#[cfg(test)]
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -520,12 +522,38 @@ impl HomeKvStateMachineMetrics {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+enum SnapshotFault {
+    None = 0,
+    StageWritePartial = 1,
+    FailBeforeRename = 2,
+    CorruptStaged = 3,
+    FailAfterRenameBeforeSwap = 4,
+}
+
+#[cfg(test)]
+impl SnapshotFault {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::StageWritePartial,
+            2 => Self::FailBeforeRename,
+            3 => Self::CorruptStaged,
+            4 => Self::FailAfterRenameBeforeSwap,
+            _ => Self::None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HomeKvStateMachine {
     inner: Arc<RwLock<StateMachineData>>,
     snapshot_path: Option<Arc<PathBuf>>,
     snapshot_receive_limit_bytes: usize,
     metrics: HomeKvStateMachineMetrics,
+    #[cfg(test)]
+    next_snapshot_fault: Arc<AtomicU8>,
 }
 
 impl Default for HomeKvStateMachine {
@@ -535,6 +563,8 @@ impl Default for HomeKvStateMachine {
             snapshot_path: None,
             snapshot_receive_limit_bytes: DEFAULT_SNAPSHOT_RECEIVE_LIMIT_BYTES,
             metrics: HomeKvStateMachineMetrics::default(),
+            #[cfg(test)]
+            next_snapshot_fault: Arc::new(AtomicU8::new(SnapshotFault::None as u8)),
         }
     }
 }
@@ -573,6 +603,8 @@ impl HomeKvStateMachine {
             snapshot_path: Some(Arc::new(path)),
             snapshot_receive_limit_bytes,
             metrics: HomeKvStateMachineMetrics::default(),
+            #[cfg(test)]
+            next_snapshot_fault: Arc::new(AtomicU8::new(SnapshotFault::None as u8)),
         })
     }
 
@@ -615,8 +647,118 @@ impl HomeKvStateMachine {
         }
     }
 
-    fn persist_snapshot(&self, bytes: &[u8]) -> Result<(), StorageError<RaftNodeId>> {
+    #[cfg(test)]
+    fn take_snapshot_fault(&self) -> SnapshotFault {
+        SnapshotFault::from_u8(
+            self.next_snapshot_fault
+                .swap(SnapshotFault::None as u8, Ordering::SeqCst),
+        )
+    }
+
+    #[cfg(test)]
+    fn inject_next_snapshot_stage_write_failure(&self) {
+        self.next_snapshot_fault
+            .store(SnapshotFault::StageWritePartial as u8, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn inject_next_snapshot_before_rename_failure(&self) {
+        self.next_snapshot_fault
+            .store(SnapshotFault::FailBeforeRename as u8, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn inject_next_snapshot_staged_corruption(&self) {
+        self.next_snapshot_fault
+            .store(SnapshotFault::CorruptStaged as u8, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn inject_next_snapshot_after_rename_failure(&self) {
+        self.next_snapshot_fault.store(
+            SnapshotFault::FailAfterRenameBeforeSwap as u8,
+            Ordering::SeqCst,
+        );
+    }
+
+    #[cfg(test)]
+    fn write_partial_staged(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+        let prefix = bytes.len().min(SNAPSHOT_HEADER_LEN / 2);
+        let _ = file.write(&bytes[..prefix])?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn corrupt_staged_file(path: &Path) -> io::Result<()> {
+        let mut staged = fs::read(path)?;
+        if let Some(last) = staged.last_mut() {
+            *last ^= 0xff;
+        }
+        fs::write(path, &staged)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn cross_check_snapshot(
+        bytes: &[u8],
+        expected_meta: &SnapshotMeta<RaftNodeId, RaftNode>,
+    ) -> Result<SnapshotImage, StorageError<RaftNodeId>> {
+        let decoded = Self::decode_snapshot(bytes)?;
+        if decoded.last_applied != expected_meta.last_log_id
+            || decoded.membership != expected_meta.last_membership
+            || Self::snapshot_meta(&decoded) != *expected_meta
+        {
+            return Err(Self::storage_error(
+                "generated snapshot cross-check mismatch",
+            ));
+        }
+        Ok(decoded)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub fn verify_durable_snapshot(
+        &self,
+        expected_meta: &SnapshotMeta<RaftNodeId, RaftNode>,
+    ) -> Result<(), StorageError<RaftNodeId>> {
         let Some(path) = self.snapshot_path.as_deref() else {
+            return Ok(());
+        };
+        let bytes = fs::read(path)
+            .map_err(|_| Self::storage_error("durable snapshot missing or unreadable"))?;
+        Self::cross_check_snapshot(&bytes, expected_meta)?;
+        Ok(())
+    }
+
+    fn persist_snapshot(&self, bytes: &[u8]) -> Result<(), StorageError<RaftNodeId>> {
+        #[cfg(test)]
+        let fault = self.take_snapshot_fault();
+
+        let Some(path) = self.snapshot_path.as_deref() else {
+            #[cfg(test)]
+            match fault {
+                SnapshotFault::None => {}
+                SnapshotFault::StageWritePartial => {
+                    return Err(Self::storage_error(
+                        "injected snapshot staging write failure",
+                    ));
+                }
+                SnapshotFault::FailBeforeRename => {
+                    return Err(Self::storage_error(
+                        "injected snapshot failure before rename",
+                    ));
+                }
+                SnapshotFault::CorruptStaged => {
+                    let mut staged = bytes.to_vec();
+                    if let Some(last) = staged.last_mut() {
+                        *last ^= 0xff;
+                    }
+                    let _ = Self::decode_snapshot(&staged)?;
+                }
+                SnapshotFault::FailAfterRenameBeforeSwap => {
+                    return Err(Self::storage_error(
+                        "injected snapshot failure after rename",
+                    ));
+                }
+            }
             return Ok(());
         };
         if let Some(parent) = path
@@ -633,11 +775,36 @@ impl HomeKvStateMachine {
             .write(true)
             .open(&temporary)
             .map_err(|_| Self::storage_error("snapshot temporary file open failed"))?;
+        #[cfg(test)]
+        if fault == SnapshotFault::StageWritePartial {
+            let _ = Self::write_partial_staged(&mut file, bytes);
+            drop(file);
+            return Err(Self::storage_error(
+                "injected snapshot staging write failure",
+            ));
+        }
         file.write_all(bytes)
             .map_err(|_| Self::storage_error("snapshot write failed"))?;
         file.sync_all()
             .map_err(|_| Self::storage_error("snapshot file sync failed"))?;
         drop(file);
+        #[cfg(test)]
+        if fault == SnapshotFault::FailBeforeRename {
+            return Err(Self::storage_error(
+                "injected snapshot failure before rename",
+            ));
+        }
+        #[cfg(test)]
+        if fault == SnapshotFault::CorruptStaged {
+            Self::corrupt_staged_file(&temporary)
+                .map_err(|_| Self::storage_error("snapshot staged corruption injection failed"))?;
+        }
+        let staged = fs::read(&temporary)
+            .map_err(|_| Self::storage_error("snapshot staged read-back failed"))?;
+        let _ = Self::decode_snapshot(&staged)?;
+        if staged != bytes {
+            return Err(Self::storage_error("snapshot staged cross-check mismatch"));
+        }
         fs::rename(&temporary, path)
             .map_err(|_| Self::storage_error("snapshot atomic replacement failed"))?;
         if let Some(parent) = path
@@ -647,6 +814,12 @@ impl HomeKvStateMachine {
             File::open(parent)
                 .and_then(|directory| directory.sync_all())
                 .map_err(|_| Self::storage_error("snapshot directory sync failed"))?;
+        }
+        #[cfg(test)]
+        if fault == SnapshotFault::FailAfterRenameBeforeSwap {
+            return Err(Self::storage_error(
+                "injected snapshot failure after rename",
+            ));
         }
         Ok(())
     }
@@ -786,6 +959,7 @@ impl RaftSnapshotBuilder<HomeKvRaftConfig> for HomeKvSnapshotBuilder {
             };
             let meta = HomeKvStateMachine::snapshot_meta(&image);
             let bytes = HomeKvStateMachine::encode_snapshot(&image)?;
+            HomeKvStateMachine::cross_check_snapshot(&bytes, &meta)?;
             self.state_machine.persist_snapshot(&bytes)?;
             state.current_snapshot = Some((meta.clone(), bytes.clone()));
             Ok(Snapshot {
@@ -1528,6 +1702,447 @@ mod tests {
         assert_eq!(failure_metrics.build_bytes, 0);
         assert_eq!(failure_metrics.build_latency.observations, 1);
         fs::remove_file(blocker).unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_generation_stage_write_crash_preserves_previous_snapshot() {
+        let path = snapshot_path("gen-stage-crash");
+        let mut sm = HomeKvStateMachine::open(&path).unwrap();
+        sm.apply(vec![normal(
+            1,
+            RaftCommand::Set {
+                key: b"k".to_vec(),
+                value: b"v1".to_vec(),
+            },
+        )])
+        .await
+        .unwrap();
+        let snap1 = sm
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
+        let snap1_disk = fs::read(&path).unwrap();
+        let snap1_bytes = snap1.snapshot.into_inner();
+        assert_eq!(snap1_disk, snap1_bytes);
+
+        sm.apply(vec![normal(
+            2,
+            RaftCommand::Set {
+                key: b"k".to_vec(),
+                value: b"v2".to_vec(),
+            },
+        )])
+        .await
+        .unwrap();
+        sm.inject_next_snapshot_stage_write_failure();
+        assert!(sm
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .is_err());
+
+        let current = sm.get_current_snapshot().await.unwrap().unwrap();
+        assert_eq!(current.meta, snap1.meta);
+        assert_eq!(current.snapshot.into_inner(), snap1_bytes);
+        assert_eq!(fs::read(&path).unwrap(), snap1_disk);
+        let tmp_len = fs::metadata(path.with_extension("tmp")).unwrap().len();
+        assert!(tmp_len < SNAPSHOT_HEADER_LEN as u64);
+
+        let reopened = HomeKvStateMachine::open(&path).unwrap().view().await;
+        assert_eq!(reopened.last_applied, Some(log_id(1)));
+        assert_eq!(reopened.data.get(b"k".as_slice()), Some(&b"v1".to_vec()));
+
+        let snap2 = sm
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
+        assert_eq!(snap2.meta.last_log_id, Some(log_id(2)));
+        assert_eq!(
+            HomeKvStateMachine::open(&path)
+                .unwrap()
+                .view()
+                .await
+                .data
+                .get(b"k".as_slice()),
+            Some(&b"v2".to_vec())
+        );
+
+        let _ = fs::remove_file(path.with_extension("tmp"));
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn snapshot_generation_before_rename_crash_preserves_previous_snapshot() {
+        let path = snapshot_path("gen-before-rename");
+        let mut sm = HomeKvStateMachine::open(&path).unwrap();
+        sm.apply(vec![normal(
+            1,
+            RaftCommand::Set {
+                key: b"k".to_vec(),
+                value: b"v1".to_vec(),
+            },
+        )])
+        .await
+        .unwrap();
+        let snap1 = sm
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
+        let snap1_disk = fs::read(&path).unwrap();
+
+        sm.apply(vec![normal(
+            2,
+            RaftCommand::Set {
+                key: b"k".to_vec(),
+                value: b"v2".to_vec(),
+            },
+        )])
+        .await
+        .unwrap();
+        sm.inject_next_snapshot_before_rename_failure();
+        assert!(sm
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .is_err());
+
+        let current = sm.get_current_snapshot().await.unwrap().unwrap();
+        assert_eq!(current.meta, snap1.meta);
+        assert_eq!(fs::read(&path).unwrap(), snap1_disk);
+        let reopened = HomeKvStateMachine::open(&path).unwrap().view().await;
+        assert_eq!(reopened.last_applied, Some(log_id(1)));
+        assert_eq!(reopened.data.get(b"k".as_slice()), Some(&b"v1".to_vec()));
+
+        let _ = fs::remove_file(path.with_extension("tmp"));
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn snapshot_generation_corrupt_staged_cross_check_blocks_pointer_advance() {
+        let path = snapshot_path("gen-corrupt-staged");
+        let mut sm = HomeKvStateMachine::open(&path).unwrap();
+        sm.apply(vec![normal(
+            1,
+            RaftCommand::Set {
+                key: b"k".to_vec(),
+                value: b"v1".to_vec(),
+            },
+        )])
+        .await
+        .unwrap();
+        let snap1 = sm
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
+        let snap1_disk = fs::read(&path).unwrap();
+
+        sm.apply(vec![normal(
+            2,
+            RaftCommand::Set {
+                key: b"k".to_vec(),
+                value: b"v2".to_vec(),
+            },
+        )])
+        .await
+        .unwrap();
+        sm.inject_next_snapshot_staged_corruption();
+        assert!(sm
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .is_err());
+
+        let current = sm.get_current_snapshot().await.unwrap().unwrap();
+        assert_eq!(current.meta, snap1.meta);
+        assert_eq!(fs::read(&path).unwrap(), snap1_disk);
+        let reopened = HomeKvStateMachine::open(&path).unwrap().view().await;
+        assert_eq!(reopened.last_applied, Some(log_id(1)));
+        assert_eq!(reopened.data.get(b"k".as_slice()), Some(&b"v1".to_vec()));
+
+        let _ = fs::remove_file(path.with_extension("tmp"));
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn snapshot_generation_after_rename_crash_leaves_complete_new_snapshot_on_disk() {
+        let path = snapshot_path("gen-after-rename");
+        let mut sm = HomeKvStateMachine::open(&path).unwrap();
+        sm.apply(vec![normal(
+            1,
+            RaftCommand::Set {
+                key: b"k".to_vec(),
+                value: b"v1".to_vec(),
+            },
+        )])
+        .await
+        .unwrap();
+        let snap1 = sm
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
+
+        sm.apply(vec![normal(
+            2,
+            RaftCommand::Set {
+                key: b"k".to_vec(),
+                value: b"v2".to_vec(),
+            },
+        )])
+        .await
+        .unwrap();
+        sm.inject_next_snapshot_after_rename_failure();
+        assert!(sm
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .is_err());
+
+        let current = sm.get_current_snapshot().await.unwrap().unwrap();
+        assert_eq!(current.meta, snap1.meta);
+        let reopened = HomeKvStateMachine::open(&path).unwrap().view().await;
+        assert_eq!(reopened.last_applied, Some(log_id(2)));
+        assert_eq!(reopened.data.get(b"k".as_slice()), Some(&b"v2".to_vec()));
+
+        let _ = fs::remove_file(path);
+    }
+
+    async fn build_incoming_snapshot(
+        index: u64,
+        key: &[u8],
+        value: &[u8],
+    ) -> Snapshot<HomeKvRaftConfig> {
+        let mut source = HomeKvStateMachine::default();
+        source
+            .apply(vec![normal(
+                index,
+                RaftCommand::Set {
+                    key: key.to_vec(),
+                    value: value.to_vec(),
+                },
+            )])
+            .await
+            .unwrap();
+        source
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn snapshot_install_stage_write_crash_leaves_live_and_durable_untouched() {
+        let path = snapshot_path("inst-stage-crash");
+        let mut target = HomeKvStateMachine::open(&path).unwrap();
+        target
+            .apply(vec![normal(
+                1,
+                RaftCommand::Set {
+                    key: b"k".to_vec(),
+                    value: b"old".to_vec(),
+                },
+            )])
+            .await
+            .unwrap();
+        let prior = target
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
+        let disk_before = fs::read(&path).unwrap();
+        target
+            .apply(vec![normal(
+                2,
+                RaftCommand::Set {
+                    key: b"live".to_vec(),
+                    value: b"stay".to_vec(),
+                },
+            )])
+            .await
+            .unwrap();
+        let live_before = target.view().await;
+
+        let incoming = build_incoming_snapshot(5, b"k", b"new").await;
+        target.inject_next_snapshot_stage_write_failure();
+        assert!(target
+            .install_snapshot(&incoming.meta, incoming.snapshot)
+            .await
+            .is_err());
+
+        assert_eq!(target.view().await, live_before);
+        let current = target.get_current_snapshot().await.unwrap().unwrap();
+        assert_eq!(current.meta, prior.meta);
+        assert_eq!(fs::read(&path).unwrap(), disk_before);
+        let reopened = HomeKvStateMachine::open(&path).unwrap().view().await;
+        assert_eq!(reopened.last_applied, Some(log_id(1)));
+        assert_eq!(reopened.data.get(b"k".as_slice()), Some(&b"old".to_vec()));
+
+        let _ = fs::remove_file(path.with_extension("tmp"));
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn snapshot_install_before_rename_crash_leaves_live_and_durable_untouched() {
+        let path = snapshot_path("inst-before-rename");
+        let mut target = HomeKvStateMachine::open(&path).unwrap();
+        target
+            .apply(vec![normal(
+                1,
+                RaftCommand::Set {
+                    key: b"k".to_vec(),
+                    value: b"old".to_vec(),
+                },
+            )])
+            .await
+            .unwrap();
+        let prior = target
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
+        let disk_before = fs::read(&path).unwrap();
+        target
+            .apply(vec![normal(
+                2,
+                RaftCommand::Set {
+                    key: b"live".to_vec(),
+                    value: b"stay".to_vec(),
+                },
+            )])
+            .await
+            .unwrap();
+        let live_before = target.view().await;
+
+        let incoming = build_incoming_snapshot(5, b"k", b"new").await;
+        target.inject_next_snapshot_before_rename_failure();
+        assert!(target
+            .install_snapshot(&incoming.meta, incoming.snapshot)
+            .await
+            .is_err());
+
+        assert_eq!(target.view().await, live_before);
+        let current = target.get_current_snapshot().await.unwrap().unwrap();
+        assert_eq!(current.meta, prior.meta);
+        assert_eq!(fs::read(&path).unwrap(), disk_before);
+        let reopened = HomeKvStateMachine::open(&path).unwrap().view().await;
+        assert_eq!(reopened.last_applied, Some(log_id(1)));
+        assert_eq!(reopened.data.get(b"k".as_slice()), Some(&b"old".to_vec()));
+
+        let _ = fs::remove_file(path.with_extension("tmp"));
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn snapshot_install_corrupt_staged_cross_check_leaves_live_and_durable_untouched() {
+        let path = snapshot_path("inst-corrupt-staged");
+        let mut target = HomeKvStateMachine::open(&path).unwrap();
+        target
+            .apply(vec![normal(
+                1,
+                RaftCommand::Set {
+                    key: b"k".to_vec(),
+                    value: b"old".to_vec(),
+                },
+            )])
+            .await
+            .unwrap();
+        let prior = target
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
+        let disk_before = fs::read(&path).unwrap();
+        let live_before = target.view().await;
+
+        let incoming = build_incoming_snapshot(5, b"k", b"new").await;
+        target.inject_next_snapshot_staged_corruption();
+        assert!(target
+            .install_snapshot(&incoming.meta, incoming.snapshot)
+            .await
+            .is_err());
+
+        assert_eq!(target.view().await, live_before);
+        let current = target.get_current_snapshot().await.unwrap().unwrap();
+        assert_eq!(current.meta, prior.meta);
+        assert_eq!(fs::read(&path).unwrap(), disk_before);
+        let reopened = HomeKvStateMachine::open(&path).unwrap().view().await;
+        assert_eq!(reopened.last_applied, Some(log_id(1)));
+        assert_eq!(reopened.data.get(b"k".as_slice()), Some(&b"old".to_vec()));
+
+        let _ = fs::remove_file(path.with_extension("tmp"));
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn snapshot_install_after_rename_before_swap_crash_recovers_complete_new_state_never_torn(
+    ) {
+        let path = snapshot_path("inst-after-rename");
+        let mut target = HomeKvStateMachine::open(&path).unwrap();
+        target
+            .apply(vec![normal(
+                1,
+                RaftCommand::Set {
+                    key: b"k".to_vec(),
+                    value: b"old".to_vec(),
+                },
+            )])
+            .await
+            .unwrap();
+        let prior = target
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
+        target
+            .apply(vec![normal(
+                2,
+                RaftCommand::Set {
+                    key: b"extra-live".to_vec(),
+                    value: b"unseen-after-install".to_vec(),
+                },
+            )])
+            .await
+            .unwrap();
+        let live_before = target.view().await;
+
+        let incoming = build_incoming_snapshot(5, b"k", b"new").await;
+        target.inject_next_snapshot_after_rename_failure();
+        assert!(target
+            .install_snapshot(&incoming.meta, incoming.snapshot)
+            .await
+            .is_err());
+
+        // Live state was not partially swapped on error; disk has complete new state.
+        assert_eq!(target.view().await, live_before);
+        assert_eq!(
+            target.get_current_snapshot().await.unwrap().unwrap().meta,
+            prior.meta
+        );
+
+        let reopened = HomeKvStateMachine::open(&path).unwrap().view().await;
+        assert_eq!(reopened.last_applied, Some(log_id(5)));
+        assert_eq!(reopened.data.get(b"k".as_slice()), Some(&b"new".to_vec()));
+        assert!(!reopened.data.contains_key(b"extra-live".as_slice()));
+
+        let _ = fs::remove_file(path);
     }
 }
 
