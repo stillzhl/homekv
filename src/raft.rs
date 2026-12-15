@@ -127,6 +127,27 @@ impl HomeKvSnapshotData {
             receive_metrics: Some(metrics),
         }
     }
+
+    // OpenRaft can split or retry the envelope at arbitrary offsets. Inspect
+    // just the magic and length as they would look after this write, without
+    // growing the receive buffer or trusting a wire length as a usize.
+    fn declared_size_exceeds_limit(&self, position: usize, buf: &[u8]) -> bool {
+        const PREFIX: usize = 16;
+        let existing = self.inner.get_ref();
+        if position >= PREFIX || existing.len().max(position + buf.len()) < PREFIX {
+            return false;
+        }
+        let mut header = [0; PREFIX];
+        let old = existing.len().min(PREFIX);
+        header[..old].copy_from_slice(&existing[..old]);
+        let n = buf.len().min(PREFIX - position);
+        header[position..position + n].copy_from_slice(&buf[..n]);
+        let payload = u64::from_le_bytes(header[8..].try_into().unwrap());
+        &header[..8] == SNAPSHOT_MAGIC
+            && (self.max_bytes < SNAPSHOT_HEADER_LEN
+                || payload > (self.max_bytes - SNAPSHOT_HEADER_LEN) as u64)
+    }
+
     pub fn into_inner(self) -> Vec<u8> {
         self.inner.into_inner()
     }
@@ -172,7 +193,10 @@ impl AsyncWrite for HomeKvSnapshotData {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let position = usize::try_from(this.inner.position()).unwrap_or(usize::MAX);
-        if buf.len() > this.max_bytes.saturating_sub(position) {
+        if position > this.max_bytes
+            || buf.len() > this.max_bytes - position
+            || (this.receive_metrics.is_some() && this.declared_size_exceeds_limit(position, buf))
+        {
             if let Some(metrics) = &this.receive_metrics {
                 metrics.record_snapshot_receive_rejection();
             }
@@ -642,9 +666,9 @@ impl HomeKvStateMachine {
         if bytes.len() < SNAPSHOT_HEADER_LEN || &bytes[..8] != SNAPSHOT_MAGIC {
             return Err(Self::storage_error("invalid snapshot envelope"));
         }
-        let len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+        let len = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
         let checksum = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
-        if bytes.len() != SNAPSHOT_HEADER_LEN + len {
+        if len != (bytes.len() - SNAPSHOT_HEADER_LEN) as u64 {
             return Err(Self::storage_error("snapshot length mismatch"));
         }
         let payload = &bytes[SNAPSHOT_HEADER_LEN..];
@@ -876,11 +900,34 @@ impl RaftStateMachine<HomeKvRaftConfig> for HomeKvStateMachine {
         let bytes = snapshot.into_inner();
         let byte_count = bytes.len() as u64;
         let result = async {
+            // SnapshotData can also arrive directly, bypassing the chunk writer.
+            if bytes.len() > self.snapshot_receive_limit_bytes {
+                self.metrics.record_snapshot_receive_rejection();
+                return Err(Self::storage_error("snapshot receive capacity exceeded"));
+            }
             let image = Self::decode_snapshot(&bytes)?;
             if image.last_applied != meta.last_log_id || image.membership != meta.last_membership {
                 return Err(Self::storage_error("snapshot metadata mismatch"));
             }
             let mut state = self.inner.write().await;
+            // Compare with live apply progress under the same lock as the
+            // durable replacement. The last snapshot can lag behind apply.
+            // LogId orders by leader first, so check the index separately.
+            if let Some(current) = state.last_applied {
+                let incoming = image.last_applied.ok_or_else(|| {
+                    Self::storage_error("empty snapshot would regress applied state")
+                })?;
+                if incoming.index < current.index || incoming < current {
+                    return Err(Self::storage_error("snapshot would regress applied state"));
+                }
+                if incoming.index == current.index
+                    && (incoming != current
+                        || image.membership != state.membership
+                        || image.data != state.data)
+                {
+                    return Err(Self::storage_error("snapshot conflicts with applied state"));
+                }
+            }
             self.persist_snapshot(&bytes)?;
             state.last_applied = image.last_applied;
             state.membership = image.membership;
