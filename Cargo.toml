@@ -57,6 +57,10 @@ path = "src/bin/hkvmem.rs"
 name = "hkvm3bench"
 path = "src/bin/hkvm3bench.rs"
 
+[[bin]]
+name = "hkvwal"
+path = "src/bin/hkvwal.rs"
+
 # Faster local iteration: keep line tables for useful backtraces, but skip
 # full debuginfo (variable inspection) in dev/test builds. This speeds up
 # both codegen and linking of the ~20 test binaries. Release profile is
