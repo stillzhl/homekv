@@ -1,0 +1,24 @@
+{:schema/version 1 :id "homekv/wal-corruption-matrix"
+ :domains {:surface ["wal-sealed" "wal-newest" "meta" "snapshot"]
+           :fault ["none" "bitflip" "trunc-acked" "structural" "torn-tail"]}
+ :observations {:expected :text :opened :bool :truncated :bool
+                :recovered :text :sibling-ok :bool}
+ :invariants
+ [{:id "control/nonempty-fixture"
+   :assert [:and [:not [:= :expected ""]]
+                 [:not [:= :expected "error"]]]}
+  {:id "REQ-M5-COR-003/truncatable-only-at-newest-wal-tail"
+   :assert [:= :opened
+               [:or [:= :fault "none"]
+                    [:and [:= :surface "wal-newest"] [:= :fault "torn-tail"]]]]}
+  {:id "REQ-M5-WAL-005/torn-tail-truncation-recorded"
+   :assert [:= :truncated
+               [:and [:= :surface "wal-newest"] [:= :fault "torn-tail"]]]}
+  {:id "REQ-M5-COR-002/fail-closed-no-partial-state"
+   :assert [:implies [:not :opened]
+             [:= :recovered "error"]]}
+  {:id "REQ-M5-REC-003/exact-prefix-recovery"
+   :assert [:implies :opened
+             [:= :recovered :expected]]}
+  {:id "REQ-M5-COR-002/sibling-isolation"
+   :assert [:= :sibling-ok true]}]}

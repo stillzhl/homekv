@@ -183,3 +183,30 @@
            (violated "snapshot_lifecycle" (assoc build-err :reopened-snap "2:v2"))))
     (is (= "REQ-M5-SNAP-001/no-torn-state-after-rename"
            (violated "snapshot_lifecycle" (assoc build-after :reopened-applied "2:v1"))))))
+
+(deftest corruption-discrimination-and-isolation
+  (let [spec (models/data (io/file models/here "models/corruption.edn"))
+        rows (vec (for [surface ["wal-sealed" "wal-newest" "meta" "snapshot"]
+                        fault ["none" "bitflip" "trunc-acked" "structural" "torn-tail"]
+                        :let [expected (if (= surface "snapshot") "2:v1,v2" "1..14")
+                              torn? (and (= surface "wal-newest") (= fault "torn-tail"))
+                              opened (or (= fault "none") torn?)
+                              recovered (if opened expected "error")]]
+                    {:surface surface :fault fault :expected expected
+                     :opened opened :truncated torn? :recovered recovered :sibling-ok true}))
+        healthy (first rows)
+        sealed-torn (nth rows 4)
+        newest-torn (nth rows 9)]
+    (is (= :allow (:result (relation/check spec rows))))
+    (is (= "control/nonempty-fixture"
+           (violated "corruption" (assoc healthy :expected ""))))
+    (is (= "REQ-M5-COR-003/truncatable-only-at-newest-wal-tail"
+           (violated "corruption" (assoc sealed-torn :opened true :recovered "1..14"))))
+    (is (= "REQ-M5-WAL-005/torn-tail-truncation-recorded"
+           (violated "corruption" (assoc newest-torn :truncated false))))
+    (is (= "REQ-M5-COR-002/fail-closed-no-partial-state"
+           (violated "corruption" (assoc sealed-torn :recovered "12..14"))))
+    (is (= "REQ-M5-REC-003/exact-prefix-recovery"
+           (violated "corruption" (assoc newest-torn :recovered "1..13"))))
+    (is (= "REQ-M5-COR-002/sibling-isolation"
+           (violated "corruption" (assoc healthy :sibling-ok false))))))
