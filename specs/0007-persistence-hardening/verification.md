@@ -1,6 +1,6 @@
 # Spec 0007 — Persistence/Snapshot Hardening Verification
 
-- Status: Accepted
+- Status: Verified (2026-12-15, identity `70adc83fb700bd44eab3e4c6ea6d5094c2b81ab2`)
 - Requirements: `requirements.md`
 - Design: `design.md`
 - Tasks: `tasks.md`
@@ -36,13 +36,13 @@ Retained evidence records:
 
 | Requirement | Required evidence | State |
 |---|---|---|
-| `REQ-M5-BASE-001..005` | ack-boundary tests + complete unchanged M0–M4 regression gates | pending |
-| `REQ-M5-WAL-001..006` | framing/rotation/inventory/replay/torn-tail/purge tests (§4) | pending |
-| `REQ-M5-GC-001..004` | coalescing/ordering/failure-atomicity/bound tests (§5) | pending |
-| `REQ-M5-SNAP-001..006` | staging/cross-check/monotonicity/crash/purge-coordination tests (§6) | pending |
-| `REQ-M5-COR-001..004` | bit-flip injection matrix, fail-closed + discrimination tests (§7) | pending |
-| `REQ-M5-REC-001..003` | bounded-replay, recovery-time budget, no-newer-than-committed tests (§8) | pending |
-| `REQ-M5-OPS-001..003` | utility inspect/verify tests + metrics coverage assertions (§9) | pending |
+| `REQ-M5-BASE-001..005` | ack-boundary tests + complete unchanged M0–M4 regression gates | pass (`424/424` cargo tests, M0 3/3 smoke, M3 RF=3 3/3 runs, M4 64-group overlayfs & 1,024-group tmpfs, Axiom 40 theorems / 9 controls; `docs/m5-verification-evidence.md`) |
+| `REQ-M5-WAL-001..006` | framing/rotation/inventory/replay/torn-tail/purge tests (§4) | pass (48 `raft_storage::tests::*`, `m5_recovery_and_wal_tool.rs`, Nomos `homekv/wal-append-reopen` & `wal-corruption-matrix`; `docs/m5-verification-evidence.md`) |
+| `REQ-M5-GC-001..004` | coalescing/ordering/failure-atomicity/bound tests (§5) | pass (`raft_storage::tests::group_commit_*`, `design.md` §4 linger characterization, Nomos `homekv/method-contracts` & `wal-append-reopen`; `docs/m5-verification-evidence.md`) |
+| `REQ-M5-SNAP-001..006` | staging/cross-check/monotonicity/crash/purge-coordination tests (§6) | pass (`m5_snapshot_admission.rs` 10 tests, `m5_snapshot_hardening.rs` 6 tests, Axiom admission proofs, Nomos `install-and-reopen` & `snapshot-crash-lifecycle`; `docs/m5-verification-evidence.md`) |
+| `REQ-M5-COR-001..004` | bit-flip injection matrix, fail-closed + discrimination tests (§7) | pass (`m5_corruption.rs` 14 tests, `raft_storage::tests::*` crash hooks, Nomos `homekv/wal-corruption-matrix`; `docs/m5-verification-evidence.md`) |
+| `REQ-M5-REC-001..003` | bounded-replay, recovery-time budget, no-newer-than-committed tests (§8) | pass (`m5_recovery_and_wal_tool.rs` 100k recovery 553–580 ms debug / 74 ms release vs 15,000 ms budget, post-purge & equivalence tests; `docs/m5-verification-evidence.md`) |
+| `REQ-M5-OPS-001..003` | utility inspect/verify tests + metrics coverage assertions (§9) | pass (`hkvwal` CLI & `m5_recovery_and_wal_tool.rs` read-only/metrics tests, Nomos `homekv/wal-inspection-and-recovery`; `docs/m5-verification-evidence.md`) |
 
 ## 4. Segmented WAL verification
 
