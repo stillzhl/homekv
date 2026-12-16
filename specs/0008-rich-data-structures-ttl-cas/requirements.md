@@ -31,6 +31,12 @@ Downstream wire protocols, client SDKs, RESP3 compatibility, gRPC/HTTP extension
 
 **REQ-DM-BASE-005** — Typed collections MUST execute inline on shard-owned data without copying whole-shard state on mutation and MUST maintain accurate, deterministic `logical_bytes` accounting (`REQ-PERF-003`, `REQ-PERF-004`).
 
+**REQ-DM-BASE-006** — **Deterministic simulation readiness (TigerBeetle Simulator / DST compatibility)**: Data Model v2 core logic (`src/data_model.rs`), proposal timestamping (`ProposalClock`), read-time expiry barrier selection, and active expiry selection MUST support fully deterministic discrete-event simulation across single or multi-cluster topologies:
+- time reads MUST go through an injectable clock abstraction (`Clock` trait / explicit `now_ms: u64`) with zero bare `SystemTime::now()` or `Instant::now()` calls inside `data_model` or `apply()`;
+- randomized sampling and simulated workloads MUST accept an explicit seeded PRNG (`u64` seed; zero ambient `thread_rng()`);
+- `ShardData` MUST derive solely from canonical ordered collections (`BTreeMap`/`BTreeSet`/`VecDeque`) and expose a canonical `ShardData::state_digest() -> u64` (`xxh3_64`) for lockstep cross-replica comparison and seed-replay verification;
+- background expiry selection (`ExpirySweeper::collect_expired`) MUST expose a pure step-able selector separated from async Tokio timers so a deterministic single-threaded cluster simulator can advance virtual clocks, inject network/disk faults, and replay failures identically from a single `u64` seed.
+
 ## 3. Unified entry model and rich data types
 
 **REQ-DM-TYPE-001** — Every live key stores a uniform `EntryRecord { value: DataValue, version: u64, expires_at_ms: Option<u64> }`:
@@ -152,10 +158,11 @@ This section fulfills `specs/0001-homekv-v1/requirements.md` §7 (`REQ-RETRY-003
 
 ## 9. Non-goals, downstream alignment, and acceptance decisions
 
-### Acceptance decisions recorded for Specs 0008–0010
+### Acceptance decisions recorded for Specs 0008–0011
 1. **TTL clock semantics**: Authoritative TTL uses leader-stamped monotonic `command_ts_ms` (`REQ-DM-TTL-001`) plus the synchronous read-time expiration barrier (`REQ-DM-TTL-002`) for 100% deterministic WAL/snapshot replay and zero zombie resurrection. `EXAT`/`PXAT`/`EXPIREAT`/`PEXPIREAT` are evaluated deterministically against `command_ts_ms` inside `apply()`, never follower wall clocks.
 2. **Non-idempotent retry safety (`REQ-RETRY-003`)**: Bounded replicated per-shard `(client_id, seq_no)` deduplication (`REQ-DM-DEDUP-001..005`) is built into Spec 0008 and enabled by default in `HomeKvClient` (`Spec 0009`) for non-idempotent operations.
 3. **RESP3 routing mode (downstream Spec 0010)**: Spec 0010's RESP2/RESP3 server will default to server-side proxy forwarding (`--resp-mode=proxy`) and also support Redis Cluster redirects (`--resp-mode=cluster` returning `-MOVED`).
+4. **Deterministic simulation readiness (TigerBeetle Simulator / DST, `REQ-DM-BASE-006`)**: All new state-machine, clock, PRNG, and sweep code introduced in Spec 0008 (and downstream Specs `0009`–`0011`) MUST remain cleanly virtualizable under injected virtual clocks (`Clock`), explicit seeded PRNGs (`SeededRng`), pure step-able side-effect selection, and canonical state digests (`ShardData::state_digest()`) so a future TigerBeetle-style (`https://sim.tigerbeetle.com/`) discrete-event distributed HomeKV cluster simulator can drive virtual time, fault injection, and deterministic replay across nodes and shards.
 
 ### Explicit non-goals
 Spec 0008 explicitly does **not** include:

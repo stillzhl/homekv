@@ -25,7 +25,7 @@ Retained evidence in `docs/m8-verification-evidence.md` records:
 
 | Requirement | Required evidence | State |
 |---|---|---|
-| `REQ-DM-BASE-001..005` | M3/M5 linearizability & ack boundaries preserved, pure deterministic `apply()`, `ShardEngine` + Raft inline accounting, full M0–M5 gates pass | pending |
+| `REQ-DM-BASE-001..006` | M3/M5 linearizability & ack boundaries preserved, pure deterministic `apply()`, DST readiness (`Clock`/`SeededRng`/`state_digest`), `ShardEngine` + Raft inline accounting, full M0–M5 gates pass | pending |
 | `REQ-DM-TYPE-001..009` | Rich types (`Bytes`, `Int64`, `Hash`, `List`, `Set`, `ZSet`), `TotalF64`, `WrongType` preservation, empty-container deletion, bounds, `logical_bytes` (§4) | pending |
 | `REQ-DM-TTL-001..006` | Leader-stamped `command_ts_ms`, skewed-clock failover continuity, read-time expiry barrier, active sweep race safety, replay/snapshot equivalence (§5) | pending |
 | `REQ-DM-CAS-001..004` | `SetCondition` & `DeleteCondition` predicates, post-expiry evaluation, monotonic `version`, failed-CAS non-mutation (§6) | pending |
@@ -44,6 +44,7 @@ Mandatory tests:
 6. Auto empty-container deletion: removing the last field/element/member removes the parent key (`EXISTS == false`) and reclaims its `logical_bytes`.
 7. Limits: exceeding `max_key_bytes`, `max_value_bytes`, `max_command_elements`, or `max_collection_elements` returns `LimitExceeded` without partial state mutation.
 8. Inline `ShardEngine` (`M8-T2`) and RF=3 replicated `HomeKvStateMachine` (`M8-T3`) produce identical post-command state and `logical_bytes`.
+9. **DST seed reproducibility & purity (`REQ-DM-BASE-006`)**: Running a randomized sequence of multi-type, TTL (`SimClock`), CAS, active sweep (`ExpirySweeper::collect_expired`), and dedup transitions twice from the same `u64` `SeededRng` produces bit-for-bit identical `ShardData::state_digest()` at every step and byte-identical Snapshot v2 bytes; `src/data_model.rs` and `apply()` contain zero bare `SystemTime::now()`, `Instant::now()`, or ambient `thread_rng()` calls.
 
 ## 5. Deterministic TTL and read-time expiration barrier verification
 

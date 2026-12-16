@@ -11,7 +11,7 @@ Every semantic slice requires its own focused PR, requirement/task traceability,
 ## M8-S0 — Accept Spec 0008
 
 - Author/review `requirements.md`, `design.md`, `tasks.md`, and `verification.md` together against issue #115 and parent `REQ-RETRY-003`.
-- Record acceptance decisions on deterministic leader-stamped TTL (`command_ts_ms`), bounded replicated deduplication (enabled by default in Spec 0009 `HomeKvClient`), and downstream Spec 0010 RESP3 routing modes (`--resp-mode=proxy` default + `--resp-mode=cluster` `-MOVED`).
+- Record acceptance decisions on deterministic leader-stamped TTL (`command_ts_ms`), bounded replicated deduplication (enabled by default in Spec 0009 `HomeKvClient`), downstream Spec 0010 RESP3 routing modes (`--resp-mode=proxy` default + `--resp-mode=cluster` `-MOVED`), and TigerBeetle-style DST readiness (`REQ-DM-BASE-006`).
 - No semantic implementation changes.
 
 Completion: all four documents are internally consistent, falsifiable, `Accepted`, and merged on `main` with green CI.
@@ -20,18 +20,19 @@ Completion: all four documents are internally consistent, falsifiable, `Accepted
 
 Depends on: `M8-S0` (spec Accepted)
 
-Requirements: `REQ-DM-BASE-002/003/005`, `REQ-DM-TYPE-001..009`, `REQ-DM-CAS-001..004`, `REQ-DM-DEDUP-002/003/005`, `REQ-DM-SNAP-002`, `REQ-DM-OPS-001/002`
+Requirements: `REQ-DM-BASE-002/003/005/006`, `REQ-DM-TYPE-001..009`, `REQ-DM-CAS-001..004`, `REQ-DM-DEDUP-002/003/005`, `REQ-DM-SNAP-002`, `REQ-DM-OPS-001/002`
 
 Deliver:
-- pure leaf module `src/data_model.rs` (zero Raft, WAL, networking, or wall-clock calls):
+- pure leaf module `src/data_model.rs` (zero Raft, WAL, networking, bare wall-clock, or ambient RNG calls):
   - `TotalF64` (finite/normalizes `-0.0`, rejects `NaN`/`±inf`), dual-indexed `SortedSet`, `DataValue`, `EntryRecord`, `DataModelLimits`, `ShardData`;
+  - DST primitives (`REQ-DM-BASE-006`): `Clock` trait (`SystemClock`, `SimClock`), deterministic `SeededRng(u64)`, `ShardData::state_digest() -> u64`, and pure `ExpirySweeper::collect_expired`;
   - full command/response implementation for `Bytes`, `Int64` (checked arithmetic), `Hash`, `List`, `Set`, and `ZSet` (`NX`/`XX`/`GT`/`LT`/`CH`), automatic empty-container removal, `WrongType` fail-closed isolation, and exact incremental `logical_bytes`;
   - conditional CAS (`SetCondition`, `DeleteCondition`) and `MutationResult`;
   - deterministic `TTL` expiration check at explicit `logical_clock_ms` (`RelativeMs`/`AbsoluteMs`/`Keep`/`Clear`);
   - bounded `DedupTable` (`4,096` entries / `2 MiB` response cap / `8,192` client watermarks) with canonical `command_hash`, replay hit, `IdempotencyConflict`, `IdempotencyWindowExpired`, and deterministic eviction;
   - `ShardData::validate_structural()` and fixed-cardinality `DataModelMetricsSnapshot`;
 - update `symbolics/models/architecture.edn` + `symbolics/probes/structure/` cleanly (either in a companion/follow-up commit matching Axiom workflow) allowing `raft` and `storage` to import `data_model` while pinning `data_model` imports to `#{}`;
-- comprehensive unit and randomized property tests (≥ 25 tests in `src/data_model.rs`) checking canonical ordering, `logical_bytes` invariance vs full scan, CAS pre/post expiry, `TotalF64`, empty deletion, dedup eviction watermarks, and structural validation.
+- comprehensive unit and randomized property tests (≥ 25 tests in `src/data_model.rs`) checking canonical ordering, `logical_bytes` invariance vs full scan, CAS pre/post expiry, `TotalF64`, empty deletion, dedup eviction watermarks, structural validation, and same-seed `SimClock` DST trace reproducibility (`state_digest()` equality).
 
 No Raft, WAL, or wire-protocol changes in `M8-T1`.
 
@@ -70,13 +71,13 @@ Completion: full `cargo test` green; clippy/fmt clean; Axiom 40 theorems + `admi
 
 Depends on: `M8-T3`
 
-Requirements: `REQ-DM-TTL-001..006`, `REQ-DM-CAS-003`, `REQ-DM-OPS-001`
+Requirements: `REQ-DM-BASE-006`, `REQ-DM-TTL-001..006`, `REQ-DM-CAS-003`, `REQ-DM-OPS-001`
 
 Deliver:
-- implement monotonic `ProposalClock` stamped by shard leaders from `max(last_stamped_ts_ms, wall_clock_ms, state_machine.logical_clock_ms)`;
+- implement monotonic `ProposalClock` backed by injectable `&dyn Clock` (`SystemClock` in production, `SimClock` in DST) and stamped by shard leaders from `max(last_stamped_ts_ms, clock.now_ms(), state_machine.logical_clock_ms)`;
 - implement synchronous linearizable read-time expiration barrier (`RaftCommand::ExpireBatch` committed through quorum Raft whenever `leader_clock_ms >= expires_at_ms > logical_clock_ms`);
-- wire bounded periodic leader active expiry sweep that re-validates `entry.is_expired(logical_clock_ms)` inside `apply()`;
-- add `tests/m8_deterministic_ttl.rs` (≥ 10 tests) + a new Axiom/Nomos bounded model covering: leader clock monotonicity under leader wall-clock skew backward step, zero zombie resurrection after read barrier + immediate leader crash, `SET` `EX`/`PX`/`EXAT`/`PXAT`/`KEEPTTL`, `PERSIST`/`TTL`/`PTTL`, CAS post-expiry evaluation, active sweep vs concurrent refresh race safety, and WAL replay + snapshot bit-for-bit equality.
+- wire bounded periodic leader active expiry sweep driven by pure `ExpirySweeper::collect_expired(..., &mut SeededRng)` that re-validates `entry.is_expired(logical_clock_ms)` inside `apply()`;
+- add `tests/m8_deterministic_ttl.rs` (≥ 10 tests) + a new Axiom/Nomos bounded model covering: leader clock monotonicity under leader wall-clock skew backward step, zero zombie resurrection after read barrier + immediate leader crash, `SET` `EX`/`PX`/`EXAT`/`PXAT`/`KEEPTTL`, `PERSIST`/`TTL`/`PTTL`, CAS post-expiry evaluation, active sweep vs concurrent refresh race safety, same-seed `SimClock` DST determinism, and WAL replay + snapshot bit-for-bit equality (`state_digest()`).
 
 Completion: full `cargo test` green; clippy/fmt clean; new Nomos TTL/CAS model passing; new tests ≥ 10.
 
@@ -101,6 +102,6 @@ Completion: full `cargo test` green; clippy/fmt clean; Axiom/Nomos gate passing;
 
 Depends on: `M8-S0` and `M8-T1..M8-T5` all merged on `main`
 
-Reconcile every `REQ-DM-*` requirement, task, test, formal obligation, and residual risk on one exact implementation commit on `main`. Run the complete Rust suite (`cargo test --locked --no-fail-fast`), Clippy, M0/M3/M4 preserved gates, M8 tests, and the full Axiom/Nomos formal gate. Write `docs/m8-verification-evidence.md` with exact identity, PR ledger, test counts, digests, and honest requirement-by-requirement verdicts.
+Reconcile every `REQ-DM-*` requirement (including `REQ-DM-BASE-006` DST readiness), task, test, formal obligation, and residual risk on one exact implementation commit on `main`. Run the complete Rust suite (`cargo test --locked --no-fail-fast`), Clippy, M0/M3/M4 preserved gates, M8 tests, and the full Axiom/Nomos formal gate. Write `docs/m8-verification-evidence.md` with exact identity, PR ledger, test counts, digests, and honest requirement-by-requirement verdicts.
 
 Promote `specs/0008-rich-data-structures-ttl-cas/verification.md` to `Verified` only when every mandatory row passes on that identity, unblocking **Spec 0009** (Compact Protocol v2 & Rust SDK) and **Spec 0010** (RESP3, gRPC/HTTP & `hkvctl` UX).

@@ -24,10 +24,44 @@ Ingress / API layers (unchanged M2/gRPC in Spec 0008; v2/RESP in Specs 0009-0010
               └── Snapshot v2 (`SNAPSHOT_VERSION = 2`) persists full `ShardData`
 ```
 
-### Dependency firewall (`symbolics/models/architecture.edn`)
+### 1.1 Dependency firewall (`symbolics/models/architecture.edn`)
 Per HomeKV's Axiom/Nomos boundary model:
 - `src/data_model.rs` is a pure leaf crate module (`imports = #{}` with zero dependency on `raft`, `raft_storage`, `placement`, `network`, or async runtimes).
 - When `M8-T1`/`M8-T2`/`M8-T3` land, `symbolics/models/architecture.edn` will be updated strictly in sync to add `data_model` to the allowed import sets of `raft` (`#{"data_model" "placement" "openraft"}`) and `storage`, keeping `raft_storage`, `raft_transport`, `placement`, and `honey_bees` strictly isolated (`REQ-DM-BASE-004`).
+
+### 1.2 Deterministic simulation readiness (TigerBeetle Simulator / DST, `REQ-DM-BASE-006`)
+Inspired by the TigerBeetle Simulator (`https://sim.tigerbeetle.com/`), Data Model v2 guarantees that all shard state transitions, clocks, randomness, and expiry sweeps are deterministically drivable inside a single-threaded discrete-event simulator without modifying production semantics:
+
+```rust
+pub trait Clock: Send + Sync {
+    fn now_ms(&self) -> u64;
+}
+
+pub struct SystemClock; // production wall clock wrapper
+pub struct SimClock { /* AtomicU64 virtual milliseconds driven by discrete-event scheduler */ }
+
+pub struct SeededRng(u64); // deterministic splitmix64/xorshift64* PRNG from a single u64 seed
+
+impl ShardData {
+    /// Canonical hash of bincode(self) via xxh3_64 for lockstep replica and seed-replay checks.
+    pub fn state_digest(&self) -> u64 { ... }
+}
+
+pub struct ExpirySweeper;
+impl ExpirySweeper {
+    /// Pure step-able expired-key selector decoupled from Tokio timers.
+    pub fn collect_expired(
+        data: &ShardData,
+        as_of_ts_ms: u64,
+        max_batch: usize,
+        rng: &mut SeededRng,
+    ) -> Vec<Vec<u8>> { ... }
+}
+```
+
+- **Time injection**: `ProposalClock` reads `now_ms` exclusively via `&dyn Clock`; `apply()`, `ShardData`, and `ShardEngine::execute_at(..., now_ms)` take explicit `u64` timestamps and make zero `SystemTime::now()` / `Instant::now()` calls.
+- **Pure state digest**: Because `ShardData` uses only `BTreeMap`, `BTreeSet`, and `VecDeque`, any two replicas (or two runs of the same `u64` simulation seed) produce identical `ShardData::state_digest()` values at every transition and byte-identical Snapshot v2 images.
+- **Event observability hooks**: Transition outcomes carry structured metadata (proposal `command_ts_ms`, committed `logical_clock_ms`, expirations, CAS `applied`/`version`, and `DedupTable` hit/conflict/eviction events) ready for a discrete-event multi-cluster DST runner and trace visualizer (`Spec 0011` / M6).
 
 ## 2. Canonical data structures and memory model
 
@@ -311,7 +345,7 @@ All fields are fixed-cardinality scalar gauges/counters per shard/group (`REQ-DM
 
 | Requirements | Design section | Mechanism |
 |---|---|---|
-| `REQ-DM-BASE-001..005` | §1, §2, §6 | Pure leaf `src/data_model.rs`, inline shard state, deterministic `apply()`, `architecture.edn` |
+| `REQ-DM-BASE-001..006` | §1, §1.2, §2, §6 | Pure leaf `src/data_model.rs`, DST `Clock`/`SeededRng`/`state_digest`/`ExpirySweeper`, inline shard state, deterministic `apply()`, `architecture.edn` |
 | `REQ-DM-TYPE-001..009` | §2.1–§2.3 | `TotalF64`, `SortedSet`, `DataValue`, `EntryRecord`, auto empty cleanup, `DataModelLimits` |
 | `REQ-DM-TTL-001..006` | §3.2–§3.4 | `ProposalClock`, `logical_clock_ms`, synchronous `ExpireBatch` read barrier, bounded sweep |
 | `REQ-DM-CAS-001..004` | §3.1–§3.2 | Post-expiry `SetCondition`/`DeleteCondition`, monotonic `version`, `MutationResult` |
