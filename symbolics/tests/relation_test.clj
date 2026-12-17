@@ -1116,7 +1116,7 @@
         v2-trunc (find-row "v2" "truncated-and-trailing")
         v1-trunc (find-row "v1-strict" "truncated-and-trailing")]
     (is (= 12 (count rows)))
-    (is (= 14 (count models/models)))
+    (is (<= 14 (count models/models)))
     (is (= :allow (:result (relation/check spec rows))))
     (is (= "REQ-P2-WIRE-001/dual-version-coexistence"
            (violated "protocol_v2_wire" (assoc v2-rich :dual-version-ok false))))
@@ -1184,3 +1184,153 @@
            (violated "protocol_v2_wire" (assoc v2-prealloc :roundtrip-exact true))))
     (is (= "control/wire-matrix-completeness"
            (violated "protocol_v2_wire" (assoc v1-nonfin :status "error"))))))
+
+(deftest protocol-v2-ingress-contracts
+  (let [spec (models/data (io/file models/here "models/protocol_v2_ingress.edn"))
+        ingresses ["local-adapter" "placement-multi-group"]
+        scenarios ["v1-v2-mux" "wrong-shard-first" "not-owner-or-leader-redirect"
+                   "ttl-barrier-and-dedup" "topology-pending-isolation" "fixed-metrics-series"]
+        rows (vec (for [ingress ingresses
+                        scenario scenarios
+                        :let [place? (= ingress "placement-multi-group")
+                              mux? (= scenario "v1-v2-mux")
+                              wrong? (= scenario "wrong-shard-first")
+                              redir? (= scenario "not-owner-or-leader-redirect")
+                              ttl? (= scenario "ttl-barrier-and-dedup")
+                              topo? (= scenario "topology-pending-isolation")
+                              status (if place?
+                                       (case scenario
+                                         "v1-v2-mux" "placement-v1-v2-mux-ok"
+                                         "wrong-shard-first" "placement-wrong-shard-first-ok"
+                                         "not-owner-or-leader-redirect" "placement-voter-and-leader-redirect-ok"
+                                         "ttl-barrier-and-dedup" "placement-ttl-barrier-and-dedup-ok"
+                                         "topology-pending-isolation" "placement-topology-pending-isolated-ok"
+                                         "fixed-metrics-series" "placement-fixed-metrics-24-ok")
+                                       (case scenario
+                                         "v1-v2-mux" "local-v1-v2-mux-ok"
+                                         "wrong-shard-first" "local-wrong-shard-first-ok"
+                                         "not-owner-or-leader-redirect" "local-not-voter-redirect-ok"
+                                         "ttl-barrier-and-dedup" "local-ttl-and-dedup-ok"
+                                         "topology-pending-isolation" "local-topology-pending-isolated-ok"
+                                         "fixed-metrics-series" "local-fixed-metrics-24-ok"))]]
+                    {:ingress ingress
+                     :scenario scenario
+                     :status status
+                     :v1-ok mux?
+                     :v2-ok mux?
+                     :v1-strict-rejected-v2 mux?
+                     :wrong-shard-rejected wrong?
+                     :state-unmutated (boolean (or wrong? redir?))
+                     :catalog-counters-unmutated wrong?
+                     :redirect-status-ok redir?
+                     :not-voter-redirected redir?
+                     :not-leader-redirected (boolean (and place? redir?))
+                     :leader-hint (if redir? 1 0)
+                     :endpoint-hint (if redir? "127.0.0.1:38001" "")
+                     :route-epoch (if redir? 1 0)
+                     :follow-redirect-ok redir?
+                     :ttl-expired-absent ttl?
+                     :zombie-resurrected false
+                     :expire-batch-committed (boolean (and place? ttl?))
+                     :dedup-hits (if ttl? 1 0)
+                     :dedup-replay-exact ttl?
+                     :topo-query-ok topo?
+                     :topo-bad-shard-rejected topo?
+                     :pending-exposed false
+                     :v2-series-count 24
+                     :v2-json-key-count 24
+                     :v2-metrics-keys-match true}))
+        find-row (fn [ingress scenario]
+                   (first (filter #(and (= (:ingress %) ingress) (= (:scenario %) scenario)) rows)))
+        local-mux (find-row "local-adapter" "v1-v2-mux")
+        place-mux (find-row "placement-multi-group" "v1-v2-mux")
+        local-wrong (find-row "local-adapter" "wrong-shard-first")
+        place-wrong (find-row "placement-multi-group" "wrong-shard-first")
+        local-redir (find-row "local-adapter" "not-owner-or-leader-redirect")
+        place-redir (find-row "placement-multi-group" "not-owner-or-leader-redirect")
+        local-ttl (find-row "local-adapter" "ttl-barrier-and-dedup")
+        place-ttl (find-row "placement-multi-group" "ttl-barrier-and-dedup")
+        local-topo (find-row "local-adapter" "topology-pending-isolation")
+        place-topo (find-row "placement-multi-group" "topology-pending-isolation")
+        local-metrics (find-row "local-adapter" "fixed-metrics-series")
+        place-metrics (find-row "placement-multi-group" "fixed-metrics-series")]
+    (is (= 12 (count rows)))
+    (is (= 15 (count models/models)))
+    (is (= :allow (:result (relation/check spec rows))))
+    (is (= "REQ-P2-WIRE-001/v1-v2-stream-multiplexing"
+           (violated "protocol_v2_ingress" (assoc local-mux :v1-ok false))))
+    (is (= "REQ-P2-WIRE-001/v1-v2-stream-multiplexing"
+           (violated "protocol_v2_ingress" (assoc place-mux :v2-ok false))))
+    (is (= "REQ-P2-WIRE-001/v1-v2-stream-multiplexing"
+           (violated "protocol_v2_ingress" (assoc local-mux :v1-strict-rejected-v2 false))))
+    (is (= "REQ-P2-INGRESS-001/wrong-shard-before-routing"
+           (violated "protocol_v2_ingress" (assoc local-wrong :wrong-shard-rejected false))))
+    (is (= "REQ-P2-INGRESS-001/wrong-shard-before-routing"
+           (violated "protocol_v2_ingress" (assoc place-wrong :state-unmutated false))))
+    (is (= "REQ-P2-INGRESS-001/wrong-shard-before-routing"
+           (violated "protocol_v2_ingress" (assoc place-wrong :catalog-counters-unmutated false))))
+    (is (= "REQ-P2-INGRESS-001/wrong-shard-before-routing"
+           (violated "protocol_v2_ingress" (assoc local-wrong :redirect-status-ok true))))
+    (is (= "REQ-P2-INGRESS-003/redirect-and-leader-hints"
+           (violated "protocol_v2_ingress" (assoc local-redir :redirect-status-ok false))))
+    (is (= "REQ-P2-INGRESS-003/redirect-and-leader-hints"
+           (violated "protocol_v2_ingress" (assoc place-redir :not-voter-redirected false))))
+    (is (= "REQ-P2-INGRESS-003/redirect-and-leader-hints"
+           (violated "protocol_v2_ingress" (assoc place-redir :not-leader-redirected false))))
+    (is (= "REQ-P2-INGRESS-003/redirect-and-leader-hints"
+           (violated "protocol_v2_ingress" (assoc local-redir :not-leader-redirected true))))
+    (is (= "REQ-P2-INGRESS-003/redirect-and-leader-hints"
+           (violated "protocol_v2_ingress" (assoc place-redir :state-unmutated false))))
+    (is (= "REQ-P2-INGRESS-003/redirect-and-leader-hints"
+           (violated "protocol_v2_ingress" (assoc place-redir :leader-hint 0))))
+    (is (= "REQ-P2-INGRESS-003/redirect-and-leader-hints"
+           (violated "protocol_v2_ingress" (assoc place-redir :endpoint-hint ""))))
+    (is (= "REQ-P2-INGRESS-003/redirect-and-leader-hints"
+           (violated "protocol_v2_ingress" (assoc local-redir :route-epoch 0))))
+    (is (= "REQ-P2-INGRESS-003/redirect-and-leader-hints"
+           (violated "protocol_v2_ingress" (assoc place-redir :follow-redirect-ok false))))
+    (is (= "REQ-P2-BASE-001/ttl-barrier-and-dedup"
+           (violated "protocol_v2_ingress" (assoc local-ttl :zombie-resurrected true))))
+    (is (= "REQ-P2-BASE-001/ttl-barrier-and-dedup"
+           (violated "protocol_v2_ingress" (assoc place-mux :zombie-resurrected true))))
+    (is (= "REQ-P2-BASE-001/ttl-barrier-and-dedup"
+           (violated "protocol_v2_ingress" (assoc place-ttl :ttl-expired-absent false))))
+    (is (= "REQ-P2-BASE-001/ttl-barrier-and-dedup"
+           (violated "protocol_v2_ingress" (assoc place-ttl :dedup-hits 0))))
+    (is (= "REQ-P2-BASE-001/ttl-barrier-and-dedup"
+           (violated "protocol_v2_ingress" (assoc local-ttl :dedup-replay-exact false))))
+    (is (= "REQ-P2-BASE-001/ttl-barrier-and-dedup"
+           (violated "protocol_v2_ingress" (assoc place-ttl :expire-batch-committed false))))
+    (is (= "REQ-P2-BASE-001/ttl-barrier-and-dedup"
+           (violated "protocol_v2_ingress" (assoc local-ttl :expire-batch-committed true))))
+    (is (= "REQ-P2-INGRESS-004/topology-pending-isolation"
+           (violated "protocol_v2_ingress" (assoc place-topo :pending-exposed true))))
+    (is (= "REQ-P2-INGRESS-004/topology-pending-isolation"
+           (violated "protocol_v2_ingress" (assoc local-mux :pending-exposed true))))
+    (is (= "REQ-P2-INGRESS-004/topology-pending-isolation"
+           (violated "protocol_v2_ingress" (assoc local-topo :topo-query-ok false))))
+    (is (= "REQ-P2-INGRESS-004/topology-pending-isolation"
+           (violated "protocol_v2_ingress" (assoc place-topo :topo-bad-shard-rejected false))))
+    (is (= "REQ-P2-OPS-002/fixed-v2-metrics-cardinality"
+           (violated "protocol_v2_ingress" (assoc local-metrics :v2-series-count 23))))
+    (is (= "REQ-P2-OPS-002/fixed-v2-metrics-cardinality"
+           (violated "protocol_v2_ingress" (assoc place-metrics :v2-json-key-count 25))))
+    (is (= "REQ-P2-OPS-002/fixed-v2-metrics-cardinality"
+           (violated "protocol_v2_ingress" (assoc place-metrics :v2-metrics-keys-match false))))
+    (is (= "control/ingress-matrix-completeness"
+           (violated "protocol_v2_ingress" (assoc local-mux :status "wrong-status"))))
+    (is (= "control/ingress-matrix-completeness"
+           (violated "protocol_v2_ingress" (assoc place-metrics :status "wrong-status"))))
+    (is (= "control/ingress-matrix-completeness"
+           (violated "protocol_v2_ingress" (assoc local-wrong :v1-ok true))))
+    (is (= "control/ingress-matrix-completeness"
+           (violated "protocol_v2_ingress" (assoc local-mux :wrong-shard-rejected true))))
+    (is (= "control/ingress-matrix-completeness"
+           (violated "protocol_v2_ingress" (assoc local-mux :state-unmutated true))))
+    (is (= "control/ingress-matrix-completeness"
+           (violated "protocol_v2_ingress" (assoc local-mux :redirect-status-ok true))))
+    (is (= "control/ingress-matrix-completeness"
+           (violated "protocol_v2_ingress" (assoc local-mux :dedup-hits 1))))
+    (is (= "control/ingress-matrix-completeness"
+           (violated "protocol_v2_ingress" (assoc local-mux :topo-query-ok true))))))
+

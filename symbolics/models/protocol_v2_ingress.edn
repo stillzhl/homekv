@@ -1,0 +1,138 @@
+;; Spec 0009 M9-T2. Bounded 2x6 ingress x scenario matrix over real Data Plane v2
+;; server ingress: local ShardRequestHandler vs multi-group PlacementNode::data_plane_handler
+;; (wrapping ReplicatedShardRequestHandler) over serve_stream_v2 / serve_stream_v2_with_metrics.
+;; Exercises dual-version v1/v2 stream multiplexing, pre-routing WrongShard isolation before
+;; catalog/storage lookup, NotCommittedVoter & NotLeader RouteRedirect hints, replicated TTL
+;; read-time ExpireBatch barriers (zero zombie resurrection) + IdempotencyToken deduplication,
+;; TopologyQuery committed-only pending_movement isolation, and fixed-cardinality 24-series
+;; DataPlaneV2MetricsSnapshot invariants under shard/key churn.
+{:schema/version 1 :id "homekv/protocol-v2-ingress-contracts"
+ :domains {:ingress ["local-adapter" "placement-multi-group"]
+           :scenario ["v1-v2-mux" "wrong-shard-first" "not-owner-or-leader-redirect"
+                      "ttl-barrier-and-dedup" "topology-pending-isolation" "fixed-metrics-series"]}
+ :observations {:status :text
+                :v1-ok :bool
+                :v2-ok :bool
+                :v1-strict-rejected-v2 :bool
+                :wrong-shard-rejected :bool
+                :state-unmutated :bool
+                :catalog-counters-unmutated :bool
+                :redirect-status-ok :bool
+                :not-voter-redirected :bool
+                :not-leader-redirected :bool
+                :leader-hint :nat
+                :endpoint-hint :text
+                :route-epoch :nat
+                :follow-redirect-ok :bool
+                :ttl-expired-absent :bool
+                :zombie-resurrected :bool
+                :expire-batch-committed :bool
+                :dedup-hits :nat
+                :dedup-replay-exact :bool
+                :topo-query-ok :bool
+                :topo-bad-shard-rejected :bool
+                :pending-exposed :bool
+                :v2-series-count :nat
+                :v2-json-key-count :nat
+                :v2-metrics-keys-match :bool}
+ :invariants
+ [{:id "REQ-P2-WIRE-001/v1-v2-stream-multiplexing"
+   :assert [:implies [:= :scenario "v1-v2-mux"]
+            [:and [:= :v1-ok true]
+                  [:= :v2-ok true]
+                  [:= :v1-strict-rejected-v2 true]]]}
+  {:id "REQ-P2-INGRESS-001/wrong-shard-before-routing"
+   :assert [:implies [:= :scenario "wrong-shard-first"]
+            [:and [:= :wrong-shard-rejected true]
+                  [:= :state-unmutated true]
+                  [:= :catalog-counters-unmutated true]
+                  [:= :redirect-status-ok false]]]}
+  {:id "REQ-P2-INGRESS-003/redirect-and-leader-hints"
+   :assert [:implies [:= :scenario "not-owner-or-leader-redirect"]
+            [:and [:= :redirect-status-ok true]
+                  [:= :not-voter-redirected true]
+                  [:= :state-unmutated true]
+                  [:< 0 :leader-hint]
+                  [:not [:= :endpoint-hint ""]]
+                  [:< 0 :route-epoch]
+                  [:= :follow-redirect-ok true]
+                  [:implies [:= :ingress "placement-multi-group"]
+                   [:= :not-leader-redirected true]]
+                  [:implies [:= :ingress "local-adapter"]
+                   [:= :not-leader-redirected false]]]]}
+  {:id "REQ-P2-BASE-001/ttl-barrier-and-dedup"
+   :assert [:and
+            [:= :zombie-resurrected false]
+            [:implies [:= :scenario "ttl-barrier-and-dedup"]
+             [:and [:= :ttl-expired-absent true]
+                   [:<= 1 :dedup-hits]
+                   [:= :dedup-replay-exact true]
+                   [:implies [:= :ingress "placement-multi-group"]
+                    [:= :expire-batch-committed true]]
+                   [:implies [:= :ingress "local-adapter"]
+                    [:= :expire-batch-committed false]]]]]}
+  {:id "REQ-P2-INGRESS-004/topology-pending-isolation"
+   :assert [:and
+            [:= :pending-exposed false]
+            [:implies [:= :scenario "topology-pending-isolation"]
+             [:and [:= :topo-query-ok true]
+                   [:= :topo-bad-shard-rejected true]]]]}
+  {:id "REQ-P2-OPS-002/fixed-v2-metrics-cardinality"
+   :assert [:and
+            [:= :v2-series-count 24]
+            [:= :v2-json-key-count 24]
+            [:= :v2-metrics-keys-match true]]}
+  {:id "control/ingress-matrix-completeness"
+   :assert [:and
+            [:implies [:not [:= :scenario "v1-v2-mux"]]
+             [:and [:= :v1-ok false]
+                   [:= :v2-ok false]
+                   [:= :v1-strict-rejected-v2 false]]]
+            [:implies [:not [:= :scenario "wrong-shard-first"]]
+             [:and [:= :wrong-shard-rejected false]
+                   [:= :catalog-counters-unmutated false]]]
+            [:implies [:not [:or [:= :scenario "wrong-shard-first"]
+                                 [:= :scenario "not-owner-or-leader-redirect"]]]
+             [:= :state-unmutated false]]
+            [:implies [:not [:= :scenario "not-owner-or-leader-redirect"]]
+             [:and [:= :redirect-status-ok false]
+                   [:= :not-voter-redirected false]
+                   [:= :not-leader-redirected false]
+                   [:= :leader-hint 0]
+                   [:= :endpoint-hint ""]
+                   [:= :route-epoch 0]
+                   [:= :follow-redirect-ok false]]]
+            [:implies [:not [:= :scenario "ttl-barrier-and-dedup"]]
+             [:and [:= :ttl-expired-absent false]
+                   [:= :expire-batch-committed false]
+                   [:= :dedup-hits 0]
+                   [:= :dedup-replay-exact false]]]
+            [:implies [:not [:= :scenario "topology-pending-isolation"]]
+             [:and [:= :topo-query-ok false]
+                   [:= :topo-bad-shard-rejected false]]]
+            [:implies [:= :ingress "local-adapter"]
+             [:and [:implies [:= :scenario "v1-v2-mux"]
+                    [:= :status "local-v1-v2-mux-ok"]]
+                   [:implies [:= :scenario "wrong-shard-first"]
+                    [:= :status "local-wrong-shard-first-ok"]]
+                   [:implies [:= :scenario "not-owner-or-leader-redirect"]
+                    [:= :status "local-not-voter-redirect-ok"]]
+                   [:implies [:= :scenario "ttl-barrier-and-dedup"]
+                    [:= :status "local-ttl-and-dedup-ok"]]
+                   [:implies [:= :scenario "topology-pending-isolation"]
+                    [:= :status "local-topology-pending-isolated-ok"]]
+                   [:implies [:= :scenario "fixed-metrics-series"]
+                    [:= :status "local-fixed-metrics-24-ok"]]]]
+            [:implies [:= :ingress "placement-multi-group"]
+             [:and [:implies [:= :scenario "v1-v2-mux"]
+                    [:= :status "placement-v1-v2-mux-ok"]]
+                   [:implies [:= :scenario "wrong-shard-first"]
+                    [:= :status "placement-wrong-shard-first-ok"]]
+                   [:implies [:= :scenario "not-owner-or-leader-redirect"]
+                    [:= :status "placement-voter-and-leader-redirect-ok"]]
+                   [:implies [:= :scenario "ttl-barrier-and-dedup"]
+                    [:= :status "placement-ttl-barrier-and-dedup-ok"]]
+                   [:implies [:= :scenario "topology-pending-isolation"]
+                    [:= :status "placement-topology-pending-isolated-ok"]]
+                   [:implies [:= :scenario "fixed-metrics-series"]
+                    [:= :status "placement-fixed-metrics-24-ok"]]]]]}]}
