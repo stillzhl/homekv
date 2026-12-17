@@ -1,0 +1,137 @@
+;; Spec 0008 M8-T3. Bounded 2x6 path x scenario matrix over 3-replica
+;; HomeKvStateMachine, HomeKvSnapshotBuilder, and HomeKvRaftLogStore.
+;; Exercises replicated Data Model v2 across all 6 types, CAS version
+;; preservation, WrongType isolation, Snapshot v1->v2 read-upgrade, fail-closed
+;; Snapshot v2 structural rejection, ExpireBatch parity, and WAL vs Snapshot v2
+;; + tail equivalence.
+{:schema/version 1 :id "homekv/replicated-data-contracts"
+ :domains {:path ["wal-replay" "snapshot-v2-tail"]
+           :scenario ["rich-types" "cas-version" "wrong-type-isolation"
+                      "v1-snapshot-upgrade" "corrupt-v2-reject"
+                      "expire-batch-parity"]}
+ :observations {:status :text
+                :initial-digest :text
+                :leader-digest :text
+                :follower-a-digest :text
+                :follower-b-digest :text
+                :recovery-digest :text
+                :wal-parity-digest :text
+                :leader-applied :nat
+                :follower-a-applied :nat
+                :follower-b-applied :nat
+                :recovery-applied :nat
+                :key-count :nat
+                :logical-bytes :nat
+                :expected-bytes :nat
+                :structural-ok :bool
+                :snapshot-version :nat
+                :cas-final-version :nat
+                :wrong-type-rejected :bool
+                :pre-wt-digest :text
+                :pre-wt-version :nat
+                :post-wt-version :nat
+                :pre-wt-bytes :nat
+                :v1-upgraded-version :nat
+                :v1-upgraded-expires-none :bool
+                :v1-upgraded-clock-ms :nat
+                :v1-upgraded-structural-ok :bool
+                :corrupt-rejected :bool
+                :prior-digest :text
+                :after-corrupt-digest :text
+                :prior-applied :nat
+                :after-corrupt-applied :nat
+                :expired-count :nat
+                :kept-key-live :bool
+                :logical-clock-ms :nat}
+ :invariants
+ [{:id "REQ-DM-BASE-001/replica-digest-agreement"
+   :assert [:and
+            [:not [:= :leader-digest ""]]
+            [:not [:= :follower-a-digest ""]]
+            [:not [:= :follower-b-digest ""]]
+            [:= :follower-a-digest :leader-digest]
+            [:= :follower-b-digest :leader-digest]
+            [:< 0 :leader-applied]
+            [:= :follower-a-applied :leader-applied]
+            [:= :follower-b-applied :leader-applied]]}
+  {:id "REQ-DM-SNAP-001/wal-vs-snapshot-v2-parity"
+   :assert [:and
+            [:= :structural-ok true]
+            [:not [:= :recovery-digest ""]]
+            [:= :recovery-digest :leader-digest]
+            [:= :recovery-digest :wal-parity-digest]
+            [:= :recovery-applied :leader-applied]
+            [:= :logical-bytes :expected-bytes]
+            [:implies [:= :path "snapshot-v2-tail"]
+             [:= :snapshot-version 2]]]}
+  {:id "REQ-DM-SNAP-002/v1-upgrade-and-structural-guard"
+   :assert [:and
+            [:implies [:= :scenario "v1-snapshot-upgrade"]
+             [:and [:= :v1-upgraded-version 1]
+                   [:= :v1-upgraded-expires-none true]
+                   [:= :v1-upgraded-clock-ms 0]
+                   [:= :v1-upgraded-structural-ok true]]]
+            [:implies [:= :scenario "corrupt-v2-reject"]
+             [:and [:= :corrupt-rejected true]
+                   [:not [:= :prior-digest ""]]
+                   [:= :after-corrupt-digest :prior-digest]
+                   [:= :after-corrupt-digest :leader-digest]
+                   [:< 0 :prior-applied]
+                   [:= :after-corrupt-applied :prior-applied]
+                   [:= :after-corrupt-applied :leader-applied]]]
+            [:implies [:not [:= :scenario "corrupt-v2-reject"]]
+             [:= :corrupt-rejected false]]]}
+  {:id "REQ-DM-TYPE-002/replicated-wrong-type-isolation"
+   :assert [:and
+            [:implies [:= :scenario "wrong-type-isolation"]
+             [:and [:= :wrong-type-rejected true]
+                   [:not [:= :pre-wt-digest ""]]
+                   [:= :leader-digest :pre-wt-digest]
+                   [:= :follower-a-digest :pre-wt-digest]
+                   [:= :follower-b-digest :pre-wt-digest]
+                   [:= :post-wt-version :pre-wt-version]
+                   [:<= 1 :pre-wt-version]
+                   [:= :logical-bytes :pre-wt-bytes]
+                   [:< 0 :pre-wt-bytes]]]
+            [:implies [:not [:= :scenario "wrong-type-isolation"]]
+             [:= :wrong-type-rejected false]]]}
+  {:id "control/scenario-completeness"
+   :assert [:and
+            [:not [:= :initial-digest ""]]
+            [:not [:= :leader-digest :initial-digest]]
+            [:< 0 :logical-bytes]
+            [:implies [:= :path "wal-replay"] [:= :snapshot-version 0]]
+            [:implies [:= :path "snapshot-v2-tail"] [:= :snapshot-version 2]]
+            [:implies [:= :scenario "rich-types"]
+             [:and [:= :status "converged"]
+                   [:= :key-count 6]
+                   [:= :leader-applied 9]
+                   [:= :logical-clock-ms 108]]]
+            [:implies [:= :scenario "cas-version"]
+             [:and [:= :status "cas-converged"]
+                   [:= :key-count 1]
+                   [:= :leader-applied 7]
+                   [:= :cas-final-version 3]
+                   [:= :logical-clock-ms 206]]]
+            [:implies [:= :scenario "wrong-type-isolation"]
+             [:and [:= :status "wrong-type"]
+                   [:= :key-count 3]
+                   [:= :leader-applied 7]
+                   [:= :logical-clock-ms 320]]]
+            [:implies [:= :scenario "v1-snapshot-upgrade"]
+             [:and [:= :status "upgraded"]
+                   [:= :key-count 3]
+                   [:= :leader-applied 5]
+                   [:= :logical-clock-ms 600]]]
+            [:implies [:= :scenario "corrupt-v2-reject"]
+             [:and [:= :status "rejected"]
+                   [:= :key-count 4]
+                   [:= :leader-applied 5]
+                   [:= :logical-clock-ms 130]]]
+            [:implies [:= :scenario "expire-batch-parity"]
+             [:and [:= :status "expired"]
+                   [:= :key-count 2]
+                   [:= :leader-applied 7]
+                   [:= :expired-count 2]
+                   [:= :kept-key-live true]
+                   [:= :logical-clock-ms 1500]]]]}]}

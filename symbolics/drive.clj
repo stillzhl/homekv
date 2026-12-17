@@ -99,8 +99,8 @@
         recipe (model/digest [pin (mapv #(file-hash (path %))
                                        ["plan.edn" "drive.clj" "run" "propose" "verify"
                                         "check.clj" "models.clj" "relation.clj" "probe"
-                                        "models/architecture.edn" "models/structure.edn" "models/requests.edn" "models/snapshot.edn" "models/snapshot_lifecycle.edn" "models/wal.edn" "models/corruption.edn" "models/recovery_ops.edn" "models/data_model.edn" "models/shard_engine.edn"
-                                        "probes/observations.rs" "probes/wal.rs" "probes/snapshot_lifecycle.rs" "probes/corruption.rs" "probes/recovery_ops.rs" "probes/data_model.rs" "probes/shard_engine.rs" "probes/structure/Cargo.toml"
+                                        "models/architecture.edn" "models/structure.edn" "models/requests.edn" "models/snapshot.edn" "models/snapshot_lifecycle.edn" "models/wal.edn" "models/corruption.edn" "models/recovery_ops.edn" "models/data_model.edn" "models/shard_engine.edn" "models/replicated_data.edn"
+                                        "probes/observations.rs" "probes/wal.rs" "probes/snapshot_lifecycle.rs" "probes/corruption.rs" "probes/recovery_ops.rs" "probes/data_model.rs" "probes/shard_engine.rs" "probes/replicated_data.rs" "probes/structure/Cargo.toml"
                                         "probes/structure/Cargo.lock" "probes/structure/src/imports.rs" "probes/structure/src/main.rs"])])
         policy {:schema/version 1 :accepted-states #{:accepted} :producers #{"homekv-local"}
                 :recipe-digest recipe :max-age-seconds 3600}

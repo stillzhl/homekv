@@ -5,13 +5,12 @@
  :approval "stillzhl/homekv/pull/116"
  :tasks [{:id "M8-T1" :depends-on #{} :merged "0dfa1433117c0471a248e3fb258f8c6fb84fdd2c"}
          {:id "M8-T2" :depends-on #{"M8-T1"} :merged "2899a02e683dab6936423a966109f934cec285ed"}
-         {:id "M8-T3" :depends-on #{"M8-T1" "M8-T2"}}
+         {:id "M8-T3" :depends-on #{"M8-T1" "M8-T2"} :merged "43a270570ba781235a8fbf8b1bbd1c3ddb70a7d6"}
          {:id "M8-T4" :depends-on #{"M8-T3"}}
          {:id "M8-T5" :depends-on #{"M8-T3" "M8-T4"}}
          {:id "M8-T6" :depends-on #{"M8-T1" "M8-T2" "M8-T3" "M8-T4" "M8-T5"}}]
- :pilot {:id "M8-T3-raft-state-machine-v2"
-         :parent "M8-T3"
-         :requirements ["REQ-DM-BASE-001" "REQ-DM-TYPE-001" "REQ-DM-CAS-001"
-                        "REQ-DM-SNAP-001" "REQ-DM-OPS-001"]
-         :files #{"src/raft.rs" "tests/m5_corruption.rs"
-                  "tests/m8_data_model_replicated.rs"}}}
+ :pilot {:id "M8-T4-deterministic-ttl"
+         :parent "M8-T4"
+         :requirements ["REQ-DM-BASE-006" "REQ-DM-TTL-001" "REQ-DM-TTL-002"
+                        "REQ-DM-TTL-005" "REQ-DM-CAS-003" "REQ-DM-OPS-001"]
+         :files #{"src/raft.rs" "tests/m8_deterministic_ttl.rs"}}}

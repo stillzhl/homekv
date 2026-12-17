@@ -10,7 +10,7 @@ own Nomos obligation. Production builds have no JVM dependency.
 
 [The formal gate](formal/README.md) runs induction for a fixed three-voter
 shard, proves equivalence of the extracted Rust snapshot rejection guards
-to the admission specification, executes the ten Rust models and requires
+to the admission specification, executes the eleven Rust models and requires
 Nomos to allow the tested tree. See the linked guide for assumptions,
 counterexamples and the separate GitHub ruleset.
 
@@ -46,7 +46,7 @@ digests, Nomos dependency and evidence evaluation, process supervisor and
 patch admission. The finite predicate language in [relation.clj](relation.clj)
 is a HomeKV extension. No changes to Axiom are required.
 
-`check` runs all ten models on a commit. It prints the path to a fresh
+`check` runs all eleven models on a commit. It prints the path to a fresh
 evidence directory, then the decision. Exit 0 means complete and allowed,
 2 means a counterexample, and 3 means insufficient coverage. Invalid data,
 setup failures and failed commands also return nonzero. Inspect
@@ -95,6 +95,7 @@ necessary conditions. The source requirements remain in
 | [WAL inspection and bounded recovery](models/recovery_ops.edn) | 14 purge × scenario cases | Cross unpurged and purged WAL directories across healthy, orphan-staging, torn-tail, trunc-acked, bitflip-sealed, missing-segment and corrupt-meta states. Verify `inspect_wal_dir` never mutates disk, classifies torn tails distinctly from corruption, matches open admission, bounds post-purge replay and keeps storage metric keys fixed. |
 | [Data model v2 contracts](models/data_model.edn) | 36 initial × operation cases | Cross absent, bytes-text, bytes-int, int64, hash and zset states against set-nx, cas-ver-mismatch, incr, hset, zadd-gt-ch and dedup-retry. Verify monotonic live versions, failed CAS and WrongType preservation, runtime type isolation, exact `logical_bytes` and structural invariants, deterministic `state_digest()` replay and duplicate token deduplication. |
 | [Local shard contracts](models/shard_engine.edn) | 12 route × operation cases | Cross owned and wrong-shard routes against put-get-legacy, cas-if-absent, incr, hset-hdel-empty, ttl-expire-simclock and dedup-retry on local `ShardEngine`. Verify `WrongShard` isolation, inline `ShardMetrics`/`DataModelMetricsSnapshot` `logical_bytes` and type-count parity, `SimClock` deterministic replay, and fixed 22-field metrics cardinality. |
+| [Replicated data contracts](models/replicated_data.edn) | 12 path × scenario cases | Cross WAL replay and mid-stream Snapshot v2 + tail paths across rich-types, cas-version, wrong-type-isolation, v1-snapshot-upgrade, corrupt-v2-reject and expire-batch-parity on 3-replica `HomeKvStateMachine` + `HomeKvSnapshotBuilder` + `HomeKvRaftLogStore`. Verify 3-replica `state_digest()` and `last_applied` convergence, WAL vs Snapshot v2 parity, v1 upgrade and structural v2 rejection, and replicated `WrongType` isolation. |
 
 ### One rule in use
 
@@ -174,7 +175,7 @@ Use a base that is an ancestor of the candidate. The pilot permits exactly
 `src/raft.rs` and `tests/m5_snapshot_admission.rs`. The one-shot process
 worker replays those committed blobs in a disposable copy of the base.
 Axiom checks the proposal, content digests and actual patch. The trusted
-recipe pins the regression corpus, runs formatting, the ten models,
+recipe pins the regression corpus, runs formatting, the eleven models,
 focused tests, the complete locked Rust suite and Clippy. The controller
 recomputes the relations from raw evidence before calling Nomos. The
 directory also contains `report.edn`, `scenario.edn` and verification logs.
