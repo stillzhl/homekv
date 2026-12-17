@@ -482,3 +482,167 @@
            (violated "shard_engine" (assoc owned-dedup :dedup-hits 0))))
     (is (= "control/route-completeness"
            (violated "shard_engine" (assoc wrong-ttl :secondary-status "not-expired"))))))
+
+(deftest replicated-data-contracts
+  (let [spec (models/data (io/file models/here "models/replicated_data.edn"))
+        paths ["wal-replay" "snapshot-v2-tail"]
+        scenarios ["rich-types" "cas-version" "wrong-type-isolation"
+                   "v1-snapshot-upgrade" "corrupt-v2-reject" "expire-batch-parity"]
+        rows (vec (for [path paths
+                        scenario scenarios
+                        :let [snap? (= path "snapshot-v2-tail")
+                              init-dig (str "init-" scenario)
+                              final-dig (str "final-" scenario)
+                              applied (case scenario
+                                        "rich-types" 9
+                                        "cas-version" 7
+                                        "wrong-type-isolation" 7
+                                        "v1-snapshot-upgrade" 5
+                                        "corrupt-v2-reject" 5
+                                        "expire-batch-parity" 7)
+                              key-count (case scenario
+                                          "rich-types" 6
+                                          "cas-version" 1
+                                          "wrong-type-isolation" 3
+                                          "v1-snapshot-upgrade" 3
+                                          "corrupt-v2-reject" 4
+                                          "expire-batch-parity" 2)
+                              clock-ms (case scenario
+                                         "rich-types" 108
+                                         "cas-version" 206
+                                         "wrong-type-isolation" 320
+                                         "v1-snapshot-upgrade" 600
+                                         "corrupt-v2-reject" 130
+                                         "expire-batch-parity" 1500)
+                              bytes (case scenario
+                                      "rich-types" 85
+                                      "cas-version" 7
+                                      "wrong-type-isolation" 34
+                                      "v1-snapshot-upgrade" 29
+                                      "corrupt-v2-reject" 47
+                                      "expire-batch-parity" 24)
+                              status (case scenario
+                                       "rich-types" "converged"
+                                       "cas-version" "cas-converged"
+                                       "wrong-type-isolation" "wrong-type"
+                                       "v1-snapshot-upgrade" "upgraded"
+                                       "corrupt-v2-reject" "rejected"
+                                       "expire-batch-parity" "expired")
+                              wt? (= scenario "wrong-type-isolation")
+                              v1? (= scenario "v1-snapshot-upgrade")
+                              corrupt? (= scenario "corrupt-v2-reject")
+                              exp? (= scenario "expire-batch-parity")]]
+                    {:path path
+                     :scenario scenario
+                     :status status
+                     :initial-digest init-dig
+                     :leader-digest final-dig
+                     :follower-a-digest final-dig
+                     :follower-b-digest final-dig
+                     :recovery-digest final-dig
+                     :wal-parity-digest final-dig
+                     :leader-applied applied
+                     :follower-a-applied applied
+                     :follower-b-applied applied
+                     :recovery-applied applied
+                     :key-count key-count
+                     :logical-bytes bytes
+                     :expected-bytes bytes
+                     :structural-ok true
+                     :snapshot-version (if snap? 2 0)
+                     :cas-final-version (if (= scenario "cas-version") 3 0)
+                     :wrong-type-rejected wt?
+                     :pre-wt-digest (if wt? final-dig "none")
+                     :pre-wt-version (if wt? 1 0)
+                     :post-wt-version (if wt? 1 0)
+                     :pre-wt-bytes (if wt? bytes 0)
+                     :v1-upgraded-version (if v1? 1 0)
+                     :v1-upgraded-expires-none v1?
+                     :v1-upgraded-clock-ms 0
+                     :v1-upgraded-structural-ok v1?
+                     :corrupt-rejected corrupt?
+                     :prior-digest (if corrupt? final-dig "none")
+                     :after-corrupt-digest (if corrupt? final-dig "none")
+                     :prior-applied (if corrupt? applied 0)
+                     :after-corrupt-applied (if corrupt? applied 0)
+                     :expired-count (if exp? 2 0)
+                     :kept-key-live exp?
+                     :logical-clock-ms clock-ms}))
+        find-row (fn [path scenario]
+                   (first (filter #(and (= (:path %) path) (= (:scenario %) scenario)) rows)))
+        rich-wal (find-row "wal-replay" "rich-types")
+        rich-snap (find-row "snapshot-v2-tail" "rich-types")
+        cas-snap (find-row "snapshot-v2-tail" "cas-version")
+        wt-wal (find-row "wal-replay" "wrong-type-isolation")
+        v1-wal (find-row "wal-replay" "v1-snapshot-upgrade")
+        corrupt-snap (find-row "snapshot-v2-tail" "corrupt-v2-reject")
+        exp-snap (find-row "snapshot-v2-tail" "expire-batch-parity")]
+    (is (= 12 (count rows)))
+    (is (= :allow (:result (relation/check spec rows))))
+    (is (= "REQ-DM-BASE-001/replica-digest-agreement"
+           (violated "replicated_data" (assoc rich-wal :follower-a-digest "diverged"))))
+    (is (= "REQ-DM-BASE-001/replica-digest-agreement"
+           (violated "replicated_data" (assoc rich-wal :follower-b-digest "diverged"))))
+    (is (= "REQ-DM-BASE-001/replica-digest-agreement"
+           (violated "replicated_data" (assoc rich-wal :follower-b-applied 8))))
+    (is (= "REQ-DM-BASE-001/replica-digest-agreement"
+           (violated "replicated_data" (assoc rich-wal :leader-digest ""))))
+    (is (= "REQ-DM-SNAP-001/wal-vs-snapshot-v2-parity"
+           (violated "replicated_data" (assoc rich-snap :recovery-digest "diverged"))))
+    (is (= "REQ-DM-SNAP-001/wal-vs-snapshot-v2-parity"
+           (violated "replicated_data" (assoc rich-snap :wal-parity-digest "diverged"))))
+    (is (= "REQ-DM-SNAP-001/wal-vs-snapshot-v2-parity"
+           (violated "replicated_data" (assoc rich-snap :recovery-applied 8))))
+    (is (= "REQ-DM-SNAP-001/wal-vs-snapshot-v2-parity"
+           (violated "replicated_data" (assoc rich-snap :logical-bytes 999))))
+    (is (= "REQ-DM-SNAP-001/wal-vs-snapshot-v2-parity"
+           (violated "replicated_data" (assoc rich-snap :structural-ok false))))
+    (is (= "REQ-DM-SNAP-001/wal-vs-snapshot-v2-parity"
+           (violated "replicated_data" (assoc rich-snap :snapshot-version 1))))
+    (is (= "REQ-DM-SNAP-002/v1-upgrade-and-structural-guard"
+           (violated "replicated_data" (assoc v1-wal :v1-upgraded-version 0))))
+    (is (= "REQ-DM-SNAP-002/v1-upgrade-and-structural-guard"
+           (violated "replicated_data" (assoc v1-wal :v1-upgraded-expires-none false))))
+    (is (= "REQ-DM-SNAP-002/v1-upgrade-and-structural-guard"
+           (violated "replicated_data" (assoc v1-wal :v1-upgraded-clock-ms 50))))
+    (is (= "REQ-DM-SNAP-002/v1-upgrade-and-structural-guard"
+           (violated "replicated_data" (assoc v1-wal :v1-upgraded-structural-ok false))))
+    (is (= "REQ-DM-SNAP-002/v1-upgrade-and-structural-guard"
+           (violated "replicated_data" (assoc corrupt-snap :corrupt-rejected false))))
+    (is (= "REQ-DM-SNAP-002/v1-upgrade-and-structural-guard"
+           (violated "replicated_data" (assoc corrupt-snap :after-corrupt-digest "mutated"))))
+    (is (= "REQ-DM-SNAP-002/v1-upgrade-and-structural-guard"
+           (violated "replicated_data" (assoc corrupt-snap :after-corrupt-applied 10))))
+    (is (= "REQ-DM-SNAP-002/v1-upgrade-and-structural-guard"
+           (violated "replicated_data" (assoc rich-wal :corrupt-rejected true))))
+    (is (= "REQ-DM-TYPE-002/replicated-wrong-type-isolation"
+           (violated "replicated_data" (assoc wt-wal :wrong-type-rejected false))))
+    (is (= "REQ-DM-TYPE-002/replicated-wrong-type-isolation"
+           (violated "replicated_data" (assoc wt-wal :pre-wt-digest "changed"))))
+    (is (= "REQ-DM-TYPE-002/replicated-wrong-type-isolation"
+           (violated "replicated_data" (assoc wt-wal :post-wt-version 2))))
+    (is (= "REQ-DM-TYPE-002/replicated-wrong-type-isolation"
+           (violated "replicated_data" (assoc wt-wal :pre-wt-bytes 1))))
+    (is (= "REQ-DM-TYPE-002/replicated-wrong-type-isolation"
+           (violated "replicated_data" (assoc rich-wal :wrong-type-rejected true))))
+    (is (= "control/scenario-completeness"
+           (violated "replicated_data" (assoc rich-wal :snapshot-version 2))))
+    (is (= "control/scenario-completeness"
+           (violated "replicated_data" (assoc rich-wal :key-count 5))))
+    (is (= "control/scenario-completeness"
+           (violated "replicated_data" (assoc cas-snap :cas-final-version 2))))
+    (is (= "control/scenario-completeness"
+           (violated "replicated_data" (assoc exp-snap :expired-count 1))))
+    (is (= "control/scenario-completeness"
+           (violated "replicated_data" (assoc exp-snap :kept-key-live false))))
+    (is (= "control/scenario-completeness"
+           (violated "replicated_data" (assoc wt-wal :status "converged"))))
+    (is (= "control/scenario-completeness"
+           (violated "replicated_data"
+                     (assoc rich-wal
+                            :leader-digest (:initial-digest rich-wal)
+                            :follower-a-digest (:initial-digest rich-wal)
+                            :follower-b-digest (:initial-digest rich-wal)
+                            :recovery-digest (:initial-digest rich-wal)
+                            :wal-parity-digest (:initial-digest rich-wal)))))))
+
