@@ -1255,7 +1255,7 @@
         local-metrics (find-row "local-adapter" "fixed-metrics-series")
         place-metrics (find-row "placement-multi-group" "fixed-metrics-series")]
     (is (= 12 (count rows)))
-    (is (= 15 (count models/models)))
+    (is (= 16 (count models/models)))
     (is (= :allow (:result (relation/check spec rows))))
     (is (= "REQ-P2-WIRE-001/v1-v2-stream-multiplexing"
            (violated "protocol_v2_ingress" (assoc local-mux :v1-ok false))))
@@ -1333,4 +1333,200 @@
            (violated "protocol_v2_ingress" (assoc local-mux :dedup-hits 1))))
     (is (= "control/ingress-matrix-completeness"
            (violated "protocol_v2_ingress" (assoc local-mux :topo-query-ok true))))))
+
+(deftest client-sdk-contracts
+  (let [spec (models/data (io/file models/here "models/client_sdk.edn"))
+        transports ["sim-transport" "tcp-loopback"]
+        scenarios ["pipelined-cancel-safety"
+                   "monotonic-route-convergence"
+                   "default-dedup-retry-once"
+                   "untokenized-ambiguous-fail-closed"
+                   "domain-error-fast-fail"
+                   "dst-purity-and-fixed-metrics"]
+        rows (vec (for [transport transports
+                        scenario scenarios
+                        :let [sim? (= transport "sim-transport")
+                              pipe? (= scenario "pipelined-cancel-safety")
+                              route? (= scenario "monotonic-route-convergence")
+                              dedup? (= scenario "default-dedup-retry-once")
+                              ambig? (= scenario "untokenized-ambiguous-fail-closed")
+                              domerr? (= scenario "domain-error-fast-fail")
+                              dst? (= scenario "dst-purity-and-fixed-metrics")
+                              status (if sim?
+                                       (case scenario
+                                         "pipelined-cancel-safety" "sim-pipelined-cancel-ok"
+                                         "monotonic-route-convergence" "sim-monotonic-route-ok"
+                                         "default-dedup-retry-once" "sim-dedup-retry-once-ok"
+                                         "untokenized-ambiguous-fail-closed" "sim-ambiguous-fail-closed-ok"
+                                         "domain-error-fast-fail" "sim-domain-fast-fail-ok"
+                                         "dst-purity-and-fixed-metrics" "sim-dst-purity-metrics-ok")
+                                       (case scenario
+                                         "pipelined-cancel-safety" "tcp-pipelined-cancel-ok"
+                                         "monotonic-route-convergence" "tcp-monotonic-route-ok"
+                                         "default-dedup-retry-once" "tcp-dedup-retry-once-ok"
+                                         "untokenized-ambiguous-fail-closed" "tcp-ambiguous-fail-closed-ok"
+                                         "domain-error-fast-fail" "tcp-domain-fast-fail-ok"
+                                         "dst-purity-and-fixed-metrics" "tcp-purity-metrics-ok"))
+                              retries-transport (cond
+                                                  dedup? 2
+                                                  ambig? 2
+                                                  (and dst? sim?) 10
+                                                  :else 0)
+                              retries-total (cond
+                                              route? 2
+                                              dedup? 2
+                                              ambig? 2
+                                              (and dst? sim?) 10
+                                              :else 0)
+                              tokens-minted (cond
+                                              dedup? 2
+                                              domerr? 1
+                                              dst? 12
+                                              :else 0)]]
+                    {:transport transport
+                     :scenario scenario
+                     :status status
+                     :in-flight-at-rest 0
+                     :pipelined-concurrent-ok pipe?
+                     :cancelled-mid-flight pipe?
+                     :sibling-after-cancel-ok pipe?
+                     :no-reconnect-on-cancel pipe?
+                     :coalesced-topology-ok route?
+                     :topology-refreshes (if route? 1 0)
+                     :nonvoter-redirect-converged route?
+                     :follower-redirect-converged route?
+                     :redirects-received (if route? 2 0)
+                     :epoch-regressed false
+                     :stale-redirect-rejected route?
+                     :token-reused-identical dedup?
+                     :dedup-hits (if dedup? 2 0)
+                     :double-applied false
+                     :ambiguous-fail-closed ambig?
+                     :ambiguous-retries 0
+                     :safe-read-write-retried ambig?
+                     :wrong-type-fast-fail domerr?
+                     :wrong-shard-fast-fail domerr?
+                     :domain-errors-received (if domerr? 1 0)
+                     :retries-transport retries-transport
+                     :retries-total retries-total
+                     :tokens-minted tokens-minted
+                     :purity-audit-ok dst?
+                     :dst-replay-parity (boolean (and dst? sim?))
+                     :churn-verified dst?
+                     :metrics-series-count 17
+                     :metrics-json-key-count 17
+                     :metrics-keys-match true}))
+        find-row (fn [transport scenario]
+                   (first (filter #(and (= (:transport %) transport) (= (:scenario %) scenario)) rows)))
+        sim-pipe (find-row "sim-transport" "pipelined-cancel-safety")
+        tcp-pipe (find-row "tcp-loopback" "pipelined-cancel-safety")
+        sim-route (find-row "sim-transport" "monotonic-route-convergence")
+        tcp-route (find-row "tcp-loopback" "monotonic-route-convergence")
+        sim-dedup (find-row "sim-transport" "default-dedup-retry-once")
+        tcp-dedup (find-row "tcp-loopback" "default-dedup-retry-once")
+        sim-ambig (find-row "sim-transport" "untokenized-ambiguous-fail-closed")
+        tcp-ambig (find-row "tcp-loopback" "untokenized-ambiguous-fail-closed")
+        sim-dom (find-row "sim-transport" "domain-error-fast-fail")
+        tcp-dom (find-row "tcp-loopback" "domain-error-fast-fail")
+        sim-dst (find-row "sim-transport" "dst-purity-and-fixed-metrics")
+        tcp-dst (find-row "tcp-loopback" "dst-purity-and-fixed-metrics")]
+    (is (= 12 (count rows)))
+    (is (= 16 (count models/models)))
+    (is (= :allow (:result (relation/check spec rows))))
+    (is (= "REQ-P2-SDK-003/pipelined-cancel-safety"
+           (violated "client_sdk" (assoc sim-pipe :in-flight-at-rest 1))))
+    (is (= "REQ-P2-SDK-003/pipelined-cancel-safety"
+           (violated "client_sdk" (assoc tcp-route :in-flight-at-rest 1))))
+    (is (= "REQ-P2-SDK-003/pipelined-cancel-safety"
+           (violated "client_sdk" (assoc sim-pipe :pipelined-concurrent-ok false))))
+    (is (= "REQ-P2-SDK-003/pipelined-cancel-safety"
+           (violated "client_sdk" (assoc tcp-pipe :cancelled-mid-flight false))))
+    (is (= "REQ-P2-SDK-003/pipelined-cancel-safety"
+           (violated "client_sdk" (assoc tcp-pipe :sibling-after-cancel-ok false))))
+    (is (= "REQ-P2-SDK-003/pipelined-cancel-safety"
+           (violated "client_sdk" (assoc sim-pipe :no-reconnect-on-cancel false))))
+    (is (= "REQ-P2-SDK-003/pipelined-cancel-safety"
+           (violated "client_sdk" (assoc tcp-pipe :retries-transport 1))))
+    (is (= "REQ-P2-SDK-002/monotonic-route-convergence"
+           (violated "client_sdk" (assoc sim-route :epoch-regressed true))))
+    (is (= "REQ-P2-SDK-002/monotonic-route-convergence"
+           (violated "client_sdk" (assoc tcp-pipe :epoch-regressed true))))
+    (is (= "REQ-P2-SDK-002/monotonic-route-convergence"
+           (violated "client_sdk" (assoc sim-route :coalesced-topology-ok false))))
+    (is (= "REQ-P2-SDK-002/monotonic-route-convergence"
+           (violated "client_sdk" (assoc tcp-route :topology-refreshes 3))))
+    (is (= "REQ-P2-SDK-002/monotonic-route-convergence"
+           (violated "client_sdk" (assoc sim-route :nonvoter-redirect-converged false))))
+    (is (= "REQ-P2-SDK-002/monotonic-route-convergence"
+           (violated "client_sdk" (assoc tcp-route :follower-redirect-converged false))))
+    (is (= "REQ-P2-SDK-002/monotonic-route-convergence"
+           (violated "client_sdk" (assoc sim-route :redirects-received 1))))
+    (is (= "REQ-P2-SDK-002/monotonic-route-convergence"
+           (violated "client_sdk" (assoc tcp-route :stale-redirect-rejected false))))
+    (is (= "REQ-P2-SDK-001/default-dedup-retry-once"
+           (violated "client_sdk" (assoc sim-dedup :double-applied true))))
+    (is (= "REQ-P2-SDK-001/default-dedup-retry-once"
+           (violated "client_sdk" (assoc tcp-ambig :double-applied true))))
+    (is (= "REQ-P2-SDK-001/default-dedup-retry-once"
+           (violated "client_sdk" (assoc tcp-dedup :token-reused-identical false))))
+    (is (= "REQ-P2-SDK-001/default-dedup-retry-once"
+           (violated "client_sdk" (assoc sim-dedup :dedup-hits 1))))
+    (is (= "REQ-P2-SDK-001/default-dedup-retry-once"
+           (violated "client_sdk" (assoc tcp-dedup :retries-transport 1))))
+    (is (= "REQ-P2-SDK-001/default-dedup-retry-once"
+           (violated "client_sdk" (assoc sim-dedup :tokens-minted 1))))
+    (is (= "REQ-P2-SDK-004/untokenized-ambiguous-and-fast-fail"
+           (violated "client_sdk" (assoc sim-ambig :ambiguous-fail-closed false))))
+    (is (= "REQ-P2-SDK-004/untokenized-ambiguous-and-fast-fail"
+           (violated "client_sdk" (assoc tcp-ambig :ambiguous-retries 1))))
+    (is (= "REQ-P2-SDK-004/untokenized-ambiguous-and-fast-fail"
+           (violated "client_sdk" (assoc sim-ambig :safe-read-write-retried false))))
+    (is (= "REQ-P2-SDK-004/untokenized-ambiguous-and-fast-fail"
+           (violated "client_sdk" (assoc tcp-ambig :retries-transport 1))))
+    (is (= "REQ-P2-SDK-004/untokenized-ambiguous-and-fast-fail"
+           (violated "client_sdk" (assoc tcp-ambig :retries-total 1))))
+    (is (= "REQ-P2-SDK-004/untokenized-ambiguous-and-fast-fail"
+           (violated "client_sdk" (assoc sim-ambig :tokens-minted 1))))
+    (is (= "REQ-P2-SDK-004/untokenized-ambiguous-and-fast-fail"
+           (violated "client_sdk" (assoc sim-dom :wrong-type-fast-fail false))))
+    (is (= "REQ-P2-SDK-004/untokenized-ambiguous-and-fast-fail"
+           (violated "client_sdk" (assoc tcp-dom :wrong-shard-fast-fail false))))
+    (is (= "REQ-P2-SDK-004/untokenized-ambiguous-and-fast-fail"
+           (violated "client_sdk" (assoc sim-dom :domain-errors-received 0))))
+    (is (= "REQ-P2-SDK-004/untokenized-ambiguous-and-fast-fail"
+           (violated "client_sdk" (assoc tcp-dom :retries-total 1))))
+    (is (= "REQ-P2-BASE-005/dst-purity-and-replay-parity"
+           (violated "client_sdk" (assoc sim-dst :purity-audit-ok false))))
+    (is (= "REQ-P2-BASE-005/dst-purity-and-replay-parity"
+           (violated "client_sdk" (assoc tcp-dst :purity-audit-ok false))))
+    (is (= "REQ-P2-BASE-005/dst-purity-and-replay-parity"
+           (violated "client_sdk" (assoc sim-dst :dst-replay-parity false))))
+    (is (= "REQ-P2-BASE-005/dst-purity-and-replay-parity"
+           (violated "client_sdk" (assoc tcp-dst :dst-replay-parity true))))
+    (is (= "REQ-P2-BASE-005/dst-purity-and-replay-parity"
+           (violated "client_sdk" (assoc tcp-dst :churn-verified false))))
+    (is (= "REQ-P2-BASE-005/dst-purity-and-replay-parity"
+           (violated "client_sdk" (assoc sim-dst :retries-transport 0))))
+    (is (= "REQ-P2-OPS-002/fixed-client-metrics-cardinality"
+           (violated "client_sdk" (assoc sim-dst :metrics-series-count 16))))
+    (is (= "REQ-P2-OPS-002/fixed-client-metrics-cardinality"
+           (violated "client_sdk" (assoc tcp-dst :metrics-json-key-count 18))))
+    (is (= "REQ-P2-OPS-002/fixed-client-metrics-cardinality"
+           (violated "client_sdk" (assoc sim-pipe :metrics-keys-match false))))
+    (is (= "control/client-sdk-matrix-completeness"
+           (violated "client_sdk" (assoc sim-pipe :status "wrong-status"))))
+    (is (= "control/client-sdk-matrix-completeness"
+           (violated "client_sdk" (assoc tcp-dst :status "wrong-status"))))
+    (is (= "control/client-sdk-matrix-completeness"
+           (violated "client_sdk" (assoc sim-route :pipelined-concurrent-ok true))))
+    (is (= "control/client-sdk-matrix-completeness"
+           (violated "client_sdk" (assoc sim-pipe :coalesced-topology-ok true))))
+    (is (= "control/client-sdk-matrix-completeness"
+           (violated "client_sdk" (assoc sim-pipe :dedup-hits 1))))
+    (is (= "control/client-sdk-matrix-completeness"
+           (violated "client_sdk" (assoc sim-pipe :ambiguous-fail-closed true))))
+    (is (= "control/client-sdk-matrix-completeness"
+           (violated "client_sdk" (assoc sim-pipe :wrong-type-fast-fail true))))
+    (is (= "control/client-sdk-matrix-completeness"
+           (violated "client_sdk" (assoc sim-pipe :purity-audit-ok true))))))
 
