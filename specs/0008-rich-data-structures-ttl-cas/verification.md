@@ -1,6 +1,6 @@
 # Spec 0008 — Rich Data Structures, Deterministic TTL, CAS, and Replicated Deduplication Verification
 
-- Status: Accepted
+- Status: Verified (2026-12-17, identity `25042d34f71e2ec0f85c8682eb8eb1fb814b3b09`)
 - Requirements: `requirements.md`
 - Design: `design.md`
 - Tasks: `tasks.md`
@@ -25,13 +25,13 @@ Retained evidence in `docs/m8-verification-evidence.md` records:
 
 | Requirement | Required evidence | State |
 |---|---|---|
-| `REQ-DM-BASE-001..006` | M3/M5 linearizability & ack boundaries preserved, pure deterministic `apply()`, DST readiness (`Clock`/`SeededRng`/`state_digest`), `ShardEngine` + Raft inline accounting, full M0–M5 gates pass | pending |
-| `REQ-DM-TYPE-001..009` | Rich types (`Bytes`, `Int64`, `Hash`, `List`, `Set`, `ZSet`), `TotalF64`, `WrongType` preservation, empty-container deletion, bounds, `logical_bytes` (§4) | pending |
-| `REQ-DM-TTL-001..006` | Leader-stamped `command_ts_ms`, skewed-clock failover continuity, read-time expiry barrier, active sweep race safety, replay/snapshot equivalence (§5) | pending |
-| `REQ-DM-CAS-001..004` | `SetCondition` & `DeleteCondition` predicates, post-expiry evaluation, monotonic `version`, failed-CAS non-mutation (§6) | pending |
-| `REQ-DM-DEDUP-001..005` | Replicated `DedupTable`, leader-failover retry idempotency, conflict/window-expired errors, snapshot/WAL survival, bounded eviction (§7) | pending |
-| `REQ-DM-SNAP-001..003` | Snapshot v2 round-trip, v1 read-upgrade, fail-closed structural corruption, Axiom `install_snapshot` AST proof preserved (§8) | pending |
-| `REQ-DM-OPS-001..002` | `DataModelMetricsSnapshot` coverage & fixed cardinality invariant under key/client churn (§9) | pending |
+| `REQ-DM-BASE-001..006` | M3/M5 linearizability & ack boundaries preserved, pure deterministic `apply()`, DST readiness (`Clock`/`SeededRng`/`state_digest`), `ShardEngine` + Raft inline accounting, full M0–M5 gates pass | pass (`515/515` cargo tests, M0 3/3 smoke, M3 RF=3 3/3 runs, M4 64-group `overlayfs` & 1,024-group `tmpfs`, M5 100k recovery `626 ms` debug / `80 ms` release, DST purity audit, Axiom `40` theorems / `9` controls / `homekv/component-boundaries`; `docs/m8-verification-evidence.md`) |
+| `REQ-DM-TYPE-001..009` | Rich types (`Bytes`, `Int64`, `Hash`, `List`, `Set`, `ZSet`), `TotalF64`, `WrongType` preservation, empty-container deletion, bounds, `logical_bytes` (§4) | pass (`33` `data_model::tests::*`, `m8_shard_engine_v2.rs` 16 tests, `m8_data_model_replicated.rs` 16 tests, Nomos `data-model-contracts` 36/36, `local-shard-contracts` 12/12, `replicated-data-contracts` 12/12; `docs/m8-verification-evidence.md`) |
+| `REQ-DM-TTL-001..006` | Leader-stamped `command_ts_ms`, skewed-clock failover continuity, read-time expiry barrier, active sweep race safety, replay/snapshot equivalence (§5) | pass (`m8_deterministic_ttl.rs` 13 tests, `m8_data_model_replicated.rs` TTL/replay tests, `m8_shard_engine_v2.rs` `SimClock`/sweep tests, Nomos `deterministic-ttl-contracts` 12/12; `docs/m8-verification-evidence.md`) |
+| `REQ-DM-CAS-001..004` | `SetCondition` & `DeleteCondition` predicates, post-expiry evaluation, monotonic `version`, failed-CAS non-mutation (§6) | pass (`m8_data_model_replicated.rs`, `m8_deterministic_ttl.rs`, `m8_shard_engine_v2.rs`, `data_model::tests::*`, Nomos `data-model-contracts` & `deterministic-ttl-contracts`; `docs/m8-verification-evidence.md`) |
+| `REQ-DM-DEDUP-001..005` | Replicated `DedupTable`, leader-failover retry idempotency, conflict/window-expired errors, snapshot/WAL survival, bounded eviction (§7) | pass (`m8_idempotency_and_metrics.rs` 13 tests, `m8_data_model_replicated.rs`, `m8_shard_engine_v2.rs`, `data_model::tests::*`, Nomos `replicated-dedup-and-metrics` 12/12; `docs/m8-verification-evidence.md`) |
+| `REQ-DM-SNAP-001..003` | Snapshot v2 round-trip, v1 read-upgrade, fail-closed structural corruption, Axiom `install_snapshot` AST proof preserved (§8) | pass (`m8_data_model_replicated.rs` Snapshot v2/v1/corruption/same-position tests, `m5_snapshot_*` & `m5_corruption` suites, `admission.rs` 0-diff vs `b754a66`, Axiom 40 theorems & Nomos `install-and-reopen` 72/72; `docs/m8-verification-evidence.md`) |
+| `REQ-DM-OPS-001..002` | `DataModelMetricsSnapshot` coverage & fixed cardinality invariant under key/client churn (§9) | pass (`m8_idempotency_and_metrics.rs` 22-series & churn test, `m8_data_model_replicated.rs`, `m8_shard_engine_v2.rs`, `data_model::tests::test_metrics_fixed_cardinality_under_key_and_client_churn`, Nomos `local-shard-contracts` & `replicated-dedup-and-metrics`; `docs/m8-verification-evidence.md`) |
 
 ## 4. Rich data types, `WrongType`, `TotalF64`, and memory accounting verification
 
