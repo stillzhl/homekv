@@ -28,15 +28,23 @@
 //! current leader's driver.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use openraft::{Config, ServerState};
+use openraft::{Config, Raft, ServerState};
+use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio::time::interval;
 
+use crate::data_model::{Clock, SystemClock};
+use crate::data_plane::{CodecLimitsV2, TopologySnapshot};
+use crate::data_plane_runtime::{
+    serve_listener_v2_with_metrics, DataPlaneV2Metrics, RuntimeError, RuntimeLimits,
+    TopologyProvider,
+};
 use crate::movement::{
     LiveMembershipOperator, LocalReplicaJanitor, MovementDriver, MovementDriverConfig,
     MovementMetrics,
@@ -45,12 +53,12 @@ use crate::movement_admission::{MovementWorkAdmission, MovementWorkConfig};
 use crate::placement::{CatalogState, EligibleNode};
 use crate::placement_raft::PlacementCatalogGroup;
 use crate::raft::{HomeKvRaftConfig, HomeKvStateMachine, RaftNode, RaftNodeId};
+use crate::raft_data_plane::{PlacementNodeDataPlaneHandler, ReplicatedShardRequestHandler};
 use crate::raft_network::HomeKvRaftNetworkFactory;
 use crate::raft_observability::HomeKvReplicaObserver;
 use crate::raft_storage::HomeKvRaftLogStore;
 use crate::raft_transport::{BootstrapNode, TestLinkController, ThreeNodeBootstrap};
 use crate::routing::RouteRedirectMetrics;
-use openraft::Raft;
 
 /// Configuration for [`PlacementNode`].
 #[derive(Clone, Debug)]
@@ -803,9 +811,195 @@ impl PlacementNode {
             .map(|replica| replica.log_store.clone())
     }
 
+    /// Build a multi-group Data Plane v2 handler serving `serving_node_id`
+    /// over this node's committed catalog, hosted shard Raft groups, and
+    /// shared redirect counters.
+    pub fn data_plane_handler(
+        &self,
+        serving_node_id: RaftNodeId,
+        data_endpoints: BTreeMap<RaftNodeId, String>,
+        max_inflight_per_shard: usize,
+        clock: Arc<dyn Clock>,
+    ) -> PlacementNodeDataPlaneHandler {
+        let mut shard_handlers = BTreeMap::new();
+        let mut shard_rafts = BTreeMap::new();
+        for (shard_id, replicas) in &self.groups {
+            let rafts: BTreeMap<RaftNodeId, Raft<HomeKvRaftConfig>> = replicas
+                .iter()
+                .map(|(node_id, replica)| (*node_id, replica.raft.clone()))
+                .collect();
+            shard_rafts.insert(*shard_id, rafts);
+
+            if let Some(replica) = replicas.get(&serving_node_id) {
+                let handler = ReplicatedShardRequestHandler::new_with_clock(
+                    replica.raft.clone(),
+                    (*replica.state_machine).clone(),
+                    *shard_id,
+                    max_inflight_per_shard,
+                    clock.clone(),
+                );
+                shard_handlers.insert(*shard_id, handler);
+            }
+        }
+        PlacementNodeDataPlaneHandler::new(
+            serving_node_id,
+            self.catalog.clone(),
+            shard_handlers,
+            shard_rafts,
+            data_endpoints,
+            self.redirect_metrics.clone(),
+        )
+    }
+
+    /// Convenience [`PlacementNode::data_plane_handler`] using [`SystemClock`].
+    pub fn data_plane_handler_system_clock(
+        &self,
+        serving_node_id: RaftNodeId,
+        data_endpoints: BTreeMap<RaftNodeId, String>,
+        max_inflight_per_shard: usize,
+    ) -> PlacementNodeDataPlaneHandler {
+        self.data_plane_handler(
+            serving_node_id,
+            data_endpoints,
+            max_inflight_per_shard,
+            Arc::new(SystemClock),
+        )
+    }
+
+    /// Build a [`TopologyProvider`] backed by this node's committed catalog
+    /// and advisory leader hints.
+    pub fn topology_provider(
+        &self,
+        serving_node_id: RaftNodeId,
+        data_endpoints: BTreeMap<RaftNodeId, String>,
+        max_inflight_per_shard: usize,
+        clock: Arc<dyn Clock>,
+    ) -> Arc<dyn TopologyProvider> {
+        Arc::new(self.data_plane_handler(
+            serving_node_id,
+            data_endpoints,
+            max_inflight_per_shard,
+            clock,
+        ))
+    }
+
+    /// Read a committed [`TopologySnapshot`] paired with `data_endpoints`.
+    pub async fn topology_snapshot(
+        &self,
+        serving_node_id: RaftNodeId,
+        data_endpoints: BTreeMap<RaftNodeId, String>,
+    ) -> Option<TopologySnapshot> {
+        let provider =
+            self.topology_provider(serving_node_id, data_endpoints, 1, Arc::new(SystemClock));
+        provider.topology_snapshot(None).await
+    }
+
+    /// Serve Data Plane v1 + v2 multiplexed requests over an already-bound
+    /// TCP listener for `serving_node_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn serve_data_plane_v2_listener(
+        &self,
+        serving_node_id: RaftNodeId,
+        listener: TcpListener,
+        data_endpoints: BTreeMap<RaftNodeId, String>,
+        codec_limits: CodecLimitsV2,
+        runtime_limits: RuntimeLimits,
+        max_inflight_per_shard: usize,
+        clock: Arc<dyn Clock>,
+    ) -> Result<DataPlaneV2ServerHandle, RuntimeError> {
+        let runtime_limits = runtime_limits.validate()?;
+        let local_addr = listener.local_addr()?;
+        let handler = Arc::new(self.data_plane_handler(
+            serving_node_id,
+            data_endpoints,
+            max_inflight_per_shard,
+            clock,
+        ));
+        let metrics = Arc::new(DataPlaneV2Metrics::default());
+        let task = tokio::spawn(serve_listener_v2_with_metrics(
+            listener,
+            handler.clone(),
+            codec_limits,
+            runtime_limits,
+            metrics.clone(),
+        ));
+        Ok(DataPlaneV2ServerHandle {
+            local_addr,
+            handler,
+            metrics,
+            task: Some(task),
+        })
+    }
+
+    /// Bind `bind_addr` and start a Data Plane v2 listener for
+    /// `serving_node_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_data_plane_v2(
+        &self,
+        serving_node_id: RaftNodeId,
+        bind_addr: &str,
+        data_endpoints: BTreeMap<RaftNodeId, String>,
+        codec_limits: CodecLimitsV2,
+        runtime_limits: RuntimeLimits,
+        max_inflight_per_shard: usize,
+        clock: Arc<dyn Clock>,
+    ) -> Result<DataPlaneV2ServerHandle, RuntimeError> {
+        let listener = TcpListener::bind(bind_addr).await?;
+        self.serve_data_plane_v2_listener(
+            serving_node_id,
+            listener,
+            data_endpoints,
+            codec_limits,
+            runtime_limits,
+            max_inflight_per_shard,
+            clock,
+        )
+    }
+
     /// Stop the drive loop. Raft instances shut down on drop.
     pub fn shutdown(self) {
         self.drive_task.abort();
+    }
+}
+
+/// Running Data Plane v2 TCP listener handle attached to a [`PlacementNode`].
+pub struct DataPlaneV2ServerHandle {
+    local_addr: SocketAddr,
+    handler: Arc<PlacementNodeDataPlaneHandler>,
+    metrics: Arc<DataPlaneV2Metrics>,
+    task: Option<JoinHandle<Result<(), RuntimeError>>>,
+}
+
+impl DataPlaneV2ServerHandle {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn endpoint(&self) -> String {
+        self.local_addr.to_string()
+    }
+
+    pub fn handler(&self) -> &Arc<PlacementNodeDataPlaneHandler> {
+        &self.handler
+    }
+
+    pub fn metrics(&self) -> &Arc<DataPlaneV2Metrics> {
+        &self.metrics
+    }
+
+    pub async fn shutdown(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for DataPlaneV2ServerHandle {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
