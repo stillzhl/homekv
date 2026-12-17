@@ -10,7 +10,7 @@ own Nomos obligation. Production builds have no JVM dependency.
 
 [The formal gate](formal/README.md) runs induction for a fixed three-voter
 shard, proves equivalence of the extracted Rust snapshot rejection guards
-to the admission specification, executes the twelve Rust models and requires
+to the admission specification, executes the thirteen Rust models and requires
 Nomos to allow the tested tree. See the linked guide for assumptions,
 counterexamples and the separate GitHub ruleset.
 
@@ -46,7 +46,7 @@ digests, Nomos dependency and evidence evaluation, process supervisor and
 patch admission. The finite predicate language in [relation.clj](relation.clj)
 is a HomeKV extension. No changes to Axiom are required.
 
-`check` runs all twelve models on a commit. It prints the path to a fresh
+`check` runs all thirteen models on a commit. It prints the path to a fresh
 evidence directory, then the decision. Exit 0 means complete and allowed,
 2 means a counterexample, and 3 means insufficient coverage. Invalid data,
 setup failures and failed commands also return nonzero. Inspect
@@ -97,6 +97,7 @@ necessary conditions. The source requirements remain in
 | [Local shard contracts](models/shard_engine.edn) | 12 route × operation cases | Cross owned and wrong-shard routes against put-get-legacy, cas-if-absent, incr, hset-hdel-empty, ttl-expire-simclock and dedup-retry on local `ShardEngine`. Verify `WrongShard` isolation, inline `ShardMetrics`/`DataModelMetricsSnapshot` `logical_bytes` and type-count parity, `SimClock` deterministic replay, and fixed 22-field metrics cardinality. |
 | [Replicated data contracts](models/replicated_data.edn) | 12 path × scenario cases | Cross WAL replay and mid-stream Snapshot v2 + tail paths across rich-types, cas-version, wrong-type-isolation, v1-snapshot-upgrade, corrupt-v2-reject and expire-batch-parity on 3-replica `HomeKvStateMachine` + `HomeKvSnapshotBuilder` + `HomeKvRaftLogStore`. Verify 3-replica `state_digest()` and `last_applied` convergence, WAL vs Snapshot v2 parity, v1 upgrade and structural v2 rejection, and replicated `WrongType` isolation. |
 | [Deterministic TTL contracts](models/deterministic_ttl.edn) | 12 mode × scenario cases | Cross direct-cluster and snapshot-v2-failover modes across clock-skew-monotonic, read-barrier-no-zombie, ttl-command-matrix, cas-post-expiry, sweep-refresh-race and dst-seed-parity over RF=3 `ReplicatedDataRuntime` + `SimClock` + `ProposalClock` + `SeededRng` + `HomeKvStateMachine` + `HomeKvSnapshotBuilder`. Verify monotonic proposal clocks across backward jumps and lagging failovers, zero zombie resurrection after read barriers, post-expiry CAS semantics, refresh-safe active sweep, and identical-seed / Snapshot v2 replay parity. |
+| [Replicated dedup and metrics contracts](models/idempotency_and_metrics.edn) | 12 path × scenario cases | Cross wal-failover and snapshot-v2-install paths across non-idempotent-retry, cached-rejection-retry, payload-conflict, entry-window-eviction, byte-and-client-cap and fixed-metrics-series over RF=3 `ReplicatedDataRuntime` + `HomeKvStateMachine::{with_data_limits, open_with_data_limits}` + `IdempotencySession` + `DataModelMetricsSnapshot::series()` + `HomeKvSnapshotBuilder`. Verify at-most-once retry and payload conflict rejection, 3-voter and WAL/Snapshot v2 recovery parity preserving active dedup entries and `evicted_watermark`, bounded entry/byte/client caps with `IdempotencyWindowExpired`, and fixed 22-series metrics cardinality. |
 
 ### One rule in use
 
@@ -176,7 +177,7 @@ Use a base that is an ancestor of the candidate. The pilot permits exactly
 `src/raft.rs` and `tests/m5_snapshot_admission.rs`. The one-shot process
 worker replays those committed blobs in a disposable copy of the base.
 Axiom checks the proposal, content digests and actual patch. The trusted
-recipe pins the regression corpus, runs formatting, the twelve models,
+recipe pins the regression corpus, runs formatting, the thirteen models,
 focused tests, the complete locked Rust suite and Clippy. The controller
 recomputes the relations from raw evidence before calling Nomos. The
 directory also contains `report.edn`, `scenario.edn` and verification logs.

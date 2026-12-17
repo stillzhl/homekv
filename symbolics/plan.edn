@@ -7,12 +7,12 @@
          {:id "M8-T2" :depends-on #{"M8-T1"} :merged "2899a02e683dab6936423a966109f934cec285ed"}
          {:id "M8-T3" :depends-on #{"M8-T1" "M8-T2"} :merged "43a270570ba781235a8fbf8b1bbd1c3ddb70a7d6"}
          {:id "M8-T4" :depends-on #{"M8-T3"} :merged "d7f555f2241ee3e403f4cdadec1d487730b83c46"}
-         {:id "M8-T5" :depends-on #{"M8-T3" "M8-T4"}}
+         {:id "M8-T5" :depends-on #{"M8-T3" "M8-T4"} :merged "921474fa34b4060d9c48f691f698cc652c7dd46a"}
          {:id "M8-T6" :depends-on #{"M8-T1" "M8-T2" "M8-T3" "M8-T4" "M8-T5"}}]
- :pilot {:id "M8-T5-replicated-dedup-and-metrics"
-         :parent "M8-T5"
-         :requirements ["REQ-DM-DEDUP-001" "REQ-DM-DEDUP-002" "REQ-DM-DEDUP-003"
-                        "REQ-DM-DEDUP-004" "REQ-DM-DEDUP-005" "REQ-DM-OPS-001"
-                        "REQ-DM-OPS-002"]
-         :files #{"src/data_model.rs" "src/raft.rs"
-                  "tests/m8_idempotency_and_metrics.rs"}}}
+ :pilot {:id "M8-T6-verification-handoff"
+         :parent "M8-T6"
+         :requirements ["REQ-DM-BASE-001" "REQ-DM-BASE-006" "REQ-DM-TYPE-001"
+                        "REQ-DM-TTL-001" "REQ-DM-CAS-001" "REQ-DM-DEDUP-001"
+                        "REQ-DM-SNAP-001" "REQ-DM-OPS-001"]
+         :files #{"docs/m8-verification-evidence.md"
+                  "specs/0008-rich-data-structures-ttl-cas/verification.md"}}}
