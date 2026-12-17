@@ -3,6 +3,10 @@ pub mod mvcc;
 pub mod shard_engine;
 pub mod shard_store;
 
+pub use crate::data_model::{
+    Clock, DataCommand, DataError, DataModelLimits, DataModelMetricsSnapshot, DataResponse,
+    IdempotencyToken, SeededRng, SimClock, SystemClock,
+};
 pub use btree_store::BTreeStore;
 pub use mvcc::Mvcc;
 pub use shard_engine::{

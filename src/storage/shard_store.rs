@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::{
-    shard_for_key, Mutation, ShardBatch, ShardEngine, ShardEngineError, ShardEngineResult, ShardId,
-    LOGICAL_SHARD_COUNT,
+    shard_for_key, Clock, DataCommand, DataError, DataModelLimits, DataModelMetricsSnapshot,
+    DataResponse, IdempotencyToken, Mutation, SeededRng, ShardBatch, ShardEngine,
+    ShardEngineResult, ShardId, ShardMetrics, SystemClock, LOGICAL_SHARD_COUNT,
 };
 
 pub const DEFAULT_SHARD_QUEUE_CAPACITY: usize = 1024;
@@ -22,12 +24,30 @@ pub struct ShardStore {
 
 impl ShardStore {
     pub fn spawn(queue_capacity: usize) -> Self {
+        Self::spawn_with_config(
+            queue_capacity,
+            DataModelLimits::default(),
+            Arc::new(SystemClock),
+        )
+    }
+
+    pub fn spawn_with_clock(queue_capacity: usize, clock: Arc<dyn Clock>) -> Self {
+        Self::spawn_with_config(queue_capacity, DataModelLimits::default(), clock)
+    }
+
+    pub fn spawn_with_config(
+        queue_capacity: usize,
+        limits: DataModelLimits,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         assert!(queue_capacity > 0, "shard queue capacity must be positive");
         let shards = (0..LOGICAL_SHARD_COUNT)
             .map(|id| {
-                ShardEngine::spawn(
+                ShardEngine::spawn_with_config(
                     ShardId::new(id).expect("bounded logical shard id"),
                     queue_capacity,
+                    limits,
+                    Arc::clone(&clock),
                 )
             })
             .collect();
@@ -51,6 +71,77 @@ impl ShardStore {
         self.shard(key).get(key).await
     }
 
+    pub async fn execute(
+        &self,
+        op: DataCommand,
+    ) -> ShardEngineResult<Result<DataResponse, DataError>> {
+        self.shard(op.key()).execute(op).await
+    }
+
+    pub async fn try_execute(
+        &self,
+        op: DataCommand,
+    ) -> ShardEngineResult<Result<DataResponse, DataError>> {
+        self.shard(op.key()).try_execute(op).await
+    }
+
+    pub async fn execute_at(
+        &self,
+        now_ms: u64,
+        token: Option<IdempotencyToken>,
+        op: DataCommand,
+    ) -> ShardEngineResult<Result<DataResponse, DataError>> {
+        self.shard(op.key()).execute_at(now_ms, token, op).await
+    }
+
+    pub async fn try_execute_at(
+        &self,
+        now_ms: u64,
+        token: Option<IdempotencyToken>,
+        op: DataCommand,
+    ) -> ShardEngineResult<Result<DataResponse, DataError>> {
+        self.shard(op.key()).try_execute_at(now_ms, token, op).await
+    }
+
+    pub async fn execute_on_shard(
+        &self,
+        shard_id: u16,
+        op: DataCommand,
+    ) -> ShardEngineResult<Result<DataResponse, DataError>> {
+        self.declared_shard(shard_id)?.execute(op).await
+    }
+
+    pub async fn try_execute_on_shard(
+        &self,
+        shard_id: u16,
+        op: DataCommand,
+    ) -> ShardEngineResult<Result<DataResponse, DataError>> {
+        self.declared_shard(shard_id)?.try_execute(op).await
+    }
+
+    pub async fn expire_batch_on_shard(
+        &self,
+        shard_id: u16,
+        as_of_ts_ms: u64,
+        keys: Vec<Vec<u8>>,
+    ) -> ShardEngineResult<u64> {
+        self.declared_shard(shard_id)?
+            .expire_batch(as_of_ts_ms, keys)
+            .await
+    }
+
+    pub async fn collect_expired_on_shard(
+        &self,
+        shard_id: u16,
+        as_of_ts_ms: u64,
+        max_batch: usize,
+        rng: &mut SeededRng,
+    ) -> ShardEngineResult<Vec<Vec<u8>>> {
+        self.declared_shard(shard_id)?
+            .collect_expired(as_of_ts_ms, max_batch, rng)
+            .await
+    }
+
     pub async fn try_get_on_shard(
         &self,
         shard_id: u16,
@@ -68,11 +159,7 @@ impl ShardStore {
         self.declared_shard(shard_id)?.try_put(key, value).await
     }
 
-    pub async fn try_delete_on_shard(
-        &self,
-        shard_id: u16,
-        key: Vec<u8>,
-    ) -> ShardEngineResult<()> {
+    pub async fn try_delete_on_shard(&self, shard_id: u16, key: Vec<u8>) -> ShardEngineResult<()> {
         self.declared_shard(shard_id)?.try_delete(key).await
     }
 
@@ -141,6 +228,21 @@ impl ShardStore {
         Ok(aggregate)
     }
 
+    pub async fn metrics_on_shard(&self, shard_id: u16) -> ShardEngineResult<ShardMetrics> {
+        self.declared_shard(shard_id)?.metrics().await
+    }
+
+    pub async fn metrics_v2_on_shard(
+        &self,
+        shard_id: u16,
+    ) -> ShardEngineResult<DataModelMetricsSnapshot> {
+        self.declared_shard(shard_id)?.metrics_v2().await
+    }
+
+    pub async fn state_digest_on_shard(&self, shard_id: u16) -> ShardEngineResult<u64> {
+        self.declared_shard(shard_id)?.state_digest().await
+    }
+
     pub async fn shutdown(&self) -> ShardEngineResult<()> {
         for shard in &self.shards {
             shard.shutdown().await?;
@@ -158,6 +260,7 @@ impl Default for ShardStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::ShardEngineError;
 
     fn two_keys_same_shard() -> (Vec<u8>, Vec<u8>) {
         let first = b"adapter-key-a".to_vec();

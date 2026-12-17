@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -6,6 +5,11 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use xxhash_rust::xxh3::xxh3_64;
+
+use crate::data_model::{
+    Clock, DataCommand, DataError, DataModelLimits, DataModelMetricsSnapshot, DataResponse,
+    ExpirySweeper, IdempotencyToken, SeededRng, ShardData, SystemClock,
+};
 
 pub const LOGICAL_SHARD_COUNT: u16 = 1024;
 const SHARD_MASK: u64 = (LOGICAL_SHARD_COUNT as u64) - 1;
@@ -111,7 +115,10 @@ impl fmt::Display for ShardEngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ShardEngineError::InvalidShard(id) => {
-                write!(f, "logical shard id {id} is outside 0..{LOGICAL_SHARD_COUNT}")
+                write!(
+                    f,
+                    "logical shard id {id} is outside 0..{LOGICAL_SHARD_COUNT}"
+                )
             }
             ShardEngineError::WrongShard { expected, actual } => write!(
                 f,
@@ -164,8 +171,35 @@ enum Request {
         batch: ShardBatch,
         reply: oneshot::Sender<ShardEngineResult<()>>,
     },
+    Execute {
+        op: DataCommand,
+        reply: oneshot::Sender<ShardEngineResult<Result<DataResponse, DataError>>>,
+    },
+    ExecuteAt {
+        now_ms: u64,
+        token: Option<IdempotencyToken>,
+        op: DataCommand,
+        reply: oneshot::Sender<ShardEngineResult<Result<DataResponse, DataError>>>,
+    },
+    ExpireBatch {
+        as_of_ts_ms: u64,
+        keys: Vec<Vec<u8>>,
+        reply: oneshot::Sender<ShardEngineResult<u64>>,
+    },
+    CollectExpired {
+        as_of_ts_ms: u64,
+        max_batch: usize,
+        rng: SeededRng,
+        reply: oneshot::Sender<ShardEngineResult<(Vec<Vec<u8>>, SeededRng)>>,
+    },
     Metrics {
         reply: oneshot::Sender<ShardEngineResult<OwnerMetrics>>,
+    },
+    MetricsV2 {
+        reply: oneshot::Sender<ShardEngineResult<DataModelMetricsSnapshot>>,
+    },
+    StateDigest {
+        reply: oneshot::Sender<ShardEngineResult<u64>>,
     },
     Shutdown {
         reply: oneshot::Sender<ShardEngineResult<()>>,
@@ -189,32 +223,53 @@ struct OwnerMetrics {
     applied_mutations: u64,
 }
 
-#[derive(Default)]
 struct OwnerState {
-    data: HashMap<Vec<u8>, Vec<u8>>,
-    logical_bytes: usize,
+    data: ShardData,
     applied_mutations: u64,
+    clock: Arc<dyn Clock>,
 }
 
 impl OwnerState {
-    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.data.get(key).cloned()
+    fn new(limits: DataModelLimits, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            data: ShardData::with_limits(limits),
+            applied_mutations: 0,
+            clock,
+        }
+    }
+
+    fn purge_expired_at_clock(&mut self, key: &[u8]) {
+        if let Some(record) = self.data.entries.get(key) {
+            if record.expires_at_ms.is_some() {
+                let now_ms = self.clock.now_ms().max(self.data.logical_clock_ms);
+                if record.is_expired(now_ms) {
+                    if key.len() <= self.data.limits.max_key_bytes {
+                        let _ = self.data.apply_command(
+                            now_ms,
+                            None,
+                            DataCommand::Exists { key: key.to_vec() },
+                        );
+                    } else {
+                        self.data.apply_expire_batch(now_ms, &[key.to_vec()]);
+                    }
+                }
+            }
+        }
+    }
+
+    fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        self.purge_expired_at_clock(key);
+        self.data.get_bytes(key).map(|bytes| bytes.to_vec())
     }
 
     fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
-        let key_len = key.len();
-        let value_len = value.len();
-        match self.data.insert(key, value) {
-            Some(previous) => self.logical_bytes = self.logical_bytes - previous.len() + value_len,
-            None => self.logical_bytes += key_len + value_len,
-        }
+        self.purge_expired_at_clock(&key);
+        self.data.put_bytes_raw(key, value);
         self.applied_mutations += 1;
     }
 
     fn delete(&mut self, key: Vec<u8>) {
-        if let Some(previous) = self.data.remove(&key) {
-            self.logical_bytes -= key.len() + previous.len();
-        }
+        self.data.delete_raw(&key);
         self.applied_mutations += 1;
     }
 
@@ -231,20 +286,88 @@ impl OwnerState {
         }
     }
 
+    fn execute(&mut self, op: DataCommand) -> Result<DataResponse, DataError> {
+        let now_ms = self.clock.now_ms().max(self.data.logical_clock_ms);
+        self.execute_at(now_ms, None, op)
+    }
+
+    fn execute_at(
+        &mut self,
+        now_ms: u64,
+        token: Option<IdempotencyToken>,
+        op: DataCommand,
+    ) -> Result<DataResponse, DataError> {
+        let is_write = !op.is_read_only();
+        let prior_dedup_hits = if token.is_some() {
+            self.data.metrics().dedup_hits
+        } else {
+            0
+        };
+        let outcome = self.data.apply_command(now_ms, token, op);
+        let is_dedup_hit = token.is_some() && self.data.metrics().dedup_hits > prior_dedup_hits;
+        if is_write && outcome.is_ok() && !is_dedup_hit {
+            self.applied_mutations += 1;
+        }
+        outcome
+    }
+
+    fn expire_batch(&mut self, as_of_ts_ms: u64, keys: &[Vec<u8>]) -> u64 {
+        self.data.apply_expire_batch(as_of_ts_ms, keys)
+    }
+
+    fn collect_expired(
+        &self,
+        as_of_ts_ms: u64,
+        max_batch: usize,
+        rng: &mut SeededRng,
+    ) -> Vec<Vec<u8>> {
+        ExpirySweeper::collect_expired(&self.data, as_of_ts_ms, max_batch, rng)
+    }
+
     fn metrics(&self) -> OwnerMetrics {
         OwnerMetrics {
-            key_count: self.data.len(),
-            logical_bytes: self.logical_bytes,
+            key_count: self.data.entries.len(),
+            logical_bytes: usize::try_from(self.data.logical_bytes).unwrap_or(usize::MAX),
             applied_mutations: self.applied_mutations,
         }
+    }
+
+    fn metrics_v2(&self) -> DataModelMetricsSnapshot {
+        self.data.metrics()
+    }
+
+    fn state_digest(&self) -> u64 {
+        self.data.state_digest()
     }
 }
 
 impl ShardEngine {
     pub fn spawn(shard_id: ShardId, queue_capacity: usize) -> Self {
+        Self::spawn_with_config(
+            shard_id,
+            queue_capacity,
+            DataModelLimits::default(),
+            Arc::new(SystemClock),
+        )
+    }
+
+    pub fn spawn_with_clock(
+        shard_id: ShardId,
+        queue_capacity: usize,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self::spawn_with_config(shard_id, queue_capacity, DataModelLimits::default(), clock)
+    }
+
+    pub fn spawn_with_config(
+        shard_id: ShardId,
+        queue_capacity: usize,
+        limits: DataModelLimits,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         assert!(queue_capacity > 0, "shard queue capacity must be positive");
         let (tx, rx) = mpsc::channel(queue_capacity);
-        let owner_task = tokio::spawn(owner_loop(rx));
+        let owner_task = tokio::spawn(owner_loop(rx, limits, clock));
         Self {
             shard_id,
             queue_capacity,
@@ -446,6 +569,143 @@ impl ShardEngine {
         reply_rx.await.map_err(|_| ShardEngineError::OwnerStopped)?
     }
 
+    pub async fn execute(
+        &self,
+        op: DataCommand,
+    ) -> ShardEngineResult<Result<DataResponse, DataError>> {
+        self.validate_key(op.key())?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let _admission = self.admission.read().await;
+            self.ensure_open()?;
+            self.tx
+                .send(Request::Execute {
+                    op,
+                    reply: reply_tx,
+                })
+                .await
+                .map_err(|_| ShardEngineError::Closed)?;
+        }
+        reply_rx.await.map_err(|_| ShardEngineError::OwnerStopped)?
+    }
+
+    pub async fn try_execute(
+        &self,
+        op: DataCommand,
+    ) -> ShardEngineResult<Result<DataResponse, DataError>> {
+        self.validate_key(op.key())?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let _admission = self.admission.read().await;
+            self.ensure_open()?;
+            self.tx
+                .try_send(Request::Execute {
+                    op,
+                    reply: reply_tx,
+                })
+                .map_err(|error| self.map_try_send_error(error))?;
+        }
+        reply_rx.await.map_err(|_| ShardEngineError::OwnerStopped)?
+    }
+
+    pub async fn execute_at(
+        &self,
+        now_ms: u64,
+        token: Option<IdempotencyToken>,
+        op: DataCommand,
+    ) -> ShardEngineResult<Result<DataResponse, DataError>> {
+        self.validate_key(op.key())?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let _admission = self.admission.read().await;
+            self.ensure_open()?;
+            self.tx
+                .send(Request::ExecuteAt {
+                    now_ms,
+                    token,
+                    op,
+                    reply: reply_tx,
+                })
+                .await
+                .map_err(|_| ShardEngineError::Closed)?;
+        }
+        reply_rx.await.map_err(|_| ShardEngineError::OwnerStopped)?
+    }
+
+    pub async fn try_execute_at(
+        &self,
+        now_ms: u64,
+        token: Option<IdempotencyToken>,
+        op: DataCommand,
+    ) -> ShardEngineResult<Result<DataResponse, DataError>> {
+        self.validate_key(op.key())?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let _admission = self.admission.read().await;
+            self.ensure_open()?;
+            self.tx
+                .try_send(Request::ExecuteAt {
+                    now_ms,
+                    token,
+                    op,
+                    reply: reply_tx,
+                })
+                .map_err(|error| self.map_try_send_error(error))?;
+        }
+        reply_rx.await.map_err(|_| ShardEngineError::OwnerStopped)?
+    }
+
+    pub async fn expire_batch(
+        &self,
+        as_of_ts_ms: u64,
+        keys: Vec<Vec<u8>>,
+    ) -> ShardEngineResult<u64> {
+        for key in &keys {
+            self.validate_key(key)?;
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let _admission = self.admission.read().await;
+            self.ensure_open()?;
+            self.tx
+                .send(Request::ExpireBatch {
+                    as_of_ts_ms,
+                    keys,
+                    reply: reply_tx,
+                })
+                .await
+                .map_err(|_| ShardEngineError::Closed)?;
+        }
+        reply_rx.await.map_err(|_| ShardEngineError::OwnerStopped)?
+    }
+
+    pub async fn collect_expired(
+        &self,
+        as_of_ts_ms: u64,
+        max_batch: usize,
+        rng: &mut SeededRng,
+    ) -> ShardEngineResult<Vec<Vec<u8>>> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let _admission = self.admission.read().await;
+            self.ensure_open()?;
+            self.tx
+                .send(Request::CollectExpired {
+                    as_of_ts_ms,
+                    max_batch,
+                    rng: *rng,
+                    reply: reply_tx,
+                })
+                .await
+                .map_err(|_| ShardEngineError::Closed)?;
+        }
+        let (keys, next_rng) = reply_rx
+            .await
+            .map_err(|_| ShardEngineError::OwnerStopped)??;
+        *rng = next_rng;
+        Ok(keys)
+    }
+
     pub async fn metrics(&self) -> ShardEngineResult<ShardMetrics> {
         let (reply_tx, reply_rx) = oneshot::channel();
         {
@@ -468,6 +728,32 @@ impl ShardEngine {
             overload_rejections: self.overload_rejections.load(Ordering::Relaxed),
             applied_mutations: owner.applied_mutations,
         })
+    }
+
+    pub async fn metrics_v2(&self) -> ShardEngineResult<DataModelMetricsSnapshot> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let _admission = self.admission.read().await;
+            self.ensure_open()?;
+            self.tx
+                .send(Request::MetricsV2 { reply: reply_tx })
+                .await
+                .map_err(|_| ShardEngineError::Closed)?;
+        }
+        reply_rx.await.map_err(|_| ShardEngineError::OwnerStopped)?
+    }
+
+    pub async fn state_digest(&self) -> ShardEngineResult<u64> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let _admission = self.admission.read().await;
+            self.ensure_open()?;
+            self.tx
+                .send(Request::StateDigest { reply: reply_tx })
+                .await
+                .map_err(|_| ShardEngineError::Closed)?;
+        }
+        reply_rx.await.map_err(|_| ShardEngineError::OwnerStopped)?
     }
 
     pub async fn shutdown(&self) -> ShardEngineResult<()> {
@@ -534,13 +820,19 @@ impl ShardEngine {
                 .await
                 .map_err(|_| ShardEngineError::Closed)?;
         }
-        entered_rx.await.map_err(|_| ShardEngineError::OwnerStopped)?;
+        entered_rx
+            .await
+            .map_err(|_| ShardEngineError::OwnerStopped)?;
         Ok(release_tx)
     }
 }
 
-async fn owner_loop(mut rx: mpsc::Receiver<Request>) {
-    let mut state = OwnerState::default();
+async fn owner_loop(
+    mut rx: mpsc::Receiver<Request>,
+    limits: DataModelLimits,
+    clock: Arc<dyn Clock>,
+) {
+    let mut state = OwnerState::new(limits, clock);
     while let Some(request) = rx.recv().await {
         match request {
             Request::Get { key, reply } => {
@@ -558,8 +850,41 @@ async fn owner_loop(mut rx: mpsc::Receiver<Request>) {
                 state.apply_batch(batch);
                 let _ = reply.send(Ok(()));
             }
+            Request::Execute { op, reply } => {
+                let _ = reply.send(Ok(state.execute(op)));
+            }
+            Request::ExecuteAt {
+                now_ms,
+                token,
+                op,
+                reply,
+            } => {
+                let _ = reply.send(Ok(state.execute_at(now_ms, token, op)));
+            }
+            Request::ExpireBatch {
+                as_of_ts_ms,
+                keys,
+                reply,
+            } => {
+                let _ = reply.send(Ok(state.expire_batch(as_of_ts_ms, &keys)));
+            }
+            Request::CollectExpired {
+                as_of_ts_ms,
+                max_batch,
+                mut rng,
+                reply,
+            } => {
+                let keys = state.collect_expired(as_of_ts_ms, max_batch, &mut rng);
+                let _ = reply.send(Ok((keys, rng)));
+            }
             Request::Metrics { reply } => {
                 let _ = reply.send(Ok(state.metrics()));
+            }
+            Request::MetricsV2 { reply } => {
+                let _ = reply.send(Ok(state.metrics_v2()));
+            }
+            Request::StateDigest { reply } => {
+                let _ = reply.send(Ok(state.state_digest()));
             }
             Request::Shutdown { reply } => {
                 rx.close();
@@ -622,7 +947,10 @@ mod tests {
     fn shard_id_bounds_are_fixed_to_1024() {
         assert_eq!(ShardId::new(0).unwrap().as_u16(), 0);
         assert_eq!(ShardId::new(1023).unwrap().as_u16(), 1023);
-        assert_eq!(ShardId::new(1024), Err(ShardEngineError::InvalidShard(1024)));
+        assert_eq!(
+            ShardId::new(1024),
+            Err(ShardEngineError::InvalidShard(1024))
+        );
     }
 
     #[test]
@@ -670,7 +998,10 @@ mod tests {
     fn batch_constructor_rejects_empty_and_cross_shard_commands() {
         let key = b"batch-key".to_vec();
         let shard = shard_for_key(&key);
-        assert_eq!(ShardBatch::new(shard, Vec::new()), Err(ShardEngineError::EmptyBatch));
+        assert_eq!(
+            ShardBatch::new(shard, Vec::new()),
+            Err(ShardEngineError::EmptyBatch)
+        );
         let other = key_for_different_shard(shard);
         assert!(matches!(
             ShardBatch::new(
@@ -694,7 +1025,10 @@ mod tests {
             shard,
             keys.iter()
                 .cloned()
-                .map(|key| Mutation::Put { key, value: b"a".to_vec() })
+                .map(|key| Mutation::Put {
+                    key,
+                    value: b"a".to_vec(),
+                })
                 .collect(),
         )
         .unwrap();
@@ -710,7 +1044,10 @@ mod tests {
                         shard,
                         keys.iter()
                             .cloned()
-                            .map(|key| Mutation::Put { key, value: value.to_vec() })
+                            .map(|key| Mutation::Put {
+                                key,
+                                value: value.to_vec(),
+                            })
                             .collect(),
                     )
                     .unwrap();
@@ -749,8 +1086,14 @@ mod tests {
         let batch = ShardBatch::new(
             shard,
             vec![
-                Mutation::Put { key: b.clone(), value: b"x".to_vec() },
-                Mutation::Put { key: b.clone(), value: b"longer".to_vec() },
+                Mutation::Put {
+                    key: b.clone(),
+                    value: b"x".to_vec(),
+                },
+                Mutation::Put {
+                    key: b.clone(),
+                    value: b"longer".to_vec(),
+                },
                 Mutation::Delete { key: a },
             ],
         )
@@ -875,15 +1218,27 @@ mod tests {
         let left = ShardEngine::spawn(left_shard, 8);
         let right = ShardEngine::spawn(right_shard, 8);
         left.put(left_key.clone(), b"left".to_vec()).await.unwrap();
-        right.put(right_key.clone(), b"right".to_vec()).await.unwrap();
+        right
+            .put(right_key.clone(), b"right".to_vec())
+            .await
+            .unwrap();
         assert_eq!(left.get(&left_key).await.unwrap(), Some(b"left".to_vec()));
-        assert_eq!(right.get(&right_key).await.unwrap(), Some(b"right".to_vec()));
+        assert_eq!(
+            right.get(&right_key).await.unwrap(),
+            Some(b"right".to_vec())
+        );
     }
 
     #[test]
     fn mutation_representation_is_deterministic_data() {
-        let a = Mutation::Put { key: b"k".to_vec(), value: b"v".to_vec() };
-        let b = Mutation::Put { key: b"k".to_vec(), value: b"v".to_vec() };
+        let a = Mutation::Put {
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+        };
+        let b = Mutation::Put {
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+        };
         assert_eq!(a, b);
     }
 }
