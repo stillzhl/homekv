@@ -1,8 +1,13 @@
+use crate::data_model::{DataError, DataResponse};
 use crate::data_plane::{
-    decode_prefix, decode_request, encode_response, CodecError, CodecLimits, FrameKind, Response,
-    Status, FRAME_PREFIX_LEN,
+    decode_prefix, decode_prefix_versioned, decode_request, decode_request_v2, encode_response,
+    encode_response_v2, CodecError, CodecLimits, CodecLimitsV2, FrameKind, Request,
+    RequestPayloadV2, RequestV2, Response, ResponsePayloadV2, ResponseV2, Status, TopologySnapshot,
+    FRAME_PREFIX_LEN, MAGIC, VERSION_V1, VERSION_V2,
 };
+use crate::routing::RouteRedirect;
 use async_trait::async_trait;
+use serde_derive::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 use std::io;
@@ -196,6 +201,313 @@ impl HandlerResponse {
 #[async_trait]
 pub trait RequestHandler: Send + Sync + 'static {
     async fn handle(&self, request: crate::data_plane::Request) -> HandlerResponse;
+}
+
+#[async_trait]
+pub trait TopologyProvider: Send + Sync + 'static {
+    async fn topology_snapshot(&self, min_epoch: Option<u64>) -> Option<TopologySnapshot>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandlerResponseV2 {
+    pub status: Status,
+    pub payload: ResponsePayloadV2,
+}
+
+impl HandlerResponseV2 {
+    pub fn new(status: Status, payload: ResponsePayloadV2) -> Self {
+        Self { status, payload }
+    }
+
+    pub fn ok_data(response: DataResponse) -> Self {
+        Self::new(Status::Ok, ResponsePayloadV2::Data(response))
+    }
+
+    pub fn ok_topology(snapshot: TopologySnapshot) -> Self {
+        Self::new(Status::Ok, ResponsePayloadV2::Topology(snapshot))
+    }
+
+    pub fn domain_error(error: DataError) -> Self {
+        Self::new(Status::DomainError, ResponsePayloadV2::DomainError(error))
+    }
+
+    pub fn redirect(redirect: RouteRedirect) -> Self {
+        Self::new(
+            Status::StaleRouteOrNotOwner,
+            ResponsePayloadV2::Redirect(redirect),
+        )
+    }
+
+    pub fn empty(status: Status) -> Self {
+        Self::new(status, ResponsePayloadV2::Empty)
+    }
+}
+
+#[async_trait]
+pub trait RequestHandlerV2: Send + Sync + 'static {
+    async fn handle_v2(&self, request: RequestV2) -> HandlerResponseV2;
+    async fn handle_v1(&self, request: Request) -> HandlerResponse;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct DataPlaneV2MetricsSnapshot {
+    pub v1_frames_accepted: u64,
+    pub v2_frames_accepted: u64,
+    pub v1_frames_rejected: u64,
+    pub v2_frames_rejected: u64,
+    pub unknown_version_frames_rejected: u64,
+    pub requests_accepted: u64,
+    pub requests_rejected: u64,
+    pub v1_completed: u64,
+    pub v2_data_completed: u64,
+    pub v2_topology_completed: u64,
+    pub redirects_sent: u64,
+    pub domain_errors: u64,
+    pub overload_responses: u64,
+    pub closed_responses: u64,
+    pub malformed_errors: u64,
+    pub unsupported_version_errors: u64,
+    pub duplicate_inflight_rejections: u64,
+    pub active_connections: usize,
+    pub peak_connections: usize,
+    pub in_flight_requests: usize,
+    pub peak_in_flight_requests: usize,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    pub handler_latency_ns_total: u64,
+}
+
+impl DataPlaneV2MetricsSnapshot {
+    pub const SERIES_COUNT: usize = 24;
+
+    pub fn series(&self) -> [(&'static str, u64); Self::SERIES_COUNT] {
+        [
+            ("v1_frames_accepted", self.v1_frames_accepted),
+            ("v2_frames_accepted", self.v2_frames_accepted),
+            ("v1_frames_rejected", self.v1_frames_rejected),
+            ("v2_frames_rejected", self.v2_frames_rejected),
+            (
+                "unknown_version_frames_rejected",
+                self.unknown_version_frames_rejected,
+            ),
+            ("requests_accepted", self.requests_accepted),
+            ("requests_rejected", self.requests_rejected),
+            ("v1_completed", self.v1_completed),
+            ("v2_data_completed", self.v2_data_completed),
+            ("v2_topology_completed", self.v2_topology_completed),
+            ("redirects_sent", self.redirects_sent),
+            ("domain_errors", self.domain_errors),
+            ("overload_responses", self.overload_responses),
+            ("closed_responses", self.closed_responses),
+            ("malformed_errors", self.malformed_errors),
+            (
+                "unsupported_version_errors",
+                self.unsupported_version_errors,
+            ),
+            (
+                "duplicate_inflight_rejections",
+                self.duplicate_inflight_rejections,
+            ),
+            ("active_connections", self.active_connections as u64),
+            ("peak_connections", self.peak_connections as u64),
+            ("in_flight_requests", self.in_flight_requests as u64),
+            (
+                "peak_in_flight_requests",
+                self.peak_in_flight_requests as u64,
+            ),
+            ("bytes_read", self.bytes_read),
+            ("bytes_written", self.bytes_written),
+            ("handler_latency_ns_total", self.handler_latency_ns_total),
+        ]
+    }
+
+    pub fn frames_accepted(&self) -> u64 {
+        self.v1_frames_accepted + self.v2_frames_accepted
+    }
+
+    pub fn frames_rejected(&self) -> u64 {
+        self.v1_frames_rejected + self.v2_frames_rejected + self.unknown_version_frames_rejected
+    }
+
+    pub fn v1_frames_total(&self) -> u64 {
+        self.v1_frames_accepted + self.v1_frames_rejected
+    }
+
+    pub fn v2_frames_total(&self) -> u64 {
+        self.v2_frames_accepted + self.v2_frames_rejected
+    }
+
+    pub fn completed_requests(&self) -> u64 {
+        self.v1_completed + self.v2_data_completed + self.v2_topology_completed
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct DataPlaneV2Metrics {
+    v1_frames_accepted: AtomicU64,
+    v2_frames_accepted: AtomicU64,
+    v1_frames_rejected: AtomicU64,
+    v2_frames_rejected: AtomicU64,
+    unknown_version_frames_rejected: AtomicU64,
+    requests_accepted: AtomicU64,
+    requests_rejected: AtomicU64,
+    v1_completed: AtomicU64,
+    v2_data_completed: AtomicU64,
+    v2_topology_completed: AtomicU64,
+    redirects_sent: AtomicU64,
+    domain_errors: AtomicU64,
+    overload_responses: AtomicU64,
+    closed_responses: AtomicU64,
+    malformed_errors: AtomicU64,
+    unsupported_version_errors: AtomicU64,
+    duplicate_inflight_rejections: AtomicU64,
+    active_connections: AtomicUsize,
+    peak_connections: AtomicUsize,
+    in_flight_requests: AtomicUsize,
+    peak_in_flight_requests: AtomicUsize,
+    bytes_read: AtomicU64,
+    bytes_written: AtomicU64,
+    handler_latency_ns_total: AtomicU64,
+}
+
+impl DataPlaneV2Metrics {
+    pub fn snapshot(&self) -> DataPlaneV2MetricsSnapshot {
+        DataPlaneV2MetricsSnapshot {
+            v1_frames_accepted: self.v1_frames_accepted.load(Ordering::Relaxed),
+            v2_frames_accepted: self.v2_frames_accepted.load(Ordering::Relaxed),
+            v1_frames_rejected: self.v1_frames_rejected.load(Ordering::Relaxed),
+            v2_frames_rejected: self.v2_frames_rejected.load(Ordering::Relaxed),
+            unknown_version_frames_rejected: self
+                .unknown_version_frames_rejected
+                .load(Ordering::Relaxed),
+            requests_accepted: self.requests_accepted.load(Ordering::Relaxed),
+            requests_rejected: self.requests_rejected.load(Ordering::Relaxed),
+            v1_completed: self.v1_completed.load(Ordering::Relaxed),
+            v2_data_completed: self.v2_data_completed.load(Ordering::Relaxed),
+            v2_topology_completed: self.v2_topology_completed.load(Ordering::Relaxed),
+            redirects_sent: self.redirects_sent.load(Ordering::Relaxed),
+            domain_errors: self.domain_errors.load(Ordering::Relaxed),
+            overload_responses: self.overload_responses.load(Ordering::Relaxed),
+            closed_responses: self.closed_responses.load(Ordering::Relaxed),
+            malformed_errors: self.malformed_errors.load(Ordering::Relaxed),
+            unsupported_version_errors: self.unsupported_version_errors.load(Ordering::Relaxed),
+            duplicate_inflight_rejections: self
+                .duplicate_inflight_rejections
+                .load(Ordering::Relaxed),
+            active_connections: self.active_connections.load(Ordering::Relaxed),
+            peak_connections: self.peak_connections.load(Ordering::Relaxed),
+            in_flight_requests: self.in_flight_requests.load(Ordering::Relaxed),
+            peak_in_flight_requests: self.peak_in_flight_requests.load(Ordering::Relaxed),
+            bytes_read: self.bytes_read.load(Ordering::Relaxed),
+            bytes_written: self.bytes_written.load(Ordering::Relaxed),
+            handler_latency_ns_total: self.handler_latency_ns_total.load(Ordering::Relaxed),
+        }
+    }
+
+    fn connection_opened(&self) {
+        let current = self.active_connections.fetch_add(1, Ordering::Relaxed) + 1;
+        self.peak_connections.fetch_max(current, Ordering::Relaxed);
+    }
+
+    fn connection_closed(&self) {
+        self.active_connections.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn request_started(&self) {
+        self.requests_accepted.fetch_add(1, Ordering::Relaxed);
+        let current = self.in_flight_requests.fetch_add(1, Ordering::Relaxed) + 1;
+        self.peak_in_flight_requests
+            .fetch_max(current, Ordering::Relaxed);
+    }
+
+    fn record_v1_completion(&self, status: Status, elapsed_ns: u64) {
+        self.in_flight_requests.fetch_sub(1, Ordering::Relaxed);
+        self.v1_completed.fetch_add(1, Ordering::Relaxed);
+        self.handler_latency_ns_total
+            .fetch_add(elapsed_ns, Ordering::Relaxed);
+        self.record_handler_status(status);
+    }
+
+    fn record_v2_completion(&self, is_topology: bool, status: Status, elapsed_ns: u64) {
+        self.in_flight_requests.fetch_sub(1, Ordering::Relaxed);
+        if is_topology {
+            self.v2_topology_completed.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.v2_data_completed.fetch_add(1, Ordering::Relaxed);
+        }
+        self.handler_latency_ns_total
+            .fetch_add(elapsed_ns, Ordering::Relaxed);
+        self.record_handler_status(status);
+    }
+
+    fn record_codec_error(&self, error: &CodecError) {
+        match error {
+            CodecError::UnsupportedVersion(_) => {
+                self.unsupported_version_errors
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                self.malformed_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn record_frame_rejected_version(&self, version: Option<u8>) {
+        match version {
+            Some(VERSION_V1) => {
+                self.v1_frames_rejected.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(VERSION_V2) => {
+                self.v2_frames_rejected.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                self.unknown_version_frames_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn record_handler_status(&self, status: Status) {
+        match status {
+            Status::Overloaded => {
+                self.overload_responses.fetch_add(1, Ordering::Relaxed);
+            }
+            Status::ClosedOrUnavailable => {
+                self.closed_responses.fetch_add(1, Ordering::Relaxed);
+            }
+            Status::StaleRouteOrNotOwner => {
+                self.redirects_sent.fetch_add(1, Ordering::Relaxed);
+            }
+            Status::DomainError => {
+                self.domain_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            Status::MalformedRequest => {
+                self.malformed_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            Status::UnsupportedVersion => {
+                self.unsupported_version_errors
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+}
+
+struct V2ConnectionGuard {
+    metrics: Arc<DataPlaneV2Metrics>,
+}
+
+impl V2ConnectionGuard {
+    fn new(metrics: Arc<DataPlaneV2Metrics>) -> Self {
+        metrics.connection_opened();
+        Self { metrics }
+    }
+}
+
+impl Drop for V2ConnectionGuard {
+    fn drop(&mut self) {
+        self.metrics.connection_closed();
+    }
 }
 
 #[derive(Debug)]
@@ -483,7 +795,9 @@ async fn read_request_frame<R: AsyncRead + Unpin>(
     if first == 0 {
         return Ok(None);
     }
-    metrics.bytes_read.fetch_add(first as u64, Ordering::Relaxed);
+    metrics
+        .bytes_read
+        .fetch_add(first as u64, Ordering::Relaxed);
     read_exact_counted(reader, &mut prefix[1..], metrics).await?;
     let decoded = decode_prefix(&prefix, limits)?;
     if decoded.kind != FrameKind::Request {
@@ -559,6 +873,447 @@ fn correlated_request_id(frame: &[u8]) -> Option<u64> {
     let bytes: [u8; 8] = frame.get(start..end)?.try_into().ok()?;
     let request_id = u64::from_be_bytes(bytes);
     (request_id != 0).then_some(request_id)
+}
+
+pub async fn serve_listener_v2<H: RequestHandlerV2>(
+    listener: TcpListener,
+    handler: Arc<H>,
+    codec_limits: CodecLimitsV2,
+    runtime_limits: RuntimeLimits,
+) -> Result<(), RuntimeError> {
+    serve_listener_v2_with_metrics(
+        listener,
+        handler,
+        codec_limits,
+        runtime_limits,
+        Arc::new(DataPlaneV2Metrics::default()),
+    )
+    .await
+}
+
+pub async fn serve_listener_v2_with_metrics<H: RequestHandlerV2>(
+    listener: TcpListener,
+    handler: Arc<H>,
+    codec_limits: CodecLimitsV2,
+    runtime_limits: RuntimeLimits,
+    metrics: Arc<DataPlaneV2Metrics>,
+) -> Result<(), RuntimeError> {
+    let runtime_limits = runtime_limits.validate()?;
+    loop {
+        let (stream, _) = listener.accept().await?;
+        stream.set_nodelay(true)?;
+        let handler = handler.clone();
+        let metrics = metrics.clone();
+        tokio::spawn(async move {
+            let _ = serve_connection_v2_with_metrics(
+                stream,
+                handler,
+                codec_limits,
+                runtime_limits,
+                metrics,
+            )
+            .await;
+        });
+    }
+}
+
+pub async fn serve_connection_v2<H: RequestHandlerV2>(
+    stream: TcpStream,
+    handler: Arc<H>,
+    codec_limits: CodecLimitsV2,
+    runtime_limits: RuntimeLimits,
+) -> Result<(), RuntimeError> {
+    serve_connection_v2_with_metrics(
+        stream,
+        handler,
+        codec_limits,
+        runtime_limits,
+        Arc::new(DataPlaneV2Metrics::default()),
+    )
+    .await
+}
+
+pub async fn serve_connection_v2_with_metrics<H: RequestHandlerV2>(
+    stream: TcpStream,
+    handler: Arc<H>,
+    codec_limits: CodecLimitsV2,
+    runtime_limits: RuntimeLimits,
+    metrics: Arc<DataPlaneV2Metrics>,
+) -> Result<(), RuntimeError> {
+    serve_stream_v2_with_metrics(stream, handler, codec_limits, runtime_limits, metrics).await
+}
+
+pub async fn serve_stream_v2<S, H>(
+    stream: S,
+    handler: Arc<H>,
+    codec_limits: CodecLimitsV2,
+    runtime_limits: RuntimeLimits,
+) -> Result<(), RuntimeError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    H: RequestHandlerV2,
+{
+    serve_stream_v2_with_metrics(
+        stream,
+        handler,
+        codec_limits,
+        runtime_limits,
+        Arc::new(DataPlaneV2Metrics::default()),
+    )
+    .await
+}
+
+pub async fn serve_stream_v2_with_metrics<S, H>(
+    stream: S,
+    handler: Arc<H>,
+    codec_limits: CodecLimitsV2,
+    runtime_limits: RuntimeLimits,
+    metrics: Arc<DataPlaneV2Metrics>,
+) -> Result<(), RuntimeError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    H: RequestHandlerV2,
+{
+    let runtime_limits = runtime_limits.validate()?;
+    let _connection_guard = V2ConnectionGuard::new(metrics.clone());
+    let semaphore = Arc::new(Semaphore::new(runtime_limits.max_in_flight));
+    let active_request_ids = Arc::new(Mutex::new(HashSet::<u64>::with_capacity(
+        runtime_limits.max_in_flight,
+    )));
+    let (response_tx, response_rx) =
+        mpsc::channel::<Vec<u8>>(runtime_limits.response_queue_capacity);
+    let (mut reader, writer) = tokio::io::split(stream);
+    let writer_metrics = metrics.clone();
+    let writer_task = tokio::spawn(write_responses_v2(writer, response_rx, writer_metrics));
+
+    let read_result = loop {
+        let permit = match semaphore.clone().acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => break Ok(()),
+        };
+
+        let (version, frame) =
+            match read_request_frame_v2(&mut reader, codec_limits, &metrics).await {
+                Ok(Some(frame)) => frame,
+                Ok(None) => {
+                    drop(permit);
+                    break Ok(());
+                }
+                Err(error) => {
+                    drop(permit);
+                    break Err(error);
+                }
+            };
+
+        match version {
+            VERSION_V1 => {
+                let request = match decode_request(&frame, codec_limits.base) {
+                    Ok(request) => {
+                        metrics.v1_frames_accepted.fetch_add(1, Ordering::Relaxed);
+                        request
+                    }
+                    Err(error) => {
+                        drop(permit);
+                        metrics.record_frame_rejected_version(Some(VERSION_V1));
+                        metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
+                        metrics.record_codec_error(&error);
+                        if let Some(request_id) = correlated_request_id(&frame) {
+                            let response = Response {
+                                request_id,
+                                status: match error {
+                                    CodecError::UnsupportedVersion(_) => Status::UnsupportedVersion,
+                                    _ => Status::MalformedRequest,
+                                },
+                                body: Vec::new(),
+                            };
+                            match encode_response(&response, codec_limits.base) {
+                                Ok(encoded) => {
+                                    if response_tx.send(encoded).await.is_err() {
+                                        break Ok(());
+                                    }
+                                    continue;
+                                }
+                                Err(encode_error) => break Err(RuntimeError::Codec(encode_error)),
+                            }
+                        }
+                        break Err(RuntimeError::Codec(error));
+                    }
+                };
+
+                let request_id = request.request_id;
+                {
+                    let mut active = active_request_ids.lock().await;
+                    if !active.insert(request_id) {
+                        drop(active);
+                        drop(permit);
+                        metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
+                        metrics
+                            .duplicate_inflight_rejections
+                            .fetch_add(1, Ordering::Relaxed);
+                        let duplicate = Response {
+                            request_id,
+                            status: Status::DuplicateInflightRequestId,
+                            body: Vec::new(),
+                        };
+                        let encoded = encode_response(&duplicate, codec_limits.base)?;
+                        if response_tx.send(encoded).await.is_err() {
+                            break Ok(());
+                        }
+                        continue;
+                    }
+                }
+
+                metrics.request_started();
+                let handler = handler.clone();
+                let response_tx = response_tx.clone();
+                let active_request_ids = active_request_ids.clone();
+                let request_metrics = metrics.clone();
+                tokio::spawn(async move {
+                    let started = Instant::now();
+                    let handler_response = handler.handle_v1(request).await;
+                    let status = handler_response.status;
+                    let response = Response {
+                        request_id,
+                        status,
+                        body: handler_response.body,
+                    };
+                    let encoded = encode_response(&response, codec_limits.base).or_else(|_| {
+                        encode_response(
+                            &Response {
+                                request_id,
+                                status: Status::InternalError,
+                                body: Vec::new(),
+                            },
+                            codec_limits.base,
+                        )
+                    });
+
+                    active_request_ids.lock().await.remove(&request_id);
+                    if let Ok(encoded) = encoded {
+                        let _ = response_tx.send(encoded).await;
+                    }
+
+                    let elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    request_metrics.record_v1_completion(status, elapsed_ns);
+                    drop(permit);
+                });
+            }
+            VERSION_V2 => {
+                let request = match decode_request_v2(&frame, codec_limits) {
+                    Ok(request) => {
+                        metrics.v2_frames_accepted.fetch_add(1, Ordering::Relaxed);
+                        request
+                    }
+                    Err(error) => {
+                        drop(permit);
+                        metrics.record_frame_rejected_version(Some(VERSION_V2));
+                        metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
+                        metrics.record_codec_error(&error);
+                        if let Some(request_id) = correlated_request_id(&frame) {
+                            let response = ResponseV2 {
+                                request_id,
+                                status: match error {
+                                    CodecError::UnsupportedVersion(_) => Status::UnsupportedVersion,
+                                    _ => Status::MalformedRequest,
+                                },
+                                payload: ResponsePayloadV2::Empty,
+                            };
+                            match encode_response_v2(&response, codec_limits) {
+                                Ok(encoded) => {
+                                    if response_tx.send(encoded).await.is_err() {
+                                        break Ok(());
+                                    }
+                                    continue;
+                                }
+                                Err(encode_error) => break Err(RuntimeError::Codec(encode_error)),
+                            }
+                        }
+                        break Err(RuntimeError::Codec(error));
+                    }
+                };
+
+                let request_id = request.request_id;
+                {
+                    let mut active = active_request_ids.lock().await;
+                    if !active.insert(request_id) {
+                        drop(active);
+                        drop(permit);
+                        metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
+                        metrics
+                            .duplicate_inflight_rejections
+                            .fetch_add(1, Ordering::Relaxed);
+                        let duplicate = ResponseV2 {
+                            request_id,
+                            status: Status::DuplicateInflightRequestId,
+                            payload: ResponsePayloadV2::Empty,
+                        };
+                        let encoded = encode_response_v2(&duplicate, codec_limits)?;
+                        if response_tx.send(encoded).await.is_err() {
+                            break Ok(());
+                        }
+                        continue;
+                    }
+                }
+
+                let is_topology = matches!(request.payload, RequestPayloadV2::TopologyQuery { .. });
+                metrics.request_started();
+                let handler = handler.clone();
+                let response_tx = response_tx.clone();
+                let active_request_ids = active_request_ids.clone();
+                let request_metrics = metrics.clone();
+                tokio::spawn(async move {
+                    let started = Instant::now();
+                    let handler_response = handler.handle_v2(request).await;
+                    let mut status = handler_response.status;
+                    let response = ResponseV2 {
+                        request_id,
+                        status,
+                        payload: handler_response.payload,
+                    };
+                    let encoded = encode_response_v2(&response, codec_limits).or_else(|_| {
+                        status = Status::InternalError;
+                        encode_response_v2(
+                            &ResponseV2 {
+                                request_id,
+                                status: Status::InternalError,
+                                payload: ResponsePayloadV2::Empty,
+                            },
+                            codec_limits,
+                        )
+                    });
+
+                    active_request_ids.lock().await.remove(&request_id);
+                    if let Ok(encoded) = encoded {
+                        let _ = response_tx.send(encoded).await;
+                    }
+
+                    let elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    request_metrics.record_v2_completion(is_topology, status, elapsed_ns);
+                    drop(permit);
+                });
+            }
+            other => {
+                drop(permit);
+                metrics.record_frame_rejected_version(Some(other));
+                metrics
+                    .unsupported_version_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                break Err(RuntimeError::Codec(CodecError::UnsupportedVersion(other)));
+            }
+        }
+    };
+
+    drop(response_tx);
+    let _ = writer_task.await;
+    read_result
+}
+
+fn prefix_version_hint(prefix: &[u8; FRAME_PREFIX_LEN]) -> Option<u8> {
+    if u16::from_be_bytes([prefix[0], prefix[1]]) == MAGIC {
+        Some(prefix[2])
+    } else {
+        None
+    }
+}
+
+async fn read_request_frame_v2<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    limits: CodecLimitsV2,
+    metrics: &DataPlaneV2Metrics,
+) -> Result<Option<(u8, Vec<u8>)>, RuntimeError> {
+    let mut prefix = [0u8; FRAME_PREFIX_LEN];
+    let first = reader.read(&mut prefix[..1]).await?;
+    if first == 0 {
+        return Ok(None);
+    }
+    metrics
+        .bytes_read
+        .fetch_add(first as u64, Ordering::Relaxed);
+    if let Err(error) = read_exact_counted_v2(reader, &mut prefix[1..], metrics).await {
+        metrics.record_frame_rejected_version(None);
+        return Err(RuntimeError::Io(error));
+    }
+    let decoded = match decode_prefix_versioned(&prefix, limits.base) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            metrics.record_frame_rejected_version(prefix_version_hint(&prefix));
+            metrics.record_codec_error(&error);
+            return Err(RuntimeError::Codec(error));
+        }
+    };
+    if decoded.kind != FrameKind::Request {
+        metrics.record_frame_rejected_version(Some(decoded.version));
+        metrics.malformed_errors.fetch_add(1, Ordering::Relaxed);
+        return Err(RuntimeError::UnexpectedFrameKind(decoded.kind));
+    }
+
+    let payload_len = decoded.payload_len as usize;
+    let total = FRAME_PREFIX_LEN.checked_add(payload_len).ok_or_else(|| {
+        metrics.record_frame_rejected_version(Some(decoded.version));
+        metrics.malformed_errors.fetch_add(1, Ordering::Relaxed);
+        RuntimeError::Codec(CodecError::LengthOverflow)
+    })?;
+    let mut frame = Vec::with_capacity(total);
+    frame.extend_from_slice(&prefix);
+    frame.resize(total, 0);
+    if let Err(error) = read_exact_counted_v2(reader, &mut frame[FRAME_PREFIX_LEN..], metrics).await
+    {
+        metrics.record_frame_rejected_version(Some(decoded.version));
+        return Err(RuntimeError::Io(error));
+    }
+    Ok(Some((decoded.version, frame)))
+}
+
+async fn read_exact_counted_v2<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    mut buffer: &mut [u8],
+    metrics: &DataPlaneV2Metrics,
+) -> io::Result<()> {
+    while !buffer.is_empty() {
+        let read = reader.read(buffer).await?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "compact frame ended before declared length",
+            ));
+        }
+        metrics.bytes_read.fetch_add(read as u64, Ordering::Relaxed);
+        let (_, remaining) = buffer.split_at_mut(read);
+        buffer = remaining;
+    }
+    Ok(())
+}
+
+async fn write_responses_v2<W: AsyncWrite + Unpin>(
+    mut writer: W,
+    mut responses: mpsc::Receiver<Vec<u8>>,
+    metrics: Arc<DataPlaneV2Metrics>,
+) -> io::Result<()> {
+    while let Some(frame) = responses.recv().await {
+        write_all_counted_v2(&mut writer, &frame, &metrics).await?;
+    }
+    writer.shutdown().await
+}
+
+async fn write_all_counted_v2<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut buffer: &[u8],
+    metrics: &DataPlaneV2Metrics,
+) -> io::Result<()> {
+    while !buffer.is_empty() {
+        let written = writer.write(buffer).await?;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write compact response",
+            ));
+        }
+        metrics
+            .bytes_written
+            .fetch_add(written as u64, Ordering::Relaxed);
+        buffer = &buffer[written..];
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -852,7 +1607,9 @@ mod tests {
         let (started_tx, mut started_rx) = mpsc::channel(16);
         let server_task = tokio::spawn(serve_stream(
             server,
-            Arc::new(LargeResponseHandler { started: started_tx }),
+            Arc::new(LargeResponseHandler {
+                started: started_tx,
+            }),
             test_codec_limits(),
             RuntimeLimits {
                 max_in_flight: 2,
@@ -1026,7 +1783,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(matches!(result, Err(RuntimeError::Codec(CodecError::UnsupportedVersion(_)))));
+        assert!(matches!(
+            result,
+            Err(RuntimeError::Codec(CodecError::UnsupportedVersion(_)))
+        ));
 
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.frames_rejected, 1);
@@ -1035,5 +1795,208 @@ mod tests {
         assert_eq!(snapshot.malformed_errors, 0);
         assert_eq!(snapshot.active_connections, 0);
         assert_eq!(snapshot.bytes_read, FRAME_PREFIX_LEN as u64);
+    }
+
+    struct DualEchoHandler;
+
+    #[async_trait]
+    impl RequestHandlerV2 for DualEchoHandler {
+        async fn handle_v2(&self, request: RequestV2) -> HandlerResponseV2 {
+            match request.payload {
+                RequestPayloadV2::Data(cmd) => {
+                    HandlerResponseV2::ok_data(DataResponse::OptBytes(Some(cmd.key().to_vec())))
+                }
+                RequestPayloadV2::TopologyQuery { .. } => {
+                    HandlerResponseV2::ok_topology(TopologySnapshot {
+                        cluster_id: [0x11; 16],
+                        placement_epoch: 7,
+                        nodes: Vec::new(),
+                        shards: Vec::new(),
+                    })
+                }
+            }
+        }
+
+        async fn handle_v1(&self, request: Request) -> HandlerResponse {
+            HandlerResponse::ok(request.request_id.to_be_bytes().to_vec())
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_runtime_multiplexes_v1_and_v2_and_tracks_fixed_cardinality_metrics() {
+        use crate::data_model::{DataCommand, DataResponse};
+        use crate::data_plane::{decode_response_v2, encode_request_v2};
+        use std::collections::BTreeSet;
+
+        let metrics = Arc::new(DataPlaneV2Metrics::default());
+        let (server, mut client) = duplex(16 * 1024);
+        let limits = CodecLimitsV2::from(test_codec_limits());
+        let server_task = tokio::spawn(serve_stream_v2_with_metrics(
+            server,
+            Arc::new(DualEchoHandler),
+            limits,
+            RuntimeLimits {
+                max_in_flight: 4,
+                response_queue_capacity: 4,
+            },
+            metrics.clone(),
+        ));
+
+        let v1_frame = encode_request(&request(101), limits.base).unwrap();
+        let v2_data_frame = encode_request_v2(
+            &RequestV2 {
+                request_id: 102,
+                shard_id: 1,
+                token: None,
+                payload: RequestPayloadV2::Data(DataCommand::Get {
+                    key: b"k-v2".to_vec(),
+                }),
+            },
+            limits,
+        )
+        .unwrap();
+        let v2_topo_frame = encode_request_v2(
+            &RequestV2 {
+                request_id: 103,
+                shard_id: 0,
+                token: None,
+                payload: RequestPayloadV2::TopologyQuery { min_epoch: None },
+            },
+            limits,
+        )
+        .unwrap();
+
+        client.write_all(&v1_frame).await.unwrap();
+        client.write_all(&v2_data_frame).await.unwrap();
+        client.write_all(&v2_topo_frame).await.unwrap();
+
+        let mut saw_v1 = false;
+        let mut saw_v2_data = false;
+        let mut saw_v2_topo = false;
+        for _ in 0..3 {
+            let mut prefix = [0u8; FRAME_PREFIX_LEN];
+            client.read_exact(&mut prefix).await.unwrap();
+            let decoded = decode_prefix_versioned(&prefix, limits.base).unwrap();
+            let mut frame = prefix.to_vec();
+            frame.resize(FRAME_PREFIX_LEN + decoded.payload_len as usize, 0);
+            client
+                .read_exact(&mut frame[FRAME_PREFIX_LEN..])
+                .await
+                .unwrap();
+            match decoded.version {
+                VERSION_V1 => {
+                    let resp = decode_response(&frame, limits.base).unwrap();
+                    assert_eq!(resp.request_id, 101);
+                    assert_eq!(resp.status, Status::Ok);
+                    assert_eq!(resp.body, 101u64.to_be_bytes());
+                    saw_v1 = true;
+                }
+                VERSION_V2 => {
+                    let resp = decode_response_v2(&frame, limits).unwrap();
+                    match resp.request_id {
+                        102 => {
+                            assert_eq!(
+                                resp.payload,
+                                ResponsePayloadV2::Data(DataResponse::OptBytes(Some(
+                                    b"k-v2".to_vec()
+                                )))
+                            );
+                            saw_v2_data = true;
+                        }
+                        103 => {
+                            assert!(matches!(resp.payload, ResponsePayloadV2::Topology(_)));
+                            saw_v2_topo = true;
+                        }
+                        other => panic!("unexpected v2 response id {other}"),
+                    }
+                }
+                other => panic!("unexpected version {other}"),
+            }
+        }
+        assert!(saw_v1 && saw_v2_data && saw_v2_topo);
+
+        let mut malformed_v2 = v2_data_frame.clone();
+        let req_id_offset = FRAME_PREFIX_LEN;
+        malformed_v2[req_id_offset..req_id_offset + 8].copy_from_slice(&104u64.to_be_bytes());
+        malformed_v2[FRAME_PREFIX_LEN + 12] = 0xff;
+        client.write_all(&malformed_v2).await.unwrap();
+
+        let mut prefix = [0u8; FRAME_PREFIX_LEN];
+        client.read_exact(&mut prefix).await.unwrap();
+        let decoded = decode_prefix_versioned(&prefix, limits.base).unwrap();
+        assert_eq!(decoded.version, VERSION_V2);
+        let mut frame = prefix.to_vec();
+        frame.resize(FRAME_PREFIX_LEN + decoded.payload_len as usize, 0);
+        client
+            .read_exact(&mut frame[FRAME_PREFIX_LEN..])
+            .await
+            .unwrap();
+        let bad_resp = decode_response_v2(&frame, limits).unwrap();
+        assert_eq!(bad_resp.request_id, 104);
+        assert_eq!(bad_resp.status, Status::MalformedRequest);
+
+        drop(client);
+        timeout(Duration::from_secs(1), server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.v1_frames_accepted, 1);
+        assert_eq!(snap.v2_frames_accepted, 2);
+        assert_eq!(snap.v2_frames_rejected, 1);
+        assert_eq!(snap.v1_completed, 1);
+        assert_eq!(snap.v2_data_completed, 1);
+        assert_eq!(snap.v2_topology_completed, 1);
+        assert_eq!(snap.malformed_errors, 1);
+        assert_eq!(snap.requests_accepted, 3);
+        assert_eq!(snap.requests_rejected, 1);
+        assert_eq!(snap.active_connections, 0);
+        assert_eq!(snap.peak_connections, 1);
+        assert_eq!(snap.in_flight_requests, 0);
+        assert!(snap.bytes_read > 0);
+        assert!(snap.bytes_written > 0);
+
+        let series = snap.series();
+        assert_eq!(series.len(), DataPlaneV2MetricsSnapshot::SERIES_COUNT);
+        let names: BTreeSet<&str> = series.iter().map(|(k, _)| *k).collect();
+        assert_eq!(names.len(), DataPlaneV2MetricsSnapshot::SERIES_COUNT);
+    }
+
+    #[tokio::test]
+    async fn v1_strict_stream_continues_rejecting_v2_frames() {
+        use crate::data_model::DataCommand;
+        use crate::data_plane::encode_request_v2;
+
+        let (server, mut client) = duplex(4096);
+        let server_task = tokio::spawn(serve_stream(
+            server,
+            Arc::new(EchoHandler),
+            test_codec_limits(),
+            runtime_limits(),
+        ));
+        let v2_frame = encode_request_v2(
+            &RequestV2 {
+                request_id: 201,
+                shard_id: 0,
+                token: None,
+                payload: RequestPayloadV2::Data(DataCommand::Get { key: b"k".to_vec() }),
+            },
+            CodecLimitsV2::from(test_codec_limits()),
+        )
+        .unwrap();
+        client.write_all(&v2_frame).await.unwrap();
+        drop(client);
+        let result = timeout(Duration::from_secs(1), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(RuntimeError::Codec(CodecError::UnsupportedVersion(
+                VERSION_V2
+            )))
+        ));
     }
 }

@@ -1,5 +1,12 @@
-use crate::data_plane::{Mutation as WireMutation, Request, RequestBody, Status};
-use crate::data_plane_runtime::{HandlerResponse, RequestHandler};
+use crate::data_model::{Clock, SystemClock};
+use crate::data_plane::{
+    Mutation as WireMutation, Request, RequestBody, RequestPayloadV2, RequestV2, Status,
+    TopologySnapshot,
+};
+pub use crate::data_plane_runtime::TopologyProvider;
+use crate::data_plane_runtime::{
+    HandlerResponse, HandlerResponseV2, RequestHandler, RequestHandlerV2,
+};
 use crate::routing::{CommittedRouteResolver, RouteDecision};
 use crate::storage::{shard_for_key, Mutation, ShardEngineError, ShardStore};
 use async_trait::async_trait;
@@ -24,11 +31,22 @@ impl RouteHintProvider for LocalRouteHints {
     }
 }
 
+struct StaticTopologyProvider(TopologySnapshot);
+
+#[async_trait]
+impl TopologyProvider for StaticTopologyProvider {
+    async fn topology_snapshot(&self, _min_epoch: Option<u64>) -> Option<TopologySnapshot> {
+        Some(self.0.clone())
+    }
+}
+
 #[derive(Clone)]
 pub struct ShardRequestHandler<R = LocalRouteHints> {
     store: ShardStore,
     route_hints: Arc<R>,
     route_resolver: Option<CommittedRouteResolver>,
+    clock: Arc<dyn Clock>,
+    topology_provider: Option<Arc<dyn TopologyProvider>>,
 }
 
 impl ShardRequestHandler<LocalRouteHints> {
@@ -43,6 +61,8 @@ impl<R: RouteHintProvider> ShardRequestHandler<R> {
             store,
             route_hints,
             route_resolver: None,
+            clock: Arc::new(SystemClock),
+            topology_provider: None,
         }
     }
 
@@ -51,6 +71,20 @@ impl<R: RouteHintProvider> ShardRequestHandler<R> {
     /// the resolver supersedes the advisory [`RouteHintProvider`].
     pub fn with_route_resolver(mut self, resolver: CommittedRouteResolver) -> Self {
         self.route_resolver = Some(resolver);
+        self
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn with_topology(self, snapshot: TopologySnapshot) -> Self {
+        self.with_topology_provider(Arc::new(StaticTopologyProvider(snapshot)))
+    }
+
+    pub fn with_topology_provider(mut self, provider: Arc<dyn TopologyProvider>) -> Self {
+        self.topology_provider = Some(provider);
         self
     }
 
@@ -78,13 +112,17 @@ impl<R: RouteHintProvider> ShardRequestHandler<R> {
         }
 
         let result = match request.body {
-            RequestBody::Get { key } => match self.store.try_get_on_shard(request.shard_id, &key).await {
-                Ok(Some(value)) => return HandlerResponse::ok(value),
-                Ok(None) => return HandlerResponse::new(Status::NotFound, Vec::new()),
-                Err(error) => Err(error),
-            },
+            RequestBody::Get { key } => {
+                match self.store.try_get_on_shard(request.shard_id, &key).await {
+                    Ok(Some(value)) => return HandlerResponse::ok(value),
+                    Ok(None) => return HandlerResponse::new(Status::NotFound, Vec::new()),
+                    Err(error) => Err(error),
+                }
+            }
             RequestBody::Set { key, value } => {
-                self.store.try_put_on_shard(request.shard_id, key, value).await
+                self.store
+                    .try_put_on_shard(request.shard_id, key, value)
+                    .await
             }
             RequestBody::Delete { key } => {
                 self.store.try_delete_on_shard(request.shard_id, key).await
@@ -108,12 +146,70 @@ impl<R: RouteHintProvider> ShardRequestHandler<R> {
             Err(error) => HandlerResponse::new(status_for_engine_error(&error), Vec::new()),
         }
     }
+
+    async fn execute_v2(&self, request: RequestV2) -> HandlerResponseV2 {
+        let op = match request.payload {
+            RequestPayloadV2::TopologyQuery { min_epoch } => {
+                if request.shard_id != 0 || request.token.is_some() {
+                    return HandlerResponseV2::empty(Status::MalformedRequest);
+                }
+                return match &self.topology_provider {
+                    Some(provider) => match provider.topology_snapshot(min_epoch).await {
+                        Some(snapshot) => HandlerResponseV2::ok_topology(snapshot),
+                        None => HandlerResponseV2::empty(Status::ClosedOrUnavailable),
+                    },
+                    None => HandlerResponseV2::empty(Status::ClosedOrUnavailable),
+                };
+            }
+            RequestPayloadV2::Data(op) => op,
+        };
+
+        // Recompute shard identity from the key before consulting any routing
+        // state (REQ-M4-ROUTE-001, REQ-P2-INGRESS-001).
+        if shard_for_key(op.key()).as_u16() != request.shard_id {
+            return HandlerResponseV2::empty(Status::WrongShard);
+        }
+
+        if let Some(resolver) = &self.route_resolver {
+            match resolver.resolve(request.shard_id).await {
+                RouteDecision::Local { .. } => {}
+                RouteDecision::Redirect(redirect) => {
+                    return HandlerResponseV2::redirect(redirect);
+                }
+                RouteDecision::Unavailable => {
+                    return HandlerResponseV2::empty(Status::ClosedOrUnavailable);
+                }
+            }
+        } else if self.route_hints.disposition(request.shard_id)
+            == RouteDisposition::AdvisoryNotOwner
+        {
+            return HandlerResponseV2::empty(Status::StaleRouteOrNotOwner);
+        }
+
+        let now_ms = self.clock.now_ms();
+        match self.store.try_execute_at(now_ms, request.token, op).await {
+            Ok(Ok(response)) => HandlerResponseV2::ok_data(response),
+            Ok(Err(error)) => HandlerResponseV2::domain_error(error),
+            Err(error) => HandlerResponseV2::empty(status_for_engine_error(&error)),
+        }
+    }
 }
 
 #[async_trait]
 impl<R: RouteHintProvider> RequestHandler for ShardRequestHandler<R> {
     async fn handle(&self, request: Request) -> HandlerResponse {
         self.execute(request).await
+    }
+}
+
+#[async_trait]
+impl<R: RouteHintProvider> RequestHandlerV2 for ShardRequestHandler<R> {
+    async fn handle_v2(&self, request: RequestV2) -> HandlerResponseV2 {
+        self.execute_v2(request).await
+    }
+
+    async fn handle_v1(&self, request: Request) -> HandlerResponse {
+        self.handle(request).await
     }
 }
 
@@ -336,9 +432,18 @@ mod tests {
     fn engine_errors_have_stable_status_translation() {
         let shard0 = ShardId::new(0).unwrap();
         let shard1 = ShardId::new(1).unwrap();
-        assert_eq!(status_for_engine_error(&ShardEngineError::QueueFull), Status::Overloaded);
-        assert_eq!(status_for_engine_error(&ShardEngineError::Closed), Status::ClosedOrUnavailable);
-        assert_eq!(status_for_engine_error(&ShardEngineError::OwnerStopped), Status::InternalError);
+        assert_eq!(
+            status_for_engine_error(&ShardEngineError::QueueFull),
+            Status::Overloaded
+        );
+        assert_eq!(
+            status_for_engine_error(&ShardEngineError::Closed),
+            Status::ClosedOrUnavailable
+        );
+        assert_eq!(
+            status_for_engine_error(&ShardEngineError::OwnerStopped),
+            Status::InternalError
+        );
         assert_eq!(
             status_for_engine_error(&ShardEngineError::WrongShard {
                 expected: shard0,
@@ -346,7 +451,10 @@ mod tests {
             }),
             Status::WrongShard
         );
-        assert_eq!(status_for_engine_error(&ShardEngineError::EmptyBatch), Status::MalformedRequest);
+        assert_eq!(
+            status_for_engine_error(&ShardEngineError::EmptyBatch),
+            Status::MalformedRequest
+        );
     }
 
     // ---- M4-T3 committed routing tests ----
@@ -658,6 +766,158 @@ mod tests {
         assert!(
             !rejected_all.is_empty(),
             "expected some redirects during flaps"
+        );
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_local_handler_enforces_pre_routing_shard_clock_dedup_domain_error_and_topology() {
+        use crate::data_model::{
+            DataCommand, DataError, DataResponse, IdempotencyToken, MutationResult, SetCondition,
+            SimClock, TtlSpec,
+        };
+        use crate::data_plane::{
+            RequestPayloadV2, RequestV2, ResponsePayloadV2, TopologyNodeInfo, TopologyShardInfo,
+        };
+
+        let clock = Arc::new(SimClock::new(1_000));
+        let store = ShardStore::spawn_with_clock(8, clock.clone());
+        let snap = TopologySnapshot {
+            cluster_id: ROUTE_CLUSTER_ID,
+            placement_epoch: 1,
+            nodes: vec![TopologyNodeInfo {
+                node_id: 1,
+                data_endpoint: "127.0.0.1:9001".into(),
+                failure_domain: "fd-1".into(),
+            }],
+            shards: vec![TopologyShardInfo {
+                shard_id: 0,
+                voters: [1, 2, 3],
+                desired_leader: 1,
+                leader_hint: Some(1),
+                epoch: 1,
+            }],
+        };
+
+        let unconfigured = ShardRequestHandler::local(store.clone()).with_clock(clock.clone());
+        let topo_unavail = unconfigured
+            .handle_v2(RequestV2 {
+                request_id: 1,
+                shard_id: 0,
+                token: None,
+                payload: RequestPayloadV2::TopologyQuery { min_epoch: None },
+            })
+            .await;
+        assert_eq!(topo_unavail.status, Status::ClosedOrUnavailable);
+
+        let resolver = CommittedRouteResolver::new(1, Arc::new(RwLock::new(three_node_catalog())));
+        let handler = ShardRequestHandler::local(store.clone())
+            .with_clock(clock.clone())
+            .with_route_resolver(resolver)
+            .with_topology(snap.clone());
+
+        let bad_topo = handler
+            .handle_v2(RequestV2 {
+                request_id: 2,
+                shard_id: 1,
+                token: None,
+                payload: RequestPayloadV2::TopologyQuery { min_epoch: None },
+            })
+            .await;
+        assert_eq!(bad_topo.status, Status::MalformedRequest);
+
+        let good_topo = handler
+            .handle_v2(RequestV2 {
+                request_id: 3,
+                shard_id: 0,
+                token: None,
+                payload: RequestPayloadV2::TopologyQuery { min_epoch: Some(1) },
+            })
+            .await;
+        assert_eq!(good_topo.status, Status::Ok);
+        assert_eq!(good_topo.payload, ResponsePayloadV2::Topology(snap));
+
+        let key = b"v2-adapter-ttl".to_vec();
+        let shard = shard_for_key(&key).as_u16();
+        let wrong_shard = (shard + 1) % LOGICAL_SHARD_COUNT;
+
+        // Pre-routing WrongShard even before consulting resolver (tested with outsider too).
+        let outsider = ShardRequestHandler::local(store.clone()).with_route_resolver(
+            CommittedRouteResolver::new(99, Arc::new(RwLock::new(three_node_catalog()))),
+        );
+        let wrong = outsider
+            .handle_v2(RequestV2 {
+                request_id: 4,
+                shard_id: wrong_shard,
+                token: None,
+                payload: RequestPayloadV2::Data(DataCommand::Get { key: key.clone() }),
+            })
+            .await;
+        assert_eq!(wrong.status, Status::WrongShard);
+
+        let redirected = outsider
+            .handle_v2(RequestV2 {
+                request_id: 5,
+                shard_id: shard,
+                token: None,
+                payload: RequestPayloadV2::Data(DataCommand::Get { key: key.clone() }),
+            })
+            .await;
+        assert_eq!(redirected.status, Status::StaleRouteOrNotOwner);
+        assert!(matches!(redirected.payload, ResponsePayloadV2::Redirect(_)));
+
+        let set_resp = handler
+            .handle_v2(RequestV2 {
+                request_id: 6,
+                shard_id: shard,
+                token: None,
+                payload: RequestPayloadV2::Data(DataCommand::Set {
+                    key: key.clone(),
+                    value: b"hello".to_vec(),
+                    condition: SetCondition::Always,
+                    ttl: TtlSpec::RelativeMs(500),
+                    return_prev: false,
+                }),
+            })
+            .await;
+        assert_eq!(
+            set_resp,
+            HandlerResponseV2::ok_data(DataResponse::Mutation(MutationResult {
+                applied: true,
+                version: 1,
+                prev_value: None,
+            }))
+        );
+
+        let incr_err = handler
+            .handle_v2(RequestV2 {
+                request_id: 7,
+                shard_id: shard,
+                token: Some(IdempotencyToken {
+                    client_id: 10,
+                    seq_no: 1,
+                }),
+                payload: RequestPayloadV2::Data(DataCommand::Incr { key: key.clone() }),
+            })
+            .await;
+        assert_eq!(
+            incr_err,
+            HandlerResponseV2::domain_error(DataError::WrongType)
+        );
+
+        // Advance SimClock past TTL -> expired cleanly.
+        clock.set_ms(1_600);
+        let expired = handler
+            .handle_v2(RequestV2 {
+                request_id: 8,
+                shard_id: shard,
+                token: None,
+                payload: RequestPayloadV2::Data(DataCommand::Get { key }),
+            })
+            .await;
+        assert_eq!(
+            expired,
+            HandlerResponseV2::ok_data(DataResponse::OptBytes(None))
         );
         store.shutdown().await.unwrap();
     }
