@@ -646,3 +646,166 @@
                             :recovery-digest (:initial-digest rich-wal)
                             :wal-parity-digest (:initial-digest rich-wal)))))))
 
+(deftest deterministic-ttl-contracts
+  (let [spec (models/data (io/file models/here "models/deterministic_ttl.edn"))
+        modes ["direct-cluster" "snapshot-v2-failover"]
+        scenarios ["clock-skew-monotonic" "read-barrier-no-zombie"
+                   "ttl-command-matrix" "cas-post-expiry"
+                   "sweep-refresh-race" "dst-seed-parity"]
+        rows (vec (for [mode modes
+                        scenario scenarios
+                        :let [snap? (= mode "snapshot-v2-failover")
+                              init-dig (str "init-" scenario)
+                              final-dig (str "final-" scenario)
+                              init-clk (case scenario
+                                         "clock-skew-monotonic" 100000000
+                                         "read-barrier-no-zombie" 10000
+                                         "ttl-command-matrix" 100000
+                                         "cas-post-expiry" 10000
+                                         "sweep-refresh-race" 1000
+                                         "dst-seed-parity" 10000)
+                              cmd-ts (case scenario
+                                       "clock-skew-monotonic" 100001000
+                                       "read-barrier-no-zombie" 11500
+                                       "ttl-command-matrix" 106000
+                                       "cas-post-expiry" 10600
+                                       "sweep-refresh-race" 2500
+                                       "dst-seed-parity" 20000)
+                              status (case scenario
+                                       "clock-skew-monotonic" "monotonic-converged"
+                                       "read-barrier-no-zombie" "barrier-committed"
+                                       "ttl-command-matrix" "ttl-matrix-ok"
+                                       "cas-post-expiry" "cas-post-expiry-ok"
+                                       "sweep-refresh-race" "sweep-preserved-refresh"
+                                       "dst-seed-parity" "dst-parity-ok")
+                              key-count (case scenario
+                                          "clock-skew-monotonic" 5
+                                          "read-barrier-no-zombie" 1
+                                          "ttl-command-matrix" 2
+                                          "cas-post-expiry" 1
+                                          "sweep-refresh-race" 1
+                                          "dst-seed-parity" 4)
+                              bytes (case scenario
+                                      "clock-skew-monotonic" 50
+                                      "read-barrier-no-zombie" 11
+                                      "ttl-command-matrix" 17
+                                      "cas-post-expiry" 18
+                                      "sweep-refresh-race" 11
+                                      "dst-seed-parity" 60)
+                              barrier? (= scenario "read-barrier-no-zombie")
+                              cas? (= scenario "cas-post-expiry")
+                              sweep? (= scenario "sweep-refresh-race")
+                              dst? (= scenario "dst-seed-parity")]]
+                    {:mode mode
+                     :scenario scenario
+                     :status status
+                     :initial-digest init-dig
+                     :leader-digest final-dig
+                     :follower-a-digest final-dig
+                     :follower-b-digest final-dig
+                     :dst-replay-digest final-dig
+                     :initial-clock-ms init-clk
+                     :command-ts-ms cmd-ts
+                     :logical-clock-ms cmd-ts
+                     :leader-clock-monotonic true
+                     :snapshot-version (if snap? 2 0)
+                     :key-count key-count
+                     :logical-bytes bytes
+                     :expected-bytes bytes
+                     :read-barrier-committed barrier?
+                     :key-live false
+                     :zombie-resurrected false
+                     :cas-stale-applied false
+                     :cas-absent-applied cas?
+                     :cas-final-version (if cas? 2 0)
+                     :lazy-expirations (if cas? 4 0)
+                     :active-expirations (case scenario
+                                           "read-barrier-no-zombie" 1
+                                           "sweep-refresh-race" 6
+                                           "dst-seed-parity" 7
+                                           0)
+                     :kept-key-live sweep?
+                     :dst-seed-diverged dst?}))
+        find-row (fn [mode scenario]
+                   (first (filter #(and (= (:mode %) mode) (= (:scenario %) scenario)) rows)))
+        skew-direct (find-row "direct-cluster" "clock-skew-monotonic")
+        zombie-snap (find-row "snapshot-v2-failover" "read-barrier-no-zombie")
+        ttl-direct (find-row "direct-cluster" "ttl-command-matrix")
+        cas-direct (find-row "direct-cluster" "cas-post-expiry")
+        sweep-snap (find-row "snapshot-v2-failover" "sweep-refresh-race")
+        dst-direct (find-row "direct-cluster" "dst-seed-parity")
+        dst-snap (find-row "snapshot-v2-failover" "dst-seed-parity")]
+    (is (= 12 (count rows)))
+    (is (= :allow (:result (relation/check spec rows))))
+    (is (= "REQ-DM-TTL-001/monotonic-proposal-clock"
+           (violated "deterministic_ttl" (assoc skew-direct :leader-clock-monotonic false))))
+    (is (= "REQ-DM-TTL-001/monotonic-proposal-clock"
+           (violated "deterministic_ttl" (assoc skew-direct :command-ts-ms 99000000))))
+    (is (= "REQ-DM-TTL-001/monotonic-proposal-clock"
+           (violated "deterministic_ttl" (assoc skew-direct :logical-clock-ms 100000500))))
+    (is (= "REQ-DM-TTL-001/monotonic-proposal-clock"
+           (violated "deterministic_ttl" (assoc skew-direct :follower-a-digest "diverged"))))
+    (is (= "REQ-DM-TTL-001/monotonic-proposal-clock"
+           (violated "deterministic_ttl" (assoc skew-direct :follower-b-digest "diverged"))))
+    (is (= "REQ-DM-TTL-001/monotonic-proposal-clock"
+           (violated "deterministic_ttl" (assoc skew-direct :leader-digest ""))))
+    (is (= "REQ-DM-TTL-002/no-zombie-resurrection"
+           (violated "deterministic_ttl" (assoc zombie-snap :read-barrier-committed false))))
+    (is (= "REQ-DM-TTL-002/no-zombie-resurrection"
+           (violated "deterministic_ttl" (assoc zombie-snap :key-live true))))
+    (is (= "REQ-DM-TTL-002/no-zombie-resurrection"
+           (violated "deterministic_ttl" (assoc zombie-snap :zombie-resurrected true))))
+    (is (= "REQ-DM-TTL-002/no-zombie-resurrection"
+           (violated "deterministic_ttl" (assoc zombie-snap :active-expirations 0))))
+    (is (= "REQ-DM-CAS-003/post-expiry-precondition"
+           (violated "deterministic_ttl" (assoc cas-direct :cas-stale-applied true))))
+    (is (= "REQ-DM-CAS-003/post-expiry-precondition"
+           (violated "deterministic_ttl" (assoc cas-direct :cas-absent-applied false))))
+    (is (= "REQ-DM-CAS-003/post-expiry-precondition"
+           (violated "deterministic_ttl" (assoc cas-direct :cas-final-version 0))))
+    (is (= "REQ-DM-CAS-003/post-expiry-precondition"
+           (violated "deterministic_ttl" (assoc cas-direct :lazy-expirations 3))))
+    (is (= "REQ-DM-CAS-003/post-expiry-precondition"
+           (violated "deterministic_ttl" (assoc cas-direct :logical-bytes 999))))
+    (is (= "REQ-DM-CAS-003/post-expiry-precondition"
+           (violated "deterministic_ttl" (assoc skew-direct :cas-stale-applied true))))
+    (is (= "REQ-DM-CAS-003/post-expiry-precondition"
+           (violated "deterministic_ttl" (assoc skew-direct :cas-absent-applied true))))
+    (is (= "REQ-DM-CAS-003/post-expiry-precondition"
+           (violated "deterministic_ttl" (assoc skew-direct :cas-final-version 1))))
+    (is (= "REQ-DM-TTL-005/sweep-refresh-safety"
+           (violated "deterministic_ttl" (assoc sweep-snap :kept-key-live false))))
+    (is (= "REQ-DM-TTL-005/sweep-refresh-safety"
+           (violated "deterministic_ttl" (assoc sweep-snap :active-expirations 0))))
+    (is (= "REQ-DM-TTL-005/sweep-refresh-safety"
+           (violated "deterministic_ttl" (assoc ttl-direct :kept-key-live true))))
+    (is (= "REQ-DM-BASE-006/dst-replay-and-snapshot-parity"
+           (violated "deterministic_ttl" (assoc dst-direct :dst-replay-digest "diverged"))))
+    (is (= "REQ-DM-BASE-006/dst-replay-and-snapshot-parity"
+           (violated "deterministic_ttl" (assoc dst-direct :initial-digest ""))))
+    (is (= "REQ-DM-BASE-006/dst-replay-and-snapshot-parity"
+           (violated "deterministic_ttl" (assoc dst-direct :logical-bytes 999))))
+    (is (= "REQ-DM-BASE-006/dst-replay-and-snapshot-parity"
+           (violated "deterministic_ttl" (assoc dst-snap :snapshot-version 0))))
+    (is (= "REQ-DM-BASE-006/dst-replay-and-snapshot-parity"
+           (violated "deterministic_ttl" (assoc dst-direct :dst-seed-diverged false))))
+    (is (= "control/ttl-matrix-completeness"
+           (violated "deterministic_ttl" (assoc skew-direct :snapshot-version 2))))
+    (is (= "control/ttl-matrix-completeness"
+           (violated "deterministic_ttl" (assoc skew-direct :key-count 0))))
+    (is (= "control/ttl-matrix-completeness"
+           (violated "deterministic_ttl" (assoc skew-direct :logical-bytes 0 :expected-bytes 0))))
+    (is (= "control/ttl-matrix-completeness"
+           (violated "deterministic_ttl" (assoc ttl-direct :status "error"))))
+    (is (= "control/ttl-matrix-completeness"
+           (violated "deterministic_ttl" (assoc cas-direct :cas-final-version 1))))
+    (is (= "control/ttl-matrix-completeness"
+           (violated "deterministic_ttl" (assoc sweep-snap :active-expirations 4))))
+    (is (= "control/ttl-matrix-completeness"
+           (violated "deterministic_ttl"
+                     (assoc dst-direct
+                            :leader-digest (:initial-digest dst-direct)
+                            :follower-a-digest (:initial-digest dst-direct)
+                            :follower-b-digest (:initial-digest dst-direct)
+                            :dst-replay-digest (:initial-digest dst-direct)))))))
+
