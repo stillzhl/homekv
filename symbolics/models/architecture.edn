@@ -15,7 +15,11 @@
    :assert [:implies [:= :component "data_model"] [:= :imports #{}]]}
   {:id "design/replicated-ingress"
    :assert [:implies [:= :component "raft_data_plane"]
-            [:= :imports #{"data_plane" "data_plane_runtime" "storage" "raft" "openraft"}]]}
+            [:or [:= :imports #{"data_plane" "data_plane_runtime" "storage" "raft" "openraft"}]
+                 [:= :imports #{"data_model" "data_plane" "data_plane_runtime" "placement"
+                                "raft" "routing" "storage" "openraft"}]
+                 [:= :imports #{"data_model" "data_plane" "data_plane_runtime" "placement"
+                                "placement_raft" "raft" "routing" "storage" "openraft"}]]]}
   {:id "design/transport-adapter"
    :assert [:implies [:= :component "raft_network"]
             [:= :imports #{"raft" "raft_transport" "openraft"}]]}
@@ -43,9 +47,17 @@
                           "raft" "raft_observability"}]]}
   {:id "design/composition-root"
    :assert [:implies [:= :component "placement_node"]
-            [:= :imports #{"movement" "movement_admission" "placement" "placement_raft"
-                           "raft" "raft_network" "raft_observability" "raft_storage"
-                           "raft_transport" "routing" "openraft"}]]}
+            [:or [:= :imports #{"movement" "movement_admission" "placement" "placement_raft"
+                                 "raft" "raft_network" "raft_observability" "raft_storage"
+                                 "raft_transport" "routing" "openraft"}]
+                 [:= :imports #{"data_model" "data_plane" "data_plane_runtime" "movement"
+                                 "movement_admission" "placement" "placement_raft" "raft"
+                                 "raft_data_plane" "raft_network" "raft_observability"
+                                 "raft_storage" "raft_transport" "routing" "openraft"}]
+                 [:= :imports #{"data_model" "data_plane" "data_plane_runtime" "movement"
+                                 "movement_admission" "placement" "placement_raft" "raft"
+                                 "raft_data_plane" "raft_network" "raft_observability"
+                                 "raft_storage" "raft_transport" "routing" "storage" "openraft"}]]]}
   {:id "design/registry"
    :assert [:implies [:= :component "group_registry"]
             [:= :imports #{"group_admission" "placement" "storage"}]]}

@@ -72,6 +72,47 @@
   (is (nil? (violated "architecture" {:component "data_model" :imports #{}})))
   (is (nil? (violated "architecture" {:component "raft" :imports #{"placement" "openraft"}})))
   (is (nil? (violated "architecture" {:component "raft" :imports #{"data_model" "placement" "openraft"}})))
+  (is (nil? (violated "architecture" {:component "raft_data_plane"
+                                      :imports #{"data_model" "data_plane" "data_plane_runtime"
+                                                 "placement" "raft" "routing" "storage" "openraft"}})))
+  (is (nil? (violated "architecture" {:component "raft_data_plane"
+                                      :imports #{"data_model" "data_plane" "data_plane_runtime"
+                                                 "placement" "placement_raft" "raft" "routing"
+                                                 "storage" "openraft"}})))
+  (is (= "design/replicated-ingress"
+         (violated "architecture" {:component "raft_data_plane"
+                                   :imports #{"data_model" "data_plane" "data_plane_runtime"
+                                              "movement" "placement" "raft" "routing" "storage"
+                                              "openraft"}})))
+  (is (nil? (violated "architecture" {:component "placement_node"
+                                      :imports #{"data_model" "data_plane" "data_plane_runtime"
+                                                 "movement" "movement_admission" "placement"
+                                                 "placement_raft" "raft" "raft_data_plane"
+                                                 "raft_network" "raft_observability"
+                                                 "raft_storage" "raft_transport" "routing"
+                                                 "openraft"}})))
+  (is (nil? (violated "architecture" {:component "placement_node"
+                                      :imports #{"data_model" "data_plane" "data_plane_runtime"
+                                                 "movement" "movement_admission" "placement"
+                                                 "placement_raft" "raft" "raft_data_plane"
+                                                 "raft_network" "raft_observability"
+                                                 "raft_storage" "raft_transport" "routing"
+                                                 "storage" "openraft"}})))
+  (is (= "REQ-FAIL-001/no-gossip-authority"
+         (violated "architecture" {:component "placement_node"
+                                   :imports #{"data_model" "data_plane" "data_plane_runtime"
+                                              "honey_bees" "movement" "movement_admission"
+                                              "placement" "placement_raft" "raft" "raft_data_plane"
+                                              "raft_network" "raft_observability" "raft_storage"
+                                              "raft_transport" "routing" "openraft"}})))
+  (is (= "design/composition-root"
+         (violated "architecture" {:component "placement_node"
+                                   :imports #{"client" "data_model" "data_plane"
+                                              "data_plane_runtime" "movement"
+                                              "movement_admission" "placement" "placement_raft"
+                                              "raft" "raft_data_plane" "raft_network"
+                                              "raft_observability" "raft_storage" "raft_transport"
+                                              "routing" "openraft"}})))
   (let [model (models/data (io/file models/here "models/structure.edn"))
         row (merge (zipmap (keys (:observations model)) (repeat 0))
                    {:method "execute_get" :module "raft_data_plane"
@@ -1012,3 +1053,134 @@
                             :follower-a-digest (:initial-digest metrics-wal)
                             :follower-b-digest (:initial-digest metrics-wal)
                             :recovery-digest (:initial-digest metrics-wal)))))))
+
+(deftest protocol-v2-wire-contracts
+  (let [spec (models/data (io/file models/here "models/protocol_v2_wire.edn"))
+        versions ["v2" "v1-strict"]
+        cases ["rich-data-and-token" "topology-snapshot" "redirect-and-domain-err"
+               "prealloc-cap-reject" "nonfinite-zset-reject" "truncated-and-trailing"]
+        rows (vec (for [version versions
+                        case-name cases
+                        :let [v2? (= version "v2")
+                              status (if v2?
+                                       (case case-name
+                                         "rich-data-and-token" "v2-rich-roundtrip-ok"
+                                         "topology-snapshot" "v2-topology-ok"
+                                         "redirect-and-domain-err" "v2-redirect-domain-ok"
+                                         "prealloc-cap-reject" "v2-prealloc-rejected-ok"
+                                         "nonfinite-zset-reject" "v2-nonfinite-canonical-ok"
+                                         "truncated-and-trailing" "v2-trunc-trailing-ok")
+                                       (case case-name
+                                         "rich-data-and-token" "v1-binary-roundtrip-ok"
+                                         "topology-snapshot" "v1-rejected-topology"
+                                         "redirect-and-domain-err" "v1-redirect-ok-domain-rejected"
+                                         "prealloc-cap-reject" "v1-prealloc-rejected-ok"
+                                         "nonfinite-zset-reject" "v1-rejected-zset"
+                                         "truncated-and-trailing" "v1-trunc-trailing-ok"))
+                              roundtrip? (boolean (or (and v2? (#{"rich-data-and-token"
+                                                                  "topology-snapshot"
+                                                                  "redirect-and-domain-err"} case-name))
+                                                      (and (not v2?) (#{"rich-data-and-token"
+                                                                        "redirect-and-domain-err"} case-name))))
+                              prealloc? (= case-name "prealloc-cap-reject")
+                              trunc? (= case-name "truncated-and-trailing")
+                              nonfinite? (boolean (and v2? (= case-name "nonfinite-zset-reject")))]]
+                    {:version version
+                     :case case-name
+                     :status status
+                     :wire-version (if v2? 2 1)
+                     :dual-version-ok true
+                     :v1-rejected-v2 true
+                     :roundtrip-exact roundtrip?
+                     :token-roundtrip-exact (boolean (and v2? (= case-name "rich-data-and-token")))
+                     :topo-query-guarded (boolean (and v2? (= case-name "topology-snapshot")))
+                     :status-payload-checked (boolean (and v2? (#{"topology-snapshot"
+                                                                 "redirect-and-domain-err"} case-name)))
+                     :prealloc-rejected prealloc?
+                     :u32-max-count-rejected (boolean (and v2? prealloc?))
+                     :trunc-trailing-rejected trunc?
+                     :nonfinite-rejected nonfinite?
+                     :neg-zero-normalized nonfinite?}))
+        find-row (fn [version case-name]
+                   (first (filter #(and (= (:version %) version) (= (:case %) case-name)) rows)))
+        v2-rich (find-row "v2" "rich-data-and-token")
+        v1-rich (find-row "v1-strict" "rich-data-and-token")
+        v2-topo (find-row "v2" "topology-snapshot")
+        v1-topo (find-row "v1-strict" "topology-snapshot")
+        v2-redir (find-row "v2" "redirect-and-domain-err")
+        v1-redir (find-row "v1-strict" "redirect-and-domain-err")
+        v2-prealloc (find-row "v2" "prealloc-cap-reject")
+        v1-prealloc (find-row "v1-strict" "prealloc-cap-reject")
+        v2-nonfin (find-row "v2" "nonfinite-zset-reject")
+        v1-nonfin (find-row "v1-strict" "nonfinite-zset-reject")
+        v2-trunc (find-row "v2" "truncated-and-trailing")
+        v1-trunc (find-row "v1-strict" "truncated-and-trailing")]
+    (is (= 12 (count rows)))
+    (is (= 14 (count models/models)))
+    (is (= :allow (:result (relation/check spec rows))))
+    (is (= "REQ-P2-WIRE-001/dual-version-coexistence"
+           (violated "protocol_v2_wire" (assoc v2-rich :dual-version-ok false))))
+    (is (= "REQ-P2-WIRE-001/dual-version-coexistence"
+           (violated "protocol_v2_wire" (assoc v1-rich :v1-rejected-v2 false))))
+    (is (= "REQ-P2-WIRE-001/dual-version-coexistence"
+           (violated "protocol_v2_wire" (assoc v2-rich :wire-version 1))))
+    (is (= "REQ-P2-WIRE-001/dual-version-coexistence"
+           (violated "protocol_v2_wire" (assoc v1-rich :wire-version 2))))
+    (is (= "REQ-P2-WIRE-002/lossless-data-and-token-roundtrip"
+           (violated "protocol_v2_wire" (assoc v2-rich :roundtrip-exact false))))
+    (is (= "REQ-P2-WIRE-002/lossless-data-and-token-roundtrip"
+           (violated "protocol_v2_wire" (assoc v2-rich :token-roundtrip-exact false))))
+    (is (= "REQ-P2-WIRE-002/lossless-data-and-token-roundtrip"
+           (violated "protocol_v2_wire" (assoc v1-rich :roundtrip-exact false))))
+    (is (= "REQ-P2-WIRE-002/lossless-data-and-token-roundtrip"
+           (violated "protocol_v2_wire" (assoc v1-rich :token-roundtrip-exact true))))
+    (is (= "REQ-P2-WIRE-003/topology-and-domain-error-framing"
+           (violated "protocol_v2_wire" (assoc v2-topo :roundtrip-exact false))))
+    (is (= "REQ-P2-WIRE-003/topology-and-domain-error-framing"
+           (violated "protocol_v2_wire" (assoc v2-topo :topo-query-guarded false))))
+    (is (= "REQ-P2-WIRE-003/topology-and-domain-error-framing"
+           (violated "protocol_v2_wire" (assoc v2-topo :status-payload-checked false))))
+    (is (= "REQ-P2-WIRE-003/topology-and-domain-error-framing"
+           (violated "protocol_v2_wire" (assoc v2-redir :roundtrip-exact false))))
+    (is (= "REQ-P2-WIRE-003/topology-and-domain-error-framing"
+           (violated "protocol_v2_wire" (assoc v2-redir :status-payload-checked false))))
+    (is (= "REQ-P2-WIRE-003/topology-and-domain-error-framing"
+           (violated "protocol_v2_wire" (assoc v1-topo :roundtrip-exact true))))
+    (is (= "REQ-P2-WIRE-003/topology-and-domain-error-framing"
+           (violated "protocol_v2_wire" (assoc v1-redir :roundtrip-exact false))))
+    (is (= "REQ-P2-WIRE-004/prealloc-bounds-fail-closed"
+           (violated "protocol_v2_wire" (assoc v2-prealloc :prealloc-rejected false))))
+    (is (= "REQ-P2-WIRE-004/prealloc-bounds-fail-closed"
+           (violated "protocol_v2_wire" (assoc v2-prealloc :u32-max-count-rejected false))))
+    (is (= "REQ-P2-WIRE-004/prealloc-bounds-fail-closed"
+           (violated "protocol_v2_wire" (assoc v1-prealloc :prealloc-rejected false))))
+    (is (= "REQ-P2-WIRE-004/prealloc-bounds-fail-closed"
+           (violated "protocol_v2_wire" (assoc v1-prealloc :u32-max-count-rejected true))))
+    (is (= "REQ-P2-WIRE-004/prealloc-bounds-fail-closed"
+           (violated "protocol_v2_wire" (assoc v2-trunc :trunc-trailing-rejected false))))
+    (is (= "REQ-P2-WIRE-004/prealloc-bounds-fail-closed"
+           (violated "protocol_v2_wire" (assoc v1-trunc :trunc-trailing-rejected false))))
+    (is (= "REQ-P2-WIRE-005/nonfinite-float-canonical"
+           (violated "protocol_v2_wire" (assoc v2-nonfin :nonfinite-rejected false))))
+    (is (= "REQ-P2-WIRE-005/nonfinite-float-canonical"
+           (violated "protocol_v2_wire" (assoc v2-nonfin :neg-zero-normalized false))))
+    (is (= "REQ-P2-WIRE-005/nonfinite-float-canonical"
+           (violated "protocol_v2_wire" (assoc v1-nonfin :nonfinite-rejected true))))
+    (is (= "control/wire-matrix-completeness"
+           (violated "protocol_v2_wire" (assoc v2-rich :status "wrong-status"))))
+    (is (= "control/wire-matrix-completeness"
+           (violated "protocol_v2_wire" (assoc v2-topo :token-roundtrip-exact true))))
+    (is (= "control/wire-matrix-completeness"
+           (violated "protocol_v2_wire" (assoc v2-rich :topo-query-guarded true))))
+    (is (= "control/wire-matrix-completeness"
+           (violated "protocol_v2_wire" (assoc v2-rich :status-payload-checked true))))
+    (is (= "control/wire-matrix-completeness"
+           (violated "protocol_v2_wire" (assoc v2-rich :prealloc-rejected true))))
+    (is (= "control/wire-matrix-completeness"
+           (violated "protocol_v2_wire" (assoc v2-rich :trunc-trailing-rejected true))))
+    (is (= "control/wire-matrix-completeness"
+           (violated "protocol_v2_wire" (assoc v2-rich :nonfinite-rejected true))))
+    (is (= "control/wire-matrix-completeness"
+           (violated "protocol_v2_wire" (assoc v2-prealloc :roundtrip-exact true))))
+    (is (= "control/wire-matrix-completeness"
+           (violated "protocol_v2_wire" (assoc v1-nonfin :status "error"))))))

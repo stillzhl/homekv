@@ -1,0 +1,120 @@
+;; Spec 0009 M9-T1. Bounded 2x6 version x case matrix over real homekv::data_plane
+;; v1/v2 codecs (decode_prefix, decode_prefix_versioned, encode/decode_request_v2,
+;; encode/decode_response_v2, Status::try_from_v1, CodecLimitsV2).
+;; Exercises dual-version prefix coexistence, v1-strict rejection of v2 & DomainError,
+;; lossless rich DataCommand/IdempotencyToken/DataResponse/binary round-trips,
+;; TopologyQuery & Status <-> payload framing, pre-allocation bounds (incl. u32::MAX
+;; headers in short frames without OOM), and canonical/non-finite TotalF64 scores.
+{:schema/version 1 :id "homekv/protocol-v2-wire-contracts"
+ :domains {:version ["v2" "v1-strict"]
+           :case ["rich-data-and-token" "topology-snapshot" "redirect-and-domain-err"
+                  "prealloc-cap-reject" "nonfinite-zset-reject" "truncated-and-trailing"]}
+ :observations {:status :text
+                :wire-version :nat
+                :dual-version-ok :bool
+                :v1-rejected-v2 :bool
+                :roundtrip-exact :bool
+                :token-roundtrip-exact :bool
+                :topo-query-guarded :bool
+                :status-payload-checked :bool
+                :prealloc-rejected :bool
+                :u32-max-count-rejected :bool
+                :trunc-trailing-rejected :bool
+                :nonfinite-rejected :bool
+                :neg-zero-normalized :bool}
+ :invariants
+ [{:id "REQ-P2-WIRE-001/dual-version-coexistence"
+   :assert [:and
+            [:= :dual-version-ok true]
+            [:= :v1-rejected-v2 true]
+            [:implies [:= :version "v2"] [:= :wire-version 2]]
+            [:implies [:= :version "v1-strict"] [:= :wire-version 1]]]}
+  {:id "REQ-P2-WIRE-002/lossless-data-and-token-roundtrip"
+   :assert [:implies [:= :case "rich-data-and-token"]
+            [:and [:= :roundtrip-exact true]
+                  [:implies [:= :version "v2"] [:= :token-roundtrip-exact true]]
+                  [:implies [:= :version "v1-strict"] [:= :token-roundtrip-exact false]]]]}
+  {:id "REQ-P2-WIRE-003/topology-and-domain-error-framing"
+   :assert [:and
+            [:implies [:and [:= :version "v2"] [:= :case "topology-snapshot"]]
+             [:and [:= :roundtrip-exact true]
+                   [:= :topo-query-guarded true]
+                   [:= :status-payload-checked true]]]
+            [:implies [:and [:= :version "v2"] [:= :case "redirect-and-domain-err"]]
+             [:and [:= :roundtrip-exact true]
+                   [:= :status-payload-checked true]]]
+            [:implies [:and [:= :version "v1-strict"] [:= :case "topology-snapshot"]]
+             [:and [:= :roundtrip-exact false]
+                   [:= :topo-query-guarded false]
+                   [:= :status-payload-checked false]
+                   [:= :v1-rejected-v2 true]]]
+            [:implies [:and [:= :version "v1-strict"] [:= :case "redirect-and-domain-err"]]
+             [:and [:= :roundtrip-exact true]
+                   [:= :status-payload-checked false]
+                   [:= :v1-rejected-v2 true]]]]}
+  {:id "REQ-P2-WIRE-004/prealloc-bounds-fail-closed"
+   :assert [:and
+            [:implies [:= :case "prealloc-cap-reject"]
+             [:and [:= :prealloc-rejected true]
+                   [:implies [:= :version "v2"] [:= :u32-max-count-rejected true]]
+                   [:implies [:= :version "v1-strict"] [:= :u32-max-count-rejected false]]]]
+            [:implies [:= :case "truncated-and-trailing"]
+             [:= :trunc-trailing-rejected true]]]}
+  {:id "REQ-P2-WIRE-005/nonfinite-float-canonical"
+   :assert [:and
+            [:implies [:and [:= :version "v2"] [:= :case "nonfinite-zset-reject"]]
+             [:and [:= :nonfinite-rejected true]
+                   [:= :neg-zero-normalized true]]]
+            [:implies [:and [:= :version "v1-strict"] [:= :case "nonfinite-zset-reject"]]
+             [:and [:= :nonfinite-rejected false]
+                   [:= :neg-zero-normalized false]
+                   [:= :v1-rejected-v2 true]]]]}
+  {:id "control/wire-matrix-completeness"
+   :assert [:and
+            [:implies [:not [:= :case "rich-data-and-token"]]
+             [:= :token-roundtrip-exact false]]
+            [:implies [:not [:= :case "topology-snapshot"]]
+             [:= :topo-query-guarded false]]
+            [:implies [:not [:or [:= :case "topology-snapshot"]
+                                 [:= :case "redirect-and-domain-err"]]]
+             [:= :status-payload-checked false]]
+            [:implies [:not [:= :case "prealloc-cap-reject"]]
+             [:and [:= :prealloc-rejected false]
+                   [:= :u32-max-count-rejected false]]]
+            [:implies [:not [:= :case "truncated-and-trailing"]]
+             [:= :trunc-trailing-rejected false]]
+            [:implies [:not [:= :case "nonfinite-zset-reject"]]
+             [:and [:= :nonfinite-rejected false]
+                   [:= :neg-zero-normalized false]]]
+            [:implies [:= :version "v2"]
+             [:and [:implies [:= :case "rich-data-and-token"]
+                    [:= :status "v2-rich-roundtrip-ok"]]
+                   [:implies [:= :case "topology-snapshot"]
+                    [:= :status "v2-topology-ok"]]
+                   [:implies [:= :case "redirect-and-domain-err"]
+                    [:= :status "v2-redirect-domain-ok"]]
+                   [:implies [:= :case "prealloc-cap-reject"]
+                    [:and [:= :status "v2-prealloc-rejected-ok"]
+                          [:= :roundtrip-exact false]]]
+                   [:implies [:= :case "nonfinite-zset-reject"]
+                    [:and [:= :status "v2-nonfinite-canonical-ok"]
+                          [:= :roundtrip-exact false]]]
+                   [:implies [:= :case "truncated-and-trailing"]
+                    [:and [:= :status "v2-trunc-trailing-ok"]
+                          [:= :roundtrip-exact false]]]]]
+            [:implies [:= :version "v1-strict"]
+             [:and [:implies [:= :case "rich-data-and-token"]
+                    [:= :status "v1-binary-roundtrip-ok"]]
+                   [:implies [:= :case "topology-snapshot"]
+                    [:= :status "v1-rejected-topology"]]
+                   [:implies [:= :case "redirect-and-domain-err"]
+                    [:= :status "v1-redirect-ok-domain-rejected"]]
+                   [:implies [:= :case "prealloc-cap-reject"]
+                    [:and [:= :status "v1-prealloc-rejected-ok"]
+                          [:= :roundtrip-exact false]]]
+                   [:implies [:= :case "nonfinite-zset-reject"]
+                    [:and [:= :status "v1-rejected-zset"]
+                          [:= :roundtrip-exact false]]]
+                   [:implies [:= :case "truncated-and-trailing"]
+                    [:and [:= :status "v1-trunc-trailing-ok"]
+                          [:= :roundtrip-exact false]]]]]]}]}

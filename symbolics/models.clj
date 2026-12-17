@@ -5,7 +5,7 @@
 (def here (.getParentFile (io/file *file*)))
 (load-file (str (io/file here "relation.clj")))
 (require '[homekv.symbolics.relation :as relation])
-(def models ["architecture" "structure" "requests" "snapshot" "snapshot_lifecycle" "wal" "corruption" "recovery_ops" "data_model" "shard_engine" "replicated_data" "deterministic_ttl" "idempotency_and_metrics"])
+(def models ["architecture" "structure" "requests" "snapshot" "snapshot_lifecycle" "wal" "corruption" "recovery_ops" "data_model" "shard_engine" "replicated_data" "deterministic_ttl" "idempotency_and_metrics" "protocol_v2_wire"])
 (defn data [file]
   (when (> (.length file) contract/max-bytes)
     (model/invalid! "Observation exceeds EDN limit" {}))

@@ -1,18 +1,19 @@
-;; Issue #115, Spec 0008 tasks.md. Only reviewed merge commits are
+;; Issue #128, Spec 0009 tasks.md. Only reviewed merge commits are
 ;; prerequisites. An open PR or a passing local check never counts as one.
-{:spec "specs/0008-rich-data-structures-ttl-cas"
- :tree "dbfadc3f4f6354ee0408cbd5d97e3645756b1f44"
- :approval "stillzhl/homekv/pull/116"
- :tasks [{:id "M8-T1" :depends-on #{} :merged "0dfa1433117c0471a248e3fb258f8c6fb84fdd2c"}
-         {:id "M8-T2" :depends-on #{"M8-T1"} :merged "2899a02e683dab6936423a966109f934cec285ed"}
-         {:id "M8-T3" :depends-on #{"M8-T1" "M8-T2"} :merged "43a270570ba781235a8fbf8b1bbd1c3ddb70a7d6"}
-         {:id "M8-T4" :depends-on #{"M8-T3"} :merged "d7f555f2241ee3e403f4cdadec1d487730b83c46"}
-         {:id "M8-T5" :depends-on #{"M8-T3" "M8-T4"} :merged "921474fa34b4060d9c48f691f698cc652c7dd46a"}
-         {:id "M8-T6" :depends-on #{"M8-T1" "M8-T2" "M8-T3" "M8-T4" "M8-T5"}}]
- :pilot {:id "M8-T6-verification-handoff"
-         :parent "M8-T6"
-         :requirements ["REQ-DM-BASE-001" "REQ-DM-BASE-006" "REQ-DM-TYPE-001"
-                        "REQ-DM-TTL-001" "REQ-DM-CAS-001" "REQ-DM-DEDUP-001"
-                        "REQ-DM-SNAP-001" "REQ-DM-OPS-001"]
-         :files #{"docs/m8-verification-evidence.md"
-                  "specs/0008-rich-data-structures-ttl-cas/verification.md"}}}
+{:spec "specs/0009-compact-protocol-v2-rust-sdk"
+ :tree "2909d7dc1ab6f4f2052183217175b0c15802674a"
+ :approval "stillzhl/homekv/pull/129"
+ :tasks [{:id "M9-T1" :depends-on #{} :merged "a6230c4602cfce4de2e9040839b5efb1c81332a0"}
+         {:id "M9-T2" :depends-on #{"M9-T1"}}
+         {:id "M9-T3" :depends-on #{"M9-T2"}}
+         {:id "M9-T4" :depends-on #{"M9-T3"}}
+         {:id "M9-T5" :depends-on #{"M9-T1" "M9-T2" "M9-T3" "M9-T4"}}]
+ :pilot {:id "M9-T2-protocol-v2-ingress"
+         :parent "M9-T2"
+         :requirements ["REQ-P2-BASE-001" "REQ-P2-BASE-003" "REQ-P2-BASE-004"
+                        "REQ-P2-BASE-006" "REQ-P2-INGRESS-001" "REQ-P2-INGRESS-002"
+                        "REQ-P2-INGRESS-003" "REQ-P2-INGRESS-004" "REQ-P2-INGRESS-005"
+                        "REQ-P2-OPS-001" "REQ-P2-OPS-002"]
+         :files #{"src/data_plane_runtime.rs" "src/data_plane_adapter.rs"
+                  "src/raft_data_plane.rs" "src/placement_node.rs"
+                  "tests/m9_protocol_v2_ingress.rs"}}}
