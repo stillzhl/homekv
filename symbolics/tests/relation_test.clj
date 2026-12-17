@@ -38,7 +38,8 @@
 
 (deftest malformed-never-passes
   (doseq [expr [[:unknown true] [:and false [:not :missing]] [:not 0]
-                [:implies true] [:= :enabled 1] [:majority :ordinal :members]
+                [:implies true] [:= :enabled 1] [:= :enabled #{}]
+                [:majority :ordinal :members] [:member #{} true]
                 [:or true [:eval "anything"]] [:< true false]]]
     (is (invalid? (assoc-in sample [:invariants 0 :assert] expr) [])))
   (doseq [domains [{:ordinal []} {:ordinal [1 1]} {:ordinal [1 true]}
@@ -48,6 +49,7 @@
   (doseq [rows [[(first cases) (first cases)]
                 [(assoc (first cases) :ordinal 3)]
                 [(assoc (first cases) :issued "true")]
+                [(assoc (first cases) :enabled #{})]
                 [(assoc (first cases) :extra 1)]
                 [(dissoc (first cases) :members)]]]
     (is (invalid? sample rows)))
@@ -63,6 +65,13 @@
          (violated "architecture" {:component "placement" :imports #{"raft" "honey_bees"}})))
   (is (= "REQ-M3-RAFT-003/no-wal-shortcut"
          (violated "architecture" {:component "raft_data_plane" :imports #{"raft_storage"}})))
+  (is (= "REQ-DM-BASE-003/data-model-leaf"
+         (violated "architecture" {:component "data_model" :imports #{"raft"}})))
+  (is (= "design/deterministic-apply"
+         (violated "architecture" {:component "raft" :imports #{"placement" "openraft" "storage"}})))
+  (is (nil? (violated "architecture" {:component "data_model" :imports #{}})))
+  (is (nil? (violated "architecture" {:component "raft" :imports #{"placement" "openraft"}})))
+  (is (nil? (violated "architecture" {:component "raft" :imports #{"data_model" "placement" "openraft"}})))
   (let [model (models/data (io/file models/here "models/structure.edn"))
         row (merge (zipmap (keys (:observations model)) (repeat 0))
                    {:method "execute_get" :module "raft_data_plane"
@@ -267,4 +276,103 @@
            (violated "recovery_ops" (assoc healthy :exact-prefix false))))
     (is (= "REQ-M5-OPS-003/bounded-metrics-cardinality"
            (violated "recovery_ops" (assoc healthy :metrics-fixed false))))))
+
+(deftest data-model-contracts
+  (let [spec (models/data (io/file models/here "models/data_model.edn"))
+        initials ["absent" "bytes-text" "bytes-int" "int64" "hash" "zset"]
+        ops ["set-nx" "cas-ver-mismatch" "incr" "hset" "zadd-gt-ch" "dedup-retry"]
+        rows (vec (for [initial initials
+                        op ops
+                        :let [before-live (not= initial "absent")
+                              before-version (if before-live 1 0)
+                              before-digest (str "init-" initial)
+                              status (case op
+                                       "set-nx" (if (= initial "absent") "applied" "cas-rejected")
+                                       "cas-ver-mismatch" "cas-rejected"
+                                       "incr" (if (#{"absent" "bytes-int" "int64"} initial) "applied" "wrong-type")
+                                       "hset" (if (#{"absent" "hash"} initial) "applied" "wrong-type")
+                                       "zadd-gt-ch" (if (#{"absent" "zset"} initial) "applied" "wrong-type")
+                                       "dedup-retry" "applied")
+                              applied? (= status "applied")
+                              after-live (or before-live applied?)
+                              after-version (if applied? (inc before-version) before-version)
+                              after-digest (if applied? (str "after-" initial "-" op) before-digest)
+                              retry? (= op "dedup-retry")
+                              outcome (str "res-" initial "-" op)
+                              bytes (case initial
+                                      "absent" 0
+                                      "bytes-text" 6
+                                      "bytes-int" 3
+                                      "int64" 9
+                                      "hash" 5
+                                      "zset" 21)]]
+                    {:initial initial
+                     :op op
+                     :before-live before-live
+                     :before-version before-version
+                     :before-digest before-digest
+                     :status status
+                     :outcome outcome
+                     :after-live after-live
+                     :after-version after-version
+                     :after-digest after-digest
+                     :retry-outcome (if retry? outcome "none")
+                     :retry-version after-version
+                     :retry-digest (if retry? after-digest "none")
+                     :final-digest after-digest
+                     :replay-digest after-digest
+                     :dedup-hits (if retry? 1 0)
+                     :logical-bytes bytes
+                     :metrics-logical-bytes bytes
+                     :expected-bytes bytes
+                     :structural-ok true}))
+        find-row (fn [initial op]
+                   (first (filter #(and (= (:initial %) initial) (= (:op %) op)) rows)))
+        absent-set-nx (find-row "absent" "set-nx")
+        int64-set-nx (find-row "int64" "set-nx")
+        int64-cas-mismatch (find-row "int64" "cas-ver-mismatch")
+        bytes-int-incr (find-row "bytes-int" "incr")
+        int64-incr (find-row "int64" "incr")
+        hash-incr (find-row "hash" "incr")
+        dedup-hash (find-row "hash" "dedup-retry")]
+    (is (= 36 (count rows)))
+    (is (= :allow (:result (relation/check spec rows))))
+    (is (= "control/initial-fixture"
+           (violated "data_model" (assoc int64-incr :before-version 0))))
+    (is (= "REQ-DM-TYPE-001/live-version"
+           (violated "data_model" (assoc absent-set-nx :after-version 0))))
+    (is (= "REQ-DM-TYPE-001/live-version"
+           (violated "data_model" (assoc int64-incr :after-version 1))))
+    (is (= "REQ-DM-TYPE-001/live-version"
+           (violated "data_model" (assoc int64-incr :after-digest (:before-digest int64-incr)))))
+    (is (= "REQ-DM-TYPE-001/failed-op-preservation"
+           (violated "data_model" (assoc int64-cas-mismatch :after-version 2))))
+    (is (= "REQ-DM-TYPE-001/failed-op-preservation"
+           (violated "data_model" (assoc hash-incr :after-digest "mutated"))))
+    (is (= "REQ-DM-CAS-004/precondition-outcome"
+           (violated "data_model" (assoc int64-set-nx :status "applied" :after-version 2 :after-digest "mutated"))))
+    (is (= "REQ-DM-CAS-004/precondition-outcome"
+           (violated "data_model" (assoc int64-cas-mismatch :status "applied" :after-version 2 :after-digest "mutated"))))
+    (is (= "REQ-DM-TYPE-002/wrong-type-isolation"
+           (violated "data_model" (assoc hash-incr :status "applied" :after-version 2 :after-digest "mutated"))))
+    (is (= "REQ-DM-TYPE-002/wrong-type-isolation"
+           (violated "data_model" (assoc bytes-int-incr :status "wrong-type" :after-version 1 :after-digest (:before-digest bytes-int-incr)))))
+    (is (= "REQ-DM-TYPE-002/wrong-type-isolation"
+           (violated "data_model" (assoc dedup-hash :status "wrong-type" :after-version 1 :after-digest (:before-digest dedup-hash)))))
+    (is (= "REQ-DM-BASE-005/logical-bytes-and-structural"
+           (violated "data_model" (assoc int64-incr :structural-ok false))))
+    (is (= "REQ-DM-BASE-005/logical-bytes-and-structural"
+           (violated "data_model" (assoc int64-incr :logical-bytes 999))))
+    (is (= "REQ-DM-BASE-005/logical-bytes-and-structural"
+           (violated "data_model" (assoc int64-incr :metrics-logical-bytes 999))))
+    (is (= "REQ-DM-BASE-006/deterministic-replay"
+           (violated "data_model" (assoc int64-incr :replay-digest "diverged"))))
+    (is (= "REQ-DM-DEDUP-003/duplicate-token-replay"
+           (violated "data_model" (assoc dedup-hash :retry-outcome "different"))))
+    (is (= "REQ-DM-DEDUP-003/duplicate-token-replay"
+           (violated "data_model" (assoc dedup-hash :retry-digest "changed"))))
+    (is (= "REQ-DM-DEDUP-003/duplicate-token-replay"
+           (violated "data_model" (assoc dedup-hash :dedup-hits 0))))
+    (is (= "REQ-DM-DEDUP-003/duplicate-token-replay"
+           (violated "data_model" (assoc int64-incr :dedup-hits 1))))))
 

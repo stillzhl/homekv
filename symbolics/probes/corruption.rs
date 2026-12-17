@@ -63,12 +63,21 @@ struct WireWalMetadata {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct WireSnapshotImage {
+struct WireSnapshotImageV1 {
     format_version: u16,
     shard_id: u64,
     last_applied: Option<LogId<RaftNodeId>>,
     membership: StoredMembership<RaftNodeId, RaftNode>,
     data: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct WireSnapshotImageV2 {
+    format_version: u16,
+    shard_id: u64,
+    last_applied: Option<LogId<RaftNodeId>>,
+    membership: StoredMembership<RaftNodeId, RaftNode>,
+    data: homekv::data_model::ShardData,
 }
 
 fn log_id(index: u64) -> LogId<RaftNodeId> {
@@ -114,7 +123,7 @@ fn encode_wire_meta(meta: &WireWalMetadata) -> Vec<u8> {
     out
 }
 
-fn encode_wire_snapshot(image: &WireSnapshotImage) -> Vec<u8> {
+fn encode_wire_snapshot<T: serde::Serialize>(image: &T) -> Vec<u8> {
     let payload = bincode::serialize(image).expect("serialize wire snapshot");
     let mut out = Vec::with_capacity(SNAP_HEADER_LEN + payload.len());
     out.extend_from_slice(SNAP_MAGIC);
@@ -261,11 +270,29 @@ async fn nomos_corruption() {
                     "trunc-acked" => truncate_trailing(&primary_snap, 3),
                     "structural" => {
                         let bytes = fs::read(&primary_snap).expect("read snap");
-                        let mut img: WireSnapshotImage =
-                            bincode::deserialize(&bytes[SNAP_HEADER_LEN..]).expect("decode snap");
-                        img.last_applied = None;
-                        fs::write(&primary_snap, encode_wire_snapshot(&img))
-                            .expect("write structural snap");
+                        let format_version = u16::from_le_bytes(
+                            bytes[SNAP_HEADER_LEN..SNAP_HEADER_LEN + 2]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let rewritten = match format_version {
+                            1 => {
+                                let mut img: WireSnapshotImageV1 =
+                                    bincode::deserialize(&bytes[SNAP_HEADER_LEN..])
+                                        .expect("decode v1 snap");
+                                img.last_applied = None;
+                                encode_wire_snapshot(&img)
+                            }
+                            2 => {
+                                let mut img: WireSnapshotImageV2 =
+                                    bincode::deserialize(&bytes[SNAP_HEADER_LEN..])
+                                        .expect("decode v2 snap");
+                                img.last_applied = None;
+                                encode_wire_snapshot(&img)
+                            }
+                            other => panic!("unexpected snapshot format_version {other}"),
+                        };
+                        fs::write(&primary_snap, rewritten).expect("write structural snap");
                     }
                     "torn-tail" => append_bytes(&primary_snap, b"0123456789"),
                     other => panic!("unexpected fault {other}"),

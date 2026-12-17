@@ -10,7 +10,7 @@ own Nomos obligation. Production builds have no JVM dependency.
 
 [The formal gate](formal/README.md) runs induction for a fixed three-voter
 shard, proves equivalence of the extracted Rust snapshot rejection guards
-to the admission specification, executes the eight Rust models and requires
+to the admission specification, executes the nine Rust models and requires
 Nomos to allow the tested tree. See the linked guide for assumptions,
 counterexamples and the separate GitHub ruleset.
 
@@ -46,7 +46,7 @@ digests, Nomos dependency and evidence evaluation, process supervisor and
 patch admission. The finite predicate language in [relation.clj](relation.clj)
 is a HomeKV extension. No changes to Axiom are required.
 
-`check` runs all eight models on a commit. It prints the path to a fresh
+`check` runs all nine models on a commit. It prints the path to a fresh
 evidence directory, then the decision. Exit 0 means complete and allowed,
 2 means a counterexample, and 3 means insufficient coverage. Invalid data,
 setup failures and failed commands also return nonzero. Inspect
@@ -79,12 +79,13 @@ The diagram describes the intended protocol. The rules below check specific
 necessary conditions. The source requirements remain in
 [0001](../specs/0001-homekv-v1/requirements.md),
 [0005](../specs/0005-three-node-openraft/requirements.md),
-[0006](../specs/0006-multi-raft-placement/requirements.md) and
-[0007](../specs/0007-persistence-hardening/requirements.md).
+[0006](../specs/0006-multi-raft-placement/requirements.md),
+[0007](../specs/0007-persistence-hardening/requirements.md) and
+[0008](../specs/0008-rich-data-structures-ttl-cas/requirements.md).
 
 | Model | Observations | What it constrains |
 | --- | --- | --- |
-| [Component boundaries](models/architecture.edn) | Direct crate and OpenRaft references in 14 modules | Separate routing, placement, membership, transport, state application and persistence. The replicated handler cannot directly depend on the WAL. Gossip supplies no direct authority in these modules. |
+| [Component boundaries](models/architecture.edn) | Direct crate and OpenRaft references in 15 modules | Separate routing, placement, membership, transport, state application, persistence and pure leaf `data_model`. The replicated handler cannot directly depend on the WAL. Gossip supplies no direct authority in these modules. |
 | [Method contracts](models/structure.edn) | Six impl entry points and WAL helpers parsed with syn | Check owners and call sites for leader detection, read barriers, client writes, direct or queued append completion, WAL and metadata sync sites, snapshot staging and publication order. |
 | [Requests](models/requests.edn) | 12 real RF=3 clusters | Cross leader/follower, one/two/three reachable voters, and correct/wrong shard. Issue a SET followed by GET. Inspect applied state at reply and each WAL after shutdown. |
 | [Snapshot installation](models/snapshot.edn) | 72 generated Rust transitions | Vary term, index, payload equality, metadata and byte budget. Compare live state, prior snapshot, installed state and reopened state. An exact retry must succeed. |
@@ -92,6 +93,7 @@ necessary conditions. The source requirements remain in
 | [Snapshot crash lifecycle](models/snapshot_lifecycle.edn) | 10 build/install and reopen cases | Build or install a distinct snapshot under none, stage-write, before-rename, staged-corrupt and after-rename faults. Verify fail-closed outcomes, in-memory pointer preservation, pre-rename preservation and post-rename non-torn disk recovery. |
 | [Corruption and torn-tail discrimination](models/corruption.edn) | 20 surface × fault cases | Inject none, bitflip, trunc-acked, structural or torn-tail across sealed WAL, newest WAL, metadata and snapshot artifacts alongside a clean sibling store. Verify only newest WAL torn tails truncate and recover while all other corruption fails closed without disturbing siblings. |
 | [WAL inspection and bounded recovery](models/recovery_ops.edn) | 14 purge × scenario cases | Cross unpurged and purged WAL directories across healthy, orphan-staging, torn-tail, trunc-acked, bitflip-sealed, missing-segment and corrupt-meta states. Verify `inspect_wal_dir` never mutates disk, classifies torn tails distinctly from corruption, matches open admission, bounds post-purge replay and keeps storage metric keys fixed. |
+| [Data model v2 contracts](models/data_model.edn) | 36 initial × operation cases | Cross absent, bytes-text, bytes-int, int64, hash and zset states against set-nx, cas-ver-mismatch, incr, hset, zadd-gt-ch and dedup-retry. Verify monotonic live versions, failed CAS and WrongType preservation, runtime type isolation, exact `logical_bytes` and structural invariants, deterministic `state_digest()` replay and duplicate token deduplication. |
 
 ### One rule in use
 
@@ -155,8 +157,9 @@ tuple defers unless an observed violation already denies the model.
 
 ## Historical supervised pilot
 
-[plan.edn](plan.edn) pins the accepted Spec 0007 directory and its task
-dependencies. The first candidate (#106, merged in 8863b10) addressed install admission in M5-T3
+[plan.edn](plan.edn) now pins the accepted Spec 0008 directory and its task
+dependencies (originally Spec 0007 for the historical M5-T3 pilot below).
+The first candidate (#106, merged in 8863b10) addressed install admission in M5-T3
 for REQ-M5-SNAP-003 and REQ-M5-SNAP-006. M5-T2 proceeds separately.
 A change to the pinned spec tree requires reviewing the updated contract.
 Refresh merge references from actual merged commits. A local pass never
@@ -170,7 +173,7 @@ Use a base that is an ancestor of the candidate. The pilot permits exactly
 `src/raft.rs` and `tests/m5_snapshot_admission.rs`. The one-shot process
 worker replays those committed blobs in a disposable copy of the base.
 Axiom checks the proposal, content digests and actual patch. The trusted
-recipe pins the regression corpus, runs formatting, the eight models,
+recipe pins the regression corpus, runs formatting, the nine models,
 focused tests, the complete locked Rust suite and Clippy. The controller
 recomputes the relations from raw evidence before calling Nomos. The
 directory also contains `report.edn`, `scenario.edn` and verification logs.

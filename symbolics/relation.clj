@@ -16,19 +16,33 @@
   (cond (nat-value? v) :nat
         (boolean? v) :bool
         (string? v) :text
+        (and (set? v) (empty? v)) :empty-set
         (and (set? v) (every? nat-value? v)) :ids
         (and (set? v) (every? string? v)) :names
         :else (model/invalid! "Invalid relation value" {})))
+
+(defn- type-compatible? [expected actual]
+  (or (= expected actual)
+      (and (= actual :empty-set) (contains? #{:ids :names} expected))))
+
+(defn- set-compatible? [a b]
+  (or (= a b)
+      (and (= a :empty-set) (contains? #{:ids :names} b))
+      (and (= b :empty-set) (contains? #{:ids :names} a))))
 
 (defn- signature [op args]
   (case op
     (:and :or) (and (<= 2 (count args)) (every? #{:bool} args))
     :not (= args [:bool])
     :implies (= args [:bool :bool])
-    := (and (= 2 (count args)) (apply = args))
+    := (and (= 2 (count args)) (apply set-compatible? args))
     (:< :<=) (= args [:nat :nat])
-    :majority (= args [:ids :ids])
-    :member (or (= args [:ids :nat]) (= args [:names :text]))
+    :majority (and (= 2 (count args))
+                   (every? #(contains? #{:ids :empty-set} %) args))
+    :member (and (= 2 (count args))
+                 (let [[coll elem] args]
+                   (or (and (contains? #{:ids :empty-set} coll) (= elem :nat))
+                       (and (contains? #{:names :empty-set} coll) (= elem :text)))))
     false))
 
 (defn- predicate [op [a b :as args]]
@@ -96,7 +110,7 @@
     (require! (and (vector? rows) (<= (count rows) expected)) "Invalid observation count")
     (doseq [row rows]
       (require! (and (map? row) (= (set (keys columns)) (set (keys row)))
-                     (every? (fn [[k t]] (= t (value-type (row k)))) columns)
+                     (every? (fn [[k t]] (type-compatible? t (value-type (row k)))) columns)
                      (every? (fn [[k choices]] (contains? choices (row k))) inputs))
                 "Observation outside model schema or domain"))
     (let [tuples (mapv #(select-keys % (keys inputs)) rows)
