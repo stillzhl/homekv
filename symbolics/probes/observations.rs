@@ -129,6 +129,9 @@ async fn install(term: u64, index: u64, same: bool, valid: bool, fits: bool) -> 
     let root = unique_test_dir();
     let path = root.join("snapshot");
     let mut source = HomeKvStateMachine::default();
+    if term == 2 && index == 6 && same {
+        source.apply([change(2, 5, 5)]).await.unwrap();
+    }
     source
         .apply([change(term, index, if same { 6 } else { 7 })])
         .await

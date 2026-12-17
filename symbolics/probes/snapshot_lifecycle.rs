@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use homekv::data_model;
 use homekv::placement;
 
 include!("../src/raft.rs");
@@ -37,13 +39,26 @@ fn entry(index: u64, key: &[u8], value: &[u8]) -> Entry<HomeKvRaftConfig> {
     }
 }
 
-fn format_state(
-    last_applied: Option<LogId<RaftNodeId>>,
-    data: &BTreeMap<Vec<u8>, Vec<u8>>,
-) -> String {
+trait KeyLookup {
+    fn get_bytes_slice(&self, key: &[u8]) -> Option<&[u8]>;
+}
+
+impl KeyLookup for BTreeMap<Vec<u8>, Vec<u8>> {
+    fn get_bytes_slice(&self, key: &[u8]) -> Option<&[u8]> {
+        self.get(key).map(|bytes| bytes.as_slice())
+    }
+}
+
+impl KeyLookup for homekv::data_model::ShardData {
+    fn get_bytes_slice(&self, key: &[u8]) -> Option<&[u8]> {
+        self.get_bytes(key)
+    }
+}
+
+fn format_state<D: KeyLookup>(last_applied: Option<LogId<RaftNodeId>>, data: &D) -> String {
     let index = last_applied.map(|id| id.index).unwrap_or(0);
     let value = data
-        .get(b"k".as_slice())
+        .get_bytes_slice(b"k")
         .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
         .unwrap_or_else(|| "missing".to_string());
     format!("{index}:{value}")

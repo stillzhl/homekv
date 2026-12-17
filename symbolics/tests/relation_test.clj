@@ -376,3 +376,109 @@
     (is (= "REQ-DM-DEDUP-003/duplicate-token-replay"
            (violated "data_model" (assoc int64-incr :dedup-hits 1))))))
 
+(deftest local-shard-contracts
+  (let [spec (models/data (io/file models/here "models/shard_engine.edn"))
+        routes ["owned" "wrong-shard"]
+        ops ["put-get-legacy" "cas-if-absent" "incr" "hset-hdel-empty"
+             "ttl-expire-simclock" "dedup-retry"]
+        rows (vec (for [route routes
+                        op ops
+                        :let [owned? (= route "owned")
+                              before-mut (if owned? 0 1)
+                              after-mut (if owned?
+                                          (if (= op "hset-hdel-empty") 2 1)
+                                          1)
+                              before-dig (str "before-" route "-" op)
+                              after-dig (if owned?
+                                          (str "after-" op)
+                                          before-dig)
+                              secondary (if owned?
+                                          (case op
+                                            "put-get-legacy" "found"
+                                            "hset-hdel-empty" "emptied"
+                                            "ttl-expire-simclock" "expired"
+                                            "dedup-retry" "replayed"
+                                            "none")
+                                          (if (#{"cas-if-absent" "incr"} op)
+                                            "none"
+                                            "wrong-shard"))
+                              empty-end? (and owned? (#{"hset-hdel-empty" "ttl-expire-simclock"} op))
+                              keys-count (if empty-end? 0 1)
+                              bytes (if empty-end? 0 24)]]
+                    {:route route
+                     :op op
+                     :status (if owned? "applied" "wrong-shard")
+                     :secondary-status secondary
+                     :wrong-shard-rejected (not owned?)
+                     :before-mutations before-mut
+                     :after-mutations after-mut
+                     :before-digest before-dig
+                     :after-digest after-dig
+                     :replay-digest after-dig
+                     :shard-key-count keys-count
+                     :v2-type-sum keys-count
+                     :shard-logical-bytes bytes
+                     :v2-logical-bytes bytes
+                     :expected-bytes bytes
+                     :empty-metrics-keys 22
+                     :after-metrics-keys 22
+                     :metrics-keys-match true
+                     :cas-succeeded (if (and owned? (= op "cas-if-absent")) 1 0)
+                     :active-expirations (if (and owned? (= op "ttl-expire-simclock")) 1 0)
+                     :dedup-hits (if (and owned? (= op "dedup-retry")) 1 0)}))
+        find-row (fn [route op]
+                   (first (filter #(and (= (:route %) route) (= (:op %) op)) rows)))
+        owned-legacy (find-row "owned" "put-get-legacy")
+        owned-cas (find-row "owned" "cas-if-absent")
+        owned-incr (find-row "owned" "incr")
+        owned-hdel (find-row "owned" "hset-hdel-empty")
+        owned-ttl (find-row "owned" "ttl-expire-simclock")
+        owned-dedup (find-row "owned" "dedup-retry")
+        wrong-incr (find-row "wrong-shard" "incr")
+        wrong-ttl (find-row "wrong-shard" "ttl-expire-simclock")]
+    (is (= 12 (count rows)))
+    (is (= :allow (:result (relation/check spec rows))))
+    (is (= "REQ-DM-BASE-002/wrong-shard-isolation"
+           (violated "shard_engine" (assoc wrong-incr :wrong-shard-rejected false))))
+    (is (= "REQ-DM-BASE-002/wrong-shard-isolation"
+           (violated "shard_engine" (assoc wrong-incr :status "applied"))))
+    (is (= "REQ-DM-BASE-002/wrong-shard-isolation"
+           (violated "shard_engine" (assoc wrong-incr :after-mutations 2))))
+    (is (= "REQ-DM-BASE-002/wrong-shard-isolation"
+           (violated "shard_engine" (assoc wrong-incr :after-digest "mutated"))))
+    (is (= "REQ-DM-TYPE-009/inline-logical-bytes"
+           (violated "shard_engine" (assoc owned-incr :v2-logical-bytes 999))))
+    (is (= "REQ-DM-TYPE-009/inline-logical-bytes"
+           (violated "shard_engine" (assoc owned-incr :shard-logical-bytes 999 :v2-logical-bytes 999))))
+    (is (= "REQ-DM-TYPE-009/inline-logical-bytes"
+           (violated "shard_engine" (assoc owned-incr :v2-type-sum 0))))
+    (is (= "REQ-DM-BASE-006/dst-clock-determinism"
+           (violated "shard_engine" (assoc owned-ttl :replay-digest "diverged"))))
+    (is (= "REQ-DM-BASE-006/dst-clock-determinism"
+           (violated "shard_engine" (assoc owned-incr :before-digest ""))))
+    (is (= "REQ-DM-OPS-001/fixed-metrics-keys"
+           (violated "shard_engine" (assoc owned-incr :empty-metrics-keys 21))))
+    (is (= "REQ-DM-OPS-001/fixed-metrics-keys"
+           (violated "shard_engine" (assoc owned-hdel :after-metrics-keys 23))))
+    (is (= "REQ-DM-OPS-001/fixed-metrics-keys"
+           (violated "shard_engine" (assoc owned-incr :metrics-keys-match false))))
+    (is (= "control/route-completeness"
+           (violated "shard_engine" (assoc owned-incr :status "error"))))
+    (is (= "control/route-completeness"
+           (violated "shard_engine" (assoc owned-incr :after-mutations 0))))
+    (is (= "control/route-completeness"
+           (violated "shard_engine" (assoc owned-incr :after-digest (:before-digest owned-incr) :replay-digest (:before-digest owned-incr)))))
+    (is (= "control/route-completeness"
+           (violated "shard_engine" (assoc owned-legacy :secondary-status "missing"))))
+    (is (= "control/route-completeness"
+           (violated "shard_engine" (assoc owned-cas :cas-succeeded 0))))
+    (is (= "control/route-completeness"
+           (violated "shard_engine" (assoc owned-hdel :secondary-status "nonempty" :shard-key-count 1 :v2-type-sum 1 :shard-logical-bytes 10 :v2-logical-bytes 10 :expected-bytes 10))))
+    (is (= "control/route-completeness"
+           (violated "shard_engine" (assoc owned-ttl :active-expirations 0))))
+    (is (= "control/route-completeness"
+           (violated "shard_engine" (assoc owned-dedup :after-mutations 2))))
+    (is (= "control/route-completeness"
+           (violated "shard_engine" (assoc owned-dedup :dedup-hits 0))))
+    (is (= "control/route-completeness"
+           (violated "shard_engine" (assoc wrong-ttl :secondary-status "not-expired"))))))
