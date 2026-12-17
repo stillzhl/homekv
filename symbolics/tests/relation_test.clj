@@ -809,3 +809,206 @@
                             :follower-b-digest (:initial-digest dst-direct)
                             :dst-replay-digest (:initial-digest dst-direct)))))))
 
+(deftest replicated-dedup-and-metrics
+  (let [spec (models/data (io/file models/here "models/idempotency_and_metrics.edn"))
+        paths ["wal-failover" "snapshot-v2-install"]
+        scenarios ["non-idempotent-retry" "cached-rejection-retry"
+                   "payload-conflict" "entry-window-eviction"
+                   "byte-and-client-cap" "fixed-metrics-series"]
+        rows (vec (for [path paths
+                        scenario scenarios
+                        :let [snap? (= path "snapshot-v2-install")
+                              init-dig (str "init-" scenario)
+                              final-dig (str "final-" scenario)
+                              status (case scenario
+                                       "non-idempotent-retry" "session-retry-ok"
+                                       "cached-rejection-retry" "rejection-cached-ok"
+                                       "payload-conflict" "conflict-rejected-ok"
+                                       "entry-window-eviction" "window-eviction-ok"
+                                       "byte-and-client-cap" "caps-enforced-ok"
+                                       "fixed-metrics-series" "metrics-cardinality-ok")
+                              key-count (case scenario
+                                          "non-idempotent-retry" 11
+                                          "cached-rejection-retry" 4
+                                          "payload-conflict" 2
+                                          "entry-window-eviction" 1
+                                          "byte-and-client-cap" 3
+                                          "fixed-metrics-series" 209)
+                              bytes (case scenario
+                                      "non-idempotent-retry" 160
+                                      "cached-rejection-retry" 64
+                                      "payload-conflict" 28
+                                      "entry-window-eviction" 14
+                                      "byte-and-client-cap" 720
+                                      "fixed-metrics-series" 3200)
+                              ver (case scenario
+                                    "non-idempotent-retry" 2
+                                    "cached-rejection-retry" 1
+                                    "payload-conflict" 1
+                                    "entry-window-eviction" 8
+                                    "byte-and-client-cap" 20
+                                    "fixed-metrics-series" 30)
+                              hits (case scenario
+                                     "non-idempotent-retry" 12
+                                     "cached-rejection-retry" 4
+                                     "payload-conflict" 1
+                                     "entry-window-eviction" 2
+                                     "byte-and-client-cap" 1
+                                     "fixed-metrics-series" 1)
+                              conflicts (case scenario
+                                          "payload-conflict" 2
+                                          "fixed-metrics-series" 1
+                                          0)
+                              win-exp (case scenario
+                                        "entry-window-eviction" 4
+                                        "byte-and-client-cap" 3
+                                        "fixed-metrics-series" 1
+                                        0)
+                              evicts (case scenario
+                                       "entry-window-eviction" 4
+                                       "byte-and-client-cap" 16
+                                       "fixed-metrics-series" 22
+                                       0)
+                              entries (case scenario
+                                        "non-idempotent-retry" 12
+                                        "cached-rejection-retry" 4
+                                        "payload-conflict" 1
+                                        "entry-window-eviction" 4
+                                        "byte-and-client-cap" 6
+                                        "fixed-metrics-series" 8)
+                              max-entries (case scenario
+                                            "entry-window-eviction" 4
+                                            "byte-and-client-cap" 6
+                                            "fixed-metrics-series" 8
+                                            16)
+                              dedup-bytes (case scenario
+                                            "non-idempotent-retry" 256
+                                            "cached-rejection-retry" 128
+                                            "payload-conflict" 16
+                                            "entry-window-eviction" 64
+                                            "byte-and-client-cap" 96
+                                            "fixed-metrics-series" 128)
+                              max-bytes (case scenario
+                                          "non-idempotent-retry" 16384
+                                          "cached-rejection-retry" 8192
+                                          "payload-conflict" 8192
+                                          "entry-window-eviction" 16384
+                                          "byte-and-client-cap" 256
+                                          "fixed-metrics-series" 4096)
+                              watermarks (case scenario
+                                           "entry-window-eviction" 2
+                                           "byte-and-client-cap" 8
+                                           "fixed-metrics-series" 16
+                                           0)
+                              max-clients (if (= scenario "byte-and-client-cap") 8 16)]]
+                    {:path path
+                     :scenario scenario
+                     :status status
+                     :initial-digest init-dig
+                     :before-retry-digest final-dig
+                     :leader-digest final-dig
+                     :follower-a-digest final-dig
+                     :follower-b-digest final-dig
+                     :recovery-digest final-dig
+                     :snapshot-version (if snap? 2 0)
+                     :key-count key-count
+                     :logical-bytes bytes
+                     :expected-bytes bytes
+                     :version-before ver
+                     :version-after ver
+                     :dedup-hits hits
+                     :dedup-conflicts conflicts
+                     :dedup-window-expired win-exp
+                     :dedup-evictions evicts
+                     :dedup-entries entries
+                     :max-dedup-entries max-entries
+                     :dedup-bytes dedup-bytes
+                     :max-dedup-bytes max-bytes
+                     :watermark-clients watermarks
+                     :max-dedup-clients max-clients
+                     :recovery-active-entries entries
+                     :recovery-watermark-count watermarks
+                     :retry-response-matched true
+                     :conflict-rejected (pos? conflicts)
+                     :window-expired-rejected (pos? win-exp)
+                     :rejection-no-double-count (= scenario "cached-rejection-retry")
+                     :session-seq-untokenized-ok (= scenario "non-idempotent-retry")
+                     :series-count 22
+                     :json-key-count 22
+                     :metrics-keys-match true}))
+        find-row (fn [path scenario]
+                   (first (filter #(and (= (:path %) path) (= (:scenario %) scenario)) rows)))
+        retry-wal (find-row "wal-failover" "non-idempotent-retry")
+        rej-snap (find-row "snapshot-v2-install" "cached-rejection-retry")
+        conf-wal (find-row "wal-failover" "payload-conflict")
+        evict-snap (find-row "snapshot-v2-install" "entry-window-eviction")
+        caps-snap (find-row "snapshot-v2-install" "byte-and-client-cap")
+        metrics-wal (find-row "wal-failover" "fixed-metrics-series")]
+    (is (= 12 (count rows)))
+    (is (= :allow (:result (relation/check spec rows))))
+    (is (= "REQ-DM-DEDUP-003/at-most-once-and-conflict"
+           (violated "idempotency_and_metrics" (assoc retry-wal :dedup-hits 0))))
+    (is (= "REQ-DM-DEDUP-003/at-most-once-and-conflict"
+           (violated "idempotency_and_metrics" (assoc retry-wal :retry-response-matched false))))
+    (is (= "REQ-DM-DEDUP-003/at-most-once-and-conflict"
+           (violated "idempotency_and_metrics" (assoc retry-wal :leader-digest "mutated"))))
+    (is (= "REQ-DM-DEDUP-003/at-most-once-and-conflict"
+           (violated "idempotency_and_metrics" (assoc retry-wal :version-after 3))))
+    (is (= "REQ-DM-DEDUP-003/at-most-once-and-conflict"
+           (violated "idempotency_and_metrics" (assoc retry-wal :session-seq-untokenized-ok false))))
+    (is (= "REQ-DM-DEDUP-003/at-most-once-and-conflict"
+           (violated "idempotency_and_metrics" (assoc rej-snap :rejection-no-double-count false))))
+    (is (= "REQ-DM-DEDUP-003/at-most-once-and-conflict"
+           (violated "idempotency_and_metrics" (assoc conf-wal :conflict-rejected false))))
+    (is (= "REQ-DM-DEDUP-003/at-most-once-and-conflict"
+           (violated "idempotency_and_metrics" (assoc conf-wal :dedup-conflicts 0))))
+    (is (= "REQ-DM-DEDUP-003/at-most-once-and-conflict"
+           (violated "idempotency_and_metrics" (assoc retry-wal :conflict-rejected true))))
+    (is (= "REQ-DM-DEDUP-004/failover-and-snapshot-parity"
+           (violated "idempotency_and_metrics" (assoc retry-wal :follower-a-digest "diverged"))))
+    (is (= "REQ-DM-DEDUP-004/failover-and-snapshot-parity"
+           (violated "idempotency_and_metrics" (assoc retry-wal :follower-b-digest "diverged"))))
+    (is (= "REQ-DM-DEDUP-004/failover-and-snapshot-parity"
+           (violated "idempotency_and_metrics" (assoc evict-snap :recovery-digest "diverged"))))
+    (is (= "REQ-DM-DEDUP-004/failover-and-snapshot-parity"
+           (violated "idempotency_and_metrics" (assoc evict-snap :recovery-active-entries 99))))
+    (is (= "REQ-DM-DEDUP-004/failover-and-snapshot-parity"
+           (violated "idempotency_and_metrics" (assoc evict-snap :recovery-watermark-count 99))))
+    (is (= "REQ-DM-DEDUP-004/failover-and-snapshot-parity"
+           (violated "idempotency_and_metrics" (assoc evict-snap :snapshot-version 0))))
+    (is (= "REQ-DM-DEDUP-005/bounded-window-and-watermarks"
+           (violated "idempotency_and_metrics" (assoc evict-snap :max-dedup-entries 2))))
+    (is (= "REQ-DM-DEDUP-005/bounded-window-and-watermarks"
+           (violated "idempotency_and_metrics" (assoc caps-snap :dedup-bytes 257))))
+    (is (= "REQ-DM-DEDUP-005/bounded-window-and-watermarks"
+           (violated "idempotency_and_metrics" (assoc caps-snap :max-dedup-clients 4))))
+    (is (= "REQ-DM-DEDUP-005/bounded-window-and-watermarks"
+           (violated "idempotency_and_metrics" (assoc evict-snap :window-expired-rejected false))))
+    (is (= "REQ-DM-DEDUP-005/bounded-window-and-watermarks"
+           (violated "idempotency_and_metrics" (assoc evict-snap :dedup-window-expired 0))))
+    (is (= "REQ-DM-DEDUP-005/bounded-window-and-watermarks"
+           (violated "idempotency_and_metrics" (assoc retry-wal :window-expired-rejected true))))
+    (is (= "REQ-DM-OPS-002/fixed-22-series-cardinality"
+           (violated "idempotency_and_metrics" (assoc metrics-wal :series-count 21))))
+    (is (= "REQ-DM-OPS-002/fixed-22-series-cardinality"
+           (violated "idempotency_and_metrics" (assoc metrics-wal :json-key-count 23))))
+    (is (= "REQ-DM-OPS-002/fixed-22-series-cardinality"
+           (violated "idempotency_and_metrics" (assoc metrics-wal :metrics-keys-match false))))
+    (is (= "control/dedup-matrix-completeness"
+           (violated "idempotency_and_metrics" (assoc retry-wal :snapshot-version 2))))
+    (is (= "control/dedup-matrix-completeness"
+           (violated "idempotency_and_metrics" (assoc retry-wal :key-count 0))))
+    (is (= "control/dedup-matrix-completeness"
+           (violated "idempotency_and_metrics" (assoc retry-wal :logical-bytes 999))))
+    (is (= "control/dedup-matrix-completeness"
+           (violated "idempotency_and_metrics" (assoc retry-wal :status "error"))))
+    (is (= "control/dedup-matrix-completeness"
+           (violated "idempotency_and_metrics" (assoc retry-wal :dedup-hits 1))))
+    (is (= "control/dedup-matrix-completeness"
+           (violated "idempotency_and_metrics"
+                     (assoc metrics-wal
+                            :before-retry-digest (:initial-digest metrics-wal)
+                            :leader-digest (:initial-digest metrics-wal)
+                            :follower-a-digest (:initial-digest metrics-wal)
+                            :follower-b-digest (:initial-digest metrics-wal)
+                            :recovery-digest (:initial-digest metrics-wal)))))))

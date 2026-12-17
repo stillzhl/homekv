@@ -1,0 +1,163 @@
+;; Spec 0008 M8-T5. Bounded 2x6 path x scenario matrix over real RF=3
+;; ReplicatedDataRuntime, HomeKvStateMachine::{with_data_limits, open_with_data_limits},
+;; IdempotencySession, DataModelMetricsSnapshot::series(), and HomeKvSnapshotBuilder.
+;; Exercises replicated idempotency deduplication across non-idempotent mutations,
+;; cached deterministic rejections, payload-mismatch conflicts, bounded entry-count
+;; eviction and watermark enforcement, response-byte and ephemeral-client caps,
+;; WAL failover vs Snapshot v2 install parity, and fixed 22-series metrics cardinality.
+{:schema/version 1 :id "homekv/replicated-dedup-and-metrics"
+ :domains {:path ["wal-failover" "snapshot-v2-install"]
+           :scenario ["non-idempotent-retry" "cached-rejection-retry"
+                      "payload-conflict" "entry-window-eviction"
+                      "byte-and-client-cap" "fixed-metrics-series"]}
+ :observations {:status :text
+                :initial-digest :text
+                :before-retry-digest :text
+                :leader-digest :text
+                :follower-a-digest :text
+                :follower-b-digest :text
+                :recovery-digest :text
+                :snapshot-version :nat
+                :key-count :nat
+                :logical-bytes :nat
+                :expected-bytes :nat
+                :version-before :nat
+                :version-after :nat
+                :dedup-hits :nat
+                :dedup-conflicts :nat
+                :dedup-window-expired :nat
+                :dedup-evictions :nat
+                :dedup-entries :nat
+                :max-dedup-entries :nat
+                :dedup-bytes :nat
+                :max-dedup-bytes :nat
+                :watermark-clients :nat
+                :max-dedup-clients :nat
+                :recovery-active-entries :nat
+                :recovery-watermark-count :nat
+                :retry-response-matched :bool
+                :conflict-rejected :bool
+                :window-expired-rejected :bool
+                :rejection-no-double-count :bool
+                :session-seq-untokenized-ok :bool
+                :series-count :nat
+                :json-key-count :nat
+                :metrics-keys-match :bool}
+ :invariants
+ [{:id "REQ-DM-DEDUP-003/at-most-once-and-conflict"
+   :assert [:and
+            [:<= 1 :dedup-hits]
+            [:= :retry-response-matched true]
+            [:not [:= :before-retry-digest ""]]
+            [:not [:= :leader-digest ""]]
+            [:= :leader-digest :before-retry-digest]
+            [:<= 1 :version-before]
+            [:= :version-after :version-before]
+            [:implies [:or [:= :scenario "payload-conflict"]
+                           [:= :scenario "fixed-metrics-series"]]
+             [:and [:= :conflict-rejected true]
+                   [:<= 1 :dedup-conflicts]]]
+            [:implies [:not [:or [:= :scenario "payload-conflict"]
+                                 [:= :scenario "fixed-metrics-series"]]]
+             [:and [:= :conflict-rejected false]
+                   [:= :dedup-conflicts 0]]]
+            [:implies [:= :scenario "cached-rejection-retry"]
+             [:= :rejection-no-double-count true]]
+            [:implies [:= :scenario "non-idempotent-retry"]
+             [:= :session-seq-untokenized-ok true]]]}
+  {:id "REQ-DM-DEDUP-004/failover-and-snapshot-parity"
+   :assert [:and
+            [:not [:= :leader-digest ""]]
+            [:not [:= :follower-a-digest ""]]
+            [:not [:= :follower-b-digest ""]]
+            [:not [:= :recovery-digest ""]]
+            [:= :follower-a-digest :leader-digest]
+            [:= :follower-b-digest :leader-digest]
+            [:= :recovery-digest :leader-digest]
+            [:= :recovery-active-entries :dedup-entries]
+            [:= :recovery-watermark-count :watermark-clients]
+            [:implies [:= :path "snapshot-v2-install"]
+             [:= :snapshot-version 2]]]}
+  {:id "REQ-DM-DEDUP-005/bounded-window-and-watermarks"
+   :assert [:and
+            [:< 0 :max-dedup-entries]
+            [:< 0 :max-dedup-bytes]
+            [:< 0 :max-dedup-clients]
+            [:<= :dedup-entries :max-dedup-entries]
+            [:<= :dedup-bytes :max-dedup-bytes]
+            [:<= :watermark-clients :max-dedup-clients]
+            [:implies [:or [:= :scenario "entry-window-eviction"]
+                           [:= :scenario "byte-and-client-cap"]
+                           [:= :scenario "fixed-metrics-series"]]
+             [:and [:= :window-expired-rejected true]
+                   [:<= 1 :dedup-window-expired]
+                   [:<= 1 :dedup-evictions]
+                   [:<= 1 :watermark-clients]]]
+            [:implies [:not [:or [:= :scenario "entry-window-eviction"]
+                                 [:= :scenario "byte-and-client-cap"]
+                                 [:= :scenario "fixed-metrics-series"]]]
+             [:and [:= :window-expired-rejected false]
+                   [:= :dedup-window-expired 0]
+                   [:= :dedup-evictions 0]
+                   [:= :watermark-clients 0]]]]}
+  {:id "REQ-DM-OPS-002/fixed-22-series-cardinality"
+   :assert [:and
+            [:= :series-count 22]
+            [:= :json-key-count 22]
+            [:= :metrics-keys-match true]]}
+  {:id "control/dedup-matrix-completeness"
+   :assert [:and
+            [:not [:= :initial-digest ""]]
+            [:not [:= :leader-digest :initial-digest]]
+            [:= :logical-bytes :expected-bytes]
+            [:< 0 :key-count]
+            [:< 0 :logical-bytes]
+            [:< 0 :dedup-entries]
+            [:< 0 :dedup-bytes]
+            [:implies [:= :path "wal-failover"] [:= :snapshot-version 0]]
+            [:implies [:= :path "snapshot-v2-install"] [:= :snapshot-version 2]]
+            [:implies [:= :scenario "non-idempotent-retry"]
+             [:and [:= :status "session-retry-ok"]
+                   [:= :key-count 11]
+                   [:= :dedup-entries 12]
+                   [:= :dedup-hits 12]]]
+            [:implies [:= :scenario "cached-rejection-retry"]
+             [:and [:= :status "rejection-cached-ok"]
+                   [:= :key-count 4]
+                   [:= :dedup-entries 4]
+                   [:= :dedup-hits 4]]]
+            [:implies [:= :scenario "payload-conflict"]
+             [:and [:= :status "conflict-rejected-ok"]
+                   [:= :key-count 2]
+                   [:= :dedup-entries 1]
+                   [:= :dedup-conflicts 2]
+                   [:= :dedup-hits 1]]]
+            [:implies [:= :scenario "entry-window-eviction"]
+             [:and [:= :status "window-eviction-ok"]
+                   [:= :key-count 1]
+                   [:= :dedup-entries 4]
+                   [:= :max-dedup-entries 4]
+                   [:= :watermark-clients 2]
+                   [:= :dedup-evictions 4]
+                   [:= :dedup-window-expired 4]
+                   [:= :dedup-hits 2]]]
+            [:implies [:= :scenario "byte-and-client-cap"]
+             [:and [:= :status "caps-enforced-ok"]
+                   [:= :key-count 3]
+                   [:= :dedup-entries 6]
+                   [:= :max-dedup-entries 6]
+                   [:= :max-dedup-bytes 256]
+                   [:= :watermark-clients 8]
+                   [:= :max-dedup-clients 8]
+                   [:= :dedup-window-expired 3]
+                   [:= :dedup-hits 1]]]
+            [:implies [:= :scenario "fixed-metrics-series"]
+             [:and [:= :status "metrics-cardinality-ok"]
+                   [:< 200 :key-count]
+                   [:= :dedup-entries 8]
+                   [:= :max-dedup-entries 8]
+                   [:= :watermark-clients 16]
+                   [:= :max-dedup-clients 16]
+                   [:<= 1 :dedup-conflicts]
+                   [:<= 1 :dedup-window-expired]
+                   [:<= 1 :dedup-hits]]]]}]}
