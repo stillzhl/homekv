@@ -200,9 +200,9 @@ impl TtlCluster {
         Arc::new(
             Config {
                 cluster_name: cluster_name.to_string(),
-                heartbeat_interval: 25,
-                election_timeout_min: 120,
-                election_timeout_max: 240,
+                heartbeat_interval: 50,
+                election_timeout_min: 250,
+                election_timeout_max: 500,
                 enable_elect,
                 snapshot_policy: SnapshotPolicy::Never,
                 snapshot_max_chunk_size: 128,
@@ -1301,129 +1301,112 @@ async fn run_cell(mode: &'static str, scenario: &'static str) -> ScenarioRow {
             const BASE_TS: u64 = 100_000;
             let mut cluster =
                 TtlCluster::start("ttl-matrix", snapshot_mode.then_some(3), [BASE_TS; 3]).await;
-            let old_leader = cluster.leader().await;
-            let followers = cluster.followers_of(old_leader);
-            let slow_follower = if snapshot_mode { 3 } else { followers[1] };
-            let rt = cluster.runtimes[&old_leader].clone();
+            let mut old_leader = cluster.leader().await;
 
             let mut matrix_ok = true;
-            matrix_ok &= rt
-                .execute(
-                    None,
-                    set_ttl_cmd(
-                        "ttl_k",
-                        "v1",
-                        SetCondition::Always,
-                        TtlSpec::RelativeMs(10_000),
-                    ),
-                )
+            matrix_ok &= cluster
+                .execute_authoritative(set_ttl_cmd(
+                    "ttl_k",
+                    "v1",
+                    SetCondition::Always,
+                    TtlSpec::RelativeMs(10_000),
+                ))
                 .await
                 .is_ok();
-            matrix_ok &= rt
-                .execute(None, DataCommand::Ttl { key: b("ttl_k") })
+            matrix_ok &= cluster
+                .execute_authoritative(DataCommand::Ttl { key: b("ttl_k") })
                 .await
                 .ok()
                 == Some(DataResponse::Int(10));
 
             cluster.set_all_clocks(101_000);
-            matrix_ok &= rt
-                .execute(
-                    None,
-                    set_ttl_cmd("ttl_k", "v2", SetCondition::Always, TtlSpec::Keep),
-                )
+            matrix_ok &= cluster
+                .execute_authoritative(set_ttl_cmd(
+                    "ttl_k",
+                    "v2",
+                    SetCondition::Always,
+                    TtlSpec::Keep,
+                ))
                 .await
                 .is_ok();
-            matrix_ok &= rt
-                .execute(None, DataCommand::PTtl { key: b("ttl_k") })
+            matrix_ok &= cluster
+                .execute_authoritative(DataCommand::PTtl { key: b("ttl_k") })
                 .await
                 .ok()
                 == Some(DataResponse::Int(9_000));
 
             cluster.set_all_clocks(102_000);
-            matrix_ok &= rt
-                .execute(
-                    None,
-                    set_ttl_cmd("ttl_k", "v3", SetCondition::Always, TtlSpec::Clear),
-                )
+            matrix_ok &= cluster
+                .execute_authoritative(set_ttl_cmd(
+                    "ttl_k",
+                    "v3",
+                    SetCondition::Always,
+                    TtlSpec::Clear,
+                ))
                 .await
                 .is_ok();
-            matrix_ok &= rt
-                .execute(None, DataCommand::Ttl { key: b("ttl_k") })
+            matrix_ok &= cluster
+                .execute_authoritative(DataCommand::Ttl { key: b("ttl_k") })
                 .await
                 .ok()
                 == Some(DataResponse::Int(-1));
 
-            matrix_ok &= rt
-                .execute(
-                    None,
-                    set_ttl_cmd(
-                        "ttl_k",
-                        "v4",
-                        SetCondition::Always,
-                        TtlSpec::AbsoluteMs(150_000),
-                    ),
-                )
+            matrix_ok &= cluster
+                .execute_authoritative(set_ttl_cmd(
+                    "ttl_k",
+                    "v4",
+                    SetCondition::Always,
+                    TtlSpec::AbsoluteMs(150_000),
+                ))
                 .await
                 .is_ok();
-            matrix_ok &= rt
-                .execute(None, DataCommand::PTtl { key: b("ttl_k") })
+            matrix_ok &= cluster
+                .execute_authoritative(DataCommand::PTtl { key: b("ttl_k") })
                 .await
                 .ok()
                 == Some(DataResponse::Int(48_000));
 
             cluster.set_all_clocks(103_000);
-            matrix_ok &= rt
-                .execute(
-                    None,
-                    DataCommand::Expire {
-                        key: b("ttl_k"),
-                        seconds: 20,
-                    },
-                )
+            matrix_ok &= cluster
+                .execute_authoritative(DataCommand::Expire {
+                    key: b("ttl_k"),
+                    seconds: 20,
+                })
                 .await
                 .ok()
                 == Some(DataResponse::Bool(true));
 
             cluster.set_all_clocks(104_000);
-            matrix_ok &= rt
-                .execute(
-                    None,
-                    DataCommand::PExpire {
-                        key: b("ttl_k"),
-                        milliseconds: 5_500,
-                    },
-                )
+            matrix_ok &= cluster
+                .execute_authoritative(DataCommand::PExpire {
+                    key: b("ttl_k"),
+                    milliseconds: 5_500,
+                })
                 .await
                 .ok()
                 == Some(DataResponse::Bool(true));
 
             cluster.set_all_clocks(105_000);
-            matrix_ok &= rt
-                .execute(
-                    None,
-                    DataCommand::ExpireAt {
-                        key: b("ttl_k"),
-                        unix_seconds: 200,
-                    },
-                )
+            matrix_ok &= cluster
+                .execute_authoritative(DataCommand::ExpireAt {
+                    key: b("ttl_k"),
+                    unix_seconds: 200,
+                })
                 .await
                 .ok()
                 == Some(DataResponse::Bool(true));
 
             cluster.set_all_clocks(106_000);
-            matrix_ok &= rt
-                .execute(
-                    None,
-                    DataCommand::PExpireAt {
-                        key: b("ttl_k"),
-                        unix_ms: 205_432,
-                    },
-                )
+            matrix_ok &= cluster
+                .execute_authoritative(DataCommand::PExpireAt {
+                    key: b("ttl_k"),
+                    unix_ms: 205_432,
+                })
                 .await
                 .ok()
                 == Some(DataResponse::Bool(true));
-            matrix_ok &= rt
-                .execute(None, DataCommand::PTtl { key: b("ttl_k") })
+            matrix_ok &= cluster
+                .execute_authoritative(DataCommand::PTtl { key: b("ttl_k") })
                 .await
                 .ok()
                 == Some(DataResponse::Int(99_432));
@@ -1437,6 +1420,9 @@ async fn run_cell(mode: &'static str, scenario: &'static str) -> ScenarioRow {
             let mut snap_checkpoint = None;
             let mut snapshot_version = 0_u64;
             if snapshot_mode {
+                old_leader = cluster.leader().await;
+                let followers = cluster.followers_of(old_leader);
+                let slow_follower = 3;
                 let (meta, bytes, ver) = cluster
                     .snapshot_and_purge_with_isolated_follower(
                         old_leader,
@@ -1456,7 +1442,7 @@ async fn run_cell(mode: &'static str, scenario: &'static str) -> ScenarioRow {
                 let synced = cluster.runtimes[&new_leader].sync_proposal_floor().await;
                 matrix_ok &= synced >= 106_000;
             } else {
-                matrix_ok &= rt.execute(None, aux_op).await.is_ok();
+                matrix_ok &= cluster.execute_authoritative(aux_op).await.is_ok();
             }
 
             matrix_ok &= cluster

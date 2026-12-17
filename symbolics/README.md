@@ -10,7 +10,7 @@ own Nomos obligation. Production builds have no JVM dependency.
 
 [The formal gate](formal/README.md) runs induction for a fixed three-voter
 shard, proves equivalence of the extracted Rust snapshot rejection guards
-to the admission specification, executes the fourteen Rust models and requires
+to the admission specification, executes the fifteen Rust models and requires
 Nomos to allow the tested tree. See the linked guide for assumptions,
 counterexamples and the separate GitHub ruleset.
 
@@ -46,7 +46,7 @@ digests, Nomos dependency and evidence evaluation, process supervisor and
 patch admission. The finite predicate language in [relation.clj](relation.clj)
 is a HomeKV extension. No changes to Axiom are required.
 
-`check` runs all fourteen models on a commit. It prints the path to a fresh
+`check` runs all fifteen models on a commit. It prints the path to a fresh
 evidence directory, then the decision. Exit 0 means complete and allowed,
 2 means a counterexample, and 3 means insufficient coverage. Invalid data,
 setup failures and failed commands also return nonzero. Inspect
@@ -100,6 +100,7 @@ necessary conditions. The source requirements remain in
 | [Deterministic TTL contracts](models/deterministic_ttl.edn) | 12 mode × scenario cases | Cross direct-cluster and snapshot-v2-failover modes across clock-skew-monotonic, read-barrier-no-zombie, ttl-command-matrix, cas-post-expiry, sweep-refresh-race and dst-seed-parity over RF=3 `ReplicatedDataRuntime` + `SimClock` + `ProposalClock` + `SeededRng` + `HomeKvStateMachine` + `HomeKvSnapshotBuilder`. Verify monotonic proposal clocks across backward jumps and lagging failovers, zero zombie resurrection after read barriers, post-expiry CAS semantics, refresh-safe active sweep, and identical-seed / Snapshot v2 replay parity. |
 | [Replicated dedup and metrics contracts](models/idempotency_and_metrics.edn) | 12 path × scenario cases | Cross wal-failover and snapshot-v2-install paths across non-idempotent-retry, cached-rejection-retry, payload-conflict, entry-window-eviction, byte-and-client-cap and fixed-metrics-series over RF=3 `ReplicatedDataRuntime` + `HomeKvStateMachine::{with_data_limits, open_with_data_limits}` + `IdempotencySession` + `DataModelMetricsSnapshot::series()` + `HomeKvSnapshotBuilder`. Verify at-most-once retry and payload conflict rejection, 3-voter and WAL/Snapshot v2 recovery parity preserving active dedup entries and `evicted_watermark`, bounded entry/byte/client caps with `IdempotencyWindowExpired`, and fixed 22-series metrics cardinality. |
 | [Protocol v2 wire contracts](models/protocol_v2_wire.edn) | 12 version × case cases | Cross `v2` and `v1-strict` codecs across rich-data-and-token, topology-snapshot, redirect-and-domain-err, prealloc-cap-reject, nonfinite-zset-reject and truncated-and-trailing over real `homekv::data_plane` v1/v2 codecs (`decode_prefix`, `decode_prefix_versioned`, `encode/decode_request_v2`, `encode/decode_response_v2`, `Status::try_from_v1`, `CodecLimitsV2`). Verify dual-version prefix coexistence, v1-strict rejection of `version = 2` & `Status::DomainError`, lossless rich command/token/response/topology/redirect round-trips, `TopologyQuery` and `Status <-> payload` validation, pre-allocation bounds without OOM on `u32::MAX` headers, and canonical/non-finite `TotalF64` enforcement. |
+| [Protocol v2 ingress contracts](models/protocol_v2_ingress.edn) | 12 ingress × scenario cases | Cross `local-adapter` (`ShardRequestHandler`) and `placement-multi-group` (`PlacementNode::data_plane_handler` wrapping `ReplicatedShardRequestHandler`) across v1-v2-mux, wrong-shard-first, not-owner-or-leader-redirect, ttl-barrier-and-dedup, topology-pending-isolation and fixed-metrics-series over `serve_stream_v2` / `serve_stream_v2_with_metrics`. Verify dual-version v1/v2 stream multiplexing, pre-routing `WrongShard` rejection before catalog/storage access, `NotCommittedVoter` & `NotLeader` `RouteRedirect` leader hints, replicated read-time `ExpireBatch` barrier (zero zombie resurrection) + `IdempotencyToken` deduplication, `TopologyQuery` isolation of `pending_movement` targets, and fixed 24-series `DataPlaneV2MetricsSnapshot` cardinality. |
 
 ### One rule in use
 
@@ -180,7 +181,7 @@ Use a base that is an ancestor of the candidate. The pilot permits exactly
 `src/raft.rs` and `tests/m5_snapshot_admission.rs`. The one-shot process
 worker replays those committed blobs in a disposable copy of the base.
 Axiom checks the proposal, content digests and actual patch. The trusted
-recipe pins the regression corpus, runs formatting, the fourteen models,
+recipe pins the regression corpus, runs formatting, the fifteen models,
 focused tests, the complete locked Rust suite and Clippy. The controller
 recomputes the relations from raw evidence before calling Nomos. The
 directory also contains `report.edn`, `scenario.edn` and verification logs.

@@ -4,16 +4,13 @@
  :tree "2909d7dc1ab6f4f2052183217175b0c15802674a"
  :approval "stillzhl/homekv/pull/129"
  :tasks [{:id "M9-T1" :depends-on #{} :merged "a6230c4602cfce4de2e9040839b5efb1c81332a0"}
-         {:id "M9-T2" :depends-on #{"M9-T1"}}
+         {:id "M9-T2" :depends-on #{"M9-T1"} :merged "7685a326e042033b88ac6a13d4d47d3d349e9656"}
          {:id "M9-T3" :depends-on #{"M9-T2"}}
          {:id "M9-T4" :depends-on #{"M9-T3"}}
          {:id "M9-T5" :depends-on #{"M9-T1" "M9-T2" "M9-T3" "M9-T4"}}]
- :pilot {:id "M9-T2-protocol-v2-ingress"
-         :parent "M9-T2"
-         :requirements ["REQ-P2-BASE-001" "REQ-P2-BASE-003" "REQ-P2-BASE-004"
-                        "REQ-P2-BASE-006" "REQ-P2-INGRESS-001" "REQ-P2-INGRESS-002"
-                        "REQ-P2-INGRESS-003" "REQ-P2-INGRESS-004" "REQ-P2-INGRESS-005"
-                        "REQ-P2-OPS-001" "REQ-P2-OPS-002"]
-         :files #{"src/data_plane_runtime.rs" "src/data_plane_adapter.rs"
-                  "src/raft_data_plane.rs" "src/placement_node.rs"
-                  "tests/m9_protocol_v2_ingress.rs"}}}
+ :pilot {:id "M9-T3-homekv-client-core"
+         :parent "M9-T3"
+         :requirements ["REQ-P2-BASE-005" "REQ-P2-BASE-006" "REQ-P2-SDK-001"
+                        "REQ-P2-SDK-002" "REQ-P2-SDK-003" "REQ-P2-SDK-004"
+                        "REQ-P2-SDK-005" "REQ-P2-OPS-001" "REQ-P2-OPS-002"]
+         :files #{"src/lib.rs" "src/client.rs" "tests/m9_client_core.rs"}}}
