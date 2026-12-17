@@ -1,0 +1,141 @@
+;; Spec 0008 M8-T4. Bounded 2x6 mode x scenario matrix over real RF=3
+;; ReplicatedDataRuntime, SimClock, ProposalClock, SeededRng,
+;; HomeKvStateMachine, and HomeKvSnapshotBuilder.
+;; Exercises monotonic ProposalClock under backward jumps & lagging failover,
+;; linearizable read-time expiry barriers without zombie resurrection, full TTL
+;; command matrix, CAS post-expiry precondition evaluation, active sweep vs
+;; concurrent PExpire refresh race safety, and identical-seed DST + Snapshot v2
+;; failover replay parity.
+{:schema/version 1 :id "homekv/deterministic-ttl-contracts"
+ :domains {:mode ["direct-cluster" "snapshot-v2-failover"]
+           :scenario ["clock-skew-monotonic" "read-barrier-no-zombie"
+                      "ttl-command-matrix" "cas-post-expiry"
+                      "sweep-refresh-race" "dst-seed-parity"]}
+ :observations {:status :text
+                :initial-digest :text
+                :leader-digest :text
+                :follower-a-digest :text
+                :follower-b-digest :text
+                :dst-replay-digest :text
+                :initial-clock-ms :nat
+                :command-ts-ms :nat
+                :logical-clock-ms :nat
+                :leader-clock-monotonic :bool
+                :snapshot-version :nat
+                :key-count :nat
+                :logical-bytes :nat
+                :expected-bytes :nat
+                :read-barrier-committed :bool
+                :key-live :bool
+                :zombie-resurrected :bool
+                :cas-stale-applied :bool
+                :cas-absent-applied :bool
+                :cas-final-version :nat
+                :lazy-expirations :nat
+                :active-expirations :nat
+                :kept-key-live :bool
+                :dst-seed-diverged :bool}
+ :invariants
+ [{:id "REQ-DM-TTL-001/monotonic-proposal-clock"
+   :assert [:and
+            [:= :leader-clock-monotonic true]
+            [:<= :initial-clock-ms :command-ts-ms]
+            [:<= :command-ts-ms :logical-clock-ms]
+            [:< 0 :logical-clock-ms]
+            [:not [:= :leader-digest ""]]
+            [:not [:= :follower-a-digest ""]]
+            [:not [:= :follower-b-digest ""]]
+            [:= :follower-a-digest :leader-digest]
+            [:= :follower-b-digest :leader-digest]]}
+  {:id "REQ-DM-TTL-002/no-zombie-resurrection"
+   :assert [:implies [:= :scenario "read-barrier-no-zombie"]
+            [:and [:= :read-barrier-committed true]
+                  [:= :key-live false]
+                  [:= :zombie-resurrected false]
+                  [:<= 1 :active-expirations]]]}
+  {:id "REQ-DM-CAS-003/post-expiry-precondition"
+   :assert [:and
+            [:implies [:= :scenario "cas-post-expiry"]
+             [:and [:= :cas-stale-applied false]
+                   [:= :cas-absent-applied true]
+                   [:<= 1 :cas-final-version]
+                   [:<= 4 :lazy-expirations]
+                   [:= :logical-bytes :expected-bytes]]]
+            [:implies [:not [:= :scenario "cas-post-expiry"]]
+             [:and [:= :cas-stale-applied false]
+                   [:= :cas-absent-applied false]
+                   [:= :cas-final-version 0]]]]}
+  {:id "REQ-DM-TTL-005/sweep-refresh-safety"
+   :assert [:and
+            [:implies [:= :scenario "sweep-refresh-race"]
+             [:and [:= :kept-key-live true]
+                   [:< 0 :active-expirations]]]
+            [:implies [:not [:= :scenario "sweep-refresh-race"]]
+             [:= :kept-key-live false]]]}
+  {:id "REQ-DM-BASE-006/dst-replay-and-snapshot-parity"
+   :assert [:and
+            [:not [:= :initial-digest ""]]
+            [:not [:= :dst-replay-digest ""]]
+            [:= :dst-replay-digest :leader-digest]
+            [:= :logical-bytes :expected-bytes]
+            [:implies [:= :mode "snapshot-v2-failover"]
+             [:= :snapshot-version 2]]
+            [:implies [:= :scenario "dst-seed-parity"]
+             [:= :dst-seed-diverged true]]]}
+  {:id "control/ttl-matrix-completeness"
+   :assert [:and
+            [:not [:= :leader-digest :initial-digest]]
+            [:< 0 :key-count]
+            [:< 0 :logical-bytes]
+            [:implies [:= :mode "direct-cluster"] [:= :snapshot-version 0]]
+            [:implies [:= :mode "snapshot-v2-failover"] [:= :snapshot-version 2]]
+            [:implies [:= :scenario "clock-skew-monotonic"]
+             [:and [:= :status "monotonic-converged"]
+                   [:= :key-count 5]
+                   [:= :lazy-expirations 0]
+                   [:= :active-expirations 0]
+                   [:= :read-barrier-committed false]
+                   [:= :key-live false]
+                   [:= :zombie-resurrected false]
+                   [:= :dst-seed-diverged false]]]
+            [:implies [:= :scenario "read-barrier-no-zombie"]
+             [:and [:= :status "barrier-committed"]
+                   [:= :key-count 1]
+                   [:= :lazy-expirations 0]
+                   [:= :active-expirations 1]
+                   [:= :dst-seed-diverged false]]]
+            [:implies [:= :scenario "ttl-command-matrix"]
+             [:and [:= :status "ttl-matrix-ok"]
+                   [:= :key-count 2]
+                   [:= :lazy-expirations 0]
+                   [:= :active-expirations 0]
+                   [:= :read-barrier-committed false]
+                   [:= :key-live false]
+                   [:= :zombie-resurrected false]
+                   [:= :dst-seed-diverged false]]]
+            [:implies [:= :scenario "cas-post-expiry"]
+             [:and [:= :status "cas-post-expiry-ok"]
+                   [:= :key-count 1]
+                   [:= :cas-final-version 2]
+                   [:= :lazy-expirations 4]
+                   [:= :active-expirations 0]
+                   [:= :read-barrier-committed false]
+                   [:= :key-live false]
+                   [:= :zombie-resurrected false]
+                   [:= :dst-seed-diverged false]]]
+            [:implies [:= :scenario "sweep-refresh-race"]
+             [:and [:= :status "sweep-preserved-refresh"]
+                   [:= :key-count 1]
+                   [:= :lazy-expirations 0]
+                   [:= :active-expirations 6]
+                   [:= :read-barrier-committed false]
+                   [:= :key-live false]
+                   [:= :zombie-resurrected false]
+                   [:= :dst-seed-diverged false]]]
+            [:implies [:= :scenario "dst-seed-parity"]
+             [:and [:= :status "dst-parity-ok"]
+                   [:< 0 :key-count]
+                   [:< 0 :active-expirations]
+                   [:= :read-barrier-committed false]
+                   [:= :key-live false]
+                   [:= :zombie-resurrected false]]]]}]}

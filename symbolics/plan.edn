@@ -6,11 +6,13 @@
  :tasks [{:id "M8-T1" :depends-on #{} :merged "0dfa1433117c0471a248e3fb258f8c6fb84fdd2c"}
          {:id "M8-T2" :depends-on #{"M8-T1"} :merged "2899a02e683dab6936423a966109f934cec285ed"}
          {:id "M8-T3" :depends-on #{"M8-T1" "M8-T2"} :merged "43a270570ba781235a8fbf8b1bbd1c3ddb70a7d6"}
-         {:id "M8-T4" :depends-on #{"M8-T3"}}
+         {:id "M8-T4" :depends-on #{"M8-T3"} :merged "d7f555f2241ee3e403f4cdadec1d487730b83c46"}
          {:id "M8-T5" :depends-on #{"M8-T3" "M8-T4"}}
          {:id "M8-T6" :depends-on #{"M8-T1" "M8-T2" "M8-T3" "M8-T4" "M8-T5"}}]
- :pilot {:id "M8-T4-deterministic-ttl"
-         :parent "M8-T4"
-         :requirements ["REQ-DM-BASE-006" "REQ-DM-TTL-001" "REQ-DM-TTL-002"
-                        "REQ-DM-TTL-005" "REQ-DM-CAS-003" "REQ-DM-OPS-001"]
-         :files #{"src/raft.rs" "tests/m8_deterministic_ttl.rs"}}}
+ :pilot {:id "M8-T5-replicated-dedup-and-metrics"
+         :parent "M8-T5"
+         :requirements ["REQ-DM-DEDUP-001" "REQ-DM-DEDUP-002" "REQ-DM-DEDUP-003"
+                        "REQ-DM-DEDUP-004" "REQ-DM-DEDUP-005" "REQ-DM-OPS-001"
+                        "REQ-DM-OPS-002"]
+         :files #{"src/data_model.rs" "src/raft.rs"
+                  "tests/m8_idempotency_and_metrics.rs"}}}

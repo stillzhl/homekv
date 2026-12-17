@@ -14,7 +14,8 @@ test ! -e tests/nomos_recovery_ops.rs
 test ! -e tests/nomos_data_model.rs
 test ! -e tests/nomos_shard_engine.rs
 test ! -e tests/nomos_replicated_data.rs
-trap 'rm -f tests/nomos_probe.rs tests/nomos_wal.rs tests/nomos_snapshot_lifecycle.rs tests/nomos_corruption.rs tests/nomos_recovery_ops.rs tests/nomos_data_model.rs tests/nomos_shard_engine.rs tests/nomos_replicated_data.rs' EXIT
+test ! -e tests/nomos_deterministic_ttl.rs
+trap 'rm -f tests/nomos_probe.rs tests/nomos_wal.rs tests/nomos_snapshot_lifecycle.rs tests/nomos_corruption.rs tests/nomos_recovery_ops.rs tests/nomos_data_model.rs tests/nomos_shard_engine.rs tests/nomos_replicated_data.rs tests/nomos_deterministic_ttl.rs' EXIT
 cp "$here/probes/observations.rs" tests/nomos_probe.rs
 cp "$here/probes/wal.rs" tests/nomos_wal.rs
 cp "$here/probes/snapshot_lifecycle.rs" tests/nomos_snapshot_lifecycle.rs
@@ -23,8 +24,9 @@ cp "$here/probes/recovery_ops.rs" tests/nomos_recovery_ops.rs
 cp "$here/probes/data_model.rs" tests/nomos_data_model.rs
 cp "$here/probes/shard_engine.rs" tests/nomos_shard_engine.rs
 cp "$here/probes/replicated_data.rs" tests/nomos_replicated_data.rs
+cp "$here/probes/deterministic_ttl.rs" tests/nomos_deterministic_ttl.rs
 cargo run --quiet --locked --manifest-path "$here/probes/structure/Cargo.toml" -- "$PWD/src" "$out/architecture.edn" >"$out/structure.edn"
-cargo test --locked --test nomos_probe --test nomos_wal --test nomos_snapshot_lifecycle --test nomos_corruption --test nomos_recovery_ops --test nomos_data_model --test nomos_shard_engine --test nomos_replicated_data nomos_ -- --test-threads=1 >"$out/probes.log" 2>&1 || {
+cargo test --locked --test nomos_probe --test nomos_wal --test nomos_snapshot_lifecycle --test nomos_corruption --test nomos_recovery_ops --test nomos_data_model --test nomos_shard_engine --test nomos_replicated_data --test nomos_deterministic_ttl nomos_ -- --test-threads=1 >"$out/probes.log" 2>&1 || {
   tail -40 "$out/probes.log" >&2
   exit 4
 }
