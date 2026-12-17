@@ -1,0 +1,80 @@
+;; Spec 0008 M8-T2. Bounded 2x6 route x operation matrix over local ShardEngine.
+;; Exercises owned vs wrong-shard admission isolation, inline logical_bytes and
+;; per-type key accounting, empty-container cleanup, SimClock TTL determinism,
+;; idempotency token deduplication, and fixed 22-field metrics cardinality.
+{:schema/version 1 :id "homekv/local-shard-contracts"
+ :domains {:route ["owned" "wrong-shard"]
+           :op ["put-get-legacy" "cas-if-absent" "incr" "hset-hdel-empty"
+                "ttl-expire-simclock" "dedup-retry"]}
+ :observations {:status :text
+                :secondary-status :text
+                :wrong-shard-rejected :bool
+                :before-mutations :nat
+                :after-mutations :nat
+                :before-digest :text
+                :after-digest :text
+                :replay-digest :text
+                :shard-key-count :nat
+                :v2-type-sum :nat
+                :shard-logical-bytes :nat
+                :v2-logical-bytes :nat
+                :expected-bytes :nat
+                :empty-metrics-keys :nat
+                :after-metrics-keys :nat
+                :metrics-keys-match :bool
+                :cas-succeeded :nat
+                :active-expirations :nat
+                :dedup-hits :nat}
+ :invariants
+ [{:id "REQ-DM-BASE-002/wrong-shard-isolation"
+   :assert [:implies [:or [:= :route "wrong-shard"] :wrong-shard-rejected]
+            [:and :wrong-shard-rejected
+                  [:= :status "wrong-shard"]
+                  [:= :after-mutations :before-mutations]
+                  [:= :after-digest :before-digest]]]}
+  {:id "REQ-DM-TYPE-009/inline-logical-bytes"
+   :assert [:and
+            [:= :shard-logical-bytes :v2-logical-bytes]
+            [:= :shard-logical-bytes :expected-bytes]
+            [:= :shard-key-count :v2-type-sum]]}
+  {:id "REQ-DM-BASE-006/dst-clock-determinism"
+   :assert [:and
+            [:not [:= :before-digest ""]]
+            [:not [:= :after-digest ""]]
+            [:= :replay-digest :after-digest]]}
+  {:id "REQ-DM-OPS-001/fixed-metrics-keys"
+   :assert [:and
+            [:= :empty-metrics-keys 22]
+            [:= :after-metrics-keys 22]
+            [:= :metrics-keys-match true]]}
+  {:id "control/route-completeness"
+   :assert [:and
+            [:implies [:= :route "owned"]
+             [:and [:= :status "applied"]
+                   [:not :wrong-shard-rejected]
+                   [:= :before-mutations 0]
+                   [:< :before-mutations :after-mutations]
+                   [:not [:= :after-digest :before-digest]]
+                   [:implies [:= :op "put-get-legacy"] [:= :secondary-status "found"]]
+                   [:implies [:= :op "cas-if-absent"]
+                    [:and [:= :secondary-status "none"] [:= :cas-succeeded 1]]]
+                   [:implies [:= :op "incr"] [:= :secondary-status "none"]]
+                   [:implies [:= :op "hset-hdel-empty"] [:= :secondary-status "emptied"]]
+                   [:implies [:= :op "ttl-expire-simclock"]
+                    [:and [:= :secondary-status "expired"] [:= :active-expirations 1]]]
+                   [:implies [:= :op "dedup-retry"]
+                    [:and [:= :secondary-status "replayed"]
+                          [:= :dedup-hits 1]
+                          [:= :after-mutations 1]]]
+                   [:implies [:member #{"put-get-legacy" "cas-if-absent" "incr" "dedup-retry"} :op]
+                    [:and [:= :shard-key-count 1] [:< 0 :shard-logical-bytes]]]
+                   [:implies [:member #{"hset-hdel-empty" "ttl-expire-simclock"} :op]
+                    [:and [:= :shard-key-count 0] [:= :shard-logical-bytes 0]]]]]
+            [:implies [:= :route "wrong-shard"]
+             [:and [:= :before-mutations 1]
+                   [:= :shard-key-count 1]
+                   [:< 0 :shard-logical-bytes]
+                   [:implies [:member #{"put-get-legacy" "hset-hdel-empty" "ttl-expire-simclock" "dedup-retry"} :op]
+                    [:= :secondary-status "wrong-shard"]]
+                   [:implies [:member #{"cas-if-absent" "incr"} :op]
+                    [:= :secondary-status "none"]]]]]}]}
