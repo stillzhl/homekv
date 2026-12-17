@@ -196,7 +196,7 @@ struct WireSnapshotImage {
     shard_id: u64,
     last_applied: Option<LogId<RaftNodeId>>,
     membership: StoredMembership<RaftNodeId, RaftNode>,
-    data: BTreeMap<Vec<u8>, Vec<u8>>,
+    data: homekv::data_model::ShardData,
 }
 
 fn encode_wire_snapshot(image: &WireSnapshotImage) -> Vec<u8> {
@@ -841,7 +841,10 @@ async fn snapshot_version_shard_and_ordering_corruption_fails_closed_at_open_and
     let mut empty_with_data = base_img;
     empty_with_data.last_applied = None;
     empty_with_data.membership = StoredMembership::new(None, membership);
-    empty_with_data.data = BTreeMap::from([(b"ghost".to_vec(), b"val".to_vec())]);
+    empty_with_data.data = homekv::data_model::ShardData::from_v1_bytes_map(BTreeMap::from([(
+        b"ghost".to_vec(),
+        b"val".to_vec(),
+    )]));
 
     for (idx, (label, img, meta_applied, meta_membership)) in [
         (
