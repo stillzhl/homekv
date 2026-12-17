@@ -15,17 +15,18 @@ use openraft::error::{CheckIsLeaderError, ClientWriteError, RaftError};
 use openraft::raft::Raft;
 use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine, Snapshot, SnapshotMeta};
 use openraft::{
-    BasicNode, Entry, EntryPayload, LogId, OptionalSend, StorageError, StorageIOError,
+    BasicNode, Entry, EntryPayload, LogId, OptionalSend, ServerState, StorageError, StorageIOError,
     StoredMembership,
 };
 use serde_derive::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock};
+use tokio::task::JoinHandle;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::data_model::{
-    DataCommand, DataError, DataModelMetricsSnapshot, DataResponse, DataValue, IdempotencyToken,
-    ShardData,
+    Clock, DataCommand, DataError, DataModelMetricsSnapshot, DataResponse, DataValue,
+    ExpirySweeper, IdempotencyToken, ProposalClock, SeededRng, ShardData, SystemClock,
 };
 use crate::placement::{
     CatalogCommand, CatalogResponse, PlacementCatalog, PlacementError, CATALOG_STATE_KEY,
@@ -358,6 +359,300 @@ pub async fn execute_replicated_data(
         other => Err(ReplicatedDataError::Consensus(format!(
             "unexpected raft response for data command: {other}"
         ))),
+    }
+}
+
+pub fn is_raft_leader(raft: &Raft<HomeKvRaftConfig>) -> Result<(), Option<RaftNodeId>> {
+    let metrics = raft.metrics().borrow().clone();
+    if metrics.state == ServerState::Leader && metrics.current_leader == Some(metrics.id) {
+        Ok(())
+    } else {
+        Err(metrics.current_leader)
+    }
+}
+
+pub async fn execute_replicated_data_with_clock(
+    raft: &Raft<HomeKvRaftConfig>,
+    state_machine: &HomeKvStateMachine,
+    clock: &dyn Clock,
+    proposal_clock: &ProposalClock,
+    token: Option<IdempotencyToken>,
+    op: DataCommand,
+) -> Result<DataResponse, ReplicatedDataError> {
+    if op.is_read_only() {
+        raft.ensure_linearizable().await.map_err(|err| match err {
+            RaftError::APIError(CheckIsLeaderError::ForwardToLeader(forward)) => {
+                ReplicatedDataError::NotLeader {
+                    leader_hint: forward.leader_id,
+                }
+            }
+            other => ReplicatedDataError::Consensus(other.to_string()),
+        })?;
+        let sm_clock = state_machine.logical_clock_ms().await;
+        let floor = proposal_clock.observe_floor(sm_clock);
+        let leader_now_ms = clock.now_ms().max(floor);
+        if state_machine
+            .needs_expiry_barrier(op.key(), leader_now_ms)
+            .await
+        {
+            let as_of_ts_ms = proposal_clock.stamp(clock, leader_now_ms);
+            let write = raft
+                .client_write(RaftCommand::ExpireBatch {
+                    as_of_ts_ms,
+                    keys: vec![op.key().to_vec()],
+                })
+                .await
+                .map_err(|err| match err {
+                    RaftError::APIError(ClientWriteError::ForwardToLeader(forward)) => {
+                        ReplicatedDataError::NotLeader {
+                            leader_hint: forward.leader_id,
+                        }
+                    }
+                    other => ReplicatedDataError::Consensus(other.to_string()),
+                })?;
+            match write.data {
+                RaftResponse::Expired { .. } => {}
+                other => {
+                    return Err(ReplicatedDataError::Consensus(format!(
+                        "unexpected raft response for expiry barrier: {other}"
+                    )));
+                }
+            }
+        }
+        return state_machine
+            .read_data(&op)
+            .await
+            .map_err(ReplicatedDataError::Data);
+    }
+
+    if let Err(leader_hint) = is_raft_leader(raft) {
+        return Err(ReplicatedDataError::NotLeader { leader_hint });
+    }
+    let sm_clock = state_machine.logical_clock_ms().await;
+    let command_ts_ms = proposal_clock.stamp(clock, sm_clock);
+    let write = raft
+        .client_write(RaftCommand::Data {
+            command_ts_ms,
+            token,
+            op,
+        })
+        .await
+        .map_err(|err| match err {
+            RaftError::APIError(ClientWriteError::ForwardToLeader(forward)) => {
+                ReplicatedDataError::NotLeader {
+                    leader_hint: forward.leader_id,
+                }
+            }
+            other => ReplicatedDataError::Consensus(other.to_string()),
+        })?;
+    match write.data {
+        RaftResponse::Data(res) => res.map_err(ReplicatedDataError::Data),
+        other => Err(ReplicatedDataError::Consensus(format!(
+            "unexpected raft response for data command: {other}"
+        ))),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExpirySweepConfig {
+    pub interval: Duration,
+    pub max_batch: usize,
+    pub seed: u64,
+}
+
+impl Default for ExpirySweepConfig {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_millis(100),
+            max_batch: 64,
+            seed: 0x484B_565F_5454_4C38,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ExpirySweeperTask {
+    shutdown_tx: watch::Sender<bool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ExpirySweeperTask {
+    pub async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for ExpirySweeperTask {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ReplicatedDataRuntime {
+    raft: Raft<HomeKvRaftConfig>,
+    state_machine: HomeKvStateMachine,
+    clock: Arc<dyn Clock>,
+    proposal_clock: Arc<ProposalClock>,
+}
+
+impl fmt::Debug for ReplicatedDataRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReplicatedDataRuntime")
+            .field("proposal_clock", &self.proposal_clock)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReplicatedDataRuntime {
+    pub fn new(raft: Raft<HomeKvRaftConfig>, state_machine: HomeKvStateMachine) -> Self {
+        Self::with_clock(raft, state_machine, Arc::new(SystemClock))
+    }
+
+    pub fn with_clock(
+        raft: Raft<HomeKvRaftConfig>,
+        state_machine: HomeKvStateMachine,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self::with_clocks(raft, state_machine, clock, Arc::new(ProposalClock::new(0)))
+    }
+
+    pub fn with_clocks(
+        raft: Raft<HomeKvRaftConfig>,
+        state_machine: HomeKvStateMachine,
+        clock: Arc<dyn Clock>,
+        proposal_clock: Arc<ProposalClock>,
+    ) -> Self {
+        Self {
+            raft,
+            state_machine,
+            clock,
+            proposal_clock,
+        }
+    }
+
+    pub fn raft(&self) -> &Raft<HomeKvRaftConfig> {
+        &self.raft
+    }
+
+    pub fn state_machine(&self) -> &HomeKvStateMachine {
+        &self.state_machine
+    }
+
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    pub fn proposal_clock(&self) -> &Arc<ProposalClock> {
+        &self.proposal_clock
+    }
+
+    pub async fn sync_proposal_floor(&self) -> u64 {
+        let sm_clock = self.state_machine.logical_clock_ms().await;
+        self.proposal_clock.observe_floor(sm_clock)
+    }
+
+    pub async fn execute(
+        &self,
+        token: Option<IdempotencyToken>,
+        op: DataCommand,
+    ) -> Result<DataResponse, ReplicatedDataError> {
+        execute_replicated_data_with_clock(
+            &self.raft,
+            &self.state_machine,
+            self.clock.as_ref(),
+            &self.proposal_clock,
+            token,
+            op,
+        )
+        .await
+    }
+
+    pub async fn sweep_expired_once(
+        &self,
+        max_batch: usize,
+        rng: &mut SeededRng,
+    ) -> Result<u64, ReplicatedDataError> {
+        if let Err(leader_hint) = is_raft_leader(&self.raft) {
+            return Err(ReplicatedDataError::NotLeader { leader_hint });
+        }
+        let sm_clock = self.state_machine.logical_clock_ms().await;
+        let floor = self.proposal_clock.observe_floor(sm_clock);
+        let probe_ts_ms = self.clock.now_ms().max(floor);
+        let keys = self
+            .state_machine
+            .collect_expired_keys(probe_ts_ms, max_batch, rng)
+            .await;
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let as_of_ts_ms = self.proposal_clock.stamp(self.clock.as_ref(), probe_ts_ms);
+        let write = self
+            .raft
+            .client_write(RaftCommand::ExpireBatch { as_of_ts_ms, keys })
+            .await
+            .map_err(|err| match err {
+                RaftError::APIError(ClientWriteError::ForwardToLeader(forward)) => {
+                    ReplicatedDataError::NotLeader {
+                        leader_hint: forward.leader_id,
+                    }
+                }
+                other => ReplicatedDataError::Consensus(other.to_string()),
+            })?;
+        match write.data {
+            RaftResponse::Expired { count } => Ok(count),
+            other => Err(ReplicatedDataError::Consensus(format!(
+                "unexpected raft response for expire batch: {other}"
+            ))),
+        }
+    }
+
+    pub fn spawn_expiry_sweeper(&self, config: ExpirySweepConfig) -> ExpirySweeperTask {
+        let runtime = self.clone();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let period = config.interval.max(Duration::from_nanos(1));
+        let handle = tokio::spawn(async move {
+            let mut rng = SeededRng::new(config.seed);
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        if config.max_batch == 0 || is_raft_leader(&runtime.raft).is_err() {
+                            continue;
+                        }
+                        tokio::select! {
+                            biased;
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = runtime.sweep_expired_once(config.max_batch, &mut rng) => {}
+                        }
+                    }
+                }
+            }
+        });
+        ExpirySweeperTask {
+            shutdown_tx,
+            handle: Some(handle),
+        }
     }
 }
 
@@ -779,6 +1074,16 @@ impl HomeKvStateMachine {
             .await
             .data
             .needs_expiry_barrier(key, leader_clock_ms)
+    }
+
+    pub async fn collect_expired_keys(
+        &self,
+        as_of_ts_ms: u64,
+        max_batch: usize,
+        rng: &mut SeededRng,
+    ) -> Vec<Vec<u8>> {
+        let state = self.inner.read().await;
+        ExpirySweeper::collect_expired(&state.data, as_of_ts_ms, max_batch, rng)
     }
 
     pub async fn read_data(&self, op: &DataCommand) -> Result<DataResponse, DataError> {
