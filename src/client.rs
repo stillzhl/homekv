@@ -1,0 +1,2673 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use async_trait::async_trait;
+use serde_derive::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
+
+use crate::data_model::{
+    Clock, DataCommand, DataError, DataResponse, IdempotencySession, IdempotencyToken, SeededRng,
+    SimClock, SystemClock,
+};
+use crate::data_plane::{
+    decode_prefix_versioned, decode_response_v2, encode_request_v2, CodecError, CodecLimitsV2,
+    FrameKind, Request, RequestPayloadV2, RequestV2, ResponsePayloadV2, ResponseV2, Status,
+    TopologySnapshot, FRAME_PREFIX_LEN, VERSION_V1, VERSION_V2,
+};
+use crate::data_plane_runtime::{
+    serve_stream_v2_with_metrics, DataPlaneV2Metrics, HandlerResponse, HandlerResponseV2,
+    RequestHandlerV2, RuntimeLimits,
+};
+use crate::placement::PlacementEpoch;
+use crate::raft::RaftNodeId;
+use crate::routing::RouteRedirect;
+use crate::storage::{shard_for_key, LOGICAL_SHARD_COUNT};
+
+pub const DEFAULT_CLIENT_RNG_SEED: u64 = 0x484B_5632_5344_4B31;
+const CLIENT_ID_DERIVE_MASK: u64 = 0x434C_4945_4E54_4944;
+const SIM_DUPLEX_BUFFER_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+pub enum IdempotencyMode {
+    #[default]
+    DefaultNonIdempotent,
+    AllWrites,
+    Disabled,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct RetryPolicy {
+    pub max_attempts: usize,
+    pub base_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    pub per_attempt_timeout_ms: u64,
+    pub request_timeout_ms: u64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 6,
+            base_backoff_ms: 10,
+            max_backoff_ms: 250,
+            per_attempt_timeout_ms: 2_000,
+            request_timeout_ms: 5_000,
+        }
+    }
+}
+
+impl RetryPolicy {
+    pub fn validate(self) -> Result<Self, ClientError> {
+        if self.max_attempts == 0 {
+            return Err(ClientError::InvalidConfig(
+                "retry_policy.max_attempts must be >= 1".into(),
+            ));
+        }
+        if self.base_backoff_ms > self.max_backoff_ms {
+            return Err(ClientError::InvalidConfig(
+                "retry_policy.base_backoff_ms must not exceed max_backoff_ms".into(),
+            ));
+        }
+        if self.per_attempt_timeout_ms == 0 {
+            return Err(ClientError::InvalidConfig(
+                "retry_policy.per_attempt_timeout_ms must be > 0".into(),
+            ));
+        }
+        if self.request_timeout_ms == 0 {
+            return Err(ClientError::InvalidConfig(
+                "retry_policy.request_timeout_ms must be > 0".into(),
+            ));
+        }
+        Ok(self)
+    }
+
+    fn backoff_ms_for_retry(&self, attempt: usize, rng: &mut SeededRng) -> u64 {
+        let shift = attempt.saturating_sub(1).min(20) as u32;
+        let cap = self
+            .base_backoff_ms
+            .saturating_mul(1u64 << shift)
+            .min(self.max_backoff_ms);
+        if cap == 0 {
+            return 0;
+        }
+        let half = cap / 2;
+        let span = cap.saturating_sub(half).saturating_add(1);
+        let bound = usize::try_from(span).unwrap_or(usize::MAX).max(1);
+        half.saturating_add(rng.gen_range(bound) as u64).min(cap)
+    }
+}
+
+#[derive(Clone)]
+pub struct ClientConfig {
+    pub seed_endpoints: Vec<String>,
+    pub client_id: Option<u64>,
+    pub initial_seq_no: u64,
+    pub rng_seed: u64,
+    pub clock: Arc<dyn Clock>,
+    pub idempotency_mode: IdempotencyMode,
+    pub retry_policy: RetryPolicy,
+    pub codec_limits: CodecLimitsV2,
+    pub max_in_flight_per_conn: usize,
+    pub connect_timeout_ms: u64,
+}
+
+impl fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("seed_endpoints", &self.seed_endpoints)
+            .field("client_id", &self.client_id)
+            .field("initial_seq_no", &self.initial_seq_no)
+            .field("rng_seed", &self.rng_seed)
+            .field("clock_now_ms", &self.clock.now_ms())
+            .field("idempotency_mode", &self.idempotency_mode)
+            .field("retry_policy", &self.retry_policy)
+            .field("codec_limits", &self.codec_limits)
+            .field("max_in_flight_per_conn", &self.max_in_flight_per_conn)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .finish()
+    }
+}
+
+impl ClientConfig {
+    pub fn new(seed_endpoints: Vec<String>) -> Self {
+        Self {
+            seed_endpoints,
+            client_id: None,
+            initial_seq_no: 1,
+            rng_seed: DEFAULT_CLIENT_RNG_SEED,
+            clock: Arc::new(SystemClock),
+            idempotency_mode: IdempotencyMode::DefaultNonIdempotent,
+            retry_policy: RetryPolicy::default(),
+            codec_limits: CodecLimitsV2::default(),
+            max_in_flight_per_conn: 256,
+            connect_timeout_ms: 1_000,
+        }
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn with_rng_seed(mut self, rng_seed: u64) -> Self {
+        self.rng_seed = rng_seed;
+        self
+    }
+
+    pub fn with_client_id(mut self, client_id: u64) -> Self {
+        self.client_id = Some(client_id);
+        self
+    }
+
+    pub fn with_initial_seq_no(mut self, initial_seq_no: u64) -> Self {
+        self.initial_seq_no = initial_seq_no;
+        self
+    }
+
+    pub fn with_idempotency_mode(mut self, idempotency_mode: IdempotencyMode) -> Self {
+        self.idempotency_mode = idempotency_mode;
+        self
+    }
+
+    pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
+        self
+    }
+
+    pub fn with_codec_limits(mut self, codec_limits: CodecLimitsV2) -> Self {
+        self.codec_limits = codec_limits;
+        self
+    }
+
+    pub fn with_max_in_flight_per_conn(mut self, max_in_flight_per_conn: usize) -> Self {
+        self.max_in_flight_per_conn = max_in_flight_per_conn;
+        self
+    }
+
+    pub fn with_connect_timeout_ms(mut self, connect_timeout_ms: u64) -> Self {
+        self.connect_timeout_ms = connect_timeout_ms;
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), ClientError> {
+        if self.seed_endpoints.is_empty() {
+            return Err(ClientError::InvalidConfig(
+                "seed_endpoints must not be empty".into(),
+            ));
+        }
+        if self
+            .seed_endpoints
+            .iter()
+            .any(|endpoint| endpoint.trim().is_empty())
+        {
+            return Err(ClientError::InvalidConfig(
+                "seed_endpoints must not contain empty endpoints".into(),
+            ));
+        }
+        if self.max_in_flight_per_conn == 0 {
+            return Err(ClientError::InvalidConfig(
+                "max_in_flight_per_conn must be > 0".into(),
+            ));
+        }
+        if self.connect_timeout_ms == 0 {
+            return Err(ClientError::InvalidConfig(
+                "connect_timeout_ms must be > 0".into(),
+            ));
+        }
+        self.retry_policy.validate()?;
+        Ok(())
+    }
+
+    fn effective_client_id(&self) -> u64 {
+        match self.client_id {
+            Some(id) if id != 0 => id,
+            _ => {
+                let mut rng = SeededRng::new(self.rng_seed ^ CLIENT_ID_DERIVE_MASK);
+                loop {
+                    let candidate = rng.next_u64();
+                    if candidate != 0 {
+                        return candidate;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClientError {
+    Data(DataError),
+    Protocol(Status),
+    AmbiguousOutcome,
+    Timeout,
+    Transport(String),
+    Codec(CodecError),
+    Decode(String),
+    InvalidConfig(String),
+    RetriesExhausted {
+        attempts: usize,
+        last_error: Box<ClientError>,
+    },
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Data(err) => write!(f, "data error: {err}"),
+            Self::Protocol(status) => write!(f, "protocol status error: {status:?}"),
+            Self::AmbiguousOutcome => write!(
+                f,
+                "ambiguous write outcome after post-send transport failure without idempotency token"
+            ),
+            Self::Timeout => write!(f, "client request timed out"),
+            Self::Transport(msg) => write!(f, "transport error: {msg}"),
+            Self::Codec(err) => write!(f, "codec error: {err}"),
+            Self::Decode(msg) => write!(f, "decode error: {msg}"),
+            Self::InvalidConfig(msg) => write!(f, "invalid client config: {msg}"),
+            Self::RetriesExhausted {
+                attempts,
+                last_error,
+            } => write!(f, "retries exhausted after {attempts} attempts: {last_error}"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Data(err) => Some(err),
+            Self::Codec(err) => Some(err),
+            Self::RetriesExhausted { last_error, .. } => Some(last_error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl From<DataError> for ClientError {
+    fn from(value: DataError) -> Self {
+        Self::Data(value)
+    }
+}
+
+impl From<CodecError> for ClientError {
+    fn from(value: CodecError) -> Self {
+        Self::Codec(value)
+    }
+}
+
+pub trait AsyncTransportStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncTransportStream for T {}
+
+pub type BoxedTransportStream = Box<dyn AsyncTransportStream>;
+
+#[async_trait]
+pub trait ClientTransport: Send + Sync + 'static {
+    async fn connect(&self, endpoint: &str) -> Result<BoxedTransportStream, io::Error>;
+    async fn sleep_ms(&self, duration_ms: u64);
+    async fn wait_timeout_ms(&self, duration_ms: u64);
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TcpClientTransport;
+
+#[async_trait]
+impl ClientTransport for TcpClientTransport {
+    async fn connect(&self, endpoint: &str) -> Result<BoxedTransportStream, io::Error> {
+        let stream = tokio::net::TcpStream::connect(endpoint).await?;
+        stream.set_nodelay(true)?;
+        Ok(Box::new(stream))
+    }
+
+    async fn sleep_ms(&self, duration_ms: u64) {
+        if duration_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(duration_ms)).await;
+        }
+    }
+
+    async fn wait_timeout_ms(&self, duration_ms: u64) {
+        tokio::time::sleep(std::time::Duration::from_millis(duration_ms)).await;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SimFault {
+    DropRequestAndReset,
+    DropRequestAndTimeout { advance_ms: u64 },
+    DropResponseAndReset,
+    DropResponseAndTimeout { advance_ms: u64 },
+    TruncateResponseAndReset { keep_bytes: usize },
+}
+
+impl SimFault {
+    fn is_request_phase(self) -> bool {
+        matches!(
+            self,
+            Self::DropRequestAndReset | Self::DropRequestAndTimeout { .. }
+        )
+    }
+
+    fn is_response_phase(self) -> bool {
+        !self.is_request_phase()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SimFaultProfile {
+    pub drop_request_reset_bps: u16,
+    pub drop_request_timeout_bps: u16,
+    pub drop_response_reset_bps: u16,
+    pub drop_response_timeout_bps: u16,
+    pub truncate_response_reset_bps: u16,
+    pub timeout_advance_ms: u64,
+    pub truncate_keep_bytes: usize,
+    pub data_only: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SimFaultRule {
+    data_only: bool,
+    fault: SimFault,
+}
+
+struct ErasedRequestHandlerV2(Arc<dyn RequestHandlerV2>);
+
+#[async_trait]
+impl RequestHandlerV2 for ErasedRequestHandlerV2 {
+    async fn handle_v2(&self, request: RequestV2) -> HandlerResponseV2 {
+        self.0.handle_v2(request).await
+    }
+
+    async fn handle_v1(&self, request: Request) -> HandlerResponse {
+        self.0.handle_v1(request).await
+    }
+}
+
+struct SimLinkControl {
+    aborted: AtomicBool,
+    notify: Notify,
+}
+
+impl SimLinkControl {
+    fn new() -> Self {
+        Self {
+            aborted: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    fn abort(&self) {
+        if !self.aborted.swap(true, Ordering::SeqCst) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
+    async fn wait_aborted(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_aborted() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct SimEndpointEntry {
+    handler: Arc<dyn RequestHandlerV2>,
+    codec_limits: CodecLimitsV2,
+    runtime_limits: RuntimeLimits,
+    metrics: Arc<DataPlaneV2Metrics>,
+    partitioned: bool,
+    faults: VecDeque<SimFaultRule>,
+    fault_profile: Option<SimFaultProfile>,
+    active_links: Vec<Arc<SimLinkControl>>,
+    connect_count: u64,
+}
+
+struct SimTransportInner {
+    clock: Arc<SimClock>,
+    clock_notify: Notify,
+    rng: Mutex<SeededRng>,
+    latency_ms: AtomicU64,
+    max_jitter_ms: AtomicU64,
+    endpoints: Mutex<BTreeMap<String, SimEndpointEntry>>,
+}
+
+#[derive(Clone)]
+pub struct SimClientTransport {
+    inner: Arc<SimTransportInner>,
+}
+
+impl SimClientTransport {
+    pub fn new(clock: Arc<SimClock>, rng_seed: u64) -> Self {
+        Self {
+            inner: Arc::new(SimTransportInner {
+                clock,
+                clock_notify: Notify::new(),
+                rng: Mutex::new(SeededRng::new(rng_seed)),
+                latency_ms: AtomicU64::new(0),
+                max_jitter_ms: AtomicU64::new(0),
+                endpoints: Mutex::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    pub fn with_latency(self, latency_ms: u64, max_jitter_ms: u64) -> Self {
+        self.set_latency(latency_ms, max_jitter_ms);
+        self
+    }
+
+    pub fn set_latency(&self, latency_ms: u64, max_jitter_ms: u64) {
+        self.inner.latency_ms.store(latency_ms, Ordering::Relaxed);
+        self.inner
+            .max_jitter_ms
+            .store(max_jitter_ms, Ordering::Relaxed);
+    }
+
+    pub fn clock(&self) -> &Arc<SimClock> {
+        &self.inner.clock
+    }
+
+    pub fn register_endpoint(
+        &self,
+        endpoint: impl Into<String>,
+        handler: Arc<dyn RequestHandlerV2>,
+    ) {
+        self.register_endpoint_with_limits(
+            endpoint,
+            handler,
+            CodecLimitsV2::default(),
+            RuntimeLimits::default(),
+            Arc::new(DataPlaneV2Metrics::default()),
+        );
+    }
+
+    pub fn register_endpoint_with_limits(
+        &self,
+        endpoint: impl Into<String>,
+        handler: Arc<dyn RequestHandlerV2>,
+        codec_limits: CodecLimitsV2,
+        runtime_limits: RuntimeLimits,
+        metrics: Arc<DataPlaneV2Metrics>,
+    ) {
+        let endpoint = endpoint.into();
+        let mut endpoints = self
+            .inner
+            .endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        endpoints.insert(
+            endpoint,
+            SimEndpointEntry {
+                handler,
+                codec_limits,
+                runtime_limits,
+                metrics,
+                partitioned: false,
+                faults: VecDeque::new(),
+                fault_profile: None,
+                active_links: Vec::new(),
+                connect_count: 0,
+            },
+        );
+    }
+
+    pub fn endpoint_metrics(&self, endpoint: &str) -> Option<Arc<DataPlaneV2Metrics>> {
+        let endpoints = self
+            .inner
+            .endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        endpoints.get(endpoint).map(|entry| entry.metrics.clone())
+    }
+
+    pub fn connect_count(&self, endpoint: &str) -> u64 {
+        let endpoints = self
+            .inner
+            .endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        endpoints
+            .get(endpoint)
+            .map(|entry| entry.connect_count)
+            .unwrap_or(0)
+    }
+
+    pub fn partition_endpoint(&self, endpoint: &str, partitioned: bool) {
+        let links_to_abort = {
+            let mut endpoints = self
+                .inner
+                .endpoints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = endpoints.get_mut(endpoint) {
+                entry.partitioned = partitioned;
+                if partitioned {
+                    std::mem::take(&mut entry.active_links)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        };
+        for link in links_to_abort {
+            link.abort();
+        }
+    }
+
+    pub fn reset_endpoint_connections(&self, endpoint: &str) {
+        let links_to_abort = {
+            let mut endpoints = self
+                .inner
+                .endpoints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            endpoints
+                .get_mut(endpoint)
+                .map(|entry| std::mem::take(&mut entry.active_links))
+                .unwrap_or_default()
+        };
+        for link in links_to_abort {
+            link.abort();
+        }
+    }
+
+    pub fn queue_fault(&self, endpoint: impl Into<String>, fault: SimFault) {
+        let endpoint = endpoint.into();
+        let mut endpoints = self
+            .inner
+            .endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = endpoints.get_mut(&endpoint) {
+            entry.faults.push_back(SimFaultRule {
+                data_only: false,
+                fault,
+            });
+        }
+    }
+
+    pub fn queue_data_fault(&self, endpoint: impl Into<String>, fault: SimFault) {
+        let endpoint = endpoint.into();
+        let mut endpoints = self
+            .inner
+            .endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = endpoints.get_mut(&endpoint) {
+            entry.faults.push_back(SimFaultRule {
+                data_only: true,
+                fault,
+            });
+        }
+    }
+
+    pub fn queue_faults(
+        &self,
+        endpoint: impl Into<String>,
+        faults: impl IntoIterator<Item = SimFault>,
+    ) {
+        let endpoint = endpoint.into();
+        let mut endpoints = self
+            .inner
+            .endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = endpoints.get_mut(&endpoint) {
+            for fault in faults {
+                entry.faults.push_back(SimFaultRule {
+                    data_only: false,
+                    fault,
+                });
+            }
+        }
+    }
+
+    pub fn clear_faults(&self, endpoint: &str) {
+        let mut endpoints = self
+            .inner
+            .endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = endpoints.get_mut(endpoint) {
+            entry.faults.clear();
+            entry.fault_profile = None;
+        }
+    }
+
+    pub fn set_fault_profile(&self, endpoint: impl Into<String>, profile: Option<SimFaultProfile>) {
+        let endpoint = endpoint.into();
+        let mut endpoints = self
+            .inner
+            .endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = endpoints.get_mut(&endpoint) {
+            entry.fault_profile = profile;
+        }
+    }
+
+    pub fn advance_clock_ms(&self, ms: u64) -> u64 {
+        let next = self.inner.clock.advance_ms(ms);
+        self.inner.clock_notify.notify_waiters();
+        next
+    }
+
+    fn is_partitioned(&self, endpoint: &str) -> bool {
+        let endpoints = self
+            .inner
+            .endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        endpoints
+            .get(endpoint)
+            .is_none_or(|entry| entry.partitioned)
+    }
+
+    fn sample_one_way_delay(&self) -> u64 {
+        let base = self.inner.latency_ms.load(Ordering::Relaxed);
+        let jitter_cap = self.inner.max_jitter_ms.load(Ordering::Relaxed);
+        if jitter_cap == 0 {
+            return base;
+        }
+        let mut rng = self.inner.rng.lock().unwrap_or_else(|e| e.into_inner());
+        let bound = usize::try_from(jitter_cap.saturating_add(1))
+            .unwrap_or(usize::MAX)
+            .max(1);
+        base.saturating_add(rng.gen_range(bound) as u64)
+    }
+
+    fn pop_request_fault(&self, endpoint: &str, is_data: bool) -> Option<SimFault> {
+        let profile = {
+            let mut endpoints = self
+                .inner
+                .endpoints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = endpoints.get_mut(endpoint)?;
+            if let Some(front) = entry.faults.front().copied() {
+                if front.fault.is_request_phase() && (!front.data_only || is_data) {
+                    entry.faults.pop_front();
+                    return Some(front.fault);
+                }
+            }
+            entry.fault_profile
+        };
+
+        let profile = profile?;
+        if profile.data_only && !is_data {
+            return None;
+        }
+        let total =
+            u32::from(profile.drop_request_reset_bps) + u32::from(profile.drop_request_timeout_bps);
+        if total == 0 {
+            return None;
+        }
+        let roll = {
+            let mut rng = self.inner.rng.lock().unwrap_or_else(|e| e.into_inner());
+            rng.gen_range(10_000) as u32
+        };
+        if roll < u32::from(profile.drop_request_reset_bps) {
+            Some(SimFault::DropRequestAndReset)
+        } else if roll < total {
+            Some(SimFault::DropRequestAndTimeout {
+                advance_ms: profile.timeout_advance_ms,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn pop_response_fault(&self, endpoint: &str, is_data: bool) -> Option<SimFault> {
+        let profile = {
+            let mut endpoints = self
+                .inner
+                .endpoints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = endpoints.get_mut(endpoint)?;
+            if let Some(front) = entry.faults.front().copied() {
+                if front.fault.is_response_phase() && (!front.data_only || is_data) {
+                    entry.faults.pop_front();
+                    return Some(front.fault);
+                }
+            }
+            entry.fault_profile
+        };
+
+        let profile = profile?;
+        if profile.data_only && !is_data {
+            return None;
+        }
+        let r1 = u32::from(profile.drop_response_reset_bps);
+        let r2 = r1 + u32::from(profile.drop_response_timeout_bps);
+        let r3 = r2 + u32::from(profile.truncate_response_reset_bps);
+        if r3 == 0 {
+            return None;
+        }
+        let roll = {
+            let mut rng = self.inner.rng.lock().unwrap_or_else(|e| e.into_inner());
+            rng.gen_range(10_000) as u32
+        };
+        if roll < r1 {
+            Some(SimFault::DropResponseAndReset)
+        } else if roll < r2 {
+            Some(SimFault::DropResponseAndTimeout {
+                advance_ms: profile.timeout_advance_ms,
+            })
+        } else if roll < r3 {
+            Some(SimFault::TruncateResponseAndReset {
+                keep_bytes: profile.truncate_keep_bytes,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[async_trait]
+impl ClientTransport for SimClientTransport {
+    async fn connect(&self, endpoint: &str) -> Result<BoxedTransportStream, io::Error> {
+        let (handler, codec_limits, runtime_limits, metrics, link) = {
+            let mut endpoints = self
+                .inner
+                .endpoints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = endpoints.get_mut(endpoint) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    format!("unknown simulated endpoint: {endpoint}"),
+                ));
+            };
+            if entry.partitioned {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    format!("simulated endpoint {endpoint} is partitioned"),
+                ));
+            }
+            entry.connect_count = entry.connect_count.saturating_add(1);
+            entry.active_links.retain(|l| !l.is_aborted());
+            let link = Arc::new(SimLinkControl::new());
+            entry.active_links.push(link.clone());
+            (
+                entry.handler.clone(),
+                entry.codec_limits,
+                entry.runtime_limits,
+                entry.metrics.clone(),
+                link,
+            )
+        };
+
+        let (client_stream, proxy_client_stream) = tokio::io::duplex(SIM_DUPLEX_BUFFER_BYTES);
+        let (proxy_server_stream, server_stream) = tokio::io::duplex(SIM_DUPLEX_BUFFER_BYTES);
+
+        tokio::spawn(async move {
+            let _ = serve_stream_v2_with_metrics(
+                server_stream,
+                Arc::new(ErasedRequestHandlerV2(handler)),
+                codec_limits,
+                runtime_limits,
+                metrics,
+            )
+            .await;
+        });
+
+        let (mut pc_read, mut pc_write) = tokio::io::split(proxy_client_stream);
+        let (mut ps_read, mut ps_write) = tokio::io::split(proxy_server_stream);
+        let in_flight_data = Arc::new(Mutex::new(BTreeMap::<u64, bool>::new()));
+
+        let sim_req = self.clone();
+        let ep_req = endpoint.to_string();
+        let link_req = link.clone();
+        let inflight_req = in_flight_data.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut prefix = [0u8; FRAME_PREFIX_LEN];
+                let got = tokio::select! {
+                    biased;
+                    _ = link_req.wait_aborted() => break,
+                    res = read_exact_or_eof(&mut pc_read, &mut prefix) => match res {
+                        Ok(true) => true,
+                        _ => break,
+                    }
+                };
+                let _ = got;
+                if sim_req.is_partitioned(&ep_req) {
+                    break;
+                }
+                let decoded = match decode_prefix_versioned(&prefix, codec_limits.base) {
+                    Ok(d) => d,
+                    Err(_) => break,
+                };
+                let payload_len = decoded.payload_len as usize;
+                let Some(total) = FRAME_PREFIX_LEN.checked_add(payload_len) else {
+                    break;
+                };
+                let mut frame = Vec::with_capacity(total);
+                frame.extend_from_slice(&prefix);
+                frame.resize(total, 0);
+                let body_ok = tokio::select! {
+                    biased;
+                    _ = link_req.wait_aborted() => break,
+                    res = pc_read.read_exact(&mut frame[FRAME_PREFIX_LEN..]) => res.is_ok(),
+                };
+                if !body_ok {
+                    break;
+                }
+                let (req_id, is_data) = inspect_request_frame_meta(&frame, decoded.version);
+                if let Some(id) = req_id {
+                    inflight_req
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(id, is_data);
+                }
+                let delay = sim_req.sample_one_way_delay();
+                if delay > 0 {
+                    tokio::select! {
+                        biased;
+                        _ = link_req.wait_aborted() => break,
+                        _ = sim_req.sleep_ms(delay) => {}
+                    }
+                }
+                if sim_req.is_partitioned(&ep_req) {
+                    break;
+                }
+                match sim_req.pop_request_fault(&ep_req, is_data) {
+                    Some(SimFault::DropRequestAndReset) => break,
+                    Some(SimFault::DropRequestAndTimeout { advance_ms }) => {
+                        if let Some(id) = req_id {
+                            inflight_req
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&id);
+                        }
+                        sim_req.advance_clock_ms(advance_ms);
+                        continue;
+                    }
+                    _ => {}
+                }
+                if ps_write.write_all(&frame).await.is_err() {
+                    break;
+                }
+                if ps_write.flush().await.is_err() {
+                    break;
+                }
+            }
+            link_req.abort();
+        });
+
+        let sim_resp = self.clone();
+        let ep_resp = endpoint.to_string();
+        let link_resp = link;
+        let inflight_resp = in_flight_data;
+        tokio::spawn(async move {
+            loop {
+                let mut prefix = [0u8; FRAME_PREFIX_LEN];
+                let got = tokio::select! {
+                    biased;
+                    _ = link_resp.wait_aborted() => break,
+                    res = read_exact_or_eof(&mut ps_read, &mut prefix) => match res {
+                        Ok(true) => true,
+                        _ => break,
+                    }
+                };
+                let _ = got;
+                let decoded = match decode_prefix_versioned(&prefix, codec_limits.base) {
+                    Ok(d) => d,
+                    Err(_) => break,
+                };
+                let payload_len = decoded.payload_len as usize;
+                let Some(total) = FRAME_PREFIX_LEN.checked_add(payload_len) else {
+                    break;
+                };
+                let mut frame = Vec::with_capacity(total);
+                frame.extend_from_slice(&prefix);
+                frame.resize(total, 0);
+                let body_ok = tokio::select! {
+                    biased;
+                    _ = link_resp.wait_aborted() => break,
+                    res = ps_read.read_exact(&mut frame[FRAME_PREFIX_LEN..]) => res.is_ok(),
+                };
+                if !body_ok {
+                    break;
+                }
+                let is_data = inspect_response_frame_meta(&frame, &inflight_resp);
+                let delay = sim_resp.sample_one_way_delay();
+                if delay > 0 {
+                    tokio::select! {
+                        biased;
+                        _ = link_resp.wait_aborted() => break,
+                        _ = sim_resp.sleep_ms(delay) => {}
+                    }
+                }
+                if sim_resp.is_partitioned(&ep_resp) {
+                    break;
+                }
+                match sim_resp.pop_response_fault(&ep_resp, is_data) {
+                    Some(SimFault::DropResponseAndReset) => break,
+                    Some(SimFault::DropResponseAndTimeout { advance_ms }) => {
+                        sim_resp.advance_clock_ms(advance_ms);
+                        continue;
+                    }
+                    Some(SimFault::TruncateResponseAndReset { keep_bytes }) => {
+                        let keep = keep_bytes.min(frame.len());
+                        if keep > 0 {
+                            let _ = pc_write.write_all(&frame[..keep]).await;
+                            let _ = pc_write.flush().await;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+                if pc_write.write_all(&frame).await.is_err() {
+                    break;
+                }
+                if pc_write.flush().await.is_err() {
+                    break;
+                }
+            }
+            link_resp.abort();
+        });
+
+        Ok(Box::new(client_stream))
+    }
+
+    async fn sleep_ms(&self, duration_ms: u64) {
+        if duration_ms > 0 {
+            self.advance_clock_ms(duration_ms);
+        }
+        tokio::task::yield_now().await;
+    }
+
+    async fn wait_timeout_ms(&self, duration_ms: u64) {
+        let deadline = self.inner.clock.now_ms().saturating_add(duration_ms);
+        loop {
+            let notified = self.inner.clock_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.inner.clock.now_ms() >= deadline {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+fn inspect_request_frame_meta(frame: &[u8], version: u8) -> (Option<u64>, bool) {
+    let Some(id_bytes) = frame.get(FRAME_PREFIX_LEN..FRAME_PREFIX_LEN + 8) else {
+        return (None, true);
+    };
+    let Ok(id_arr) = <[u8; 8]>::try_from(id_bytes) else {
+        return (None, true);
+    };
+    let request_id = u64::from_be_bytes(id_arr);
+    if version == VERSION_V1 {
+        return (Some(request_id), true);
+    }
+    let Some(flag_bytes) = frame.get(FRAME_PREFIX_LEN + 10..FRAME_PREFIX_LEN + 12) else {
+        return (Some(request_id), true);
+    };
+    let Ok(flag_arr) = <[u8; 2]>::try_from(flag_bytes) else {
+        return (Some(request_id), true);
+    };
+    let req_flags = u16::from_be_bytes(flag_arr);
+    let kind_offset = if req_flags & 0x0001 != 0 {
+        FRAME_PREFIX_LEN + 12 + 16
+    } else {
+        FRAME_PREFIX_LEN + 12
+    };
+    let is_data = frame.get(kind_offset).copied() == Some(1);
+    (Some(request_id), is_data)
+}
+
+fn inspect_response_frame_meta(frame: &[u8], in_flight_data: &Mutex<BTreeMap<u64, bool>>) -> bool {
+    if let Some(id_bytes) = frame.get(FRAME_PREFIX_LEN..FRAME_PREFIX_LEN + 8) {
+        if let Ok(id_arr) = <[u8; 8]>::try_from(id_bytes) {
+            let request_id = u64::from_be_bytes(id_arr);
+            if let Some(is_data) = in_flight_data
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&request_id)
+            {
+                return is_data;
+            }
+        }
+    }
+    // Fallback: ResponsePayloadV2 payload_kind == 4 is TopologySnapshot.
+    frame.get(FRAME_PREFIX_LEN + 12).copied() != Some(4)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShardRouteEntry {
+    pub epoch: PlacementEpoch,
+    pub voters: [RaftNodeId; 3],
+    pub leader_hint: Option<RaftNodeId>,
+    pub target_endpoint: String,
+    pub voter_endpoints: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RedirectApplyOutcome {
+    Updated,
+    RotatedVoter,
+    IgnoredStale,
+    NeedsTopologyRefresh,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShardRouteCache {
+    seed_endpoints: Vec<String>,
+    node_endpoints: BTreeMap<RaftNodeId, String>,
+    routes: BTreeMap<u16, ShardRouteEntry>,
+    topology: Option<TopologySnapshot>,
+    topology_epoch: PlacementEpoch,
+    generation: u64,
+    fallback_endpoints: Vec<String>,
+    fallback_cursor: usize,
+    fallback_active: bool,
+}
+
+impl ShardRouteCache {
+    pub fn new(seed_endpoints: Vec<String>) -> Self {
+        Self {
+            seed_endpoints: deduplicate_endpoints(seed_endpoints),
+            node_endpoints: BTreeMap::new(),
+            routes: BTreeMap::new(),
+            topology: None,
+            topology_epoch: 0,
+            generation: 0,
+            fallback_endpoints: Vec::new(),
+            fallback_cursor: 0,
+            fallback_active: false,
+        }
+    }
+
+    pub fn get(&self, shard_id: u16) -> Option<ShardRouteEntry> {
+        self.routes.get(&shard_id).cloned()
+    }
+
+    pub fn topology(&self) -> Option<&TopologySnapshot> {
+        self.topology.as_ref()
+    }
+
+    pub fn topology_epoch(&self) -> PlacementEpoch {
+        self.topology_epoch
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn is_fallback_active(&self) -> bool {
+        self.fallback_active
+    }
+
+    pub fn apply_topology(&mut self, snapshot: TopologySnapshot) {
+        if snapshot.placement_epoch < self.topology_epoch {
+            return;
+        }
+        let mut node_map = BTreeMap::new();
+        for node in &snapshot.nodes {
+            if !node.data_endpoint.is_empty() {
+                node_map.insert(node.node_id, node.data_endpoint.clone());
+            }
+        }
+        for (id, ep) in &node_map {
+            self.node_endpoints.insert(*id, ep.clone());
+        }
+
+        for shard in &snapshot.shards {
+            if shard.shard_id >= LOGICAL_SHARD_COUNT {
+                continue;
+            }
+            let effective_epoch = snapshot.placement_epoch.max(shard.epoch);
+            let existing = self.routes.get(&shard.shard_id);
+            if let Some(cached) = existing {
+                if effective_epoch < cached.epoch {
+                    continue;
+                }
+            }
+
+            let mut voter_endpoints = Vec::with_capacity(3);
+            for voter_id in shard.voters {
+                if let Some(ep) = self.node_endpoints.get(&voter_id) {
+                    if !voter_endpoints.contains(ep) {
+                        voter_endpoints.push(ep.clone());
+                    }
+                }
+            }
+
+            let leader_hint = if existing.is_some_and(|c| effective_epoch == c.epoch) {
+                shard
+                    .leader_hint
+                    .or_else(|| {
+                        existing
+                            .and_then(|c| c.leader_hint)
+                            .filter(|id| shard.voters.contains(id))
+                    })
+                    .or(Some(shard.desired_leader))
+            } else {
+                shard.leader_hint.or(Some(shard.desired_leader))
+            };
+
+            let target_endpoint = leader_hint
+                .and_then(|id| self.node_endpoints.get(&id).cloned())
+                .or_else(|| voter_endpoints.first().cloned())
+                .or_else(|| self.seed_endpoints.first().cloned())
+                .unwrap_or_default();
+
+            if target_endpoint.is_empty() {
+                continue;
+            }
+            if voter_endpoints.is_empty() {
+                voter_endpoints.push(target_endpoint.clone());
+            }
+
+            self.routes.insert(
+                shard.shard_id,
+                ShardRouteEntry {
+                    epoch: effective_epoch,
+                    voters: shard.voters,
+                    leader_hint,
+                    target_endpoint,
+                    voter_endpoints,
+                },
+            );
+        }
+
+        self.topology_epoch = snapshot.placement_epoch;
+        self.topology = Some(snapshot);
+        self.fallback_active = false;
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    pub fn apply_redirect(
+        &mut self,
+        shard_id: u16,
+        failed_endpoint: &str,
+        redirect: &RouteRedirect,
+    ) -> RedirectApplyOutcome {
+        let hinted_endpoint = redirect
+            .endpoint_hint
+            .as_deref()
+            .filter(|ep| !ep.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                redirect
+                    .leader_hint
+                    .and_then(|id| self.node_endpoints.get(&id).cloned())
+            });
+
+        if let (Some(leader_id), Some(ep)) = (redirect.leader_hint, hinted_endpoint.as_ref()) {
+            self.node_endpoints.insert(leader_id, ep.clone());
+        }
+
+        let Some(cached) = self.routes.get_mut(&shard_id) else {
+            if let Some(ep) = hinted_endpoint {
+                if ep == failed_endpoint {
+                    return RedirectApplyOutcome::NeedsTopologyRefresh;
+                }
+                let mut voters = [0; 3];
+                if let Some(leader_id) = redirect.leader_hint {
+                    voters[0] = leader_id;
+                }
+                self.routes.insert(
+                    shard_id,
+                    ShardRouteEntry {
+                        epoch: redirect.route_epoch,
+                        voters,
+                        leader_hint: redirect.leader_hint,
+                        target_endpoint: ep.clone(),
+                        voter_endpoints: vec![ep],
+                    },
+                );
+                self.generation = self.generation.saturating_add(1);
+                return RedirectApplyOutcome::Updated;
+            }
+            return RedirectApplyOutcome::NeedsTopologyRefresh;
+        };
+
+        if redirect.route_epoch < cached.epoch {
+            return RedirectApplyOutcome::IgnoredStale;
+        }
+
+        if redirect.route_epoch > cached.epoch {
+            cached.epoch = redirect.route_epoch;
+            if redirect.leader_hint.is_some() {
+                cached.leader_hint = redirect.leader_hint;
+            }
+            if let Some(ep) = hinted_endpoint {
+                cached.target_endpoint = ep.clone();
+                if !cached.voter_endpoints.contains(&ep) {
+                    cached.voter_endpoints.push(ep);
+                }
+                self.generation = self.generation.saturating_add(1);
+                return RedirectApplyOutcome::Updated;
+            }
+            return RedirectApplyOutcome::NeedsTopologyRefresh;
+        }
+
+        // Same epoch (`redirect.route_epoch == cached.epoch`).
+        if let Some(ep) = hinted_endpoint {
+            if ep != failed_endpoint {
+                if redirect.leader_hint.is_some() {
+                    cached.leader_hint = redirect.leader_hint;
+                }
+                cached.target_endpoint = ep.clone();
+                if !cached.voter_endpoints.contains(&ep) {
+                    cached.voter_endpoints.push(ep);
+                }
+                self.generation = self.generation.saturating_add(1);
+                return RedirectApplyOutcome::Updated;
+            }
+        }
+
+        // Self-redirect or unhinted redirect at the same epoch: rotate among voters.
+        if Self::rotate_entry_endpoint(cached, failed_endpoint) {
+            self.generation = self.generation.saturating_add(1);
+            RedirectApplyOutcome::RotatedVoter
+        } else {
+            RedirectApplyOutcome::NeedsTopologyRefresh
+        }
+    }
+
+    pub fn rotate_voter(&mut self, shard_id: u16, failed_endpoint: &str) -> bool {
+        if let Some(entry) = self.routes.get_mut(&shard_id) {
+            if Self::rotate_entry_endpoint(entry, failed_endpoint) {
+                self.generation = self.generation.saturating_add(1);
+                return true;
+            }
+        }
+        if self.fallback_active && self.fallback_endpoints.len() > 1 {
+            if let Some(pos) = self
+                .fallback_endpoints
+                .iter()
+                .position(|ep| ep == failed_endpoint)
+            {
+                self.fallback_cursor = (pos + 1) % self.fallback_endpoints.len();
+                return true;
+            }
+            self.fallback_cursor = (self.fallback_cursor + 1) % self.fallback_endpoints.len();
+            return true;
+        }
+        false
+    }
+
+    fn rotate_entry_endpoint(entry: &mut ShardRouteEntry, failed_endpoint: &str) -> bool {
+        if entry.voter_endpoints.len() <= 1 {
+            return false;
+        }
+        let start = entry
+            .voter_endpoints
+            .iter()
+            .position(|ep| ep == failed_endpoint)
+            .map(|idx| (idx + 1) % entry.voter_endpoints.len())
+            .unwrap_or(0);
+        for offset in 0..entry.voter_endpoints.len() {
+            let idx = (start + offset) % entry.voter_endpoints.len();
+            let candidate = &entry.voter_endpoints[idx];
+            if candidate != failed_endpoint {
+                entry.target_endpoint = candidate.clone();
+                entry.leader_hint = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn activate_fallback(&mut self, reachable_endpoints: Vec<String>) {
+        let candidates = if reachable_endpoints.is_empty() {
+            self.seed_endpoints.clone()
+        } else {
+            deduplicate_endpoints(reachable_endpoints)
+        };
+        self.fallback_endpoints = candidates;
+        self.fallback_cursor = 0;
+        self.fallback_active = true;
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    fn resolve_target(&self, shard_id: u16) -> Option<String> {
+        if let Some(entry) = self.routes.get(&shard_id) {
+            return Some(entry.target_endpoint.clone());
+        }
+        if self.fallback_active && !self.fallback_endpoints.is_empty() {
+            let idx = self.fallback_cursor % self.fallback_endpoints.len();
+            return Some(self.fallback_endpoints[idx].clone());
+        }
+        if self.topology.is_some() {
+            return self
+                .node_endpoints
+                .values()
+                .next()
+                .or_else(|| self.seed_endpoints.first())
+                .cloned();
+        }
+        None
+    }
+
+    pub fn candidate_topology_endpoints(
+        &self,
+        rng: &mut SeededRng,
+        avoid_endpoint: Option<&str>,
+    ) -> Vec<String> {
+        let mut candidates = Vec::new();
+        for ep in &self.seed_endpoints {
+            if !candidates.contains(ep) {
+                candidates.push(ep.clone());
+            }
+        }
+        for ep in self.node_endpoints.values() {
+            if !candidates.contains(ep) {
+                candidates.push(ep.clone());
+            }
+        }
+        if candidates.len() > 1 {
+            let start = rng.gen_range(candidates.len());
+            candidates.rotate_left(start);
+        }
+        if let Some(avoid) = avoid_endpoint {
+            if let Some(pos) = candidates.iter().position(|ep| ep == avoid) {
+                if candidates.len() > 1 {
+                    let ep = candidates.remove(pos);
+                    candidates.push(ep);
+                }
+            }
+        }
+        candidates
+    }
+}
+
+fn deduplicate_endpoints(input: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(input.len());
+    for ep in input {
+        if !ep.is_empty() && !out.contains(&ep) {
+            out.push(ep);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+pub struct HomeKvClientMetricsSnapshot {
+    pub requests_total: u64,
+    pub requests_succeeded: u64,
+    pub requests_failed: u64,
+    pub v2_frames_sent: u64,
+    pub v2_frames_received: u64,
+    pub redirects_received: u64,
+    pub topology_refreshes: u64,
+    pub retries_total: u64,
+    pub retries_stale_route: u64,
+    pub retries_overloaded: u64,
+    pub retries_unavailable: u64,
+    pub retries_transport: u64,
+    pub retries_duplicate_request_id: u64,
+    pub idempotency_tokens_minted: u64,
+    pub domain_errors_received: u64,
+    pub active_connections: usize,
+    pub in_flight_requests: usize,
+}
+
+impl HomeKvClientMetricsSnapshot {
+    pub const SERIES_COUNT: usize = 17;
+
+    pub fn series(&self) -> [(&'static str, u64); Self::SERIES_COUNT] {
+        [
+            ("requests_total", self.requests_total),
+            ("requests_succeeded", self.requests_succeeded),
+            ("requests_failed", self.requests_failed),
+            ("v2_frames_sent", self.v2_frames_sent),
+            ("v2_frames_received", self.v2_frames_received),
+            ("redirects_received", self.redirects_received),
+            ("topology_refreshes", self.topology_refreshes),
+            ("retries_total", self.retries_total),
+            ("retries_stale_route", self.retries_stale_route),
+            ("retries_overloaded", self.retries_overloaded),
+            ("retries_unavailable", self.retries_unavailable),
+            ("retries_transport", self.retries_transport),
+            (
+                "retries_duplicate_request_id",
+                self.retries_duplicate_request_id,
+            ),
+            ("idempotency_tokens_minted", self.idempotency_tokens_minted),
+            ("domain_errors_received", self.domain_errors_received),
+            ("active_connections", self.active_connections as u64),
+            ("in_flight_requests", self.in_flight_requests as u64),
+        ]
+    }
+}
+
+#[derive(Debug, Default)]
+struct ClientMetricsInner {
+    requests_total: AtomicU64,
+    requests_succeeded: AtomicU64,
+    requests_failed: AtomicU64,
+    v2_frames_sent: AtomicU64,
+    v2_frames_received: AtomicU64,
+    redirects_received: AtomicU64,
+    topology_refreshes: AtomicU64,
+    retries_total: AtomicU64,
+    retries_stale_route: AtomicU64,
+    retries_overloaded: AtomicU64,
+    retries_unavailable: AtomicU64,
+    retries_transport: AtomicU64,
+    retries_duplicate_request_id: AtomicU64,
+    idempotency_tokens_minted: AtomicU64,
+    domain_errors_received: AtomicU64,
+    active_connections: AtomicUsize,
+    in_flight_requests: AtomicUsize,
+}
+
+impl ClientMetricsInner {
+    fn snapshot(&self) -> HomeKvClientMetricsSnapshot {
+        HomeKvClientMetricsSnapshot {
+            requests_total: self.requests_total.load(Ordering::Relaxed),
+            requests_succeeded: self.requests_succeeded.load(Ordering::Relaxed),
+            requests_failed: self.requests_failed.load(Ordering::Relaxed),
+            v2_frames_sent: self.v2_frames_sent.load(Ordering::Relaxed),
+            v2_frames_received: self.v2_frames_received.load(Ordering::Relaxed),
+            redirects_received: self.redirects_received.load(Ordering::Relaxed),
+            topology_refreshes: self.topology_refreshes.load(Ordering::Relaxed),
+            retries_total: self.retries_total.load(Ordering::Relaxed),
+            retries_stale_route: self.retries_stale_route.load(Ordering::Relaxed),
+            retries_overloaded: self.retries_overloaded.load(Ordering::Relaxed),
+            retries_unavailable: self.retries_unavailable.load(Ordering::Relaxed),
+            retries_transport: self.retries_transport.load(Ordering::Relaxed),
+            retries_duplicate_request_id: self.retries_duplicate_request_id.load(Ordering::Relaxed),
+            idempotency_tokens_minted: self.idempotency_tokens_minted.load(Ordering::Relaxed),
+            domain_errors_received: self.domain_errors_received.load(Ordering::Relaxed),
+            active_connections: self.active_connections.load(Ordering::Relaxed),
+            in_flight_requests: self.in_flight_requests.load(Ordering::Relaxed),
+        }
+    }
+
+    fn record_retry(&self, kind: RetryKind) {
+        self.retries_total.fetch_add(1, Ordering::Relaxed);
+        match kind {
+            RetryKind::StaleRoute => {
+                self.retries_stale_route.fetch_add(1, Ordering::Relaxed);
+            }
+            RetryKind::Overloaded => {
+                self.retries_overloaded.fetch_add(1, Ordering::Relaxed);
+            }
+            RetryKind::Unavailable => {
+                self.retries_unavailable.fetch_add(1, Ordering::Relaxed);
+            }
+            RetryKind::Transport => {
+                self.retries_transport.fetch_add(1, Ordering::Relaxed);
+            }
+            RetryKind::DuplicateRequestId => {
+                self.retries_duplicate_request_id
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RetryKind {
+    StaleRoute,
+    Overloaded,
+    Unavailable,
+    Transport,
+    DuplicateRequestId,
+}
+
+enum MuxError {
+    PreSend(ClientError),
+    PostSend(ClientError),
+}
+
+struct PendingEntry {
+    tx: oneshot::Sender<Result<ResponseV2, ClientError>>,
+}
+
+struct OutboundFrame {
+    request_id: u64,
+    bytes: Vec<u8>,
+    dispatched: Arc<AtomicBool>,
+}
+
+struct ConnectionInner {
+    endpoint: String,
+    semaphore: Arc<Semaphore>,
+    pending: Mutex<BTreeMap<u64, PendingEntry>>,
+    outbound_tx: mpsc::Sender<OutboundFrame>,
+    closed: AtomicBool,
+    shutdown_notify: Notify,
+    metrics: Arc<ClientMetricsInner>,
+}
+
+impl ConnectionInner {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    async fn wait_closed(&self) {
+        loop {
+            let notified = self.shutdown_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_closed() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn mark_closed(&self, reason: &str) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            self.metrics
+                .active_connections
+                .fetch_sub(1, Ordering::Relaxed);
+            self.semaphore.close();
+            self.shutdown_notify.notify_waiters();
+            let waiters = {
+                let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *guard)
+            };
+            for (_, entry) in waiters {
+                let _ = entry
+                    .tx
+                    .send(Err(ClientError::Transport(reason.to_string())));
+            }
+        }
+    }
+}
+
+struct ConnectionHandle {
+    inner: Arc<ConnectionInner>,
+    reader_task: JoinHandle<()>,
+    writer_task: JoinHandle<()>,
+}
+
+impl Drop for ConnectionHandle {
+    fn drop(&mut self) {
+        self.inner.mark_closed("connection dropped");
+        self.reader_task.abort();
+        self.writer_task.abort();
+    }
+}
+
+struct InflightWaiterGuard {
+    inner: Arc<ConnectionInner>,
+    request_id: u64,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl InflightWaiterGuard {
+    fn new(inner: Arc<ConnectionInner>, request_id: u64, permit: OwnedSemaphorePermit) -> Self {
+        inner
+            .metrics
+            .in_flight_requests
+            .fetch_add(1, Ordering::Relaxed);
+        Self {
+            inner,
+            request_id,
+            _permit: permit,
+        }
+    }
+}
+
+impl Drop for InflightWaiterGuard {
+    fn drop(&mut self) {
+        {
+            let mut pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.remove(&self.request_id);
+        }
+        self.inner
+            .metrics
+            .in_flight_requests
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct ConnectionPool {
+    conns: Mutex<BTreeMap<String, Arc<ConnectionHandle>>>,
+    connect_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    transport: Arc<dyn ClientTransport>,
+    codec_limits: CodecLimitsV2,
+    max_in_flight_per_conn: usize,
+    connect_timeout_ms: u64,
+    metrics: Arc<ClientMetricsInner>,
+}
+
+impl ConnectionPool {
+    fn new(
+        transport: Arc<dyn ClientTransport>,
+        codec_limits: CodecLimitsV2,
+        max_in_flight_per_conn: usize,
+        connect_timeout_ms: u64,
+        metrics: Arc<ClientMetricsInner>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            conns: Mutex::new(BTreeMap::new()),
+            connect_locks: Mutex::new(BTreeMap::new()),
+            transport,
+            codec_limits,
+            max_in_flight_per_conn,
+            connect_timeout_ms,
+            metrics,
+        })
+    }
+
+    fn evict_if_same(&self, endpoint: &str, inner: &Arc<ConnectionInner>) {
+        let mut conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = conns.get(endpoint) {
+            if Arc::ptr_eq(&existing.inner, inner) {
+                conns.remove(endpoint);
+            }
+        }
+    }
+
+    fn connect_lock_for(&self, endpoint: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.connect_locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks
+            .entry(endpoint.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    async fn get_or_connect(
+        self: &Arc<Self>,
+        endpoint: &str,
+    ) -> Result<Arc<ConnectionHandle>, MuxError> {
+        if let Some(existing) = self.existing_open(endpoint) {
+            return Ok(existing);
+        }
+
+        let lock = self.connect_lock_for(endpoint);
+        let _guard = lock.lock().await;
+
+        if let Some(existing) = self.existing_open(endpoint) {
+            return Ok(existing);
+        }
+
+        let stream = tokio::select! {
+            biased;
+            res = self.transport.connect(endpoint) => match res {
+                Ok(stream) => stream,
+                Err(err) => {
+                    return Err(MuxError::PreSend(ClientError::Transport(format!(
+                        "connect to {endpoint} failed: {err}"
+                    ))));
+                }
+            },
+            _ = self.transport.wait_timeout_ms(self.connect_timeout_ms) => {
+                return Err(MuxError::PreSend(ClientError::Timeout));
+            }
+        };
+
+        let handle = self.spawn_connection(endpoint.to_string(), stream);
+        let mut conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        conns.insert(endpoint.to_string(), handle.clone());
+        Ok(handle)
+    }
+
+    fn existing_open(&self, endpoint: &str) -> Option<Arc<ConnectionHandle>> {
+        let mut conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = conns.get(endpoint) {
+            if !existing.inner.is_closed() {
+                return Some(existing.clone());
+            }
+            conns.remove(endpoint);
+        }
+        None
+    }
+
+    fn spawn_connection(
+        self: &Arc<Self>,
+        endpoint: String,
+        stream: BoxedTransportStream,
+    ) -> Arc<ConnectionHandle> {
+        let (reader, writer) = tokio::io::split(stream);
+        let (outbound_tx, outbound_rx) = mpsc::channel(self.max_in_flight_per_conn.max(1));
+        self.metrics
+            .active_connections
+            .fetch_add(1, Ordering::Relaxed);
+        let inner = Arc::new(ConnectionInner {
+            endpoint,
+            semaphore: Arc::new(Semaphore::new(self.max_in_flight_per_conn)),
+            pending: Mutex::new(BTreeMap::new()),
+            outbound_tx,
+            closed: AtomicBool::new(false),
+            shutdown_notify: Notify::new(),
+            metrics: self.metrics.clone(),
+        });
+
+        let writer_task = tokio::spawn(write_loop(writer, outbound_rx, inner.clone()));
+        let reader_task = tokio::spawn(read_loop(
+            reader,
+            inner.clone(),
+            self.clone(),
+            self.codec_limits,
+        ));
+
+        Arc::new(ConnectionHandle {
+            inner,
+            reader_task,
+            writer_task,
+        })
+    }
+
+    async fn send_frame(
+        self: &Arc<Self>,
+        endpoint: &str,
+        request_id: u64,
+        frame_bytes: Vec<u8>,
+        timeout_ms: u64,
+    ) -> Result<ResponseV2, MuxError> {
+        let conn = self.get_or_connect(endpoint).await?;
+
+        let permit = tokio::select! {
+            biased;
+            _ = conn.inner.wait_closed() => {
+                return Err(MuxError::PreSend(ClientError::Transport(format!(
+                    "connection closed on {endpoint}"
+                ))));
+            }
+            res = conn.inner.semaphore.clone().acquire_owned() => match res {
+                Ok(permit) => permit,
+                Err(_) => {
+                    return Err(MuxError::PreSend(ClientError::Transport(format!(
+                        "connection closed on {endpoint}"
+                    ))));
+                }
+            },
+            _ = self.transport.wait_timeout_ms(timeout_ms) => {
+                return Err(MuxError::PreSend(ClientError::Timeout));
+            }
+        };
+
+        let dispatched = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = conn.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if conn.inner.is_closed() {
+                return Err(MuxError::PreSend(ClientError::Transport(format!(
+                    "connection closed on {endpoint}"
+                ))));
+            }
+            pending.insert(request_id, PendingEntry { tx });
+        }
+
+        let _waiter_guard = InflightWaiterGuard::new(conn.inner.clone(), request_id, permit);
+
+        if conn
+            .inner
+            .outbound_tx
+            .send(OutboundFrame {
+                request_id,
+                bytes: frame_bytes,
+                dispatched: dispatched.clone(),
+            })
+            .await
+            .is_err()
+        {
+            let was_dispatched = dispatched.load(Ordering::Acquire);
+            let err = ClientError::Transport(format!("outbound queue closed on {endpoint}"));
+            return Err(if was_dispatched {
+                MuxError::PostSend(err)
+            } else {
+                MuxError::PreSend(err)
+            });
+        }
+
+        tokio::select! {
+            biased;
+            res = rx => match res {
+                Ok(Ok(response)) => Ok(response),
+                Ok(Err(err)) => {
+                    let was_dispatched = dispatched.load(Ordering::Acquire);
+                    Err(if was_dispatched {
+                        MuxError::PostSend(err)
+                    } else {
+                        MuxError::PreSend(err)
+                    })
+                }
+                Err(_) => {
+                    let was_dispatched = dispatched.load(Ordering::Acquire);
+                    let err = ClientError::Transport(format!("response waiter dropped on {endpoint}"));
+                    Err(if was_dispatched {
+                        MuxError::PostSend(err)
+                    } else {
+                        MuxError::PreSend(err)
+                    })
+                }
+            },
+            _ = self.transport.wait_timeout_ms(timeout_ms) => {
+                let was_dispatched = dispatched.load(Ordering::Acquire);
+                Err(if was_dispatched {
+                    MuxError::PostSend(ClientError::Timeout)
+                } else {
+                    MuxError::PreSend(ClientError::Timeout)
+                })
+            }
+        }
+    }
+}
+
+async fn read_exact_or_eof<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+) -> io::Result<bool> {
+    if buf.is_empty() {
+        return Ok(true);
+    }
+    let first = reader.read(&mut buf[..1]).await?;
+    if first == 0 {
+        return Ok(false);
+    }
+    reader.read_exact(&mut buf[1..]).await?;
+    Ok(true)
+}
+
+async fn write_all_tracked<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    buf: &[u8],
+    dispatched: &AtomicBool,
+) -> io::Result<()> {
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let n = writer.write(&buf[offset..]).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write v2 request frame",
+            ));
+        }
+        if offset == 0 {
+            dispatched.store(true, Ordering::Release);
+        }
+        offset += n;
+    }
+    Ok(())
+}
+
+async fn write_loop<W: AsyncWrite + Unpin>(
+    mut writer: W,
+    mut outbound_rx: mpsc::Receiver<OutboundFrame>,
+    inner: Arc<ConnectionInner>,
+) {
+    loop {
+        let frame = tokio::select! {
+            biased;
+            _ = inner.wait_closed() => break,
+            maybe = outbound_rx.recv() => match maybe {
+                Some(frame) => frame,
+                None => break,
+            }
+        };
+        let still_pending = {
+            let guard = inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+            guard.contains_key(&frame.request_id)
+        };
+        if !still_pending {
+            continue;
+        }
+        if let Err(err) = write_all_tracked(&mut writer, &frame.bytes, &frame.dispatched).await {
+            inner.mark_closed(&format!("write failed on {}: {err}", inner.endpoint));
+            break;
+        }
+        inner.metrics.v2_frames_sent.fetch_add(1, Ordering::Relaxed);
+        if let Err(err) = writer.flush().await {
+            inner.mark_closed(&format!("flush failed on {}: {err}", inner.endpoint));
+            break;
+        }
+    }
+}
+
+async fn read_loop<R: AsyncRead + Unpin>(
+    mut reader: R,
+    inner: Arc<ConnectionInner>,
+    pool: Arc<ConnectionPool>,
+    codec_limits: CodecLimitsV2,
+) {
+    let close_reason = loop {
+        let mut prefix = [0u8; FRAME_PREFIX_LEN];
+        let prefix_res = tokio::select! {
+            biased;
+            _ = inner.wait_closed() => break format!("connection closed on {}", inner.endpoint),
+            res = read_exact_or_eof(&mut reader, &mut prefix) => res,
+        };
+        match prefix_res {
+            Ok(true) => {}
+            Ok(false) => break format!("eof on {}", inner.endpoint),
+            Err(err) => break format!("read prefix failed on {}: {err}", inner.endpoint),
+        }
+        let decoded = match decode_prefix_versioned(&prefix, codec_limits.base) {
+            Ok(decoded) => decoded,
+            Err(err) => break format!("invalid response prefix on {}: {err}", inner.endpoint),
+        };
+        if decoded.version != VERSION_V2 || decoded.kind != FrameKind::Response {
+            break format!("unexpected response frame header on {}", inner.endpoint);
+        }
+        let payload_len = decoded.payload_len as usize;
+        let Some(total) = FRAME_PREFIX_LEN.checked_add(payload_len) else {
+            break "response frame length overflow".to_string();
+        };
+        let mut frame = Vec::with_capacity(total);
+        frame.extend_from_slice(&prefix);
+        frame.resize(total, 0);
+        let body_res = tokio::select! {
+            biased;
+            _ = inner.wait_closed() => break format!("connection closed on {}", inner.endpoint),
+            res = reader.read_exact(&mut frame[FRAME_PREFIX_LEN..]) => res,
+        };
+        if let Err(err) = body_res {
+            break format!("truncated response body on {}: {err}", inner.endpoint);
+        }
+        let response = match decode_response_v2(&frame, codec_limits) {
+            Ok(resp) => resp,
+            Err(err) => break format!("response decode failed on {}: {err}", inner.endpoint),
+        };
+        inner
+            .metrics
+            .v2_frames_received
+            .fetch_add(1, Ordering::Relaxed);
+        let entry = {
+            let mut pending = inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.remove(&response.request_id)
+        };
+        if let Some(entry) = entry {
+            let _ = entry.tx.send(Ok(response));
+        }
+    };
+
+    pool.evict_if_same(&inner.endpoint, &inner);
+    inner.mark_closed(&close_reason);
+}
+
+struct HomeKvClientInner {
+    config: ClientConfig,
+    transport: Arc<dyn ClientTransport>,
+    session: IdempotencySession,
+    rng: Mutex<SeededRng>,
+    next_request_id: AtomicU64,
+    route_cache: RwLock<ShardRouteCache>,
+    refresh_gate: AsyncMutex<()>,
+    pool: Arc<ConnectionPool>,
+    metrics: Arc<ClientMetricsInner>,
+}
+
+#[derive(Clone)]
+pub struct HomeKvClient {
+    inner: Arc<HomeKvClientInner>,
+}
+
+impl HomeKvClient {
+    pub async fn connect(config: ClientConfig) -> Result<Self, ClientError> {
+        Self::with_transport(config, Arc::new(TcpClientTransport))
+    }
+
+    pub fn with_transport(
+        config: ClientConfig,
+        transport: Arc<dyn ClientTransport>,
+    ) -> Result<Self, ClientError> {
+        config.validate()?;
+        let client_id = config.effective_client_id();
+        let session = IdempotencySession::new(client_id, config.initial_seq_no);
+        let metrics = Arc::new(ClientMetricsInner::default());
+        let pool = ConnectionPool::new(
+            transport.clone(),
+            config.codec_limits,
+            config.max_in_flight_per_conn,
+            config.connect_timeout_ms,
+            metrics.clone(),
+        );
+        let route_cache = RwLock::new(ShardRouteCache::new(config.seed_endpoints.clone()));
+        let rng = Mutex::new(SeededRng::new(config.rng_seed));
+        Ok(Self {
+            inner: Arc::new(HomeKvClientInner {
+                config,
+                transport,
+                session,
+                rng,
+                next_request_id: AtomicU64::new(1),
+                route_cache,
+                refresh_gate: AsyncMutex::new(()),
+                pool,
+                metrics,
+            }),
+        })
+    }
+
+    pub fn config(&self) -> &ClientConfig {
+        &self.inner.config
+    }
+
+    pub fn client_id(&self) -> u64 {
+        self.inner.session.client_id()
+    }
+
+    pub fn next_idempotency_token(&self) -> IdempotencyToken {
+        let token = self.inner.session.next_token();
+        self.inner
+            .metrics
+            .idempotency_tokens_minted
+            .fetch_add(1, Ordering::Relaxed);
+        token
+    }
+
+    pub fn cached_route(&self, shard_id: u16) -> Option<ShardRouteEntry> {
+        self.inner
+            .route_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(shard_id)
+    }
+
+    pub fn cached_topology(&self) -> Option<TopologySnapshot> {
+        self.inner
+            .route_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .topology()
+            .cloned()
+    }
+
+    pub fn metrics(&self) -> HomeKvClientMetricsSnapshot {
+        self.inner.metrics.snapshot()
+    }
+
+    pub async fn refresh_topology(
+        &self,
+        min_epoch: Option<PlacementEpoch>,
+    ) -> Result<TopologySnapshot, ClientError> {
+        let _gate = self.inner.refresh_gate.lock().await;
+        match self.query_topology_once(min_epoch, None, false).await {
+            Ok(Some(snapshot)) => Ok(snapshot),
+            Ok(None) => Err(ClientError::Protocol(Status::ClosedOrUnavailable)),
+            Err(MuxError::PreSend(err) | MuxError::PostSend(err)) => Err(err),
+        }
+    }
+
+    pub async fn execute_command(&self, op: DataCommand) -> Result<DataResponse, ClientError> {
+        self.execute_command_with_token(op, None).await
+    }
+
+    pub async fn execute_command_with_token(
+        &self,
+        op: DataCommand,
+        explicit_token: Option<IdempotencyToken>,
+    ) -> Result<DataResponse, ClientError> {
+        self.inner
+            .metrics
+            .requests_total
+            .fetch_add(1, Ordering::Relaxed);
+
+        let shard_id = shard_for_key(op.key()).as_u16();
+        let will_mint_token = explicit_token.is_none() && self.should_mint_token(&op);
+        let probe_token = explicit_token.or_else(|| {
+            will_mint_token.then_some(IdempotencyToken {
+                client_id: self.inner.session.client_id(),
+                seq_no: 1,
+            })
+        });
+
+        // Pre-validate request encoding against codec_limits with 0 retries.
+        let probe_request = RequestV2 {
+            request_id: 1,
+            shard_id,
+            token: probe_token,
+            payload: RequestPayloadV2::Data(op.clone()),
+        };
+        if let Err(err) = encode_request_v2(&probe_request, self.inner.config.codec_limits) {
+            self.inner
+                .metrics
+                .requests_failed
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(ClientError::Codec(err));
+        }
+
+        // Mint idempotency token ONCE before attempt 1.
+        let token = if let Some(tok) = explicit_token {
+            Some(tok)
+        } else if will_mint_token {
+            Some(self.next_idempotency_token())
+        } else {
+            None
+        };
+
+        let policy = self.inner.config.retry_policy;
+        let deadline_ms = self
+            .inner
+            .config
+            .clock
+            .now_ms()
+            .saturating_add(policy.request_timeout_ms);
+
+        for attempt in 1..=policy.max_attempts {
+            let now_ms = self.inner.config.clock.now_ms();
+            if now_ms >= deadline_ms {
+                self.inner
+                    .metrics
+                    .requests_failed
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(ClientError::Timeout);
+            }
+            let remaining_ms = deadline_ms - now_ms;
+            let attempt_timeout_ms = policy.per_attempt_timeout_ms.min(remaining_ms).max(1);
+
+            let target_endpoint = match self.ensure_target_endpoint(shard_id).await {
+                Ok(ep) => ep,
+                Err(err) => {
+                    let retry_kind = RetryKind::Transport;
+                    if attempt == policy.max_attempts {
+                        self.inner
+                            .metrics
+                            .requests_failed
+                            .fetch_add(1, Ordering::Relaxed);
+                        if self.inner.config.clock.now_ms() >= deadline_ms {
+                            return Err(ClientError::Timeout);
+                        }
+                        return Err(ClientError::RetriesExhausted {
+                            attempts: attempt,
+                            last_error: Box::new(err),
+                        });
+                    }
+                    self.inner.metrics.record_retry(retry_kind);
+                    if let Err(timeout_err) = self.sleep_backoff(attempt, policy, deadline_ms).await
+                    {
+                        self.inner
+                            .metrics
+                            .requests_failed
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Err(timeout_err);
+                    }
+                    continue;
+                }
+            };
+
+            let gen_before = self
+                .inner
+                .route_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation();
+            let request_id = self.allocate_request_id();
+            let request = RequestV2 {
+                request_id,
+                shard_id,
+                token,
+                payload: RequestPayloadV2::Data(op.clone()),
+            };
+            let wire_frame = match encode_request_v2(&request, self.inner.config.codec_limits) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.inner
+                        .metrics
+                        .requests_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(ClientError::Codec(err));
+                }
+            };
+
+            let outcome = self
+                .inner
+                .pool
+                .send_frame(&target_endpoint, request_id, wire_frame, attempt_timeout_ms)
+                .await;
+
+            let (retry_kind, last_error, immediate_retry) = match outcome {
+                Ok(resp) => match resp.status {
+                    Status::Ok => match resp.payload {
+                        ResponsePayloadV2::Data(data_resp) => {
+                            self.inner
+                                .metrics
+                                .requests_succeeded
+                                .fetch_add(1, Ordering::Relaxed);
+                            return Ok(data_resp);
+                        }
+                        other => {
+                            self.inner
+                                .metrics
+                                .requests_failed
+                                .fetch_add(1, Ordering::Relaxed);
+                            return Err(ClientError::Decode(format!(
+                                "expected DataResponse payload for Status::Ok, got {other:?}"
+                            )));
+                        }
+                    },
+                    Status::DomainError => {
+                        self.inner
+                            .metrics
+                            .domain_errors_received
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.inner
+                            .metrics
+                            .requests_failed
+                            .fetch_add(1, Ordering::Relaxed);
+                        return match resp.payload {
+                            ResponsePayloadV2::DomainError(err) => Err(ClientError::Data(err)),
+                            other => Err(ClientError::Decode(format!(
+                                "expected DomainError payload, got {other:?}"
+                            ))),
+                        };
+                    }
+                    Status::WrongShard
+                    | Status::MalformedRequest
+                    | Status::UnsupportedVersion
+                    | Status::InternalError
+                    | Status::NotFound => {
+                        self.inner
+                            .metrics
+                            .requests_failed
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Err(ClientError::Protocol(resp.status));
+                    }
+                    Status::StaleRouteOrNotOwner => {
+                        self.inner
+                            .metrics
+                            .redirects_received
+                            .fetch_add(1, Ordering::Relaxed);
+                        let target_changed = self
+                            .handle_redirect_response(
+                                shard_id,
+                                &target_endpoint,
+                                resp.payload,
+                                gen_before,
+                            )
+                            .await;
+                        (
+                            RetryKind::StaleRoute,
+                            ClientError::Protocol(Status::StaleRouteOrNotOwner),
+                            target_changed && attempt == 1,
+                        )
+                    }
+                    Status::Overloaded => (
+                        RetryKind::Overloaded,
+                        ClientError::Protocol(Status::Overloaded),
+                        false,
+                    ),
+                    Status::ClosedOrUnavailable => {
+                        self.handle_unavailable_or_transport(
+                            shard_id,
+                            &target_endpoint,
+                            gen_before,
+                            true,
+                        )
+                        .await;
+                        (
+                            RetryKind::Unavailable,
+                            ClientError::Protocol(Status::ClosedOrUnavailable),
+                            false,
+                        )
+                    }
+                    Status::DuplicateInflightRequestId => (
+                        RetryKind::DuplicateRequestId,
+                        ClientError::Protocol(Status::DuplicateInflightRequestId),
+                        false,
+                    ),
+                },
+                Err(MuxError::PreSend(err)) => {
+                    self.handle_unavailable_or_transport(
+                        shard_id,
+                        &target_endpoint,
+                        gen_before,
+                        false,
+                    )
+                    .await;
+                    (RetryKind::Transport, err, false)
+                }
+                Err(MuxError::PostSend(err)) => {
+                    let safe_to_retry =
+                        op.is_read_only() || !op.requires_default_idempotency() || token.is_some();
+                    if !safe_to_retry {
+                        self.inner
+                            .metrics
+                            .requests_failed
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Err(ClientError::AmbiguousOutcome);
+                    }
+                    self.handle_unavailable_or_transport(
+                        shard_id,
+                        &target_endpoint,
+                        gen_before,
+                        false,
+                    )
+                    .await;
+                    (RetryKind::Transport, err, false)
+                }
+            };
+
+            if attempt == policy.max_attempts {
+                self.inner
+                    .metrics
+                    .requests_failed
+                    .fetch_add(1, Ordering::Relaxed);
+                if self.inner.config.clock.now_ms() >= deadline_ms {
+                    return Err(ClientError::Timeout);
+                }
+                return Err(ClientError::RetriesExhausted {
+                    attempts: attempt,
+                    last_error: Box::new(last_error),
+                });
+            }
+
+            self.inner.metrics.record_retry(retry_kind);
+            if !immediate_retry {
+                if let Err(timeout_err) = self.sleep_backoff(attempt, policy, deadline_ms).await {
+                    self.inner
+                        .metrics
+                        .requests_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(timeout_err);
+                }
+            } else if self.inner.config.clock.now_ms() >= deadline_ms {
+                self.inner
+                    .metrics
+                    .requests_failed
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(ClientError::Timeout);
+            }
+        }
+
+        self.inner
+            .metrics
+            .requests_failed
+            .fetch_add(1, Ordering::Relaxed);
+        Err(ClientError::Timeout)
+    }
+
+    fn should_mint_token(&self, op: &DataCommand) -> bool {
+        if op.is_read_only() {
+            return false;
+        }
+        match self.inner.config.idempotency_mode {
+            IdempotencyMode::DefaultNonIdempotent => op.requires_default_idempotency(),
+            IdempotencyMode::AllWrites => true,
+            IdempotencyMode::Disabled => false,
+        }
+    }
+
+    fn allocate_request_id(&self) -> u64 {
+        loop {
+            let id = self.inner.next_request_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+
+    async fn sleep_backoff(
+        &self,
+        attempt: usize,
+        policy: RetryPolicy,
+        deadline_ms: u64,
+    ) -> Result<(), ClientError> {
+        let now_ms = self.inner.config.clock.now_ms();
+        if now_ms >= deadline_ms {
+            return Err(ClientError::Timeout);
+        }
+        let backoff_ms = {
+            let mut rng = self.inner.rng.lock().unwrap_or_else(|e| e.into_inner());
+            policy.backoff_ms_for_retry(attempt, &mut rng)
+        };
+        let remaining_ms = deadline_ms - now_ms;
+        let sleep_ms = backoff_ms.min(remaining_ms);
+        if sleep_ms > 0 {
+            self.inner.transport.sleep_ms(sleep_ms).await;
+        }
+        if self.inner.config.clock.now_ms() >= deadline_ms {
+            return Err(ClientError::Timeout);
+        }
+        Ok(())
+    }
+
+    async fn ensure_target_endpoint(&self, shard_id: u16) -> Result<String, ClientError> {
+        if let Some(ep) = self
+            .inner
+            .route_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve_target(shard_id)
+        {
+            return Ok(ep);
+        }
+
+        let _gate = self.inner.refresh_gate.lock().await;
+        if let Some(ep) = self
+            .inner
+            .route_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve_target(shard_id)
+        {
+            return Ok(ep);
+        }
+
+        match self.query_topology_once(None, None, true).await {
+            Ok(_) => self
+                .inner
+                .route_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .resolve_target(shard_id)
+                .ok_or(ClientError::Protocol(Status::ClosedOrUnavailable)),
+            Err(MuxError::PreSend(err) | MuxError::PostSend(err)) => Err(err),
+        }
+    }
+
+    async fn handle_redirect_response(
+        &self,
+        shard_id: u16,
+        failed_endpoint: &str,
+        payload: ResponsePayloadV2,
+        gen_before: u64,
+    ) -> bool {
+        let outcome = match payload {
+            ResponsePayloadV2::Redirect(redirect) => self
+                .inner
+                .route_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .apply_redirect(shard_id, failed_endpoint, &redirect),
+            _ => {
+                let rotated = self
+                    .inner
+                    .route_cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .rotate_voter(shard_id, failed_endpoint);
+                if rotated {
+                    RedirectApplyOutcome::RotatedVoter
+                } else {
+                    RedirectApplyOutcome::NeedsTopologyRefresh
+                }
+            }
+        };
+
+        match outcome {
+            RedirectApplyOutcome::Updated | RedirectApplyOutcome::RotatedVoter => {
+                let new_target = self
+                    .inner
+                    .route_cache
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .resolve_target(shard_id);
+                new_target.is_some_and(|ep| ep != failed_endpoint)
+            }
+            RedirectApplyOutcome::IgnoredStale | RedirectApplyOutcome::NeedsTopologyRefresh => {
+                self.coalesced_refresh_after_failure(shard_id, failed_endpoint, gen_before)
+                    .await;
+                let new_target = self
+                    .inner
+                    .route_cache
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .resolve_target(shard_id);
+                new_target.is_some_and(|ep| ep != failed_endpoint)
+            }
+        }
+    }
+
+    async fn handle_unavailable_or_transport(
+        &self,
+        shard_id: u16,
+        failed_endpoint: &str,
+        gen_before: u64,
+        allow_fallback_refresh: bool,
+    ) {
+        let rotated = self
+            .inner
+            .route_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .rotate_voter(shard_id, failed_endpoint);
+        let fallback_active = self
+            .inner
+            .route_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_fallback_active();
+        if !rotated || (allow_fallback_refresh && !fallback_active) {
+            self.coalesced_refresh_after_failure(shard_id, failed_endpoint, gen_before)
+                .await;
+        }
+    }
+
+    async fn coalesced_refresh_after_failure(
+        &self,
+        shard_id: u16,
+        failed_endpoint: &str,
+        gen_before: u64,
+    ) {
+        let _gate = self.inner.refresh_gate.lock().await;
+        let current_gen = self
+            .inner
+            .route_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation();
+        if current_gen != gen_before {
+            let still_same = self
+                .inner
+                .route_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .resolve_target(shard_id)
+                .is_some_and(|ep| ep == failed_endpoint);
+            if !still_same {
+                return;
+            }
+        }
+        let _ = self
+            .query_topology_once(None, Some(failed_endpoint), true)
+            .await;
+    }
+
+    async fn query_topology_once(
+        &self,
+        min_epoch: Option<PlacementEpoch>,
+        avoid_endpoint: Option<&str>,
+        allow_local_fallback: bool,
+    ) -> Result<Option<TopologySnapshot>, MuxError> {
+        let candidates = {
+            let cache = self
+                .inner
+                .route_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut rng = self.inner.rng.lock().unwrap_or_else(|e| e.into_inner());
+            cache.candidate_topology_endpoints(&mut rng, avoid_endpoint)
+        };
+
+        let mut saw_unavailable = false;
+        let mut reachable_unavailable = Vec::new();
+        let mut last_err: Option<MuxError> = None;
+
+        for endpoint in candidates {
+            let request_id = self.allocate_request_id();
+            let req = RequestV2 {
+                request_id,
+                shard_id: 0,
+                token: None,
+                payload: RequestPayloadV2::TopologyQuery { min_epoch },
+            };
+            let wire_frame = match encode_request_v2(&req, self.inner.config.codec_limits) {
+                Ok(frame) => frame,
+                Err(err) => return Err(MuxError::PreSend(ClientError::Codec(err))),
+            };
+
+            let timeout_ms = self.inner.config.retry_policy.per_attempt_timeout_ms;
+            let res = self
+                .inner
+                .pool
+                .send_frame(&endpoint, request_id, wire_frame, timeout_ms)
+                .await;
+
+            if !matches!(res, Err(MuxError::PreSend(_))) {
+                self.inner
+                    .metrics
+                    .topology_refreshes
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+
+            match res {
+                Ok(resp) => match resp.status {
+                    Status::Ok => match resp.payload {
+                        ResponsePayloadV2::Topology(snapshot) => {
+                            let mut cache = self
+                                .inner
+                                .route_cache
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner());
+                            cache.apply_topology(snapshot.clone());
+                            return Ok(Some(snapshot));
+                        }
+                        other => {
+                            last_err = Some(MuxError::PostSend(ClientError::Decode(format!(
+                                "expected TopologySnapshot payload, got {other:?}"
+                            ))));
+                        }
+                    },
+                    Status::ClosedOrUnavailable => {
+                        saw_unavailable = true;
+                        reachable_unavailable.push(endpoint);
+                        last_err = Some(MuxError::PostSend(ClientError::Protocol(
+                            Status::ClosedOrUnavailable,
+                        )));
+                    }
+                    other => {
+                        last_err = Some(MuxError::PostSend(ClientError::Protocol(other)));
+                    }
+                },
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        if allow_local_fallback && saw_unavailable {
+            let mut cache = self
+                .inner
+                .route_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if cache.topology().is_none() {
+                cache.activate_fallback(reachable_unavailable);
+                return Ok(None);
+            }
+        }
+
+        Err(last_err.unwrap_or(MuxError::PreSend(ClientError::Protocol(
+            Status::ClosedOrUnavailable,
+        ))))
+    }
+}

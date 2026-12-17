@@ -1,3 +1,4 @@
+pub mod client;
 pub mod common;
 pub mod consistent_hash;
 pub mod data_model;
