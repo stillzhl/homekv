@@ -11,6 +11,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use openraft::error::{CheckIsLeaderError, ClientWriteError, RaftError};
+use openraft::raft::Raft;
 use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine, Snapshot, SnapshotMeta};
 use openraft::{
     BasicNode, Entry, EntryPayload, LogId, OptionalSend, StorageError, StorageIOError,
@@ -21,6 +23,10 @@ use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
 use tokio::sync::RwLock;
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::data_model::{
+    DataCommand, DataError, DataModelMetricsSnapshot, DataResponse, DataValue, IdempotencyToken,
+    ShardData,
+};
 use crate::placement::{
     CatalogCommand, CatalogResponse, PlacementCatalog, PlacementError, CATALOG_STATE_KEY,
 };
@@ -34,7 +40,7 @@ pub enum RaftMutation {
     Delete { key: Vec<u8> },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum RaftCommand {
     Set {
         key: Vec<u8>,
@@ -57,6 +63,15 @@ pub enum RaftCommand {
     CatalogMutation {
         command: CatalogCommand,
     },
+    Data {
+        command_ts_ms: u64,
+        token: Option<IdempotencyToken>,
+        op: DataCommand,
+    },
+    ExpireBatch {
+        as_of_ts_ms: u64,
+        keys: Vec<Vec<u8>>,
+    },
 }
 
 impl fmt::Display for RaftCommand {
@@ -69,6 +84,19 @@ impl fmt::Display for RaftCommand {
                 write!(f, "initialize({},{})", key.len(), value.len())
             }
             Self::CatalogMutation { command } => write!(f, "catalog-mutation({command:?})"),
+            Self::Data {
+                command_ts_ms,
+                token,
+                op,
+            } => write!(
+                f,
+                "data(ts={command_ts_ms},tok={},key={})",
+                token.is_some(),
+                op.key().len()
+            ),
+            Self::ExpireBatch { as_of_ts_ms, keys } => {
+                write!(f, "expire-batch(ts={as_of_ts_ms},keys={})", keys.len())
+            }
         }
     }
 }
@@ -95,6 +123,10 @@ pub enum RaftResponse {
     CatalogRejected {
         error: PlacementError,
     },
+    Data(Result<DataResponse, DataError>),
+    Expired {
+        count: u64,
+    },
 }
 
 impl fmt::Display for RaftResponse {
@@ -109,6 +141,9 @@ impl fmt::Display for RaftResponse {
             Self::CatalogNotInitialized => write!(f, "catalog-not-initialized"),
             Self::CatalogCorrupt => write!(f, "catalog-corrupt"),
             Self::CatalogRejected { error } => write!(f, "catalog-rejected({error})"),
+            Self::Data(Ok(_)) => write!(f, "data-ok"),
+            Self::Data(Err(err)) => write!(f, "data-err({err})"),
+            Self::Expired { count } => write!(f, "expired({count})"),
         }
     }
 }
@@ -248,11 +283,89 @@ pub struct StateMachineView {
     pub data: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StateMachineViewV2 {
+    pub last_applied: Option<LogId<RaftNodeId>>,
+    pub membership: StoredMembership<RaftNodeId, RaftNode>,
+    pub data: ShardData,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReplicatedDataError {
+    NotLeader { leader_hint: Option<RaftNodeId> },
+    Consensus(String),
+    Data(DataError),
+}
+
+impl fmt::Display for ReplicatedDataError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotLeader { leader_hint } => {
+                write!(f, "not raft leader (hint={leader_hint:?})")
+            }
+            Self::Consensus(msg) => write!(f, "raft consensus error: {msg}"),
+            Self::Data(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for ReplicatedDataError {}
+
+impl From<DataError> for ReplicatedDataError {
+    fn from(err: DataError) -> Self {
+        Self::Data(err)
+    }
+}
+
+pub async fn execute_replicated_data(
+    raft: &Raft<HomeKvRaftConfig>,
+    state_machine: &HomeKvStateMachine,
+    command_ts_ms: u64,
+    token: Option<IdempotencyToken>,
+    op: DataCommand,
+) -> Result<DataResponse, ReplicatedDataError> {
+    if op.is_read_only() {
+        raft.ensure_linearizable().await.map_err(|err| match err {
+            RaftError::APIError(CheckIsLeaderError::ForwardToLeader(forward)) => {
+                ReplicatedDataError::NotLeader {
+                    leader_hint: forward.leader_id,
+                }
+            }
+            other => ReplicatedDataError::Consensus(other.to_string()),
+        })?;
+        return state_machine
+            .read_data(&op)
+            .await
+            .map_err(ReplicatedDataError::Data);
+    }
+    let write = raft
+        .client_write(RaftCommand::Data {
+            command_ts_ms,
+            token,
+            op,
+        })
+        .await
+        .map_err(|err| match err {
+            RaftError::APIError(ClientWriteError::ForwardToLeader(forward)) => {
+                ReplicatedDataError::NotLeader {
+                    leader_hint: forward.leader_id,
+                }
+            }
+            other => ReplicatedDataError::Consensus(other.to_string()),
+        })?;
+    match write.data {
+        RaftResponse::Data(res) => res.map_err(ReplicatedDataError::Data),
+        other => Err(ReplicatedDataError::Consensus(format!(
+            "unexpected raft response for data command: {other}"
+        ))),
+    }
+}
+
 #[derive(Debug, Default)]
 struct StateMachineData {
     last_applied: Option<LogId<RaftNodeId>>,
     membership: StoredMembership<RaftNodeId, RaftNode>,
-    data: BTreeMap<Vec<u8>, Vec<u8>>,
+    data: ShardData,
     current_snapshot: Option<(SnapshotMeta<RaftNodeId, RaftNode>, Vec<u8>)>,
 }
 
@@ -262,11 +375,22 @@ struct SnapshotImage {
     shard_id: u64,
     last_applied: Option<LogId<RaftNodeId>>,
     membership: StoredMembership<RaftNodeId, RaftNode>,
+    data: ShardData,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SnapshotImageV1 {
+    format_version: u16,
+    shard_id: u64,
+    last_applied: Option<LogId<RaftNodeId>>,
+    membership: StoredMembership<RaftNodeId, RaftNode>,
     data: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"HKVSNAP1";
-const SNAPSHOT_VERSION: u16 = 1;
+const SNAPSHOT_VERSION_V1: u16 = 1;
+const SNAPSHOT_VERSION_V2: u16 = 2;
+const SNAPSHOT_VERSION: u16 = SNAPSHOT_VERSION_V2;
 const M3_SHARD_ID: u64 = 0;
 const SNAPSHOT_HEADER_LEN: usize = 8 + 8 + 8;
 const APPLY_LATENCY_UPPER_BOUNDS_MICROS: [u64; 7] = [10, 50, 100, 500, 1_000, 5_000, 25_000];
@@ -570,10 +694,12 @@ impl Default for HomeKvStateMachine {
 }
 
 impl HomeKvStateMachine {
+    #[allow(clippy::result_large_err)]
     pub fn open(snapshot_path: impl AsRef<Path>) -> Result<Self, StorageError<RaftNodeId>> {
         Self::open_with_snapshot_receive_limit(snapshot_path, DEFAULT_SNAPSHOT_RECEIVE_LIMIT_BYTES)
     }
 
+    #[allow(clippy::result_large_err)]
     pub fn open_with_snapshot_receive_limit(
         snapshot_path: impl AsRef<Path>,
         snapshot_receive_limit_bytes: usize,
@@ -613,12 +739,50 @@ impl HomeKvStateMachine {
         StateMachineView {
             last_applied: state.last_applied,
             membership: state.membership.clone(),
+            data: state.data.project_live_bytes(),
+        }
+    }
+
+    pub async fn view_v2(&self) -> StateMachineViewV2 {
+        let state = self.inner.read().await;
+        StateMachineViewV2 {
+            last_applied: state.last_applied,
+            membership: state.membership.clone(),
             data: state.data.clone(),
         }
     }
 
     pub async fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.inner.read().await.data.get(key).cloned()
+        self.inner
+            .read()
+            .await
+            .data
+            .get_bytes(key)
+            .map(|v| v.to_vec())
+    }
+
+    pub async fn data_metrics(&self) -> DataModelMetricsSnapshot {
+        self.inner.read().await.data.metrics()
+    }
+
+    pub async fn logical_clock_ms(&self) -> u64 {
+        self.inner.read().await.data.logical_clock_ms
+    }
+
+    pub async fn state_digest(&self) -> u64 {
+        self.inner.read().await.data.state_digest()
+    }
+
+    pub async fn needs_expiry_barrier(&self, key: &[u8], leader_clock_ms: u64) -> bool {
+        self.inner
+            .read()
+            .await
+            .data
+            .needs_expiry_barrier(key, leader_clock_ms)
+    }
+
+    pub async fn read_data(&self, op: &DataCommand) -> Result<DataResponse, DataError> {
+        self.inner.read().await.data.read(op)
     }
 
     pub fn metrics(&self) -> StateMachineApplyMetricsSnapshot {
@@ -728,6 +892,7 @@ impl HomeKvStateMachine {
         Ok(())
     }
 
+    #[allow(clippy::result_large_err)]
     fn persist_snapshot(&self, bytes: &[u8]) -> Result<(), StorageError<RaftNodeId>> {
         #[cfg(test)]
         let fault = self.take_snapshot_fault();
@@ -824,6 +989,7 @@ impl HomeKvStateMachine {
         Ok(())
     }
 
+    #[allow(clippy::result_large_err)]
     fn encode_snapshot(image: &SnapshotImage) -> Result<Vec<u8>, StorageError<RaftNodeId>> {
         let payload =
             bincode::serialize(image).map_err(|_| Self::storage_error("snapshot encode failed"))?;
@@ -835,6 +1001,7 @@ impl HomeKvStateMachine {
         Ok(bytes)
     }
 
+    #[allow(clippy::result_large_err)]
     fn decode_snapshot(bytes: &[u8]) -> Result<SnapshotImage, StorageError<RaftNodeId>> {
         if bytes.len() < SNAPSHOT_HEADER_LEN || &bytes[..8] != SNAPSHOT_MAGIC {
             return Err(Self::storage_error("invalid snapshot envelope"));
@@ -848,65 +1015,134 @@ impl HomeKvStateMachine {
         if xxh3_64(payload) != checksum {
             return Err(Self::storage_error("snapshot checksum mismatch"));
         }
-        let image: SnapshotImage = bincode::deserialize(payload)
-            .map_err(|_| Self::storage_error("snapshot decode failed"))?;
-        if image.format_version != SNAPSHOT_VERSION || image.shard_id != M3_SHARD_ID {
-            return Err(Self::storage_error("snapshot version or shard mismatch"));
+        if payload.len() < 2 {
+            return Err(Self::storage_error("snapshot decode failed"));
         }
-        if let Some(membership_id) = image.membership.log_id() {
-            match image.last_applied {
-                Some(last_applied) if membership_id.index <= last_applied.index => {}
-                _ => {
-                    return Err(Self::storage_error(
-                        "snapshot membership exceeds last applied",
-                    ));
+        let format_version = u16::from_le_bytes(payload[..2].try_into().unwrap());
+        match format_version {
+            SNAPSHOT_VERSION_V1 => {
+                let v1: SnapshotImageV1 = bincode::deserialize(payload)
+                    .map_err(|_| Self::storage_error("snapshot decode failed"))?;
+                if bincode::serialized_size(&v1).ok() != Some(payload.len() as u64) {
+                    return Err(Self::storage_error("snapshot trailing bytes"));
                 }
+                if v1.format_version != SNAPSHOT_VERSION_V1 || v1.shard_id != M3_SHARD_ID {
+                    return Err(Self::storage_error("snapshot version or shard mismatch"));
+                }
+                if let Some(membership_id) = v1.membership.log_id() {
+                    match v1.last_applied {
+                        Some(last_applied) if membership_id.index <= last_applied.index => {}
+                        _ => {
+                            return Err(Self::storage_error(
+                                "snapshot membership exceeds last applied",
+                            ));
+                        }
+                    }
+                }
+                if v1.last_applied.is_none() && !v1.data.is_empty() {
+                    return Err(Self::storage_error("empty snapshot contains state data"));
+                }
+                let data = ShardData::from_v1_bytes_map(v1.data);
+                data.validate_structural()
+                    .map_err(|_| Self::storage_error("snapshot structural validation failed"))?;
+                Ok(SnapshotImage {
+                    format_version: SNAPSHOT_VERSION_V2,
+                    shard_id: v1.shard_id,
+                    last_applied: v1.last_applied,
+                    membership: v1.membership,
+                    data,
+                })
             }
+            SNAPSHOT_VERSION_V2 => {
+                let image: SnapshotImage = bincode::deserialize(payload)
+                    .map_err(|_| Self::storage_error("snapshot decode failed"))?;
+                if bincode::serialized_size(&image).ok() != Some(payload.len() as u64) {
+                    return Err(Self::storage_error("snapshot trailing bytes"));
+                }
+                if image.format_version != SNAPSHOT_VERSION_V2 || image.shard_id != M3_SHARD_ID {
+                    return Err(Self::storage_error("snapshot version or shard mismatch"));
+                }
+                if let Some(membership_id) = image.membership.log_id() {
+                    match image.last_applied {
+                        Some(last_applied) if membership_id.index <= last_applied.index => {}
+                        _ => {
+                            return Err(Self::storage_error(
+                                "snapshot membership exceeds last applied",
+                            ));
+                        }
+                    }
+                }
+                if image.last_applied.is_none()
+                    && (!image.data.entries.is_empty()
+                        || !image.data.dedup.active.is_empty()
+                        || !image.data.dedup.evicted_watermark.is_empty()
+                        || image.data.logical_clock_ms != 0)
+                {
+                    return Err(Self::storage_error("empty snapshot contains state data"));
+                }
+                image
+                    .data
+                    .validate_structural()
+                    .map_err(|_| Self::storage_error("snapshot structural validation failed"))?;
+                Ok(image)
+            }
+            _ => Err(Self::storage_error("snapshot version or shard mismatch")),
         }
-        if image.last_applied.is_none() && !image.data.is_empty() {
-            return Err(Self::storage_error("empty snapshot contains state data"));
-        }
-        Ok(image)
     }
 
     fn apply_command(state: &mut StateMachineData, command: RaftCommand) -> RaftResponse {
         match command {
             RaftCommand::Set { key, value } => {
-                state.data.insert(key, value);
+                state.data.put_bytes_raw(key, value);
                 RaftResponse::Applied { mutations: 1 }
             }
             RaftCommand::Delete { key } => {
-                state.data.remove(&key);
+                state.data.delete_raw(&key);
                 RaftResponse::Applied { mutations: 1 }
             }
             RaftCommand::Batch { mutations } => {
                 if mutations.is_empty() {
                     return RaftResponse::EmptyBatch;
                 }
-                for mutation in &mutations {
+                let count = mutations.len() as u32;
+                for mutation in mutations {
                     match mutation {
                         RaftMutation::Set { key, value } => {
-                            state.data.insert(key.clone(), value.clone());
+                            state.data.put_bytes_raw(key, value);
                         }
                         RaftMutation::Delete { key } => {
-                            state.data.remove(key);
+                            state.data.delete_raw(&key);
                         }
                     }
                 }
-                RaftResponse::Applied {
-                    mutations: mutations.len() as u32,
+                RaftResponse::Applied { mutations: count }
+            }
+            RaftCommand::Initialize { key, value } => {
+                match state.data.read(&DataCommand::Inspect { key: key.clone() }) {
+                    Ok(DataResponse::Entry(None)) => {
+                        state.data.put_bytes_raw(key, value);
+                        RaftResponse::Applied { mutations: 1 }
+                    }
+                    Ok(DataResponse::Entry(Some(entry))) => match entry.value {
+                        DataValue::Bytes(current) if current == value => {
+                            RaftResponse::AlreadyPresent
+                        }
+                        _ => RaftResponse::Conflict,
+                    },
+                    _ => RaftResponse::Conflict,
                 }
             }
-            RaftCommand::Initialize { key, value } => match state.data.get(&key) {
-                None => {
-                    state.data.insert(key, value);
-                    RaftResponse::Applied { mutations: 1 }
-                }
-                Some(current) if current == &value => RaftResponse::AlreadyPresent,
-                Some(_) => RaftResponse::Conflict,
-            },
             RaftCommand::CatalogMutation { command } => {
                 Self::apply_catalog_mutation(state, command)
+            }
+            RaftCommand::Data {
+                command_ts_ms,
+                token,
+                op,
+            } => RaftResponse::Data(state.data.apply_command(command_ts_ms, token, op)),
+            RaftCommand::ExpireBatch { as_of_ts_ms, keys } => {
+                let count = state.data.apply_expire_batch(as_of_ts_ms, &keys);
+                RaftResponse::Expired { count }
             }
         }
     }
@@ -925,7 +1161,7 @@ impl HomeKvStateMachine {
         state: &mut StateMachineData,
         command: CatalogCommand,
     ) -> RaftResponse {
-        let mut catalog = match state.data.get(CATALOG_STATE_KEY) {
+        let mut catalog = match state.data.get_bytes(CATALOG_STATE_KEY) {
             None => {
                 if !matches!(command, CatalogCommand::Bootstrap { .. }) {
                     return RaftResponse::CatalogNotInitialized;
@@ -943,7 +1179,7 @@ impl HomeKvStateMachine {
         };
         match catalog.encode_snapshot() {
             Ok(bytes) => {
-                state.data.insert(CATALOG_STATE_KEY.to_vec(), bytes);
+                state.data.put_bytes_raw(CATALOG_STATE_KEY.to_vec(), bytes);
                 RaftResponse::CatalogApplied { response }
             }
             Err(_) => RaftResponse::CatalogCorrupt,
@@ -1037,7 +1273,28 @@ impl RaftStateMachine<HomeKvRaftConfig> for HomeKvStateMachine {
                     }
                     EntryPayload::Normal(command) => {
                         observation.normal_entries += 1;
-                        Self::apply_command(&mut state, command)
+                        let is_data_write = matches!(
+                            &command,
+                            RaftCommand::Data { op, .. } if !op.is_read_only()
+                        );
+                        let prior_dedup_hits =
+                            if matches!(&command, RaftCommand::Data { token: Some(_), .. }) {
+                                state.data.metrics().dedup_hits
+                            } else {
+                                0
+                            };
+                        let resp = Self::apply_command(&mut state, command);
+                        if let RaftResponse::Applied { mutations } = &resp {
+                            observation.mutations_applied += u64::from(*mutations);
+                        } else if let RaftResponse::Expired { count } = &resp {
+                            observation.mutations_applied += *count;
+                        } else if matches!(&resp, RaftResponse::Data(Ok(_)))
+                            && is_data_write
+                            && state.data.metrics().dedup_hits == prior_dedup_hits
+                        {
+                            observation.mutations_applied += 1;
+                        }
+                        resp
                     }
                     EntryPayload::Membership(membership) => {
                         observation.membership_entries += 1;
@@ -1045,9 +1302,6 @@ impl RaftStateMachine<HomeKvRaftConfig> for HomeKvStateMachine {
                         RaftResponse::Noop
                     }
                 };
-                if let RaftResponse::Applied { mutations } = &response {
-                    observation.mutations_applied += u64::from(*mutations);
-                }
                 observation.entries_applied += 1;
                 state.last_applied = Some(entry.log_id);
                 responses.push(response);
@@ -2476,7 +2730,7 @@ mod catalog_mutation_tests {
             shard_id: M3_SHARD_ID,
             last_applied: Some(log_id(3)),
             membership: StoredMembership::new(Some(log_id(5)), membership.clone()),
-            data: BTreeMap::from([(b"k".to_vec(), b"bad".to_vec())]),
+            data: ShardData::from_v1_bytes_map(BTreeMap::from([(b"k".to_vec(), b"bad".to_vec())])),
         };
         let ordering_bytes = HomeKvStateMachine::encode_snapshot(&ordering_image).unwrap();
         let ordering_meta = HomeKvStateMachine::snapshot_meta(&ordering_image);
@@ -2496,7 +2750,10 @@ mod catalog_mutation_tests {
             shard_id: M3_SHARD_ID,
             last_applied: None,
             membership: StoredMembership::new(None, membership),
-            data: BTreeMap::from([(b"k".to_vec(), b"ghost".to_vec())]),
+            data: ShardData::from_v1_bytes_map(BTreeMap::from([(
+                b"k".to_vec(),
+                b"ghost".to_vec(),
+            )])),
         };
         let empty_bytes = HomeKvStateMachine::encode_snapshot(&empty_with_data).unwrap();
         let empty_meta = HomeKvStateMachine::snapshot_meta(&empty_with_data);
