@@ -68,13 +68,17 @@
                "Missing evidence, changed patch or unexpected publication"))
     (dissoc report :agent/argv)))
 
+(defn dir-prefix [path]
+  (when-let [idx (str/last-index-of path "/")]
+    (subs path 0 (inc idx))))
+
 (defn drive [root seed pin base head command requested clj]
   (let [path #(str root "/symbolics/" %)
         {:keys [spec tree approval tasks pilot]} (contract/read-data (slurp (path "plan.edn")))
         verify? (= command "verify")
         parent (first (filter #(= (:id %) (:parent pilot)) tasks))
         _ (ensure! (= tree (str/trim (git root "rev-parse" (str base ":" spec))))
-                   "Spec 0008 changed. Review its four documents and refresh the plan.")
+                   "Spec 0009 changed. Review its four documents and refresh the plan.")
         _ (ensure! (and parent (not (:merged parent)) (not (:review parent))
                         (or (not verify?) (= requested (:id pilot)))) "Unknown or inactive pilot")
         ;; A merge ancestry check and a local Rust run are different obligations.
@@ -89,18 +93,20 @@
                         {:id id :kind :test-suite :suite "merged-into-base" :profile "git-ancestry"}))
                          rows))
         contract {:schema/version 1 :project/id "stillzhl/homekv"
-                  :specs [{:id "0008" :state :accepted :approval approval
+                  :specs [{:id "0009" :state :accepted :approval approval
                            :revision (model/digest {:spec spec :git-tree tree})}]
                   :tasks (mapv (fn [{:keys [id depends-on]}]
-                                 {:id id :spec "0008" :depends-on depends-on
-                                  :scope #{"src/" "tests/"}
+                                 {:id id :spec "0009" :depends-on depends-on
+                                  :scope (if (= id (:id pilot))
+                                           (into #{"src/" "tests/"} (keep dir-prefix (:files pilot)))
+                                           #{"src/" "tests/"})
                                   :obligations (if (= id (:id pilot)) (into #{id} relations) #{id})}) rows)
                   :obligations gates}
         recipe (model/digest [pin (mapv #(file-hash (path %))
                                        ["plan.edn" "drive.clj" "run" "propose" "verify"
                                         "check.clj" "models.clj" "relation.clj" "probe"
-                                        "models/architecture.edn" "models/structure.edn" "models/requests.edn" "models/snapshot.edn" "models/snapshot_lifecycle.edn" "models/wal.edn" "models/corruption.edn" "models/recovery_ops.edn" "models/data_model.edn" "models/shard_engine.edn" "models/replicated_data.edn" "models/deterministic_ttl.edn" "models/idempotency_and_metrics.edn"
-                                        "probes/observations.rs" "probes/wal.rs" "probes/snapshot_lifecycle.rs" "probes/corruption.rs" "probes/recovery_ops.rs" "probes/data_model.rs" "probes/shard_engine.rs" "probes/replicated_data.rs" "probes/deterministic_ttl.rs" "probes/idempotency_and_metrics.rs" "probes/structure/Cargo.toml"
+                                        "models/architecture.edn" "models/structure.edn" "models/requests.edn" "models/snapshot.edn" "models/snapshot_lifecycle.edn" "models/wal.edn" "models/corruption.edn" "models/recovery_ops.edn" "models/data_model.edn" "models/shard_engine.edn" "models/replicated_data.edn" "models/deterministic_ttl.edn" "models/idempotency_and_metrics.edn" "models/protocol_v2_wire.edn"
+                                        "probes/observations.rs" "probes/wal.rs" "probes/snapshot_lifecycle.rs" "probes/corruption.rs" "probes/recovery_ops.rs" "probes/data_model.rs" "probes/shard_engine.rs" "probes/replicated_data.rs" "probes/deterministic_ttl.rs" "probes/idempotency_and_metrics.rs" "probes/protocol_v2_wire.rs" "probes/structure/Cargo.toml"
                                         "probes/structure/Cargo.lock" "probes/structure/src/imports.rs" "probes/structure/src/main.rs"])])
         policy {:schema/version 1 :accepted-states #{:accepted} :producers #{"homekv-local"}
                 :recipe-digest recipe :max-age-seconds 3600}

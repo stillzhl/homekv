@@ -4,7 +4,7 @@ Run [the commands in the parent guide](../README.md) from a committed,
 trusted HomeKV checkout. Set `AXIOM_DIR` to an Axiom clone containing the
 pinned revision if necessary. `prove REF` runs the solver and Rust extraction.
 `gate REF` also runs the checker tests, compiles the candidate in a fresh
-directory, gathers and rechecks all thirteen Rust relations, then evaluates
+directory, gathers and rechecks all fourteen Rust relations, then evaluates
 [the obligations](obligations.edn) with Axiom. Both commands use the
 **committed controller at HEAD** and the Git object named by REF.
 Uncommitted edits are outside both inputs.
@@ -45,8 +45,8 @@ their models need not be reachable traces.
 
 [The syn extractor](../probes/structure/examples/admission.rs) reads the
 candidate's `RaftStateMachine::install_snapshot`. It exports the four
-binary rejection conditions as expression trees. A digest pins the rest of
-the normalized method, including the Option cases, lock acquisition, early
+binary rejection conditions as expression trees. A digest pins the rest
+of the normalized method, including the Option cases, lock acquisition, early
 returns, persistence call and live-state publication. Unexpected method
 structure requires reviewing the translation. Never refresh this digest
 without inspecting the normalized method and its Rust types.
@@ -59,7 +59,7 @@ the derived ordering of OpenRaft 0.9.25 with the checked features, and
 the current field types. Removing the independent index comparison leaves
 a counterexample even when the incoming leader ballot is greater.
 
-The thirteen additional Rust reports cover 241 observations. They exercise the
+The fourteen additional Rust reports cover 253 observations. They exercise the
 actual request, storage and snapshot paths and inspect source dependencies.
 The induction abstracts away message scheduling, partial transfers,
 uncommitted suffixes on restart and concurrent elections. It assumes one
