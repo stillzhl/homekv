@@ -1,0 +1,89 @@
+;; Spec 0008 §2–§6. Bounded 6x6 initial-state x operation matrix over ShardData.
+;; Exercises typed entries, monotonic versions, WrongType isolation, CAS
+;; preconditions, logical_bytes & structural invariants, deterministic replay,
+;; and idempotency token deduplication.
+{:schema/version 1 :id "homekv/data-model-contracts"
+ :domains {:initial ["absent" "bytes-text" "bytes-int" "int64" "hash" "zset"]
+           :op ["set-nx" "cas-ver-mismatch" "incr" "hset" "zadd-gt-ch" "dedup-retry"]}
+ :observations {:before-live :bool
+                :before-version :nat
+                :before-digest :text
+                :status :text
+                :outcome :text
+                :after-live :bool
+                :after-version :nat
+                :after-digest :text
+                :retry-outcome :text
+                :retry-version :nat
+                :retry-digest :text
+                :final-digest :text
+                :replay-digest :text
+                :dedup-hits :nat
+                :logical-bytes :nat
+                :metrics-logical-bytes :nat
+                :expected-bytes :nat
+                :structural-ok :bool}
+ :invariants
+ [{:id "control/initial-fixture"
+   :assert [:and
+            [:= :before-live [:not [:= :initial "absent"]]]
+            [:implies :before-live [:= :before-version 1]]
+            [:implies [:not :before-live] [:= :before-version 0]]
+            [:not [:= :before-digest ""]]
+            [:not [:= :outcome ""]]]}
+  {:id "REQ-DM-TYPE-001/live-version"
+   :assert [:and
+            [:implies :after-live [:<= 1 :after-version]]
+            [:implies [:not :after-live] [:= :after-version 0]]
+            [:implies [:= :status "applied"]
+             [:and [:not [:= :after-digest :before-digest]]
+                   [:implies :before-live [:< :before-version :after-version]]
+                   [:implies [:not :before-live] [:= :after-version 1]]]]]}
+  {:id "REQ-DM-TYPE-001/failed-op-preservation"
+   :assert [:implies [:or [:= :status "cas-rejected"] [:= :status "wrong-type"]]
+            [:and [:= :after-version :before-version]
+                  [:= :after-digest :before-digest]]]}
+  {:id "REQ-DM-CAS-004/precondition-outcome"
+   :assert [:and
+            [:implies [:= :op "set-nx"]
+             [:and [:implies [:= :initial "absent"] [:= :status "applied"]]
+                   [:implies [:not [:= :initial "absent"]] [:= :status "cas-rejected"]]]]
+            [:implies [:= :op "cas-ver-mismatch"]
+             [:= :status "cas-rejected"]]]}
+  {:id "REQ-DM-TYPE-002/wrong-type-isolation"
+   :assert [:and
+            [:implies [:= :op "incr"]
+             [:and [:implies [:member #{"bytes-text" "hash" "zset"} :initial]
+                             [:= :status "wrong-type"]]
+                   [:implies [:member #{"absent" "bytes-int" "int64"} :initial]
+                             [:= :status "applied"]]]]
+            [:implies [:= :op "hset"]
+             [:and [:implies [:member #{"bytes-text" "bytes-int" "int64" "zset"} :initial]
+                             [:= :status "wrong-type"]]
+                   [:implies [:member #{"absent" "hash"} :initial]
+                             [:= :status "applied"]]]]
+            [:implies [:= :op "zadd-gt-ch"]
+             [:and [:implies [:member #{"bytes-text" "bytes-int" "int64" "hash"} :initial]
+                             [:= :status "wrong-type"]]
+                   [:implies [:member #{"absent" "zset"} :initial]
+                             [:= :status "applied"]]]]
+            [:implies [:= :op "dedup-retry"]
+             [:= :status "applied"]]]}
+  {:id "REQ-DM-BASE-005/logical-bytes-and-structural"
+   :assert [:and
+            [:= :structural-ok true]
+            [:= :logical-bytes :expected-bytes]
+            [:= :metrics-logical-bytes :expected-bytes]]}
+  {:id "REQ-DM-BASE-006/deterministic-replay"
+   :assert [:and
+            [:not [:= :final-digest ""]]
+            [:= :replay-digest :final-digest]]}
+  {:id "REQ-DM-DEDUP-003/duplicate-token-replay"
+   :assert [:and
+            [:implies [:= :op "dedup-retry"]
+             [:and [:= :retry-outcome :outcome]
+                   [:= :retry-version :after-version]
+                   [:= :retry-digest :after-digest]
+                   [:= :dedup-hits 1]]]
+            [:implies [:not [:= :op "dedup-retry"]]
+             [:= :dedup-hits 0]]]}]}

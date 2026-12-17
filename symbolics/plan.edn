@@ -1,18 +1,18 @@
-;; Issue #99, Spec 0007 tasks.md. Only reviewed merge commits are
+;; Issue #115, Spec 0008 tasks.md. Only reviewed merge commits are
 ;; prerequisites. An open PR or a passing local check never counts as one.
-{:spec "specs/0007-persistence-hardening"
- :tree "fe4f4d170b5e4a8dabda24801e1e68fcd4d651dc"
- :approval "stillzhl/homekv/pull/100"
- :tasks [{:id "M5-T1" :depends-on #{} :merged "7f809d88797960596b395efe27966125c2c9284a"}
-         {:id "M5-T2" :depends-on #{"M5-T1"} :merged "7e5d7f90a803387344369595f3218814bceff9a8"}
-         {:id "M5-T3" :depends-on #{"M5-T1"} :merged "4a0df51d53ff8ba07eee25813bb306769e62086c"}
-         {:id "M5-T4" :depends-on #{"M5-T1" "M5-T2" "M5-T3"} :merged "efb34a00e104274f291e85b1e48241066e7be514"}
-         {:id "M5-T5" :depends-on #{"M5-T1" "M5-T2" "M5-T3" "M5-T4"} :merged "c6897c5455b7c42415bf18eb511ae0541eefce38"}
-         {:id "M5-T6" :depends-on #{"M5-T1" "M5-T2" "M5-T3" "M5-T4" "M5-T5"}}]
- :pilot {:id "M5-T6-verification-handoff"
-         :parent "M5-T6"
-         :requirements ["REQ-M5-BASE-001" "REQ-M5-WAL-001" "REQ-M5-GC-001"
-                        "REQ-M5-SNAP-001" "REQ-M5-COR-001" "REQ-M5-REC-001"
-                        "REQ-M5-OPS-001"]
-         :files #{"docs/m5-verification-evidence.md"
-                  "specs/0007-persistence-hardening/verification.md"}}}
+{:spec "specs/0008-rich-data-structures-ttl-cas"
+ :tree "dbfadc3f4f6354ee0408cbd5d97e3645756b1f44"
+ :approval "stillzhl/homekv/pull/116"
+ :tasks [{:id "M8-T1" :depends-on #{} :merged "0dfa1433117c0471a248e3fb258f8c6fb84fdd2c"}
+         {:id "M8-T2" :depends-on #{"M8-T1"}}
+         {:id "M8-T3" :depends-on #{"M8-T1" "M8-T2"}}
+         {:id "M8-T4" :depends-on #{"M8-T3"}}
+         {:id "M8-T5" :depends-on #{"M8-T3" "M8-T4"}}
+         {:id "M8-T6" :depends-on #{"M8-T1" "M8-T2" "M8-T3" "M8-T4" "M8-T5"}}]
+ :pilot {:id "M8-T2-shard-engine-v2"
+         :parent "M8-T2"
+         :requirements ["REQ-DM-BASE-002" "REQ-DM-BASE-003" "REQ-DM-BASE-004"
+                        "REQ-DM-BASE-005" "REQ-DM-TYPE-001" "REQ-DM-CAS-001"
+                        "REQ-DM-OPS-001" "REQ-DM-OPS-002"]
+         :files #{"src/storage/mod.rs" "src/storage/shard_engine.rs"
+                  "src/storage/shard_store.rs" "tests/m8_shard_engine_v2.rs"}}}

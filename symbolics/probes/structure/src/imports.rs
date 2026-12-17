@@ -82,6 +82,7 @@ pub fn observe(root: &str, out: &str) {
         "group_registry",
         "group_runtime",
         "group_transport",
+        "data_model",
     ] {
         let code = fs::read_to_string(format!("{root}/{module}.rs")).unwrap();
         let mut imports = Imports::default();
