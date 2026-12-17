@@ -25,8 +25,9 @@ use tokio::task::JoinHandle;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::data_model::{
-    Clock, DataCommand, DataError, DataModelMetricsSnapshot, DataResponse, DataValue,
-    ExpirySweeper, IdempotencyToken, ProposalClock, SeededRng, ShardData, SystemClock,
+    Clock, DataCommand, DataError, DataModelLimits, DataModelMetricsSnapshot, DataResponse,
+    DataValue, ExpirySweeper, IdempotencySession, IdempotencyToken, ProposalClock, SeededRng,
+    ShardData, SystemClock,
 };
 use crate::placement::{
     CatalogCommand, CatalogResponse, PlacementCatalog, PlacementError, CATALOG_STATE_KEY,
@@ -558,6 +559,10 @@ impl ReplicatedDataRuntime {
         self.proposal_clock.observe_floor(sm_clock)
     }
 
+    pub async fn data_metrics(&self) -> DataModelMetricsSnapshot {
+        self.state_machine.data_metrics().await
+    }
+
     pub async fn execute(
         &self,
         token: Option<IdempotencyToken>,
@@ -572,6 +577,15 @@ impl ReplicatedDataRuntime {
             op,
         )
         .await
+    }
+
+    pub async fn execute_session(
+        &self,
+        session: &IdempotencySession,
+        op: DataCommand,
+    ) -> Result<DataResponse, ReplicatedDataError> {
+        let token = session.token_for_command(&op);
+        self.execute(token, op).await
     }
 
     pub async fn sweep_expired_once(
@@ -989,6 +1003,18 @@ impl Default for HomeKvStateMachine {
 }
 
 impl HomeKvStateMachine {
+    pub fn with_data_limits(limits: DataModelLimits) -> Result<Self, DataError> {
+        let data = ShardData::with_limits(limits);
+        data.validate_structural()?;
+        Ok(Self {
+            inner: Arc::new(RwLock::new(StateMachineData {
+                data,
+                ..StateMachineData::default()
+            })),
+            ..Self::default()
+        })
+    }
+
     #[allow(clippy::result_large_err)]
     pub fn open(snapshot_path: impl AsRef<Path>) -> Result<Self, StorageError<RaftNodeId>> {
         Self::open_with_snapshot_receive_limit(snapshot_path, DEFAULT_SNAPSHOT_RECEIVE_LIMIT_BYTES)
@@ -999,11 +1025,27 @@ impl HomeKvStateMachine {
         snapshot_path: impl AsRef<Path>,
         snapshot_receive_limit_bytes: usize,
     ) -> Result<Self, StorageError<RaftNodeId>> {
+        Self::open_with_data_limits(
+            snapshot_path,
+            snapshot_receive_limit_bytes,
+            DataModelLimits::default(),
+        )
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub fn open_with_data_limits(
+        snapshot_path: impl AsRef<Path>,
+        snapshot_receive_limit_bytes: usize,
+        limits: DataModelLimits,
+    ) -> Result<Self, StorageError<RaftNodeId>> {
         if snapshot_receive_limit_bytes == 0 {
             return Err(Self::storage_error(
                 "snapshot receive limit must be above zero",
             ));
         }
+        ShardData::with_limits(limits)
+            .validate_structural()
+            .map_err(|_| Self::storage_error("invalid data model limits"))?;
         let path = snapshot_path.as_ref().to_path_buf();
         let state = match fs::read(&path) {
             Ok(bytes) => {
@@ -1016,7 +1058,10 @@ impl HomeKvStateMachine {
                     current_snapshot: Some((meta, bytes)),
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => StateMachineData::default(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => StateMachineData {
+                data: ShardData::with_limits(limits),
+                ..StateMachineData::default()
+            },
             Err(_) => return Err(Self::storage_error("snapshot read failed")),
         };
         Ok(Self {

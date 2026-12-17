@@ -787,6 +787,49 @@ pub struct IdempotencyToken {
     pub seq_no: u64,
 }
 
+/// Monotonic per-client token generator for replicated idempotency retries (`REQ-DM-DEDUP-001`).
+///
+/// Preserves the exact `initial_seq_no` supplied to [`IdempotencySession::new`] and
+/// advances `next_seq_no` monotonically with `fetch_add(1, Ordering::Relaxed)`.
+#[derive(Debug)]
+pub struct IdempotencySession {
+    client_id: u64,
+    next_seq_no: AtomicU64,
+}
+
+impl IdempotencySession {
+    pub const fn new(client_id: u64, initial_seq_no: u64) -> Self {
+        Self {
+            client_id,
+            next_seq_no: AtomicU64::new(initial_seq_no),
+        }
+    }
+
+    pub const fn client_id(&self) -> u64 {
+        self.client_id
+    }
+
+    pub fn peek_next_seq_no(&self) -> u64 {
+        self.next_seq_no.load(Ordering::Relaxed)
+    }
+
+    pub fn next_token(&self) -> IdempotencyToken {
+        let seq_no = self.next_seq_no.fetch_add(1, Ordering::Relaxed);
+        IdempotencyToken {
+            client_id: self.client_id,
+            seq_no,
+        }
+    }
+
+    pub fn token_for_command(&self, op: &DataCommand) -> Option<IdempotencyToken> {
+        if !op.is_read_only() && op.requires_default_idempotency() {
+            Some(self.next_token())
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, DeriveDeserialize, Serialize)]
 pub struct MutationResult {
     pub applied: bool,
@@ -1121,6 +1164,75 @@ impl DataCommand {
         )
     }
 
+    /// Returns `true` for non-idempotent or conditional mutations that should carry
+    /// an [`IdempotencyToken`] by default (`REQ-DM-DEDUP-001`), and `false` for
+    /// read-only and unconditionally idempotent writes.
+    pub fn requires_default_idempotency(&self) -> bool {
+        match self {
+            DataCommand::Set {
+                condition,
+                return_prev,
+                ..
+            } => *condition != SetCondition::Always || *return_prev,
+            DataCommand::Del {
+                condition,
+                return_prev,
+                ..
+            } => *condition != DeleteCondition::Always || *return_prev,
+            DataCommand::GetSet { .. }
+            | DataCommand::Append { .. }
+            | DataCommand::Incr { .. }
+            | DataCommand::Decr { .. }
+            | DataCommand::IncrBy { .. }
+            | DataCommand::DecrBy { .. }
+            | DataCommand::HIncrBy { .. }
+            | DataCommand::LPush { .. }
+            | DataCommand::RPush { .. }
+            | DataCommand::LPop { .. }
+            | DataCommand::RPop { .. }
+            | DataCommand::ZIncrBy { .. } => true,
+            DataCommand::Get { .. }
+            | DataCommand::GetWithMeta { .. }
+            | DataCommand::Inspect { .. }
+            | DataCommand::StrLen { .. }
+            | DataCommand::Exists { .. }
+            | DataCommand::Type { .. }
+            | DataCommand::GetInt { .. }
+            | DataCommand::HSet { .. }
+            | DataCommand::HGet { .. }
+            | DataCommand::HmGet { .. }
+            | DataCommand::HDel { .. }
+            | DataCommand::HGetAll { .. }
+            | DataCommand::HLen { .. }
+            | DataCommand::HExists { .. }
+            | DataCommand::LIndex { .. }
+            | DataCommand::LRange { .. }
+            | DataCommand::LLen { .. }
+            | DataCommand::SAdd { .. }
+            | DataCommand::SRem { .. }
+            | DataCommand::SIsMember { .. }
+            | DataCommand::SMembers { .. }
+            | DataCommand::SCard { .. }
+            | DataCommand::ZAdd { .. }
+            | DataCommand::ZRem { .. }
+            | DataCommand::ZScore { .. }
+            | DataCommand::ZRank { .. }
+            | DataCommand::ZRevRank { .. }
+            | DataCommand::ZRange { .. }
+            | DataCommand::ZRevRange { .. }
+            | DataCommand::ZRangeByScore { .. }
+            | DataCommand::ZRevRangeByScore { .. }
+            | DataCommand::ZCard { .. }
+            | DataCommand::Expire { .. }
+            | DataCommand::PExpire { .. }
+            | DataCommand::ExpireAt { .. }
+            | DataCommand::PExpireAt { .. }
+            | DataCommand::Persist { .. }
+            | DataCommand::Ttl { .. }
+            | DataCommand::PTtl { .. } => false,
+        }
+    }
+
     /// Canonical command hash independent of leader-stamped `command_ts_ms`.
     pub fn command_hash(&self) -> u64 {
         let encoded = bincode::serialize(self).unwrap_or_default();
@@ -1376,6 +1488,37 @@ pub struct DataModelMetricsSnapshot {
     pub dedup_conflicts: u64,
     pub dedup_window_expired: u64,
     pub dedup_evictions: u64,
+}
+
+impl DataModelMetricsSnapshot {
+    pub const SERIES_COUNT: usize = 22;
+
+    pub fn series(&self) -> [(&'static str, u64); Self::SERIES_COUNT] {
+        [
+            ("keys_bytes", self.keys_bytes),
+            ("keys_int64", self.keys_int64),
+            ("keys_hash", self.keys_hash),
+            ("keys_list", self.keys_list),
+            ("keys_set", self.keys_set),
+            ("keys_zset", self.keys_zset),
+            ("logical_bytes", self.logical_bytes),
+            ("logical_clock_ms", self.logical_clock_ms),
+            ("lazy_expirations", self.lazy_expirations),
+            ("active_expirations", self.active_expirations),
+            ("cas_attempts", self.cas_attempts),
+            ("cas_succeeded", self.cas_succeeded),
+            ("cas_rejected", self.cas_rejected),
+            ("wrong_type_errors", self.wrong_type_errors),
+            ("overflow_errors", self.overflow_errors),
+            ("limit_exceeded_errors", self.limit_exceeded_errors),
+            ("dedup_entries", self.dedup_entries),
+            ("dedup_bytes", self.dedup_bytes),
+            ("dedup_hits", self.dedup_hits),
+            ("dedup_conflicts", self.dedup_conflicts),
+            ("dedup_window_expired", self.dedup_window_expired),
+            ("dedup_evictions", self.dedup_evictions),
+        ]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -5507,5 +5650,411 @@ mod tests {
         let m = shard.metrics();
         assert_eq!(m.overflow_errors, 1);
         assert_eq!(m.wrong_type_errors, 1);
+    }
+
+    #[test]
+    fn test_requires_default_idempotency_classification() {
+        let k = key("k");
+        let reads = [
+            DataCommand::Get { key: k.clone() },
+            DataCommand::GetWithMeta { key: k.clone() },
+            DataCommand::Inspect { key: k.clone() },
+            DataCommand::StrLen { key: k.clone() },
+            DataCommand::Exists { key: k.clone() },
+            DataCommand::Type { key: k.clone() },
+            DataCommand::GetInt { key: k.clone() },
+            DataCommand::HGet {
+                key: k.clone(),
+                field: key("f"),
+            },
+            DataCommand::HmGet {
+                key: k.clone(),
+                fields: vec![key("f")],
+            },
+            DataCommand::HGetAll { key: k.clone() },
+            DataCommand::HLen { key: k.clone() },
+            DataCommand::HExists {
+                key: k.clone(),
+                field: key("f"),
+            },
+            DataCommand::LIndex {
+                key: k.clone(),
+                index: 0,
+            },
+            DataCommand::LRange {
+                key: k.clone(),
+                start: 0,
+                stop: -1,
+            },
+            DataCommand::LLen { key: k.clone() },
+            DataCommand::SIsMember {
+                key: k.clone(),
+                member: key("m"),
+            },
+            DataCommand::SMembers { key: k.clone() },
+            DataCommand::SCard { key: k.clone() },
+            DataCommand::ZScore {
+                key: k.clone(),
+                member: key("m"),
+            },
+            DataCommand::ZRank {
+                key: k.clone(),
+                member: key("m"),
+            },
+            DataCommand::ZRevRank {
+                key: k.clone(),
+                member: key("m"),
+            },
+            DataCommand::ZRange {
+                key: k.clone(),
+                start: 0,
+                stop: -1,
+            },
+            DataCommand::ZRevRange {
+                key: k.clone(),
+                start: 0,
+                stop: -1,
+            },
+            DataCommand::ZRangeByScore {
+                key: k.clone(),
+                min: ScoreBound::Unbounded,
+                max: ScoreBound::Unbounded,
+                offset: 0,
+                count: None,
+            },
+            DataCommand::ZRevRangeByScore {
+                key: k.clone(),
+                max: ScoreBound::Unbounded,
+                min: ScoreBound::Unbounded,
+                offset: 0,
+                count: None,
+            },
+            DataCommand::ZCard { key: k.clone() },
+            DataCommand::Ttl { key: k.clone() },
+            DataCommand::PTtl { key: k.clone() },
+        ];
+        for op in reads {
+            assert!(op.is_read_only());
+            assert!(!op.requires_default_idempotency(), "{op:?}");
+        }
+
+        let idempotent_writes = [
+            DataCommand::Set {
+                key: k.clone(),
+                value: key("v"),
+                condition: SetCondition::Always,
+                ttl: TtlSpec::Clear,
+                return_prev: false,
+            },
+            DataCommand::Del {
+                key: k.clone(),
+                condition: DeleteCondition::Always,
+                return_prev: false,
+            },
+            DataCommand::HSet {
+                key: k.clone(),
+                entries: vec![(key("f"), key("v"))],
+            },
+            DataCommand::HDel {
+                key: k.clone(),
+                fields: vec![key("f")],
+            },
+            DataCommand::SAdd {
+                key: k.clone(),
+                members: vec![key("m")],
+            },
+            DataCommand::SRem {
+                key: k.clone(),
+                members: vec![key("m")],
+            },
+            DataCommand::ZAdd {
+                key: k.clone(),
+                options: ZAddOptions::default(),
+                items: vec![(TotalF64::new(1.0).unwrap(), key("m"))],
+            },
+            DataCommand::ZRem {
+                key: k.clone(),
+                members: vec![key("m")],
+            },
+            DataCommand::Expire {
+                key: k.clone(),
+                seconds: 5,
+            },
+            DataCommand::PExpire {
+                key: k.clone(),
+                milliseconds: 5_000,
+            },
+            DataCommand::ExpireAt {
+                key: k.clone(),
+                unix_seconds: 100,
+            },
+            DataCommand::PExpireAt {
+                key: k.clone(),
+                unix_ms: 100_000,
+            },
+            DataCommand::Persist { key: k.clone() },
+        ];
+        for op in &idempotent_writes {
+            assert!(!op.is_read_only());
+            assert!(!op.requires_default_idempotency(), "{op:?}");
+        }
+
+        let non_idempotent_writes = [
+            DataCommand::Set {
+                key: k.clone(),
+                value: key("v"),
+                condition: SetCondition::IfAbsent,
+                ttl: TtlSpec::Clear,
+                return_prev: false,
+            },
+            DataCommand::Set {
+                key: k.clone(),
+                value: key("v"),
+                condition: SetCondition::IfPresent,
+                ttl: TtlSpec::Clear,
+                return_prev: false,
+            },
+            DataCommand::Set {
+                key: k.clone(),
+                value: key("v"),
+                condition: SetCondition::IfVersion(1),
+                ttl: TtlSpec::Clear,
+                return_prev: false,
+            },
+            DataCommand::Set {
+                key: k.clone(),
+                value: key("v"),
+                condition: SetCondition::IfValueEq(key("old")),
+                ttl: TtlSpec::Clear,
+                return_prev: false,
+            },
+            DataCommand::Set {
+                key: k.clone(),
+                value: key("v"),
+                condition: SetCondition::Always,
+                ttl: TtlSpec::Clear,
+                return_prev: true,
+            },
+            DataCommand::Del {
+                key: k.clone(),
+                condition: DeleteCondition::IfVersion(1),
+                return_prev: false,
+            },
+            DataCommand::Del {
+                key: k.clone(),
+                condition: DeleteCondition::IfValueEq(key("old")),
+                return_prev: false,
+            },
+            DataCommand::Del {
+                key: k.clone(),
+                condition: DeleteCondition::Always,
+                return_prev: true,
+            },
+            DataCommand::GetSet {
+                key: k.clone(),
+                value: key("v"),
+            },
+            DataCommand::Append {
+                key: k.clone(),
+                suffix: key("x"),
+            },
+            DataCommand::Incr { key: k.clone() },
+            DataCommand::Decr { key: k.clone() },
+            DataCommand::IncrBy {
+                key: k.clone(),
+                delta: 3,
+            },
+            DataCommand::DecrBy {
+                key: k.clone(),
+                delta: 3,
+            },
+            DataCommand::HIncrBy {
+                key: k.clone(),
+                field: key("f"),
+                delta: 2,
+            },
+            DataCommand::LPush {
+                key: k.clone(),
+                values: vec![key("x")],
+            },
+            DataCommand::RPush {
+                key: k.clone(),
+                values: vec![key("x")],
+            },
+            DataCommand::LPop {
+                key: k.clone(),
+                count: 1,
+            },
+            DataCommand::RPop {
+                key: k.clone(),
+                count: 1,
+            },
+            DataCommand::ZIncrBy {
+                key: k.clone(),
+                delta: 1.5,
+                member: key("m"),
+            },
+        ];
+        for op in &non_idempotent_writes {
+            assert!(!op.is_read_only());
+            assert!(op.requires_default_idempotency(), "{op:?}");
+        }
+
+        // Explicit token is still honored on unconditionally idempotent writes.
+        let mut shard = ShardData::new();
+        let explicit_tok = IdempotencyToken {
+            client_id: 9,
+            seq_no: 1,
+        };
+        assert_eq!(
+            shard
+                .apply_command(10, Some(explicit_tok), idempotent_writes[0].clone())
+                .unwrap(),
+            DataResponse::Mutation(MutationResult {
+                applied: true,
+                version: 1,
+                prev_value: None,
+            })
+        );
+        assert_eq!(
+            shard
+                .apply_command(20, Some(explicit_tok), idempotent_writes[0].clone())
+                .unwrap(),
+            DataResponse::Mutation(MutationResult {
+                applied: true,
+                version: 1,
+                prev_value: None,
+            })
+        );
+        assert_eq!(shard.metrics().dedup_hits, 1);
+    }
+
+    #[test]
+    fn test_idempotency_session_token_allocation_and_replay() {
+        let session = IdempotencySession::new(77, 10);
+        assert_eq!(session.client_id(), 77);
+        assert_eq!(session.peek_next_seq_no(), 10);
+
+        let read = DataCommand::Get { key: key("k") };
+        let plain_set = set_cmd(b"k", b"v");
+        let plain_del = DataCommand::Del {
+            key: key("k"),
+            condition: DeleteCondition::Always,
+            return_prev: false,
+        };
+        assert_eq!(session.token_for_command(&read), None);
+        assert_eq!(session.token_for_command(&plain_set), None);
+        assert_eq!(session.token_for_command(&plain_del), None);
+        assert_eq!(session.peek_next_seq_no(), 10);
+
+        let direct = session.next_token();
+        assert_eq!(
+            direct,
+            IdempotencyToken {
+                client_id: 77,
+                seq_no: 10
+            }
+        );
+        assert_eq!(session.peek_next_seq_no(), 11);
+
+        let incr = DataCommand::Incr { key: key("cnt") };
+        let tok_incr = session
+            .token_for_command(&incr)
+            .expect("Incr must allocate token");
+        assert_eq!(
+            tok_incr,
+            IdempotencyToken {
+                client_id: 77,
+                seq_no: 11
+            }
+        );
+        assert_eq!(session.peek_next_seq_no(), 12);
+
+        let cas = DataCommand::Set {
+            key: key("cas"),
+            value: key("v"),
+            condition: SetCondition::IfAbsent,
+            ttl: TtlSpec::Clear,
+            return_prev: false,
+        };
+        let tok_cas = session
+            .token_for_command(&cas)
+            .expect("CAS Set must allocate token");
+        assert_eq!(
+            tok_cas,
+            IdempotencyToken {
+                client_id: 77,
+                seq_no: 12
+            }
+        );
+        assert_eq!(session.peek_next_seq_no(), 13);
+
+        // Starting from 0 is preserved explicitly.
+        let zero_session = IdempotencySession::new(88, 0);
+        assert_eq!(zero_session.peek_next_seq_no(), 0);
+        assert_eq!(
+            zero_session.next_token(),
+            IdempotencyToken {
+                client_id: 88,
+                seq_no: 0
+            }
+        );
+        assert_eq!(zero_session.peek_next_seq_no(), 1);
+
+        // Replaying captured session token deduplicates cleanly.
+        let mut shard = ShardData::new();
+        assert_eq!(
+            shard
+                .apply_command(100, Some(tok_incr), incr.clone())
+                .unwrap(),
+            DataResponse::Int(1)
+        );
+        assert_eq!(
+            shard.apply_command(200, Some(tok_incr), incr).unwrap(),
+            DataResponse::Int(1)
+        );
+        assert_eq!(shard.metrics().dedup_hits, 1);
+    }
+
+    #[test]
+    fn test_metrics_snapshot_series_matches_schema_and_values() {
+        assert_eq!(DataModelMetricsSnapshot::SERIES_COUNT, 22);
+        let snap = DataModelMetricsSnapshot {
+            keys_bytes: 1,
+            keys_int64: 2,
+            keys_hash: 3,
+            keys_list: 4,
+            keys_set: 5,
+            keys_zset: 6,
+            logical_bytes: 1234,
+            logical_clock_ms: 5678,
+            lazy_expirations: 7,
+            active_expirations: 8,
+            cas_attempts: 9,
+            cas_succeeded: 6,
+            cas_rejected: 3,
+            wrong_type_errors: 10,
+            overflow_errors: 11,
+            limit_exceeded_errors: 12,
+            dedup_entries: 13,
+            dedup_bytes: 2048,
+            dedup_hits: 14,
+            dedup_conflicts: 15,
+            dedup_window_expired: 16,
+            dedup_evictions: 17,
+        };
+        let series = snap.series();
+        assert_eq!(series.len(), DataModelMetricsSnapshot::SERIES_COUNT);
+
+        let json_obj = serde_json::to_value(&snap).unwrap();
+        let map = json_obj.as_object().unwrap();
+        assert_eq!(map.len(), DataModelMetricsSnapshot::SERIES_COUNT);
+
+        let mut seen = BTreeSet::new();
+        for (name, val) in series {
+            assert!(seen.insert(name), "duplicate series name {name}");
+            assert_eq!(map.get(name).and_then(|v| v.as_u64()), Some(val));
+        }
+        assert_eq!(seen.len(), 22);
     }
 }
