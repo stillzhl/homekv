@@ -4,7 +4,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$1
-clj=$2
+sbcl=$2
 export NOMOS_OUTPUT="$out"
 test ! -e tests/nomos_probe.rs
 test ! -e tests/nomos_wal.rs
@@ -38,4 +38,4 @@ cargo test --locked --test nomos_probe --test nomos_wal --test nomos_snapshot_li
   tail -40 "$out/probes.log" >&2
   exit 4
 }
-"$clj" "$here/check.clj" "$out" | tee "$out/relations.edn"
+"$sbcl" --disable-debugger --load "$here/check.lisp" --end-toplevel-options "$out" | tee "$out/relations.edn"

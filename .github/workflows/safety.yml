@@ -30,14 +30,15 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: stillzhl/Axiom
-          ref: 5f687048c722d4290927f6902fac551859add842
+          ref: 4debfa2cbe649214c7d272b199fc57412dea7e0a
           path: engine
+          fetch-depth: 0
           persist-credentials: false
       - name: Select the controller and install its pinned solver
         run: |
           set -euo pipefail
           test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
-          if git -C candidate cat-file -e "$BASE_SHA:symbolics/formal/gate.clj"; then
+          if git -C candidate cat-file -e "$BASE_SHA:symbolics/formal/gate.lisp" || git -C candidate cat-file -e "$BASE_SHA:symbolics/formal/gate.clj"; then
             git -C candidate worktree add --detach ../controller "$BASE_SHA"
           else
             # One-time installation against the pre-gate branch.
@@ -45,7 +46,7 @@ jobs:
             git -C candidate worktree add --detach ../controller "$GITHUB_SHA"
           fi
           sudo apt-get update -qq
-          sudo apt-get install -y protobuf-compiler
+          sudo apt-get install -y --no-install-recommends sbcl libsqlite3-0 protobuf-compiler
           python3 -m venv "$RUNNER_TEMP/solver"
           "$RUNNER_TEMP/solver/bin/python" -m pip install --only-binary=:all: --require-hashes -r controller/symbolics/formal/requirements.txt
           echo "$RUNNER_TEMP/solver/bin" >> "$GITHUB_PATH"
@@ -56,7 +57,7 @@ jobs:
         working-directory: candidate
         run: |
           set -euo pipefail
-          test -f symbolics/formal/gate.clj
+          test -f symbolics/formal/gate.lisp
           if [[ "$(git -C ../controller rev-parse HEAD)" != "$GITHUB_SHA" ]] && ! git diff --quiet "$BASE_SHA" HEAD -- symbolics; then
             bash symbolics/run gate "$GITHUB_SHA"
           fi

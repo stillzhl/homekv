@@ -3,7 +3,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 engine=$(cd "${AXIOM_DIR:-"$root/../Axiom"}" && pwd)
-pin=5f687048c722d4290927f6902fac551859add842
+pin=4debfa2cbe649214c7d272b199fc57412dea7e0a
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export GIT_NO_REPLACE_OBJECTS=1
@@ -15,15 +15,16 @@ case "${1-}:$#" in
   *) echo 'usage: bash symbolics/run test | next BASE | prove REF | gate REF | check REF | replay DIR | verify M5-T3-install BASE HEAD' >&2; exit 4 ;;
 esac
 
-# Ignore edits in the evaluator working tree and use the pinned jar checksums.
+# Ignore edits in the evaluator working tree and use the pinned engine commit.
 mkdir "$tmp/engine" "$tmp/base"
 git -C "$engine" archive "$pin" | tar -x -C "$tmp/engine"
-export AXIOM_JAR_CACHE=${AXIOM_JAR_CACHE:-"$engine/.cache/clojure"}
-clj="$tmp/engine/scripts/clj"
+export AXIOM_ENGINE_DIR="$tmp/engine"
+export AXIOM_FASL_CACHE=${AXIOM_FASL_CACHE:-"$engine/.cache/cl-fasl/$pin"}
+sbcl="$tmp/engine/scripts/sbcl"
 if [[ $1 == test || $1 == replay ]]; then
   dir=test
   if [[ $1 == replay ]]; then dir=$(cd "$2" && pwd); fi
-  "$clj" "$root/symbolics/check.clj" "$dir"
+  "$sbcl" --disable-debugger --load "$root/symbolics/check.lisp" --end-toplevel-options "$dir"
   exit
 fi
 
@@ -67,12 +68,12 @@ if [[ $1 == check || $1 == prove || $1 == gate ]]; then
   if [[ $1 != check ]]; then
     bash "$checker/formal/check" "$out"
     if [[ $1 == prove ]]; then exit 0; fi
-    "$clj" "$checker/check.clj" test
+    "$sbcl" --disable-debugger --load "$checker/check.lisp" --end-toplevel-options test
   fi
-  bash "$checker/probe" "$out" "$clj"
+  bash "$checker/probe" "$out" "$sbcl"
   if [[ $1 == gate ]]; then
-    "$clj" "$checker/formal/gate.clj" "$out" "$controller"
+    "$sbcl" --disable-debugger --load "$checker/formal/gate.lisp" --end-toplevel-options "$out" "$controller"
   fi
 else
-  "$clj" "$root/symbolics/drive.clj" "$root" "$tmp/base" "$pin" "$base" "$head" "$1" "$2" "$clj"
+  "$sbcl" --disable-debugger --load "$root/symbolics/drive.lisp" --end-toplevel-options "$root" "$tmp/base" "$pin" "$base" "$head" "$1" "$2" "$sbcl"
 fi
