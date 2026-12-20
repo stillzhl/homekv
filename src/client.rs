@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_derive::{Deserialize, Serialize};
@@ -11,8 +13,9 @@ use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, OwnedSemaphorePerm
 use tokio::task::JoinHandle;
 
 use crate::data_model::{
-    Clock, DataCommand, DataError, DataResponse, IdempotencySession, IdempotencyToken, SeededRng,
-    SimClock, SystemClock,
+    BytesMetaView, Clock, DataCommand, DataError, DataResponse, DataValue, DeleteCondition,
+    EntryRecord, IdempotencySession, IdempotencyToken, MutationResult, ScoreBound, SeededRng,
+    SetCondition, SimClock, SystemClock, TotalF64, TtlSpec, ValueType, ZAddOptions,
 };
 use crate::data_plane::{
     decode_prefix_versioned, decode_response_v2, encode_request_v2, CodecError, CodecLimitsV2,
@@ -1225,14 +1228,22 @@ impl ShardRouteCache {
                 if let Some(leader_id) = redirect.leader_hint {
                     voters[0] = leader_id;
                 }
+                let mut voter_endpoints = vec![ep.clone()];
+                if self.fallback_active {
+                    for fallback in &self.fallback_endpoints {
+                        if !voter_endpoints.contains(fallback) {
+                            voter_endpoints.push(fallback.clone());
+                        }
+                    }
+                }
                 self.routes.insert(
                     shard_id,
                     ShardRouteEntry {
                         epoch: redirect.route_epoch,
                         voters,
                         leader_hint: redirect.leader_hint,
-                        target_endpoint: ep.clone(),
-                        voter_endpoints: vec![ep],
+                        target_endpoint: ep,
+                        voter_endpoints,
                     },
                 );
                 self.generation = self.generation.saturating_add(1);
@@ -1293,15 +1304,22 @@ impl ShardRouteCache {
             }
         }
         if self.fallback_active && self.fallback_endpoints.len() > 1 {
-            if let Some(pos) = self
+            let next_idx = self
                 .fallback_endpoints
                 .iter()
                 .position(|ep| ep == failed_endpoint)
-            {
-                self.fallback_cursor = (pos + 1) % self.fallback_endpoints.len();
-                return true;
+                .map(|pos| (pos + 1) % self.fallback_endpoints.len())
+                .unwrap_or_else(|| (self.fallback_cursor + 1) % self.fallback_endpoints.len());
+            self.fallback_cursor = next_idx;
+            let next_ep = self.fallback_endpoints[next_idx].clone();
+            if let Some(entry) = self.routes.get_mut(&shard_id) {
+                entry.target_endpoint = next_ep.clone();
+                entry.leader_hint = None;
+                if !entry.voter_endpoints.contains(&next_ep) {
+                    entry.voter_endpoints.push(next_ep);
+                }
             }
-            self.fallback_cursor = (self.fallback_cursor + 1) % self.fallback_endpoints.len();
+            self.generation = self.generation.saturating_add(1);
             return true;
         }
         false
@@ -2669,5 +2687,1311 @@ impl HomeKvClient {
         Err(last_err.unwrap_or(MuxError::PreSend(ClientError::Protocol(
             Status::ClosedOrUnavailable,
         ))))
+    }
+}
+
+/// Encodes Rust keys, values, hash fields, or collection members into raw bytes
+/// for Compact Data Plane v2 requests (`REQ-P2-SDK-006`).
+pub trait KvEncode {
+    fn encode_kv(&self) -> Vec<u8>;
+}
+
+/// Decodes raw bytes returned by Compact Data Plane v2 responses into a typed
+/// Rust value (`REQ-P2-SDK-006`).
+pub trait KvDecode: Sized {
+    fn decode_kv(bytes: &[u8]) -> Result<Self, ClientError>;
+}
+
+/// Explicit JSON value wrapper implementing [`KvEncode`] and [`KvDecode`] via `serde_json`.
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize,
+)]
+pub struct Json<T>(pub T);
+
+impl<T> Json<T> {
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T: serde::Serialize> Json<T> {
+    pub fn try_encode(&self) -> Result<Vec<u8>, ClientError> {
+        serde_json::to_vec(&self.0)
+            .map_err(|e| ClientError::Decode(format!("invalid JSON encode: {e}")))
+    }
+}
+
+impl<T> Deref for Json<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for Json<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<T> From<T> for Json<T> {
+    fn from(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T: KvEncode + ?Sized> KvEncode for &T {
+    fn encode_kv(&self) -> Vec<u8> {
+        (**self).encode_kv()
+    }
+}
+
+impl KvEncode for [u8] {
+    fn encode_kv(&self) -> Vec<u8> {
+        self.to_vec()
+    }
+}
+
+impl KvEncode for Vec<u8> {
+    fn encode_kv(&self) -> Vec<u8> {
+        self.clone()
+    }
+}
+
+impl KvEncode for str {
+    fn encode_kv(&self) -> Vec<u8> {
+        self.as_bytes().to_vec()
+    }
+}
+
+impl KvEncode for String {
+    fn encode_kv(&self) -> Vec<u8> {
+        self.as_bytes().to_vec()
+    }
+}
+
+impl<const N: usize> KvEncode for [u8; N] {
+    fn encode_kv(&self) -> Vec<u8> {
+        self.to_vec()
+    }
+}
+
+impl KvEncode for i64 {
+    fn encode_kv(&self) -> Vec<u8> {
+        self.to_string().into_bytes()
+    }
+}
+
+impl KvEncode for u64 {
+    fn encode_kv(&self) -> Vec<u8> {
+        self.to_string().into_bytes()
+    }
+}
+
+impl KvEncode for i32 {
+    fn encode_kv(&self) -> Vec<u8> {
+        self.to_string().into_bytes()
+    }
+}
+
+impl KvEncode for u32 {
+    fn encode_kv(&self) -> Vec<u8> {
+        self.to_string().into_bytes()
+    }
+}
+
+impl<T: serde::Serialize> KvEncode for Json<T> {
+    fn encode_kv(&self) -> Vec<u8> {
+        serde_json::to_vec(&self.0).expect("Json<T> value must serialize to JSON")
+    }
+}
+
+fn decode_canonical_int<T>(bytes: &[u8], type_name: &'static str) -> Result<T, ClientError>
+where
+    T: std::str::FromStr,
+    T::Err: fmt::Display,
+{
+    let s = std::str::from_utf8(bytes)
+        .map_err(|e| ClientError::Decode(format!("invalid UTF-8 for {type_name}: {e}")))?;
+    if s.is_empty() || s.trim() != s || s.starts_with('+') {
+        return Err(ClientError::Decode(format!(
+            "non-canonical decimal ASCII for {type_name}: {s:?}"
+        )));
+    }
+    s.parse::<T>()
+        .map_err(|e| ClientError::Decode(format!("invalid {type_name} value {s:?}: {e}")))
+}
+
+impl KvDecode for Vec<u8> {
+    fn decode_kv(bytes: &[u8]) -> Result<Self, ClientError> {
+        Ok(bytes.to_vec())
+    }
+}
+
+impl KvDecode for String {
+    fn decode_kv(bytes: &[u8]) -> Result<Self, ClientError> {
+        String::from_utf8(bytes.to_vec())
+            .map_err(|e| ClientError::Decode(format!("invalid UTF-8 string: {e}")))
+    }
+}
+
+impl<const N: usize> KvDecode for [u8; N] {
+    fn decode_kv(bytes: &[u8]) -> Result<Self, ClientError> {
+        bytes.try_into().map_err(|_| {
+            ClientError::Decode(format!(
+                "expected fixed byte array of length {N}, got {} bytes",
+                bytes.len()
+            ))
+        })
+    }
+}
+
+impl KvDecode for i64 {
+    fn decode_kv(bytes: &[u8]) -> Result<Self, ClientError> {
+        decode_canonical_int(bytes, "i64")
+    }
+}
+
+impl KvDecode for u64 {
+    fn decode_kv(bytes: &[u8]) -> Result<Self, ClientError> {
+        decode_canonical_int(bytes, "u64")
+    }
+}
+
+impl KvDecode for i32 {
+    fn decode_kv(bytes: &[u8]) -> Result<Self, ClientError> {
+        decode_canonical_int(bytes, "i32")
+    }
+}
+
+impl KvDecode for u32 {
+    fn decode_kv(bytes: &[u8]) -> Result<Self, ClientError> {
+        decode_canonical_int(bytes, "u32")
+    }
+}
+
+impl<T: serde::de::DeserializeOwned> KvDecode for Json<T> {
+    fn decode_kv(bytes: &[u8]) -> Result<Self, ClientError> {
+        serde_json::from_slice(bytes)
+            .map(Json)
+            .map_err(|e| ClientError::Decode(format!("invalid JSON: {e}")))
+    }
+}
+
+fn expect_mutation(resp: DataResponse) -> Result<MutationResult, ClientError> {
+    match resp {
+        DataResponse::Mutation(res) => Ok(res),
+        other => Err(ClientError::Decode(format!(
+            "expected DataResponse::Mutation, got {other:?}"
+        ))),
+    }
+}
+
+fn expect_uint(resp: DataResponse) -> Result<u64, ClientError> {
+    match resp {
+        DataResponse::Uint(v) => Ok(v),
+        other => Err(ClientError::Decode(format!(
+            "expected DataResponse::Uint, got {other:?}"
+        ))),
+    }
+}
+
+fn expect_opt_uint(resp: DataResponse) -> Result<Option<u64>, ClientError> {
+    match resp {
+        DataResponse::OptUint(v) => Ok(v),
+        other => Err(ClientError::Decode(format!(
+            "expected DataResponse::OptUint, got {other:?}"
+        ))),
+    }
+}
+
+fn expect_int(resp: DataResponse) -> Result<i64, ClientError> {
+    match resp {
+        DataResponse::Int(v) => Ok(v),
+        other => Err(ClientError::Decode(format!(
+            "expected DataResponse::Int, got {other:?}"
+        ))),
+    }
+}
+
+fn expect_opt_int(resp: DataResponse) -> Result<Option<i64>, ClientError> {
+    match resp {
+        DataResponse::OptInt(v) => Ok(v),
+        other => Err(ClientError::Decode(format!(
+            "expected DataResponse::OptInt, got {other:?}"
+        ))),
+    }
+}
+
+fn expect_bool(resp: DataResponse) -> Result<bool, ClientError> {
+    match resp {
+        DataResponse::Bool(v) => Ok(v),
+        other => Err(ClientError::Decode(format!(
+            "expected DataResponse::Bool, got {other:?}"
+        ))),
+    }
+}
+
+fn expect_opt_bytes(resp: DataResponse) -> Result<Option<Vec<u8>>, ClientError> {
+    match resp {
+        DataResponse::OptBytes(v) => Ok(v),
+        other => Err(ClientError::Decode(format!(
+            "expected DataResponse::OptBytes, got {other:?}"
+        ))),
+    }
+}
+
+fn expect_bytes_list(resp: DataResponse) -> Result<Vec<Vec<u8>>, ClientError> {
+    match resp {
+        DataResponse::BytesList(v) => Ok(v),
+        other => Err(ClientError::Decode(format!(
+            "expected DataResponse::BytesList, got {other:?}"
+        ))),
+    }
+}
+
+fn expect_scored_members(resp: DataResponse) -> Result<Vec<(Vec<u8>, TotalF64)>, ClientError> {
+    match resp {
+        DataResponse::ScoredMembers(v) => Ok(v),
+        other => Err(ClientError::Decode(format!(
+            "expected DataResponse::ScoredMembers, got {other:?}"
+        ))),
+    }
+}
+
+fn decode_bytes_vec<V: KvDecode>(items: Vec<Vec<u8>>) -> Result<Vec<V>, ClientError> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(V::decode_kv(&item)?);
+    }
+    Ok(out)
+}
+
+fn decode_scored_members<M: KvDecode>(
+    items: Vec<(Vec<u8>, TotalF64)>,
+) -> Result<Vec<(M, f64)>, ClientError> {
+    let mut out = Vec::with_capacity(items.len());
+    for (member, score) in items {
+        out.push((M::decode_kv(&member)?, score.get()));
+    }
+    Ok(out)
+}
+
+/// Fluent builder for `DataCommand::Set` with CAS conditions, TTL specs,
+/// previous-value return, and explicit idempotency token override (`REQ-P2-SDK-007`).
+#[must_use = "call .send().await to execute the SET command"]
+pub struct SetBuilder<'a> {
+    client: &'a HomeKvClient,
+    key: Vec<u8>,
+    value: Vec<u8>,
+    condition: SetCondition,
+    ttl: TtlSpec,
+    return_prev: bool,
+    token: Option<IdempotencyToken>,
+}
+
+impl<'a> SetBuilder<'a> {
+    pub fn nx(mut self) -> Self {
+        self.condition = SetCondition::IfAbsent;
+        self
+    }
+
+    pub fn xx(mut self) -> Self {
+        self.condition = SetCondition::IfPresent;
+        self
+    }
+
+    pub fn if_version(mut self, version: u64) -> Self {
+        self.condition = SetCondition::IfVersion(version);
+        self
+    }
+
+    pub fn if_value_eq(mut self, expected: impl KvEncode) -> Self {
+        self.condition = SetCondition::IfValueEq(expected.encode_kv());
+        self
+    }
+
+    pub fn condition(mut self, condition: SetCondition) -> Self {
+        self.condition = condition;
+        self
+    }
+
+    pub fn ttl(mut self, duration: Duration) -> Self {
+        let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        self.ttl = TtlSpec::RelativeMs(ms);
+        self
+    }
+
+    pub fn ttl_ms(mut self, milliseconds: u64) -> Self {
+        self.ttl = TtlSpec::RelativeMs(milliseconds);
+        self
+    }
+
+    pub fn expire_at_ms(mut self, unix_ms: u64) -> Self {
+        self.ttl = TtlSpec::AbsoluteMs(unix_ms);
+        self
+    }
+
+    pub fn keep_ttl(mut self) -> Self {
+        self.ttl = TtlSpec::Keep;
+        self
+    }
+
+    pub fn clear_ttl(mut self) -> Self {
+        self.ttl = TtlSpec::Clear;
+        self
+    }
+
+    pub fn ttl_spec(mut self, ttl: TtlSpec) -> Self {
+        self.ttl = ttl;
+        self
+    }
+
+    pub fn return_prev(mut self) -> Self {
+        self.return_prev = true;
+        self
+    }
+
+    pub fn with_token(mut self, token: IdempotencyToken) -> Self {
+        self.token = Some(token);
+        self
+    }
+
+    pub async fn send(self) -> Result<MutationResult, ClientError> {
+        let resp = self
+            .client
+            .execute_command_with_token(
+                DataCommand::Set {
+                    key: self.key,
+                    value: self.value,
+                    condition: self.condition,
+                    ttl: self.ttl,
+                    return_prev: self.return_prev,
+                },
+                self.token,
+            )
+            .await?;
+        expect_mutation(resp)
+    }
+}
+
+/// Fluent builder for conditional `DataCommand::Del` with CAS guards,
+/// previous-value return, and explicit idempotency token override (`REQ-P2-SDK-007`).
+#[must_use = "call .send().await to execute the DEL command"]
+pub struct DelBuilder<'a> {
+    client: &'a HomeKvClient,
+    key: Vec<u8>,
+    condition: DeleteCondition,
+    return_prev: bool,
+    token: Option<IdempotencyToken>,
+}
+
+impl<'a> DelBuilder<'a> {
+    pub fn if_version(mut self, version: u64) -> Self {
+        self.condition = DeleteCondition::IfVersion(version);
+        self
+    }
+
+    pub fn if_value_eq(mut self, expected: impl KvEncode) -> Self {
+        self.condition = DeleteCondition::IfValueEq(expected.encode_kv());
+        self
+    }
+
+    pub fn condition(mut self, condition: DeleteCondition) -> Self {
+        self.condition = condition;
+        self
+    }
+
+    pub fn return_prev(mut self) -> Self {
+        self.return_prev = true;
+        self
+    }
+
+    pub fn with_token(mut self, token: IdempotencyToken) -> Self {
+        self.token = Some(token);
+        self
+    }
+
+    pub async fn send(self) -> Result<MutationResult, ClientError> {
+        let resp = self
+            .client
+            .execute_command_with_token(
+                DataCommand::Del {
+                    key: self.key,
+                    condition: self.condition,
+                    return_prev: self.return_prev,
+                },
+                self.token,
+            )
+            .await?;
+        expect_mutation(resp)
+    }
+}
+
+impl HomeKvClient {
+    pub async fn get<V: KvDecode>(&self, key: impl KvEncode) -> Result<Option<V>, ClientError> {
+        let resp = self
+            .execute_command(DataCommand::Get {
+                key: key.encode_kv(),
+            })
+            .await?;
+        match expect_opt_bytes(resp)? {
+            Some(raw) => V::decode_kv(&raw).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn get_bytes(&self, key: impl KvEncode) -> Result<Option<Vec<u8>>, ClientError> {
+        self.get::<Vec<u8>>(key).await
+    }
+
+    pub async fn get_with_meta(
+        &self,
+        key: impl KvEncode,
+    ) -> Result<Option<BytesMetaView>, ClientError> {
+        let resp = self
+            .execute_command(DataCommand::GetWithMeta {
+                key: key.encode_kv(),
+            })
+            .await?;
+        match resp {
+            DataResponse::BytesWithMeta(view) => Ok(view),
+            other => Err(ClientError::Decode(format!(
+                "expected DataResponse::BytesWithMeta, got {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn inspect(&self, key: impl KvEncode) -> Result<Option<EntryRecord>, ClientError> {
+        let resp = self
+            .execute_command(DataCommand::Inspect {
+                key: key.encode_kv(),
+            })
+            .await?;
+        match resp {
+            DataResponse::Entry(entry) => Ok(entry),
+            other => Err(ClientError::Decode(format!(
+                "expected DataResponse::Entry, got {other:?}"
+            ))),
+        }
+    }
+
+    pub fn set(&self, key: impl KvEncode, value: impl KvEncode) -> SetBuilder<'_> {
+        SetBuilder {
+            client: self,
+            key: key.encode_kv(),
+            value: value.encode_kv(),
+            condition: SetCondition::Always,
+            ttl: TtlSpec::Clear,
+            return_prev: false,
+            token: None,
+        }
+    }
+
+    pub async fn get_set(
+        &self,
+        key: impl KvEncode,
+        value: impl KvEncode,
+    ) -> Result<Option<DataValue>, ClientError> {
+        let resp = self
+            .execute_command(DataCommand::GetSet {
+                key: key.encode_kv(),
+                value: value.encode_kv(),
+            })
+            .await?;
+        match resp {
+            DataResponse::PrevValue(prev) => Ok(prev),
+            other => Err(ClientError::Decode(format!(
+                "expected DataResponse::PrevValue, got {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn append(
+        &self,
+        key: impl KvEncode,
+        suffix: impl KvEncode,
+    ) -> Result<u64, ClientError> {
+        let resp = self
+            .execute_command(DataCommand::Append {
+                key: key.encode_kv(),
+                suffix: suffix.encode_kv(),
+            })
+            .await?;
+        expect_uint(resp)
+    }
+
+    pub async fn strlen(&self, key: impl KvEncode) -> Result<u64, ClientError> {
+        let resp = self
+            .execute_command(DataCommand::StrLen {
+                key: key.encode_kv(),
+            })
+            .await?;
+        expect_uint(resp)
+    }
+
+    pub async fn del(&self, key: impl KvEncode) -> Result<bool, ClientError> {
+        self.delete_if(key).send().await.map(|res| res.applied)
+    }
+
+    pub fn delete_if(&self, key: impl KvEncode) -> DelBuilder<'_> {
+        DelBuilder {
+            client: self,
+            key: key.encode_kv(),
+            condition: DeleteCondition::Always,
+            return_prev: false,
+            token: None,
+        }
+    }
+
+    pub async fn exists(&self, key: impl KvEncode) -> Result<bool, ClientError> {
+        let resp = self
+            .execute_command(DataCommand::Exists {
+                key: key.encode_kv(),
+            })
+            .await?;
+        expect_bool(resp)
+    }
+
+    pub async fn key_type(&self, key: impl KvEncode) -> Result<Option<ValueType>, ClientError> {
+        let resp = self
+            .execute_command(DataCommand::Type {
+                key: key.encode_kv(),
+            })
+            .await?;
+        match resp {
+            DataResponse::OptType(ty) => Ok(ty),
+            other => Err(ClientError::Decode(format!(
+                "expected DataResponse::OptType, got {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn expire(&self, key: impl KvEncode, seconds: i64) -> Result<bool, ClientError> {
+        let resp = self
+            .execute_command(DataCommand::Expire {
+                key: key.encode_kv(),
+                seconds,
+            })
+            .await?;
+        expect_bool(resp)
+    }
+
+    pub async fn pexpire(
+        &self,
+        key: impl KvEncode,
+        milliseconds: i64,
+    ) -> Result<bool, ClientError> {
+        let resp = self
+            .execute_command(DataCommand::PExpire {
+                key: key.encode_kv(),
+                milliseconds,
+            })
+            .await?;
+        expect_bool(resp)
+    }
+
+    pub async fn expire_at(
+        &self,
+        key: impl KvEncode,
+        unix_seconds: i64,
+    ) -> Result<bool, ClientError> {
+        let resp = self
+            .execute_command(DataCommand::ExpireAt {
+                key: key.encode_kv(),
+                unix_seconds,
+            })
+            .await?;
+        expect_bool(resp)
+    }
+
+    pub async fn pexpire_at(&self, key: impl KvEncode, unix_ms: i64) -> Result<bool, ClientError> {
+        let resp = self
+            .execute_command(DataCommand::PExpireAt {
+                key: key.encode_kv(),
+                unix_ms,
+            })
+            .await?;
+        expect_bool(resp)
+    }
+
+    pub async fn persist(&self, key: impl KvEncode) -> Result<bool, ClientError> {
+        let resp = self
+            .execute_command(DataCommand::Persist {
+                key: key.encode_kv(),
+            })
+            .await?;
+        expect_bool(resp)
+    }
+
+    pub async fn ttl(&self, key: impl KvEncode) -> Result<i64, ClientError> {
+        let resp = self
+            .execute_command(DataCommand::Ttl {
+                key: key.encode_kv(),
+            })
+            .await?;
+        expect_int(resp)
+    }
+
+    pub async fn pttl(&self, key: impl KvEncode) -> Result<i64, ClientError> {
+        let resp = self
+            .execute_command(DataCommand::PTtl {
+                key: key.encode_kv(),
+            })
+            .await?;
+        expect_int(resp)
+    }
+
+    pub async fn topology(&self) -> Result<TopologySnapshot, ClientError> {
+        self.refresh_topology(None).await
+    }
+
+    pub fn counter(&self, key: impl KvEncode) -> CounterHandle {
+        CounterHandle {
+            client: self.clone(),
+            key: key.encode_kv(),
+        }
+    }
+
+    pub fn hash(&self, key: impl KvEncode) -> HashHandle {
+        HashHandle {
+            client: self.clone(),
+            key: key.encode_kv(),
+        }
+    }
+
+    pub fn list(&self, key: impl KvEncode) -> ListHandle {
+        ListHandle {
+            client: self.clone(),
+            key: key.encode_kv(),
+        }
+    }
+
+    pub fn set_of(&self, key: impl KvEncode) -> SetHandle {
+        SetHandle {
+            client: self.clone(),
+            key: key.encode_kv(),
+        }
+    }
+
+    pub fn zset(&self, key: impl KvEncode) -> ZSetHandle {
+        ZSetHandle {
+            client: self.clone(),
+            key: key.encode_kv(),
+        }
+    }
+}
+
+/// Typed handle for atomic `Int64` counter operations (`REQ-P2-SDK-007`).
+#[derive(Clone)]
+pub struct CounterHandle {
+    client: HomeKvClient,
+    key: Vec<u8>,
+}
+
+impl CounterHandle {
+    pub fn key(&self) -> &[u8] {
+        &self.key
+    }
+
+    pub async fn get(&self) -> Result<Option<i64>, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::GetInt {
+                key: self.key.clone(),
+            })
+            .await?;
+        expect_opt_int(resp)
+    }
+
+    pub async fn incr(&self) -> Result<i64, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::Incr {
+                key: self.key.clone(),
+            })
+            .await?;
+        expect_int(resp)
+    }
+
+    pub async fn decr(&self) -> Result<i64, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::Decr {
+                key: self.key.clone(),
+            })
+            .await?;
+        expect_int(resp)
+    }
+
+    pub async fn incr_by(&self, delta: i64) -> Result<i64, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::IncrBy {
+                key: self.key.clone(),
+                delta,
+            })
+            .await?;
+        expect_int(resp)
+    }
+
+    pub async fn decr_by(&self, delta: i64) -> Result<i64, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::DecrBy {
+                key: self.key.clone(),
+                delta,
+            })
+            .await?;
+        expect_int(resp)
+    }
+}
+
+/// Typed handle for `Hash` map operations (`REQ-P2-SDK-007`).
+#[derive(Clone)]
+pub struct HashHandle {
+    client: HomeKvClient,
+    key: Vec<u8>,
+}
+
+impl HashHandle {
+    pub fn key(&self) -> &[u8] {
+        &self.key
+    }
+
+    pub async fn set(
+        &self,
+        field: impl KvEncode,
+        value: impl KvEncode,
+    ) -> Result<u64, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::HSet {
+                key: self.key.clone(),
+                entries: vec![(field.encode_kv(), value.encode_kv())],
+            })
+            .await?;
+        expect_uint(resp)
+    }
+
+    pub async fn set_many<F: KvEncode, V: KvEncode>(
+        &self,
+        entries: impl IntoIterator<Item = (F, V)>,
+    ) -> Result<u64, ClientError> {
+        let encoded = entries
+            .into_iter()
+            .map(|(f, v)| (f.encode_kv(), v.encode_kv()))
+            .collect();
+        let resp = self
+            .client
+            .execute_command(DataCommand::HSet {
+                key: self.key.clone(),
+                entries: encoded,
+            })
+            .await?;
+        expect_uint(resp)
+    }
+
+    pub async fn get<V: KvDecode>(&self, field: impl KvEncode) -> Result<Option<V>, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::HGet {
+                key: self.key.clone(),
+                field: field.encode_kv(),
+            })
+            .await?;
+        match expect_opt_bytes(resp)? {
+            Some(raw) => V::decode_kv(&raw).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn mget<V: KvDecode, F: KvEncode>(
+        &self,
+        fields: impl IntoIterator<Item = F>,
+    ) -> Result<Vec<Option<V>>, ClientError> {
+        let encoded_fields = fields.into_iter().map(|f| f.encode_kv()).collect();
+        let resp = self
+            .client
+            .execute_command(DataCommand::HmGet {
+                key: self.key.clone(),
+                fields: encoded_fields,
+            })
+            .await?;
+        match resp {
+            DataResponse::OptBytesList(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(item.map(|raw| V::decode_kv(&raw)).transpose()?);
+                }
+                Ok(out)
+            }
+            other => Err(ClientError::Decode(format!(
+                "expected DataResponse::OptBytesList, got {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn del<F: KvEncode>(
+        &self,
+        fields: impl IntoIterator<Item = F>,
+    ) -> Result<u64, ClientError> {
+        let encoded_fields = fields.into_iter().map(|f| f.encode_kv()).collect();
+        let resp = self
+            .client
+            .execute_command(DataCommand::HDel {
+                key: self.key.clone(),
+                fields: encoded_fields,
+            })
+            .await?;
+        expect_uint(resp)
+    }
+
+    pub async fn get_all<F: KvDecode, V: KvDecode>(&self) -> Result<Vec<(F, V)>, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::HGetAll {
+                key: self.key.clone(),
+            })
+            .await?;
+        match resp {
+            DataResponse::FieldValues(pairs) => {
+                let mut out = Vec::with_capacity(pairs.len());
+                for (field, value) in pairs {
+                    out.push((F::decode_kv(&field)?, V::decode_kv(&value)?));
+                }
+                Ok(out)
+            }
+            other => Err(ClientError::Decode(format!(
+                "expected DataResponse::FieldValues, got {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn len(&self) -> Result<u64, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::HLen {
+                key: self.key.clone(),
+            })
+            .await?;
+        expect_uint(resp)
+    }
+
+    pub async fn is_empty(&self) -> Result<bool, ClientError> {
+        Ok(self.len().await? == 0)
+    }
+
+    pub async fn exists(&self, field: impl KvEncode) -> Result<bool, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::HExists {
+                key: self.key.clone(),
+                field: field.encode_kv(),
+            })
+            .await?;
+        expect_bool(resp)
+    }
+
+    pub async fn incr_by(&self, field: impl KvEncode, delta: i64) -> Result<i64, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::HIncrBy {
+                key: self.key.clone(),
+                field: field.encode_kv(),
+                delta,
+            })
+            .await?;
+        expect_int(resp)
+    }
+}
+
+/// Typed handle for ordered `List` deque operations (`REQ-P2-SDK-007`).
+#[derive(Clone)]
+pub struct ListHandle {
+    client: HomeKvClient,
+    key: Vec<u8>,
+}
+
+impl ListHandle {
+    pub fn key(&self) -> &[u8] {
+        &self.key
+    }
+
+    pub async fn lpush<V: KvEncode>(
+        &self,
+        values: impl IntoIterator<Item = V>,
+    ) -> Result<u64, ClientError> {
+        let encoded = values.into_iter().map(|v| v.encode_kv()).collect();
+        let resp = self
+            .client
+            .execute_command(DataCommand::LPush {
+                key: self.key.clone(),
+                values: encoded,
+            })
+            .await?;
+        expect_uint(resp)
+    }
+
+    pub async fn rpush<V: KvEncode>(
+        &self,
+        values: impl IntoIterator<Item = V>,
+    ) -> Result<u64, ClientError> {
+        let encoded = values.into_iter().map(|v| v.encode_kv()).collect();
+        let resp = self
+            .client
+            .execute_command(DataCommand::RPush {
+                key: self.key.clone(),
+                values: encoded,
+            })
+            .await?;
+        expect_uint(resp)
+    }
+
+    pub async fn lpop<V: KvDecode>(&self, count: usize) -> Result<Vec<V>, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::LPop {
+                key: self.key.clone(),
+                count,
+            })
+            .await?;
+        decode_bytes_vec(expect_bytes_list(resp)?)
+    }
+
+    pub async fn rpop<V: KvDecode>(&self, count: usize) -> Result<Vec<V>, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::RPop {
+                key: self.key.clone(),
+                count,
+            })
+            .await?;
+        decode_bytes_vec(expect_bytes_list(resp)?)
+    }
+
+    pub async fn lpop_one<V: KvDecode>(&self) -> Result<Option<V>, ClientError> {
+        Ok(self.lpop::<V>(1).await?.into_iter().next())
+    }
+
+    pub async fn rpop_one<V: KvDecode>(&self) -> Result<Option<V>, ClientError> {
+        Ok(self.rpop::<V>(1).await?.into_iter().next())
+    }
+
+    pub async fn index<V: KvDecode>(&self, index: i64) -> Result<Option<V>, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::LIndex {
+                key: self.key.clone(),
+                index,
+            })
+            .await?;
+        match expect_opt_bytes(resp)? {
+            Some(raw) => V::decode_kv(&raw).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn range<V: KvDecode>(&self, start: i64, stop: i64) -> Result<Vec<V>, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::LRange {
+                key: self.key.clone(),
+                start,
+                stop,
+            })
+            .await?;
+        decode_bytes_vec(expect_bytes_list(resp)?)
+    }
+
+    pub async fn len(&self) -> Result<u64, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::LLen {
+                key: self.key.clone(),
+            })
+            .await?;
+        expect_uint(resp)
+    }
+
+    pub async fn is_empty(&self) -> Result<bool, ClientError> {
+        Ok(self.len().await? == 0)
+    }
+}
+
+/// Typed handle for sorted unique `Set` operations (`REQ-P2-SDK-007`).
+#[derive(Clone)]
+pub struct SetHandle {
+    client: HomeKvClient,
+    key: Vec<u8>,
+}
+
+impl SetHandle {
+    pub fn key(&self) -> &[u8] {
+        &self.key
+    }
+
+    pub async fn add<M: KvEncode>(
+        &self,
+        members: impl IntoIterator<Item = M>,
+    ) -> Result<u64, ClientError> {
+        let encoded = members.into_iter().map(|m| m.encode_kv()).collect();
+        let resp = self
+            .client
+            .execute_command(DataCommand::SAdd {
+                key: self.key.clone(),
+                members: encoded,
+            })
+            .await?;
+        expect_uint(resp)
+    }
+
+    pub async fn remove<M: KvEncode>(
+        &self,
+        members: impl IntoIterator<Item = M>,
+    ) -> Result<u64, ClientError> {
+        let encoded = members.into_iter().map(|m| m.encode_kv()).collect();
+        let resp = self
+            .client
+            .execute_command(DataCommand::SRem {
+                key: self.key.clone(),
+                members: encoded,
+            })
+            .await?;
+        expect_uint(resp)
+    }
+
+    pub async fn is_member(&self, member: impl KvEncode) -> Result<bool, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::SIsMember {
+                key: self.key.clone(),
+                member: member.encode_kv(),
+            })
+            .await?;
+        expect_bool(resp)
+    }
+
+    pub async fn members<M: KvDecode>(&self) -> Result<Vec<M>, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::SMembers {
+                key: self.key.clone(),
+            })
+            .await?;
+        decode_bytes_vec(expect_bytes_list(resp)?)
+    }
+
+    pub async fn len(&self) -> Result<u64, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::SCard {
+                key: self.key.clone(),
+            })
+            .await?;
+        expect_uint(resp)
+    }
+
+    pub async fn is_empty(&self) -> Result<bool, ClientError> {
+        Ok(self.len().await? == 0)
+    }
+}
+
+/// Typed handle for `ZSet` sorted-set operations (`REQ-P2-SDK-007`).
+#[derive(Clone)]
+pub struct ZSetHandle {
+    client: HomeKvClient,
+    key: Vec<u8>,
+}
+
+impl ZSetHandle {
+    pub fn key(&self) -> &[u8] {
+        &self.key
+    }
+
+    pub async fn add<M: KvEncode>(
+        &self,
+        items: impl IntoIterator<Item = (f64, M)>,
+    ) -> Result<u64, ClientError> {
+        self.add_with_options(ZAddOptions::default(), items).await
+    }
+
+    pub async fn add_with_options<M: KvEncode>(
+        &self,
+        options: ZAddOptions,
+        items: impl IntoIterator<Item = (f64, M)>,
+    ) -> Result<u64, ClientError> {
+        let mut encoded = Vec::new();
+        for (score, member) in items {
+            let canonical = TotalF64::new(score)?;
+            encoded.push((canonical, member.encode_kv()));
+        }
+        let resp = self
+            .client
+            .execute_command(DataCommand::ZAdd {
+                key: self.key.clone(),
+                options,
+                items: encoded,
+            })
+            .await?;
+        expect_uint(resp)
+    }
+
+    pub async fn incr_by(&self, delta: f64, member: impl KvEncode) -> Result<f64, ClientError> {
+        let canonical = TotalF64::new(delta)?;
+        let resp = self
+            .client
+            .execute_command(DataCommand::ZIncrBy {
+                key: self.key.clone(),
+                delta: canonical.get(),
+                member: member.encode_kv(),
+            })
+            .await?;
+        match resp {
+            DataResponse::Score(score) => Ok(score.get()),
+            other => Err(ClientError::Decode(format!(
+                "expected DataResponse::Score, got {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn remove<M: KvEncode>(
+        &self,
+        members: impl IntoIterator<Item = M>,
+    ) -> Result<u64, ClientError> {
+        let encoded = members.into_iter().map(|m| m.encode_kv()).collect();
+        let resp = self
+            .client
+            .execute_command(DataCommand::ZRem {
+                key: self.key.clone(),
+                members: encoded,
+            })
+            .await?;
+        expect_uint(resp)
+    }
+
+    pub async fn score(&self, member: impl KvEncode) -> Result<Option<f64>, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::ZScore {
+                key: self.key.clone(),
+                member: member.encode_kv(),
+            })
+            .await?;
+        match resp {
+            DataResponse::OptScore(score) => Ok(score.map(TotalF64::get)),
+            other => Err(ClientError::Decode(format!(
+                "expected DataResponse::OptScore, got {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn rank(&self, member: impl KvEncode) -> Result<Option<u64>, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::ZRank {
+                key: self.key.clone(),
+                member: member.encode_kv(),
+            })
+            .await?;
+        expect_opt_uint(resp)
+    }
+
+    pub async fn rev_rank(&self, member: impl KvEncode) -> Result<Option<u64>, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::ZRevRank {
+                key: self.key.clone(),
+                member: member.encode_kv(),
+            })
+            .await?;
+        expect_opt_uint(resp)
+    }
+
+    pub async fn range<M: KvDecode>(
+        &self,
+        start: i64,
+        stop: i64,
+    ) -> Result<Vec<(M, f64)>, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::ZRange {
+                key: self.key.clone(),
+                start,
+                stop,
+            })
+            .await?;
+        decode_scored_members(expect_scored_members(resp)?)
+    }
+
+    pub async fn rev_range<M: KvDecode>(
+        &self,
+        start: i64,
+        stop: i64,
+    ) -> Result<Vec<(M, f64)>, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::ZRevRange {
+                key: self.key.clone(),
+                start,
+                stop,
+            })
+            .await?;
+        decode_scored_members(expect_scored_members(resp)?)
+    }
+
+    pub async fn range_by_score<M: KvDecode>(
+        &self,
+        min: ScoreBound,
+        max: ScoreBound,
+        offset: usize,
+        count: Option<usize>,
+    ) -> Result<Vec<(M, f64)>, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::ZRangeByScore {
+                key: self.key.clone(),
+                min,
+                max,
+                offset,
+                count,
+            })
+            .await?;
+        decode_scored_members(expect_scored_members(resp)?)
+    }
+
+    pub async fn rev_range_by_score<M: KvDecode>(
+        &self,
+        max: ScoreBound,
+        min: ScoreBound,
+        offset: usize,
+        count: Option<usize>,
+    ) -> Result<Vec<(M, f64)>, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::ZRevRangeByScore {
+                key: self.key.clone(),
+                max,
+                min,
+                offset,
+                count,
+            })
+            .await?;
+        decode_scored_members(expect_scored_members(resp)?)
+    }
+
+    pub async fn len(&self) -> Result<u64, ClientError> {
+        let resp = self
+            .client
+            .execute_command(DataCommand::ZCard {
+                key: self.key.clone(),
+            })
+            .await?;
+        expect_uint(resp)
+    }
+
+    pub async fn is_empty(&self) -> Result<bool, ClientError> {
+        Ok(self.len().await? == 0)
     }
 }
