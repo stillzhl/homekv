@@ -2,9 +2,9 @@
 
 Axiom chooses eligible work and supervises a candidate patch. This directory
 defines what HomeKV may do. The EDN models are the specification for these
-checks. The Rust probes produce observations. A separate Clojure checker
+checks. The Rust probes produce observations. A separate Common Lisp checker
 evaluates those observations, and the supervised run gives each relation its
-own Nomos obligation. Production builds have no JVM dependency.
+own Nomos obligation. Production builds have no Lisp runtime dependency.
 
 ## Prove safety and check a merge candidate
 
@@ -27,9 +27,10 @@ bash symbolics/run gate HEAD
 
 Use a trusted checkout containing this directory. The controller reads
 committed Git objects and ignores uncommitted candidate changes. It needs
-Bash, Git, tar, Java 17+, curl, sha256sum, HomeKV's pinned Rust toolchain
+Bash, Git, tar, SBCL, `libsqlite3-0`, HomeKV's pinned Rust toolchain
 with rustfmt and Clippy, and protoc with its standard includes. The first
-run downloads checksum-pinned jars and locked Cargo dependencies.
+run compiles a local FASL cache for the pinned Axiom engine and downloads
+locked Cargo dependencies.
 
 ```bash
 # From the HomeKV root, with Axiom next to it
@@ -40,10 +41,10 @@ bash symbolics/run check main
 ```
 
 Set `AXIOM_DIR` to use a different local Axiom clone. The launcher exports
-Axiom commit `5f687048c722d4290927f6902fac551859add842`, regardless of
+Axiom commit `4debfa2cbe649214c7d272b199fc57412dea7e0a`, regardless of
 which version is checked out. It uses Axiom's bounded EDN reader, canonical
 digests, Nomos dependency and evidence evaluation, process supervisor and
-patch admission. The finite predicate language in [relation.clj](relation.clj)
+patch admission. The finite predicate language in [relation.lisp](relation.lisp)
 is a HomeKV extension. No changes to Axiom are required.
 
 `check` runs all sixteen models on a commit. It prints the path to a fresh
@@ -105,7 +106,7 @@ necessary conditions. The source requirements remain in
 
 ### One rule in use
 
-```clojure
+```edn
 {:id "REQ-CONS-005/minority"
  :assert [:implies :ack [:majority #{1 2 3} :reachable]]}
 ```
@@ -149,12 +150,12 @@ Concurrent coalescing and per-caller timing need separate tests.
    `:bool`, `:text`, `:ids` or `:names`. Operators are `:=`, `:<`, `:<=`,
    `:member`, `:majority`, `:and`, `:or`, `:not` and `:implies`. No arbitrary
    code is evaluated from a model.
-3. Add a violating witness to [the tests](tests/relation_test.clj). Collect
+3. Add a violating witness to [the tests](tests/relation_test.lisp). Collect
    facts through [the Rust probe](probes/observations.rs) or the
    [syntax visitor](probes/structure/src/main.rs). The probe should report
    outcomes without deciding their legality.
-4. For a new model, register it in [models.clj](models.clj) and include its
-   file and probe in the recipe digest in [drive.clj](drive.clj). Rerun the
+4. For a new model, register it in [models.lisp](models.lisp) and include its
+   file and probe in the recipe digest in [drive.lisp](drive.lisp). Rerun the
    old and proposed implementations. Review model changes separately from
    the candidate they are used to judge.
 
