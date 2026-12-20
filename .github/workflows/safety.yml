@@ -46,7 +46,7 @@ jobs:
             git -C candidate worktree add --detach ../controller "$GITHUB_SHA"
           fi
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends sbcl libsqlite3-0 protobuf-compiler
+          sudo apt-get install -y --no-install-recommends sbcl libsqlite3-0 protobuf-compiler libprotobuf-dev
           python3 -m venv "$RUNNER_TEMP/solver"
           "$RUNNER_TEMP/solver/bin/python" -m pip install --only-binary=:all: --require-hashes -r controller/symbolics/formal/requirements.txt
           echo "$RUNNER_TEMP/solver/bin" >> "$GITHUB_PATH"
