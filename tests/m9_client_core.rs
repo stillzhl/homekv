@@ -2359,7 +2359,16 @@ async fn test_19_config_validation_and_deterministic_client_id_derivation() {
     )
     .unwrap();
     assert_ne!(c1.client_id(), 0);
-    assert_eq!(c1.client_id(), c2.client_id());
+    assert_ne!(c1.client_id(), c2.client_id());
+    assert_eq!(c1.client_id(), c1.clone().client_id());
+
+    let replay = Arc::new(SimClientTransport::new(Arc::new(SimClock::new(1)), 1));
+    for expected in [c1.client_id(), c2.client_id()] {
+        let client =
+            HomeKvClient::with_transport(ClientConfig::new(vec!["sim://a".into()]), replay.clone())
+                .unwrap();
+        assert_eq!(client.client_id(), expected);
+    }
 }
 
 #[tokio::test]
