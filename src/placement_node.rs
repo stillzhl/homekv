@@ -53,7 +53,9 @@ use crate::movement_admission::{MovementWorkAdmission, MovementWorkConfig};
 use crate::placement::{CatalogState, EligibleNode};
 use crate::placement_raft::PlacementCatalogGroup;
 use crate::raft::{HomeKvRaftConfig, HomeKvStateMachine, RaftNode, RaftNodeId};
-use crate::raft_data_plane::{PlacementNodeDataPlaneHandler, ReplicatedShardRequestHandler};
+use crate::raft_data_plane::{
+    DataPlaneV2Totals, PlacementNodeDataPlaneHandler, ReplicatedShardRequestHandler,
+};
 use crate::raft_network::HomeKvRaftNetworkFactory;
 use crate::raft_observability::HomeKvReplicaObserver;
 use crate::raft_storage::HomeKvRaftLogStore;
@@ -985,6 +987,13 @@ impl DataPlaneV2ServerHandle {
 
     pub fn metrics(&self) -> &Arc<DataPlaneV2Metrics> {
         &self.metrics
+    }
+
+    /// Runtime and ingress totals for this listener (sampled independently).
+    pub fn totals(&self) -> DataPlaneV2Totals {
+        self.metrics
+            .snapshot()
+            .with_ingress(&self.handler.ingress_metrics())
     }
 
     pub async fn shutdown(mut self) {

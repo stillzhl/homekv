@@ -14,7 +14,8 @@ use crate::data_plane::{
     Status, TopologyNodeInfo, TopologyShardInfo, TopologySnapshot,
 };
 use crate::data_plane_runtime::{
-    HandlerResponse, HandlerResponseV2, RequestHandler, RequestHandlerV2, TopologyProvider,
+    DataPlaneV2MetricsSnapshot, HandlerResponse, HandlerResponseV2, RequestHandler,
+    RequestHandlerV2, TopologyProvider,
 };
 use crate::placement::{CatalogState, PlacementCatalog};
 use crate::placement_raft::PlacementCatalogGroup;
@@ -23,7 +24,8 @@ use crate::raft::{
     ReplicatedDataError, ReplicatedDataRuntime,
 };
 use crate::routing::{
-    RedirectCause, RouteRedirect, RouteRedirectMetrics, ROUTE_REDIRECT_FORMAT_VERSION,
+    CommittedRouteResolver, RedirectCause, RouteDecision, RouteRedirect, RouteRedirectMetrics,
+    ROUTE_REDIRECT_FORMAT_VERSION,
 };
 use crate::storage::shard_for_key;
 
@@ -440,14 +442,9 @@ impl ReplicatedShardRequestHandler {
                     .filter(|id| *id != local_id);
                 self.not_leader_response(hint)
             }
-            Err(ReplicatedDataError::Consensus(_)) => match is_raft_leader(&self.raft) {
-                Ok(()) => HandlerResponseV2::empty(Status::ClosedOrUnavailable),
-                Err(leader_hint) => {
-                    let local_id = self.local_node_id();
-                    let hint = leader_hint.filter(|id| *id != local_id);
-                    self.not_leader_response(hint)
-                }
-            },
+            Err(ReplicatedDataError::Consensus(_)) => {
+                HandlerResponseV2::empty(Status::ClosedOrUnavailable)
+            }
         }
     }
 
@@ -553,6 +550,39 @@ pub struct PlacementIngressMetricsSnapshot {
     pub malformed_requests: u64,
     pub successful_data_responses: u64,
     pub successful_topology_responses: u64,
+}
+
+/// Spec 0009 totals for one placement listener. The runtime knows how
+/// many redirects it emitted. Only ingress knows why it redirected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct DataPlaneV2Totals {
+    pub requests_total: u64,
+    pub v1_frames_total: u64,
+    pub v2_frames_total: u64,
+    pub topology_queries_total: u64,
+    pub redirects_sent_total: u64,
+    pub not_leader_redirects_total: u64,
+    pub domain_errors_total: u64,
+    pub active_connections: usize,
+    pub in_flight_requests: usize,
+}
+
+impl DataPlaneV2MetricsSnapshot {
+    /// Combine snapshots from the same listener without changing either
+    /// of the existing fixed-cardinality series or serialized schemas.
+    pub fn with_ingress(&self, ingress: &PlacementIngressMetricsSnapshot) -> DataPlaneV2Totals {
+        DataPlaneV2Totals {
+            requests_total: self.requests_accepted + self.requests_rejected,
+            v1_frames_total: self.v1_frames_total(),
+            v2_frames_total: self.v2_frames_total(),
+            topology_queries_total: ingress.topology_queries,
+            redirects_sent_total: self.redirects_sent,
+            not_leader_redirects_total: ingress.not_leader_redirects,
+            domain_errors_total: self.domain_errors,
+            active_connections: self.active_connections,
+            in_flight_requests: self.in_flight_requests,
+        }
+    }
 }
 
 impl PlacementIngressMetricsSnapshot {
@@ -955,31 +985,31 @@ impl RequestHandlerV2 for PlacementNodeDataPlaneHandler {
                 .fetch_add(1, Ordering::Relaxed);
             return HandlerResponseV2::empty(Status::ClosedOrUnavailable);
         };
-        let Some(placement) = state.placements.get(&request.shard_id) else {
-            self.redirect_metrics
-                .record(RedirectCause::NoCommittedPlacement);
-            self.ingress_metrics
-                .unavailable_responses
-                .fetch_add(1, Ordering::Relaxed);
-            return HandlerResponseV2::empty(Status::ClosedOrUnavailable);
-        };
-
-        // Committed voters only: pending_movement NEVER grants serving
-        // authority (REQ-M4-ROUTE-004).
-        if !placement.voters.contains(&self.serving_node_id) {
-            self.redirect_metrics
-                .record(RedirectCause::NotCommittedVoter);
-            self.ingress_metrics
-                .not_committed_voter_redirects
-                .fetch_add(1, Ordering::Relaxed);
-            let endpoint_hint = self.data_endpoints.get(&placement.desired_leader).cloned();
-            return HandlerResponseV2::redirect(RouteRedirect {
-                format_version: ROUTE_REDIRECT_FORMAT_VERSION,
-                route_epoch: state.placement_epoch,
-                leader_hint: Some(placement.desired_leader),
-                endpoint_hint,
-            });
+        // Use the same committed view for the membership decision and
+        // subsequent leader hints. Never send a Raft address to a client.
+        match CommittedRouteResolver::decide(self.serving_node_id, Some(&state), request.shard_id) {
+            RouteDecision::Unavailable => {
+                self.redirect_metrics
+                    .record(RedirectCause::NoCommittedPlacement);
+                self.ingress_metrics
+                    .unavailable_responses
+                    .fetch_add(1, Ordering::Relaxed);
+                return HandlerResponseV2::empty(Status::ClosedOrUnavailable);
+            }
+            RouteDecision::Redirect(mut redirect) => {
+                self.redirect_metrics
+                    .record(RedirectCause::NotCommittedVoter);
+                self.ingress_metrics
+                    .not_committed_voter_redirects
+                    .fetch_add(1, Ordering::Relaxed);
+                redirect.endpoint_hint = redirect
+                    .leader_hint
+                    .and_then(|id| self.data_endpoints.get(&id).cloned());
+                return HandlerResponseV2::redirect(redirect);
+            }
+            RouteDecision::Local { .. } => {}
         }
+        let placement = &state.placements[&request.shard_id];
 
         let Some(handler) = self.shard_handlers.get(&request.shard_id) else {
             self.ingress_metrics

@@ -207,7 +207,11 @@ impl CommittedRouteResolver {
         decision
     }
 
-    fn decide(node_id: RaftNodeId, state: Option<&CatalogState>, shard_id: u16) -> RouteDecision {
+    pub(crate) fn decide(
+        node_id: RaftNodeId,
+        state: Option<&CatalogState>,
+        shard_id: u16,
+    ) -> RouteDecision {
         let state = match state {
             Some(state) => state,
             None => return RouteDecision::Unavailable,
