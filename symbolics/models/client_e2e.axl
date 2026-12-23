@@ -1,0 +1,56 @@
+;;; Spec 0009. Compile a reference counter history to HomeKV's bounded
+;;; relation language. Tokens here identify logical commands, independent
+;;; of the concrete IDs selected by the Rust client.
+(defn apply-incr [state token]
+  (let [seen (get state :seen)
+        value (get state :value)]
+    (if (contains? seen token)
+        (assoc state :reply (get seen token))
+        (let [next-value (+ value 1)]
+          {:seen (assoc seen token next-value)
+           :value next-value :reply next-value}))))
+
+(def initial {:seen {} :value 0 :reply 0})
+(def first-write (apply-incr initial "a/1"))
+(def independent (apply-incr first-write "b/1"))
+;;; Election and movement preserve both committed state and dedup history.
+(def retry (apply-incr first-write "a/1"))
+(def moved (apply-incr retry "a/2"))
+
+;;; Each triple names a required observation, comparison and bound. The
+;;; complete finite domain is generated here, never by the producer.
+(def checks
+  [["sessions.first" := (get first-write :reply)]
+   ["sessions.second" := (get independent :reply)]
+   ["sessions.read" := (get independent :value)]
+   ["failover.leader-changed" := 1]
+   ["failover.transport-retries" :minimum 1]
+   ["failover.dedup-hits" :minimum 1]
+   ["failover.reply" := (get retry :reply)]
+   ["failover.read" := (get retry :value)]
+   ["movement.before" := (get first-write :reply)]
+   ["movement.epoch-advance" :minimum 1]
+   ["movement.voters-replaced" := 1]
+   ["movement.replayed" := (get retry :reply)]
+   ["movement.after" := (get moved :reply)]
+   ["movement.read" := (get moved :value)]
+   ;; A 60 ms topology round trip exhausts a 50 ms budget.
+   ["deadline.data-requests" := (if (< (+ 30 30) 50) 1 0)]
+   ["deadline.timeout" := 1]
+   ;; At rest only a seed and the current endpoint are needed.
+   ["pool.active" :maximum 2]
+   ["pool.completed" := 32]])
+
+(defn invariant [check]
+  (let [measurement (first check) op (second check) bound (last check)]
+    {:id (str "M9-T4/" measurement)
+     :assert [:implies [:= :measurement measurement]
+               (cond
+                 (= op :minimum) [:<= bound :value]
+                 (= op :maximum) [:<= :value bound]
+                 :else [:= :value bound])]}))
+
+{:schema/version 1 :id "homekv/client-e2e-contracts"
+ :domains {:measurement (vec (map first checks))}
+ :observations {:value :nat}
+ :invariants (vec (map invariant checks))}

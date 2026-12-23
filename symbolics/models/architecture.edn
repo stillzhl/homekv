@@ -4,7 +4,7 @@
  :domains {:component ["raft_data_plane" "raft_network" "raft_transport" "raft_storage"
                        "raft" "placement" "placement_raft" "routing" "movement"
                        "rebalance" "placement_node" "group_registry" "group_runtime"
-                       "group_transport" "data_model"]}
+                       "group_transport" "data_model" "client"]}
  :observations {:imports :names}
  :invariants
  [{:id "REQ-FAIL-001/no-gossip-authority"
@@ -13,6 +13,10 @@
    :assert [:implies [:member :imports "raft_storage"] [:= :component "placement_node"]]}
   {:id "REQ-DM-BASE-003/data-model-leaf"
    :assert [:implies [:= :component "data_model"] [:= :imports #{}]]}
+  {:id "REQ-P2-BASE-004/client"
+   :assert [:implies [:= :component "client"]
+            [:= :imports #{"data_model" "data_plane" "data_plane_runtime"
+                           "placement" "raft" "routing" "storage"}]]}
   {:id "design/replicated-ingress"
    :assert [:implies [:= :component "raft_data_plane"]
             [:or [:= :imports #{"data_plane" "data_plane_runtime" "storage" "raft" "openraft"}]
