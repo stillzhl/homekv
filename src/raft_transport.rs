@@ -37,18 +37,33 @@ pub enum BootstrapReconcile {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BootstrapError {
     EmptyClusterId,
-    WrongVoterCount { actual: usize },
-    UnexpectedVoters { actual: BTreeSet<RaftNodeId> },
-    EmptyEndpoint { node_id: RaftNodeId },
-    DuplicateEndpoint { endpoint: String },
-    ClusterIdentityMismatch { expected: String, actual: String },
+    WrongVoterCount {
+        actual: usize,
+    },
+    UnexpectedVoters {
+        actual: BTreeSet<RaftNodeId>,
+    },
+    EmptyEndpoint {
+        node_id: RaftNodeId,
+    },
+    DuplicateEndpoint {
+        endpoint: String,
+    },
+    ClusterIdentityMismatch {
+        expected: String,
+        actual: String,
+    },
     MembershipMismatch {
         expected: BTreeSet<RaftNodeId>,
         actual: BTreeSet<RaftNodeId>,
     },
-    UnknownPeer { node_id: RaftNodeId },
+    UnknownPeer {
+        node_id: RaftNodeId,
+    },
     InvalidOutstandingRpcLimit,
-    RpcBackpressure { node_id: RaftNodeId },
+    RpcBackpressure {
+        node_id: RaftNodeId,
+    },
 }
 
 impl fmt::Display for BootstrapError {
@@ -77,7 +92,10 @@ impl fmt::Display for BootstrapError {
             ),
             Self::UnknownPeer { node_id } => write!(f, "unknown M3 peer {node_id}"),
             Self::InvalidOutstandingRpcLimit => {
-                write!(f, "per-peer outstanding RPC limit must be greater than zero")
+                write!(
+                    f,
+                    "per-peer outstanding RPC limit must be greater than zero"
+                )
             }
             Self::RpcBackpressure { node_id } => {
                 write!(f, "per-peer RPC bound reached for node {node_id}")
@@ -274,22 +292,14 @@ impl PerPeerRpcLimiter {
             .nodes
             .keys()
             .copied()
-            .map(|node_id| {
-                (
-                    node_id,
-                    Arc::new(Semaphore::new(max_outstanding_per_peer)),
-                )
-            })
+            .map(|node_id| (node_id, Arc::new(Semaphore::new(max_outstanding_per_peer))))
             .collect();
         Ok(Self {
             peers: Arc::new(peers),
         })
     }
 
-    pub fn try_acquire(
-        &self,
-        node_id: RaftNodeId,
-    ) -> Result<OwnedSemaphorePermit, BootstrapError> {
+    pub fn try_acquire(&self, node_id: RaftNodeId) -> Result<OwnedSemaphorePermit, BootstrapError> {
         let semaphore = self
             .peers
             .get(&node_id)
@@ -376,7 +386,10 @@ mod tests {
     #[test]
     fn repeated_compatible_bootstrap_is_idempotent_and_mismatch_fails_closed() {
         let bootstrap = valid_bootstrap();
-        assert_eq!(bootstrap.reconcile(None).unwrap(), BootstrapReconcile::Initialize);
+        assert_eq!(
+            bootstrap.reconcile(None).unwrap(),
+            BootstrapReconcile::Initialize
+        );
 
         let existing = ExistingBootstrap {
             cluster_id: bootstrap.cluster_id.clone(),

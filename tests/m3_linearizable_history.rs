@@ -16,9 +16,18 @@ fn bootstrap() -> ThreeNodeBootstrap {
     ThreeNodeBootstrap::new(
         "homekv-m3-linearizable-history",
         [
-            BootstrapNode { id: 1, raft_endpoint: "127.0.0.1:19401".into() },
-            BootstrapNode { id: 2, raft_endpoint: "127.0.0.1:19402".into() },
-            BootstrapNode { id: 3, raft_endpoint: "127.0.0.1:19403".into() },
+            BootstrapNode {
+                id: 1,
+                raft_endpoint: "127.0.0.1:19401".into(),
+            },
+            BootstrapNode {
+                id: 2,
+                raft_endpoint: "127.0.0.1:19402".into(),
+            },
+            BootstrapNode {
+                id: 3,
+                raft_endpoint: "127.0.0.1:19403".into(),
+            },
         ],
     )
     .unwrap()
@@ -100,7 +109,12 @@ impl Cluster {
                     .unwrap();
             }
         }
-        nodes.get(&1).unwrap().initialize(membership()).await.unwrap();
+        nodes
+            .get(&1)
+            .unwrap()
+            .initialize(membership())
+            .await
+            .unwrap();
 
         Self {
             root,
@@ -323,15 +337,11 @@ async fn concurrent_writes_and_strong_gets_admit_a_linearizable_history() {
     cluster.stop().await;
 }
 
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delayed_then_unavailable_follower_preserves_linearizable_quorum_progress() {
     let cluster = Cluster::start().await;
     let leader = cluster.leader().await;
-    let slow_follower = [1_u64, 2, 3]
-        .into_iter()
-        .find(|id| *id != leader)
-        .unwrap();
+    let slow_follower = [1_u64, 2, 3].into_iter().find(|id| *id != leader).unwrap();
 
     cluster.links.set_rule(
         leader,

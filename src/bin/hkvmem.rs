@@ -177,7 +177,10 @@ fn default_preload_batch_size() -> usize {
 
 fn validate_config(config: &BenchConfig) -> Result<()> {
     if config.schema_version != 1 {
-        bail!("unsupported config schema_version {}", config.schema_version);
+        bail!(
+            "unsupported config schema_version {}",
+            config.schema_version
+        );
     }
     if config.mode != "smoke" && config.mode != "baseline" {
         bail!("mode must be 'smoke' or 'baseline'");
@@ -257,11 +260,7 @@ async fn measure_storage_case(
         let inner = write_txn.get_mut();
         for i in 0..dataset_cardinality {
             let key = deterministic_bytes(seed, i as u64, key_size);
-            let value = deterministic_bytes(
-                seed ^ 0xa5a5_a5a5_a5a5_a5a5,
-                i as u64,
-                value_size,
-            );
+            let value = deterministic_bytes(seed ^ 0xa5a5_a5a5_a5a5_a5a5, i as u64, value_size);
             inner.set(&key, value)?;
         }
     }
@@ -554,9 +553,8 @@ fn deterministic_bytes(seed: u64, ordinal: u64, len: usize) -> Vec<u8> {
     let mut result = Vec::with_capacity(len);
     let mut block = 0_u64;
     while result.len() < len {
-        let mixed = splitmix64(
-            seed ^ ordinal.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ block.rotate_left(29),
-        );
+        let mixed =
+            splitmix64(seed ^ ordinal.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ block.rotate_left(29));
         let chunk = format!("{mixed:016x}");
         result.extend_from_slice(chunk.as_bytes());
         block = block.wrapping_add(1);

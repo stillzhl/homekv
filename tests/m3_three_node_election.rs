@@ -97,7 +97,12 @@ async fn healthy_three_node_cluster_converges_to_exactly_one_leader() {
         }
     }
 
-    nodes.get(&1).unwrap().initialize(membership()).await.unwrap();
+    nodes
+        .get(&1)
+        .unwrap()
+        .initialize(membership())
+        .await
+        .unwrap();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let elected = loop {

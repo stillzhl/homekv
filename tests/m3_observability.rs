@@ -7,9 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use homekv::raft::{HomeKvStateMachine, RaftCommand, RaftNode};
 use homekv::raft_network::HomeKvRaftNetworkFactory;
-use homekv::raft_observability::{
-    HomeKvReplicaObserver, ReplicaHealth, ReplicaRole,
-};
+use homekv::raft_observability::{HomeKvReplicaObserver, ReplicaHealth, ReplicaRole};
 use homekv::raft_storage::HomeKvRaftLogStore;
 use homekv::raft_transport::{BootstrapNode, TestLinkController, ThreeNodeBootstrap};
 use openraft::raft::Raft;
@@ -30,9 +28,18 @@ fn bootstrap() -> ThreeNodeBootstrap {
     ThreeNodeBootstrap::new(
         "homekv-m3-observability",
         [
-            BootstrapNode { id: 1, raft_endpoint: "127.0.0.1:19601".into() },
-            BootstrapNode { id: 2, raft_endpoint: "127.0.0.1:19602".into() },
-            BootstrapNode { id: 3, raft_endpoint: "127.0.0.1:19603".into() },
+            BootstrapNode {
+                id: 1,
+                raft_endpoint: "127.0.0.1:19601".into(),
+            },
+            BootstrapNode {
+                id: 2,
+                raft_endpoint: "127.0.0.1:19602".into(),
+            },
+            BootstrapNode {
+                id: 3,
+                raft_endpoint: "127.0.0.1:19603".into(),
+            },
         ],
     )
     .unwrap()
@@ -95,7 +102,9 @@ async fn stable_replica_status_tracks_committed_three_node_state() {
     }
     for factory in factories.values() {
         for (id, raft) in &nodes {
-            factory.register_handler(*id, Arc::new(raft.clone())).unwrap();
+            factory
+                .register_handler(*id, Arc::new(raft.clone()))
+                .unwrap();
         }
     }
     nodes[&1].initialize(membership()).await.unwrap();

@@ -22,8 +22,8 @@
 //! and never treats the catalog's advisory desired leader as authority.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use serde_derive::{Deserialize, Serialize};
 use tokio::sync::RwLock;

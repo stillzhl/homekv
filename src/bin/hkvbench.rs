@@ -184,7 +184,10 @@ fn default_preload_batch_size() -> usize {
 
 fn validate_config(config: &BenchConfig) -> Result<()> {
     if config.schema_version != 1 {
-        bail!("unsupported config schema_version {}", config.schema_version);
+        bail!(
+            "unsupported config schema_version {}",
+            config.schema_version
+        );
     }
     if config.mode != "smoke" && config.mode != "baseline" {
         bail!("mode must be 'smoke' or 'baseline'");
@@ -288,8 +291,7 @@ async fn run_storage_case(
     workload: &str,
     mut environment: EnvironmentMetadata,
 ) -> Result<BenchResult> {
-    let (store, keys, values) =
-        populated_store(profile, dataset_cardinality, config.seed).await?;
+    let (store, keys, values) = populated_store(profile, dataset_cardinality, config.seed).await?;
     let missing_key = vec![b'z'; profile.key_size];
     let mut rng = SmallRng::seed_from_u64(
         config.seed
@@ -298,30 +300,14 @@ async fn run_storage_case(
     );
 
     for _ in 0..config.warmup_operations {
-        execute_storage_operation(
-            &store,
-            &keys,
-            &values,
-            &missing_key,
-            workload,
-            &mut rng,
-        )
-        .await?;
+        execute_storage_operation(&store, &keys, &values, &missing_key, workload, &mut rng).await?;
     }
 
     let mut samples = Vec::with_capacity(config.storage_operations);
     let measured_start = Instant::now();
     for _ in 0..config.storage_operations {
         let op_start = Instant::now();
-        execute_storage_operation(
-            &store,
-            &keys,
-            &values,
-            &missing_key,
-            workload,
-            &mut rng,
-        )
-        .await?;
+        execute_storage_operation(&store, &keys, &values, &missing_key, workload, &mut rng).await?;
         samples.push(duration_ns(op_start.elapsed()));
     }
     let elapsed = measured_start.elapsed();
@@ -488,12 +474,7 @@ async fn run_server_case(
         .collect::<Vec<_>>();
 
     for (worker_id, client) in clients.iter_mut().enumerate() {
-        let mut rng = server_rng(
-            config.seed,
-            case.dataset_cardinality,
-            workload,
-            worker_id,
-        );
+        let mut rng = server_rng(config.seed, case.dataset_cardinality, workload, worker_id);
         for _ in 0..config.warmup_operations {
             execute_server_operation(
                 client,
@@ -522,12 +503,7 @@ async fn run_server_case(
         let missing_key = missing_key.clone();
         let workload = workload.to_string();
         let duration = Duration::from_millis(server.duration_ms);
-        let mut rng = server_rng(
-            config.seed,
-            case.dataset_cardinality,
-            &workload,
-            worker_id,
-        );
+        let mut rng = server_rng(config.seed, case.dataset_cardinality, &workload, worker_id);
 
         handles.push(tokio::spawn(async move {
             barrier.wait().await;
@@ -722,13 +698,7 @@ async fn populated_store(
         .map(|i| deterministic_bytes(seed, i as u64, profile.key_size))
         .collect::<Vec<_>>();
     let values = (0..dataset_cardinality)
-        .map(|i| {
-            deterministic_bytes(
-                seed ^ 0xa5a5_a5a5_a5a5_a5a5,
-                i as u64,
-                profile.value_size,
-            )
-        })
+        .map(|i| deterministic_bytes(seed ^ 0xa5a5_a5a5_a5a5_a5a5, i as u64, profile.value_size))
         .collect::<Vec<_>>();
 
     let store = Mvcc::new(BTreeStore::new());
@@ -799,9 +769,8 @@ fn deterministic_bytes(seed: u64, ordinal: u64, len: usize) -> Vec<u8> {
     let mut result = Vec::with_capacity(len);
     let mut block = 0_u64;
     while result.len() < len {
-        let mixed = splitmix64(
-            seed ^ ordinal.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ block.rotate_left(29),
-        );
+        let mixed =
+            splitmix64(seed ^ ordinal.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ block.rotate_left(29));
         let chunk = format!("{mixed:016x}");
         result.extend_from_slice(chunk.as_bytes());
         block = block.wrapping_add(1);

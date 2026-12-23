@@ -101,19 +101,11 @@ impl CatalogCluster {
                 HomeKvRaftNetworkFactory::new(id, bootstrap(), 16, links.clone()).unwrap();
             let store =
                 HomeKvRaftLogStore::open(root.join(format!("catalog-node-{id}.raft"))).unwrap();
-            let state_machine = HomeKvStateMachine::open(
-                root.join(format!("catalog-node-{id}.snapshot")),
-            )
-            .unwrap();
-            let raft = Raft::new(
-                id,
-                config(),
-                factory.clone(),
-                store,
-                state_machine.clone(),
-            )
-            .await
-            .unwrap();
+            let state_machine =
+                HomeKvStateMachine::open(root.join(format!("catalog-node-{id}.snapshot"))).unwrap();
+            let raft = Raft::new(id, config(), factory.clone(), store, state_machine.clone())
+                .await
+                .unwrap();
             factories.insert(id, factory);
             nodes.insert(id, raft);
             state_machines.insert(id, state_machine);
@@ -234,11 +226,17 @@ async fn catalog_group_is_quorum_authoritative_and_recovers_durable_bootstrap() 
 
     let recovered = CatalogCluster::start(root, false).await;
     let recovered_leader = support::authoritative_leader(&recovered.nodes, None).await;
-    assert_eq!(recovered.group(recovered_leader).read().await.unwrap(), committed);
+    assert_eq!(
+        recovered.group(recovered_leader).read().await.unwrap(),
+        committed
+    );
 
     recovered.isolate(recovered_leader);
     let replacement = support::authoritative_leader(&recovered.nodes, Some(recovered_leader)).await;
-    assert_eq!(recovered.group(replacement).read().await.unwrap(), committed);
+    assert_eq!(
+        recovered.group(replacement).read().await.unwrap(),
+        committed
+    );
 
     recovered.isolate(replacement);
     let strong_read = tokio::time::timeout(

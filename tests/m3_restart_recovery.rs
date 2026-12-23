@@ -354,7 +354,6 @@ async fn restart_does_not_apply_durable_uncommitted_suffix() {
     fs::remove_dir_all(root).unwrap();
 }
 
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restarted_former_leader_rejoins_under_current_consensus_authority() {
     let root = unique_test_dir();
@@ -384,9 +383,12 @@ async fn restarted_former_leader_rejoins_under_current_consensus_authority() {
                 .unwrap();
         }
     }
-    bounded("former-leader test bootstrap", nodes[&1].initialize(membership()))
-        .await
-        .unwrap();
+    bounded(
+        "former-leader test bootstrap",
+        nodes[&1].initialize(membership()),
+    )
+    .await
+    .unwrap();
     let former_leader = support::authoritative_leader(&nodes, None).await;
     bounded(
         "write before leader restart",
