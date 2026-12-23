@@ -165,6 +165,14 @@ tuples, unknown fields, type errors and unknown predicates cannot pass.
 A model is limited to 4,096 cases and Axiom's strict EDN limits. A missing
 tuple defers unless an observed violation already denies the model.
 
+## Spec 0009 handoff
+
+The plan records the T4 Rust merge in [#137](https://github.com/stillzhl/homekv/pull/137).
+The T5 evidence pilot admits only `docs/m9-verification-evidence.md`. Run
+`bash symbolics/run next main` to check ancestry. A local gate on a branch
+cannot mark Spec 0009 Verified. That requires all mandatory results on one
+merged main commit and a separate review of any change to the pinned spec.
+
 ## Historical supervised pilot
 
 [plan.edn](plan.edn) now pins the accepted Spec 0009 directory and its task

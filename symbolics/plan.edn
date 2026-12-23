@@ -6,13 +6,18 @@
  :tasks [{:id "M9-T1" :depends-on #{} :merged "a6230c4602cfce4de2e9040839b5efb1c81332a0"}
          {:id "M9-T2" :depends-on #{"M9-T1"} :merged "7685a326e042033b88ac6a13d4d47d3d349e9656"}
          {:id "M9-T3" :depends-on #{"M9-T2"} :merged "122e3fef87e382d4779cbece7728b28c9d6bffb2"}
-         {:id "M9-T4" :depends-on #{"M9-T3"}}
+         {:id "M9-T4" :depends-on #{"M9-T3"} :merged "781be53c5b784ebb2054992628b77ff13bf7dc86"}
          {:id "M9-T5" :depends-on #{"M9-T1" "M9-T2" "M9-T3" "M9-T4"}}]
- :pilot {:id "M9-T4-client-fluent-and-e2e"
-         :parent "M9-T4"
+ :pilot {:id "M9-T5-verification-evidence"
+         :parent "M9-T5"
          :requirements ["REQ-P2-BASE-001" "REQ-P2-BASE-002" "REQ-P2-BASE-003"
                         "REQ-P2-BASE-004" "REQ-P2-BASE-005" "REQ-P2-BASE-006"
-                        "REQ-P2-SDK-001" "REQ-P2-SDK-002" "REQ-P2-SDK-004"
-                        "REQ-P2-SDK-006" "REQ-P2-SDK-007" "REQ-P2-OPS-001"
-                        "REQ-P2-OPS-002"]
-         :files #{"src/client.rs" "tests/m9_client_e2e.rs"}}}
+                        "REQ-P2-WIRE-001" "REQ-P2-WIRE-002" "REQ-P2-WIRE-003"
+                        "REQ-P2-WIRE-004" "REQ-P2-WIRE-005" "REQ-P2-WIRE-006"
+                        "REQ-P2-INGRESS-001" "REQ-P2-INGRESS-002" "REQ-P2-INGRESS-003"
+                        "REQ-P2-INGRESS-004" "REQ-P2-INGRESS-005"
+                        "REQ-P2-SDK-001" "REQ-P2-SDK-002" "REQ-P2-SDK-003"
+                        "REQ-P2-SDK-004" "REQ-P2-SDK-005" "REQ-P2-SDK-006"
+                        "REQ-P2-SDK-007"
+                        "REQ-P2-OPS-001" "REQ-P2-OPS-002"]
+         :files #{"docs/m9-verification-evidence.md"}}}
