@@ -1,11 +1,11 @@
-//! M4-T3: shard-aware routing over the committed placement catalog.
+//! Shared routing hints and the optional Raft catalog resolver.
 //!
 //! The M2 adapter resolves every request against the committed catalog view
 //! before dispatch (spec 0006 §7):
 //!
 //! 1. ingress recomputes the shard identity from every raw key and rejects
 //!    wrong-shard or cross-shard input (REQ-M4-ROUTE-001);
-//! 2. the committed [`PlacementCatalog`] view is read;
+//! 2. the committed `PlacementCatalog` view is read;
 //! 3. a node absent from the committed voters receives
 //!    `STALE_ROUTE_OR_NOT_OWNER` with the best known committed placement
 //!    epoch and an advisory endpoint/leader hint, and the operation is
@@ -26,9 +26,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde_derive::{Deserialize, Serialize};
+#[cfg(feature = "raft")]
 use tokio::sync::RwLock;
 
-use crate::placement::{CatalogState, PlacementCatalog, PlacementEpoch};
+pub type NodeId = u64;
+pub type PlacementEpoch = u64;
+
+#[cfg(feature = "raft")]
+use crate::placement::{CatalogState, PlacementCatalog};
+#[cfg(feature = "raft")]
 use crate::raft::RaftNodeId;
 
 /// Format version of the [`RouteRedirect`] body encoding.
@@ -45,7 +51,7 @@ pub struct RouteRedirect {
     /// Best known committed placement epoch.
     pub route_epoch: PlacementEpoch,
     /// Advisory desired leader for the shard's group, if known.
-    pub leader_hint: Option<RaftNodeId>,
+    pub leader_hint: Option<NodeId>,
     /// Advisory endpoint for the hinted leader, if known.
     pub endpoint_hint: Option<String>,
 }
@@ -80,6 +86,12 @@ pub enum RouteDecision {
     Unavailable,
 }
 
+/// Optional ownership check used by the local request adapter.
+#[async_trait::async_trait]
+pub trait RouteResolver: Send + Sync + 'static {
+    async fn resolve(&self, shard_id: u16) -> RouteDecision;
+}
+
 /// Why a request was redirected or refused at the routing layer.
 ///
 /// Spec 0006 §9 requires "route redirects by cause". The cause set is
@@ -103,10 +115,10 @@ struct RouteRedirectMetricsInner {
 
 /// Atomic redirect counters, shared by handle.
 ///
-/// One handle is shared by every [`CommittedRouteResolver`] serving a node
-/// (the production [`PlacementNode`](crate::placement_node::PlacementNode)
+/// One handle is shared by every `CommittedRouteResolver` serving a node
+/// (the production `PlacementNode`
 /// exposes its handle via
-/// [`route_redirect_metrics`](crate::placement_node::PlacementNode::route_redirect_metrics)),
+/// `route_redirect_metrics`),
 /// so the node's metrics snapshot reports the serving layer's redirects by
 /// cause. Recording is lock-free and never blocks the routing decision.
 #[derive(Clone, Debug, Default)]
@@ -156,6 +168,7 @@ impl RouteRedirectMetrics {
 ///
 /// The catalog handle is shared with the catalog runtime, which publishes
 /// committed views; the resolver only ever reads them.
+#[cfg(feature = "raft")]
 #[derive(Clone)]
 pub struct CommittedRouteResolver {
     node_id: RaftNodeId,
@@ -163,6 +176,7 @@ pub struct CommittedRouteResolver {
     redirect_metrics: RouteRedirectMetrics,
 }
 
+#[cfg(feature = "raft")]
 impl CommittedRouteResolver {
     pub fn new(node_id: RaftNodeId, catalog: Arc<RwLock<PlacementCatalog>>) -> Self {
         Self::with_metrics(node_id, catalog, RouteRedirectMetrics::default())
@@ -240,7 +254,16 @@ impl CommittedRouteResolver {
     }
 }
 
+#[cfg(feature = "raft")]
+#[async_trait::async_trait]
+impl RouteResolver for CommittedRouteResolver {
+    async fn resolve(&self, shard_id: u16) -> RouteDecision {
+        self.resolve(shard_id).await
+    }
+}
+
 #[cfg(test)]
+#[cfg(feature = "raft")]
 mod tests {
     use super::*;
     use crate::placement::{

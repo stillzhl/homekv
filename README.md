@@ -1,8 +1,23 @@
 # HomeKV
 
-**HomeKV is a memory-first, strongly consistent distributed key-value database focused on predictable low latency, high throughput, and rigorous failure semantics.**
+**HomeKV is a memory-first key-value database with standalone storage, strong consistency through Raft and an experimental eventually consistent actor cluster.**
 
 The project started as an in-memory Rust KV store with copy-on-write MVCC, gossip-based membership, a phi-accrual failure detector, and consistent hashing. The next generation of HomeKV is intentionally more database-centric: shard-local execution, replicated state machines, durable consensus, explicit consistency contracts, and reproducible performance engineering.
+
+## Choose a build
+
+The repository pins Rust 1.101.0. Install `protoc` and use rustup to honor the pin.
+The default build retains Raft and gossip. Cargo features are additive.
+
+| Mode | Build command | Serving path |
+| --- | --- | --- |
+| Standalone | `cargo build --locked --no-default-features --bin homekv` | Local gRPC and compact v1, no gossip or replication |
+| Raft | `cargo build --locked --no-default-features --features raft --bin homekv` | `homekv --placement` runs the existing placement composition |
+| Actors | `cargo build --locked --no-default-features --features actor --bin homekv-actor` | Compact v2 byte keys, local acknowledgements, three volatile replicas |
+| Existing defaults | `cargo build --locked` | `homekv --public_host 127.0.0.1` with gossip, plus the placement option |
+
+[Run three Tellus nodes locally](docs/actor-cluster.md) for the actor protocol, conflict rules and limitations.
+The consensus and durability goals below apply to the Raft path.
 
 ## North star
 

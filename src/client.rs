@@ -26,9 +26,13 @@ use crate::data_plane_runtime::{
     serve_stream_v2_with_metrics, DataPlaneV2Metrics, HandlerResponse, HandlerResponseV2,
     RequestHandlerV2, RuntimeLimits,
 };
+#[cfg(feature = "raft")]
 use crate::placement::PlacementEpoch;
-use crate::raft::RaftNodeId;
+#[cfg(feature = "raft")]
+use crate::raft::RaftNodeId as NodeId;
 use crate::routing::RouteRedirect;
+#[cfg(not(feature = "raft"))]
+use crate::routing::{NodeId, PlacementEpoch};
 use crate::storage::{shard_for_key, LOGICAL_SHARD_COUNT};
 
 pub const DEFAULT_CLIENT_RNG_SEED: u64 = 0x484B_5632_5344_4B31;
@@ -1081,8 +1085,8 @@ fn inspect_response_frame_meta(frame: &[u8], in_flight_data: &Mutex<BTreeMap<u64
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShardRouteEntry {
     pub epoch: PlacementEpoch,
-    pub voters: [RaftNodeId; 3],
-    pub leader_hint: Option<RaftNodeId>,
+    pub voters: [NodeId; 3],
+    pub leader_hint: Option<NodeId>,
     pub target_endpoint: String,
     pub voter_endpoints: Vec<String>,
 }
@@ -1098,7 +1102,7 @@ pub enum RedirectApplyOutcome {
 #[derive(Clone, Debug)]
 pub struct ShardRouteCache {
     seed_endpoints: Vec<String>,
-    node_endpoints: BTreeMap<RaftNodeId, String>,
+    node_endpoints: BTreeMap<NodeId, String>,
     routes: BTreeMap<u16, ShardRouteEntry>,
     topology: Option<TopologySnapshot>,
     topology_epoch: PlacementEpoch,

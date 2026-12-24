@@ -1,9 +1,11 @@
 use std::sync::Arc;
+#[cfg(feature = "gossip")]
 use std::time::Duration;
 
 use atomic_counter::{AtomicCounter, RelaxedCounter};
 use clap::Parser;
 use tokio::net::TcpListener;
+#[cfg(feature = "gossip")]
 use tokio::sync::Mutex;
 use tonic::transport::Server;
 use tonic::{Code, Request, Response, Status};
@@ -11,9 +13,13 @@ use tonic::{Code, Request, Response, Status};
 use homekv::data_plane::CodecLimits;
 use homekv::data_plane_adapter::ShardRequestHandler;
 use homekv::data_plane_runtime::{serve_listener, RuntimeLimits};
+#[cfg(feature = "gossip")]
 use homekv::honey_bees::failure_detector::FailureDetectorConfig;
+#[cfg(feature = "gossip")]
 use homekv::honey_bees::server::spawn_gossip;
+#[cfg(feature = "gossip")]
 use homekv::honey_bees::transport::UdpTransport;
+#[cfg(feature = "gossip")]
 use homekv::honey_bees::{GossipConfig, HoneyBee, HoneyBees};
 use homekv::storage::ShardStore;
 
@@ -42,6 +48,7 @@ impl StoreStatus {
 pub struct HomeKvServer {
     store: ShardStore,
     status: StoreStatus,
+    #[cfg(feature = "gossip")]
     _honey_bees: Option<Arc<Mutex<HoneyBees>>>,
 }
 
@@ -50,10 +57,12 @@ impl HomeKvServer {
         HomeKvServer {
             store,
             status: StoreStatus::new(),
+            #[cfg(feature = "gossip")]
             _honey_bees: None,
         }
     }
 
+    #[cfg(feature = "gossip")]
     pub fn with_store_and_honey_bees(store: ShardStore, honey_bees: Arc<Mutex<HoneyBees>>) -> Self {
         HomeKvServer {
             store,
@@ -62,6 +71,7 @@ impl HomeKvServer {
         }
     }
 
+    #[cfg(feature = "gossip")]
     pub fn with_honey_bees(honey_bees: Arc<Mutex<HoneyBees>>) -> Self {
         Self::with_store_and_honey_bees(ShardStore::spawn_default(), honey_bees)
     }
@@ -195,38 +205,49 @@ struct Opt {
     compact_response_queue_capacity: usize,
     // Defines the public host, which other servers will use to
     // reach to this server.
+    #[cfg(feature = "gossip")]
     #[arg(long = "public_host")]
     public_host: String,
     // Defines the gossip port
+    #[cfg(feature = "gossip")]
     #[arg(long = "gossip_port", default_value = "20002")]
     gossip_port: u32,
     // Defines the seed nodes list for gossip
+    #[cfg(feature = "gossip")]
     #[arg(long = "gossip_seeds", default_value = "")]
     gossip_seeds: Vec<String>,
     // Defines the gossip sync interval
+    #[cfg(feature = "gossip")]
     #[arg(long = "gossip_interval", default_value = "500")]
     gossip_interval: u64,
     /// Run the placement-node composition instead of the legacy server:
     /// catalog Raft group, data Raft groups, and per-shard MovementDrivers
     /// with a background drive loop (spec-0006 production wiring).
+    #[cfg(feature = "raft")]
     #[arg(long = "placement", default_value = "false")]
     placement: bool,
     /// Data directory for the placement node's Raft state.
+    #[cfg(feature = "raft")]
     #[arg(long = "placement_data_dir", default_value = "./homekv-placement")]
     placement_data_dir: String,
     /// Shards hosted by this placement node, e.g. "0,1,2" or "0-7".
+    #[cfg(feature = "raft")]
     #[arg(long = "placement_shards", default_value = "0")]
     placement_shards: String,
     /// Node identities hosted by this process, e.g. "1,2,3,4".
+    #[cfg(feature = "raft")]
     #[arg(long = "placement_node_ids", default_value = "1,2,3,4")]
     placement_node_ids: String,
     /// 16-byte cluster identity committed to the catalog at bootstrap.
+    #[cfg(feature = "raft")]
     #[arg(long = "placement_cluster_id", default_value = "homekv-place0001")]
     placement_cluster_id: String,
     /// Drive-loop catalog poll interval in milliseconds.
+    #[cfg(feature = "raft")]
     #[arg(long = "placement_drive_interval_ms", default_value = "1000")]
     placement_drive_interval_ms: u64,
     /// Local-replica reconciliation interval in milliseconds.
+    #[cfg(feature = "raft")]
     #[arg(long = "placement_reconcile_interval_ms", default_value = "5000")]
     placement_reconcile_interval_ms: u64,
 }
@@ -256,6 +277,7 @@ fn compact_limits(opt: &Opt) -> Result<(CodecLimits, RuntimeLimits), Box<dyn std
 }
 
 /// Parse a shard list like "0,1,2" or "0-7" into sorted unique shard ids.
+#[cfg(feature = "raft")]
 fn parse_shards(spec: &str) -> Result<Vec<u16>, Box<dyn std::error::Error>> {
     let mut shards = std::collections::BTreeSet::new();
     for part in spec.split(',') {
@@ -282,6 +304,7 @@ fn parse_shards(spec: &str) -> Result<Vec<u16>, Box<dyn std::error::Error>> {
     Ok(shards.into_iter().collect())
 }
 
+#[cfg(feature = "raft")]
 fn parse_node_ids(spec: &str) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
     let mut ids = Vec::new();
     for part in spec.split(',') {
@@ -300,6 +323,7 @@ fn parse_node_ids(spec: &str) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
 /// `--placement` mode: run the production placement-node composition
 /// (catalog group + data groups + movement drivers + drive loop) until
 /// Ctrl-C.
+#[cfg(feature = "raft")]
 async fn run_placement(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
     use homekv::placement_node::{PlacementNode, PlacementNodeConfig};
     use std::time::Duration;
@@ -338,6 +362,7 @@ async fn run_placement(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opt = Opt::parse();
 
+    #[cfg(feature = "raft")]
     if opt.placement {
         return run_placement(opt).await;
     }
@@ -345,24 +370,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let server_addr = format!("{}:{}", opt.host, opt.port).parse()?;
     let compact_addr: std::net::SocketAddr =
         format!("{}:{}", opt.compact_host, opt.compact_port).parse()?;
-    let gossip_addr = format!("{}:{}", opt.public_host, opt.gossip_port).parse()?;
     let (codec_limits, runtime_limits) = compact_limits(&opt)?;
 
-    let node = HoneyBee::new(gossip_addr);
-    let config = GossipConfig {
-        node,
-        cluster_id: "HOMEKV-1".to_string(),
-        gossip_interval: Duration::from_millis(opt.gossip_interval),
-        listen_addr: gossip_addr,
-        seed_nodes: opt.gossip_seeds.clone(),
-        failure_detector_config: FailureDetectorConfig::default(),
-        is_ready_predicate: None,
-    };
-    let gossip_handler = spawn_gossip(config, Vec::new(), &UdpTransport).await?;
-    let honey_bees = gossip_handler.honey_bees();
-
     let store = ShardStore::spawn_default();
-    let homekv = HomeKvServer::with_store_and_honey_bees(store.clone(), honey_bees);
+    #[cfg(not(feature = "gossip"))]
+    let homekv = HomeKvServer::with_store(store.clone());
+    #[cfg(feature = "gossip")]
+    let homekv = {
+        let gossip_addr = format!("{}:{}", opt.public_host, opt.gossip_port).parse()?;
+        let node = HoneyBee::new(gossip_addr);
+        let config = GossipConfig {
+            node,
+            cluster_id: "HOMEKV-1".to_string(),
+            gossip_interval: Duration::from_millis(opt.gossip_interval),
+            listen_addr: gossip_addr,
+            seed_nodes: opt.gossip_seeds.clone(),
+            failure_detector_config: FailureDetectorConfig::default(),
+            is_ready_predicate: None,
+        };
+        let gossip_handler = spawn_gossip(config, Vec::new(), &UdpTransport).await?;
+        let honey_bees = gossip_handler.honey_bees();
+
+        HomeKvServer::with_store_and_honey_bees(store.clone(), honey_bees)
+    };
     let compact_handler = Arc::new(ShardRequestHandler::local(store.clone()));
     let compact_listener = TcpListener::bind(compact_addr).await?;
     let compact_task = tokio::spawn(serve_listener(

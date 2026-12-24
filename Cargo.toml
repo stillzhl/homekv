@@ -4,6 +4,12 @@ version = "0.3.0"
 edition = "2021"
 authors = ["hailizhang <zhanghighly@gmail.com>"]
 
+[features]
+default = ["raft", "gossip"]
+raft = ["dep:openraft"]
+gossip = ["dep:cool-id-generator", "dep:tokio-stream"]
+actor = ["dep:tellus"]
+
 [dependencies]
 tonic = "0.12.1"
 prost = "0.13.1"
@@ -24,15 +30,16 @@ tokio = { version = "1.39.2", features = [
     "macros",
     "time",
 ] }
-tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-stream = { optional = true, version = "0.1", features = ["sync"] }
 tracing = "0.1"
 async-trait = "0.1"
 anyhow = "1.0.86"
 rand = { version = "0.8", features = ["small_rng"] }
 md-5 = "0.10.6"
-cool-id-generator = "1.0.1"
+cool-id-generator = { version = "1.0.1", optional = true }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-openraft = { version = "=0.9.25", features = ["serde", "storage-v2"] }
+tellus = { version = "0.6.0", optional = true }
+openraft = { optional = true, version = "=0.9.25", features = ["serde", "storage-v2"] }
 
 [build-dependencies]
 tonic-build = "0.12.1"
@@ -56,10 +63,12 @@ path = "src/bin/hkvmem.rs"
 [[bin]]
 name = "hkvm3bench"
 path = "src/bin/hkvm3bench.rs"
+required-features = ["raft"]
 
 [[bin]]
 name = "hkvwal"
 path = "src/bin/hkvwal.rs"
+required-features = ["raft"]
 
 # Faster local iteration: keep line tables for useful backtraces, but skip
 # full debuginfo (variable inspection) in dev/test builds. This speeds up
@@ -78,3 +87,125 @@ inherits = "release"
 lto = false
 codegen-units = 256
 incremental = true
+
+[[bin]]
+name = "hkvm4bench"
+path = "src/bin/hkvm4bench.rs"
+required-features = ["raft"]
+
+[[bin]]
+name = "homekv-actor"
+path = "src/bin/homekv-actor.rs"
+required-features = ["actor"]
+
+[[test]]
+name = "m3_leader_failover"
+required-features = ["raft"]
+
+[[test]]
+name = "m3_linearizable_history"
+required-features = ["raft"]
+
+[[test]]
+name = "m3_observability"
+required-features = ["raft"]
+
+[[test]]
+name = "m3_replicated_serving"
+required-features = ["raft"]
+
+[[test]]
+name = "m3_restart_recovery"
+required-features = ["raft"]
+
+[[test]]
+name = "m3_snapshot_catchup"
+required-features = ["raft"]
+
+[[test]]
+name = "m3_three_node_election"
+required-features = ["raft"]
+
+[[test]]
+name = "m3_three_node_replicated_crud"
+required-features = ["raft"]
+
+[[test]]
+name = "m4_catalog_group"
+required-features = ["raft"]
+
+[[test]]
+name = "m4_data_group_corruption"
+required-features = ["raft"]
+
+[[test]]
+name = "m4_failure_matrix"
+required-features = ["raft"]
+
+[[test]]
+name = "m4_group_runtime_matrix"
+required-features = ["raft"]
+
+[[test]]
+name = "m4_mapping_catalog_matrix"
+required-features = ["raft"]
+
+[[test]]
+name = "m4_movement_matrix"
+required-features = ["raft"]
+
+[[test]]
+name = "m4_observability_matrices"
+required-features = ["raft"]
+
+[[test]]
+name = "m4_placement_node"
+required-features = ["raft"]
+
+[[test]]
+name = "m4_routing_histories"
+required-features = ["raft"]
+
+[[test]]
+name = "m5_corruption"
+required-features = ["raft"]
+
+[[test]]
+name = "m5_recovery_and_wal_tool"
+required-features = ["raft"]
+
+[[test]]
+name = "m5_snapshot_admission"
+required-features = ["raft"]
+
+[[test]]
+name = "m5_snapshot_hardening"
+required-features = ["raft"]
+
+[[test]]
+name = "m8_data_model_replicated"
+required-features = ["raft"]
+
+[[test]]
+name = "m8_deterministic_ttl"
+required-features = ["raft"]
+
+[[test]]
+name = "m8_idempotency_and_metrics"
+required-features = ["raft"]
+
+[[test]]
+name = "m9_client_core"
+required-features = ["raft"]
+
+[[test]]
+name = "m9_client_e2e"
+required-features = ["raft"]
+
+[[test]]
+name = "m9_protocol_v2_ingress"
+required-features = ["raft"]
+
+[[test]]
+name = "actor_cluster"
+required-features = ["actor"]

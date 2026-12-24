@@ -4,7 +4,7 @@ use homekv::storage::{BTreeStore, Mvcc, Store};
 use serde_derive::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
-use std::net::{TcpListener, UdpSocket};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -327,18 +327,21 @@ async fn measure_server_case(
     settle_ms: u64,
 ) -> Result<MemoryMeasurement> {
     let port = free_tcp_port()?;
-    let gossip_port = free_udp_port()?;
     let endpoint = format!("http://127.0.0.1:{port}");
 
-    let mut child = Command::new(homekv_bin)
+    let mut server = Command::new(homekv_bin);
+    server
         .arg("--host")
         .arg("127.0.0.1")
         .arg("--port")
-        .arg(port.to_string())
+        .arg(port.to_string());
+    #[cfg(feature = "gossip")]
+    server
         .arg("--public_host")
         .arg("127.0.0.1")
         .arg("--gossip_port")
-        .arg(gossip_port.to_string())
+        .arg(free_udp_port()?.to_string());
+    let mut child = server
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -527,8 +530,9 @@ fn free_tcp_port() -> Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
+#[cfg(feature = "gossip")]
 fn free_udp_port() -> Result<u16> {
-    let socket = UdpSocket::bind("127.0.0.1:0")?;
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
     Ok(socket.local_addr()?.port())
 }
 

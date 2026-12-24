@@ -7,7 +7,7 @@ pub use crate::data_plane_runtime::TopologyProvider;
 use crate::data_plane_runtime::{
     HandlerResponse, HandlerResponseV2, RequestHandler, RequestHandlerV2,
 };
-use crate::routing::{CommittedRouteResolver, RouteDecision};
+use crate::routing::{RouteDecision, RouteResolver};
 use crate::storage::{shard_for_key, Mutation, ShardEngineError, ShardStore};
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -44,7 +44,7 @@ impl TopologyProvider for StaticTopologyProvider {
 pub struct ShardRequestHandler<R = LocalRouteHints> {
     store: ShardStore,
     route_hints: Arc<R>,
-    route_resolver: Option<CommittedRouteResolver>,
+    route_resolver: Option<Arc<dyn RouteResolver>>,
     clock: Arc<dyn Clock>,
     topology_provider: Option<Arc<dyn TopologyProvider>>,
 }
@@ -69,8 +69,8 @@ impl<R: RouteHintProvider> ShardRequestHandler<R> {
     /// Attach a committed catalog resolver (M4-T3). When present, every
     /// request is resolved against the committed placement before dispatch;
     /// the resolver supersedes the advisory [`RouteHintProvider`].
-    pub fn with_route_resolver(mut self, resolver: CommittedRouteResolver) -> Self {
-        self.route_resolver = Some(resolver);
+    pub fn with_route_resolver(mut self, resolver: impl RouteResolver) -> Self {
+        self.route_resolver = Some(Arc::new(resolver));
         self
     }
 
@@ -253,10 +253,14 @@ pub fn status_for_engine_error(error: &ShardEngineError) -> Status {
 mod tests {
     use super::*;
     use crate::data_plane::{Mutation as WireMutation, RequestBody};
+    #[cfg(feature = "raft")]
     use crate::placement::{CatalogCommand, CatalogResponse, EligibleNode, PlacementCatalog};
+    #[cfg(feature = "raft")]
     use crate::raft::RaftNodeId;
+    #[cfg(feature = "raft")]
     use crate::routing::{CommittedRouteResolver, RouteRedirect};
     use crate::storage::{shard_for_key, ShardId, LOGICAL_SHARD_COUNT};
+    #[cfg(feature = "raft")]
     use tokio::sync::RwLock;
 
     fn request(id: u64, shard_id: u16, body: RequestBody) -> Request {
@@ -459,8 +463,10 @@ mod tests {
 
     // ---- M4-T3 committed routing tests ----
 
+    #[cfg(feature = "raft")]
     const ROUTE_CLUSTER_ID: [u8; 16] = *b"homekv-m4-t3rtes";
 
+    #[cfg(feature = "raft")]
     fn route_node(node_id: RaftNodeId, endpoint: &str) -> EligibleNode {
         EligibleNode {
             node_id,
@@ -469,6 +475,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "raft")]
     fn route_catalog(nodes: Vec<EligibleNode>) -> PlacementCatalog {
         let mut catalog = PlacementCatalog::default();
         assert_eq!(
@@ -483,6 +490,7 @@ mod tests {
         catalog
     }
 
+    #[cfg(feature = "raft")]
     fn three_node_catalog() -> PlacementCatalog {
         route_catalog(vec![
             route_node(1, "n1"),
@@ -491,6 +499,7 @@ mod tests {
         ])
     }
 
+    #[cfg(feature = "raft")]
     fn routed_handler(
         node_id: RaftNodeId,
         catalog: PlacementCatalog,
@@ -501,6 +510,7 @@ mod tests {
         (handler, store)
     }
 
+    #[cfg(feature = "raft")]
     #[tokio::test]
     async fn wrong_shard_is_rejected_before_routing() {
         // Even a committed voter never consults routing state for bad input.
@@ -524,6 +534,7 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    #[cfg(feature = "raft")]
     #[tokio::test]
     async fn cross_shard_batch_is_rejected_before_routing() {
         let (handler, store) = routed_handler(1, three_node_catalog());
@@ -558,6 +569,7 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    #[cfg(feature = "raft")]
     #[tokio::test]
     async fn non_member_receives_redirect_and_applies_nothing() {
         let (handler, store) = routed_handler(99, three_node_catalog());
@@ -588,6 +600,7 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    #[cfg(feature = "raft")]
     #[tokio::test]
     async fn member_serves_locally_through_resolver() {
         let (handler, store) = routed_handler(1, three_node_catalog());
@@ -614,6 +627,7 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    #[cfg(feature = "raft")]
     #[tokio::test]
     async fn uninitialized_catalog_is_unavailable() {
         let (handler, store) = routed_handler(1, PlacementCatalog::default());
@@ -627,6 +641,7 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    #[cfg(feature = "raft")]
     #[tokio::test]
     async fn redirect_then_retry_on_member_preserves_idempotent_write() {
         let catalog = three_node_catalog();
@@ -658,6 +673,7 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    #[cfg(feature = "raft")]
     #[tokio::test]
     async fn concurrent_multi_shard_history_during_route_refresh() {
         // Verification §6: concurrent GET/SET across shards while the
@@ -770,6 +786,7 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    #[cfg(feature = "raft")]
     #[tokio::test]
     async fn v2_local_handler_enforces_pre_routing_shard_clock_dedup_domain_error_and_topology() {
         use crate::data_model::{
