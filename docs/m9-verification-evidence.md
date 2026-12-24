@@ -27,6 +27,12 @@ Both runs used [Axiom `4debfa2`](https://github.com/stillzhl/Axiom/commit/4debfa
 
 The first candidate run overlapped other builds and regression work. It passed 607 tests and failed `concurrent_multi_shard_histories_linearize_during_route_refresh` at `BeginMovement` with `ConsensusUnavailable`. The isolated full run passed all 608 tests, including that history. Three further targeted runs each passed the history and pagination tests. The WAL regression passed ten further runs. The default-concurrency full rerun also passed all 608 tests. The evidence cannot explain the transient catalog error or the difference between the 1,024-group runs.
 
+### Follow-up on the first PR run
+
+[GitHub Actions](https://github.com/stillzhl/homekv/actions/runs/51475699381/job/159075670705) observed an M3 cancellation race on the original PR head. The write was visible in the state machine while the detached Raft task still held its only admission permit. The final read returned `Overloaded`. The [fixture](../tests/m3_replicated_serving.rs) now waits for admission before cancelling and for the slot to drain before the final read, within the original bounds. Both overload assertions and all final metrics and read-back checks remain in force.
+
+The correction changes only the fixture and this note. The production and controller trees remain those of `c4ceab0`. The corrected cancellation test passed 25 consecutive runs of `cargo test --locked --test m3_replicated_serving admitted_write_survives_transport_future_cancellation -- --exact` (combined log SHA-256 `47163750548e48741f04c1c59cbcccae18385b793bc1672c46216f9d07d9b58f`). Both tests in that target also passed. These follow-up checks are separate from the initial evidence archive.
+
 ## How the formal gate caught the failures
 
 Commit `41672f4` introduced the [AXL reference model](../symbolics/models/client_e2e.axl), [client probe](../symbolics/probes/client_e2e.rs) and stronger [WAL check](../symbolics/models/wal.edn) before the production fixes. The pinned AXL evaluator computes the counter state and cached result for each logical token. A fresh token advances the counter. A repeated token returns its earlier result across election or movement. The module emits 18 required measurements and predicates. The Rust probe supplies observations. A missing measurement defers the decision and the checker tests mutate each measurement separately to require denial.

@@ -299,21 +299,21 @@ async fn admitted_write_survives_transport_future_cancellation() {
             ))
             .await
     });
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    transport.abort();
-    assert!(transport.await.unwrap_err().is_cancelled());
-
     let admission_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-    loop {
-        if handler.metrics().admission_current == 1 {
-            break;
-        }
+    while handler.metrics().admission_current != 1 {
         assert!(
             tokio::time::Instant::now() < admission_deadline,
-            "detached consensus work did not retain its admission slot"
+            "write never acquired its admission slot"
         );
         tokio::task::yield_now().await;
     }
+    transport.abort();
+    assert!(transport.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        handler.metrics().admission_current,
+        1,
+        "detached consensus work did not retain its admission slot"
+    );
     let overloaded = handler
         .handle(request(
             12,
@@ -360,6 +360,16 @@ async fn admitted_write_survives_transport_future_cancellation() {
             "admitted write was revoked when the transport future was cancelled"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Apply can be visible before the detached client_write future returns
+    // its sole permit. Require both events within the same five-second bound.
+    while handler.metrics().admission_current != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "detached write did not release its admission slot"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
     let read = handler
