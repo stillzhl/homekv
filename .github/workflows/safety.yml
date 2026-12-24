@@ -2,7 +2,7 @@ name: Distributed safety
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, "codex/**"]
   merge_group:
     types: [checks_requested]
   push:
