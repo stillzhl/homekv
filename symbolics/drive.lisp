@@ -255,12 +255,13 @@
                "models/corruption.edn" "models/recovery_ops.edn" "models/data_model.edn"
                "models/shard_engine.edn" "models/replicated_data.edn" "models/deterministic_ttl.edn"
                "models/idempotency_and_metrics.edn" "models/protocol_v2_wire.edn"
-               "models/protocol_v2_ingress.edn" "models/client_sdk.edn" "models/client_e2e.axl"
+               "models/protocol_v2_ingress.edn" "models/client_sdk.edn" "models/client_e2e.axl" "models/actor.axl"
+               "models/builds.edn"
                "probes/observations.rs" "probes/wal.rs" "probes/snapshot_lifecycle.rs"
                "probes/corruption.rs" "probes/recovery_ops.rs" "probes/data_model.rs"
                "probes/shard_engine.rs" "probes/replicated_data.rs" "probes/deterministic_ttl.rs"
                "probes/idempotency_and_metrics.rs" "probes/protocol_v2_wire.rs"
-               "probes/protocol_v2_ingress.rs" "probes/client_sdk.rs" "probes/client_e2e.rs"
+               "probes/protocol_v2_ingress.rs" "probes/client_sdk.rs" "probes/client_e2e.rs" "probes/actor.rs"
                "probes/structure/Cargo.toml" "probes/structure/Cargo.lock"
                "probes/structure/src/imports.rs" "probes/structure/src/main.rs"))
            (recipe

@@ -1,0 +1,53 @@
+;;; One replicated byte register. A write ticks the largest observed clock
+;;; for this key. The writer breaks concurrent ties. Reuse of a stamp after
+;;; volatile restart is resolved by tombstone, then lexicographic bytes.
+;;; The finite history uses one-byte positive payloads, 0 denotes absence.
+(def empty-key {:tick 0 :writer 0 :value 0})
+(defn write-key [old writer value]
+  {:tick (+ 1 (get old :tick)) :writer writer :value value})
+(defn join-key [a b]
+  (cond
+    (> (get a :tick) (get b :tick)) a
+    (< (get a :tick) (get b :tick)) b
+    (> (get a :writer) (get b :writer)) a
+    (< (get a :writer) (get b :writer)) b
+    (= (get a :value) 0) a
+    (= (get b :value) 0) b
+    (> (get a :value) (get b :value)) a
+    :else b))
+
+(def a (write-key empty-key 1 11))
+(def b (write-key empty-key 2 22))
+(def ab (join-key a b))
+(def ba (join-key b a))
+(def c (join-key (join-key empty-key b) a))
+(def deleted (write-key ab 1 0))
+(def concurrent (write-key c 3 33))
+(def newer (write-key (join-key ba deleted) 2 44))
+(def final-delete (write-key (join-key deleted newer) 1 0))
+(def missing-delete (write-key empty-key 3 0))
+(def reboot (write-key empty-key 1 55))
+
+(def trace
+  [["partition.a" a] ["partition.b" b] ["partition.c" empty-key]
+   ["heal.a" ab] ["heal.b" ba] ["heal.c" c]
+   ["duplicate" (join-key c b)]
+   ["delete" (join-key ba deleted)]
+   ["concurrent" (join-key concurrent deleted)]
+   ["observed-clock" (join-key concurrent newer)]
+   ["stale-delete" (join-key newer deleted)]
+   ["final.a" final-delete] ["final.b" (join-key newer final-delete)]
+   ["final.c" (join-key (join-key newer final-delete) concurrent)]
+   ["missing-delete" (join-key missing-delete a)]
+   ["restart.a" (join-key reboot a)] ["restart.b" (join-key a reboot)]
+   ["restart.delete" (join-key reboot (write-key empty-key 1 0))]])
+
+(defn rule [row]
+  (let [name (first row) value (get (second row) :value)]
+    {:id (str "actor/" name)
+     :assert [:implies [:= :measurement name] [:= :value value]]}))
+
+{:schema/version 1 :id "homekv/actor-register"
+ :domains {:measurement (vec (map first trace))}
+ :observations {:value :nat}
+ :invariants (vec (map rule trace))}

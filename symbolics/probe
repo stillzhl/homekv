@@ -19,7 +19,8 @@ test ! -e tests/nomos_idempotency_and_metrics.rs
 test ! -e tests/nomos_protocol_v2_wire.rs
 test ! -e tests/nomos_protocol_v2_ingress.rs
 test ! -e tests/nomos_client_sdk.rs
-trap 'rm -f tests/nomos_probe.rs tests/nomos_wal.rs tests/nomos_snapshot_lifecycle.rs tests/nomos_corruption.rs tests/nomos_recovery_ops.rs tests/nomos_data_model.rs tests/nomos_shard_engine.rs tests/nomos_replicated_data.rs tests/nomos_deterministic_ttl.rs tests/nomos_idempotency_and_metrics.rs tests/nomos_protocol_v2_wire.rs tests/nomos_protocol_v2_ingress.rs tests/nomos_client_sdk.rs' EXIT
+test ! -e tests/nomos_actor.rs
+trap 'rm -f tests/nomos_probe.rs tests/nomos_wal.rs tests/nomos_snapshot_lifecycle.rs tests/nomos_corruption.rs tests/nomos_recovery_ops.rs tests/nomos_data_model.rs tests/nomos_shard_engine.rs tests/nomos_replicated_data.rs tests/nomos_deterministic_ttl.rs tests/nomos_idempotency_and_metrics.rs tests/nomos_protocol_v2_wire.rs tests/nomos_protocol_v2_ingress.rs tests/nomos_client_sdk.rs tests/nomos_actor.rs' EXIT
 cp "$here/probes/observations.rs" tests/nomos_probe.rs
 cp "$here/probes/wal.rs" tests/nomos_wal.rs
 cp "$here/probes/snapshot_lifecycle.rs" tests/nomos_snapshot_lifecycle.rs
@@ -32,10 +33,29 @@ cp "$here/probes/deterministic_ttl.rs" tests/nomos_deterministic_ttl.rs
 cp "$here/probes/idempotency_and_metrics.rs" tests/nomos_idempotency_and_metrics.rs
 cp "$here/probes/protocol_v2_wire.rs" tests/nomos_protocol_v2_wire.rs
 cp "$here/probes/protocol_v2_ingress.rs" tests/nomos_protocol_v2_ingress.rs
+cp "$here/probes/actor.rs" tests/nomos_actor.rs
 cp "$here/probes/client_sdk.rs" tests/nomos_client_sdk.rs
 cat "$here/probes/client_e2e.rs" >> tests/nomos_client_sdk.rs
+observe_build() {
+  local mode=$1
+  shift
+  cargo tree --locked -e normal --prefix none --format '{p}' "$@" >"$out/$mode.tree"
+  printf '{:mode "%s" :dependencies #{' "$mode"
+  awk '$1 ~ /^(openraft|tellus|cool-id-generator)$/ && !seen[$1]++ {printf "\"%s\" ", $1}' "$out/$mode.tree"
+  echo '}}'
+}
+{
+  echo '['
+  observe_build standalone --no-default-features
+  observe_build default
+  observe_build raft --no-default-features --features raft
+  observe_build actor --no-default-features --features actor
+  observe_build combined --all-features
+  echo ']'
+} >"$out/builds.edn"
+
 cargo run --quiet --locked --manifest-path "$here/probes/structure/Cargo.toml" -- "$PWD/src" "$out/architecture.edn" >"$out/structure.edn"
-cargo test --locked --test nomos_probe --test nomos_wal --test nomos_snapshot_lifecycle --test nomos_corruption --test nomos_recovery_ops --test nomos_data_model --test nomos_shard_engine --test nomos_replicated_data --test nomos_deterministic_ttl --test nomos_idempotency_and_metrics --test nomos_protocol_v2_wire --test nomos_protocol_v2_ingress --test nomos_client_sdk nomos_ -- --test-threads=1 >"$out/probes.log" 2>&1 || {
+cargo test --locked --features actor --test nomos_actor --test nomos_probe --test nomos_wal --test nomos_snapshot_lifecycle --test nomos_corruption --test nomos_recovery_ops --test nomos_data_model --test nomos_shard_engine --test nomos_replicated_data --test nomos_deterministic_ttl --test nomos_idempotency_and_metrics --test nomos_protocol_v2_wire --test nomos_protocol_v2_ingress --test nomos_client_sdk nomos_ -- --test-threads=1 >"$out/probes.log" 2>&1 || {
   tail -40 "$out/probes.log" >&2
   exit 4
 }

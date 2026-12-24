@@ -668,7 +668,7 @@
          (local-metrics (funcall t-find-row (axv:make-ax-str "local-adapter") (axv:make-ax-str "fixed-metrics-series")))
          (place-metrics (funcall t-find-row (axv:make-ax-str "placement-multi-group") (axv:make-ax-str "fixed-metrics-series"))))
     (is (clj-= (axv:make-ax-int 12) (clj-count t-rows)))
-    (is (clj-= (axv:make-ax-int 17) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:make-ax-int 19) (clj-count hkv-models:*models*)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (hkv-rel:check t-spec t-rows))))
     (is (clj-= (axv:make-ax-str "REQ-P2-WIRE-001/v1-v2-stream-multiplexing") (violated (axv:make-ax-str "protocol_v2_ingress") (clj-assoc local-mux (axv:kw "v1-ok") axv:+false+))))
     (is (clj-= (axv:make-ax-str "REQ-P2-WIRE-001/v1-v2-stream-multiplexing") (violated (axv:make-ax-str "protocol_v2_ingress") (clj-assoc place-mux (axv:kw "v2-ok") axv:+false+))))
@@ -728,7 +728,7 @@
          (sim-dst (funcall t-find-row (axv:make-ax-str "sim-transport") (axv:make-ax-str "dst-purity-and-fixed-metrics")))
          (tcp-dst (funcall t-find-row (axv:make-ax-str "tcp-loopback") (axv:make-ax-str "dst-purity-and-fixed-metrics"))))
     (is (clj-= (axv:make-ax-int 12) (clj-count t-rows)))
-    (is (clj-= (axv:make-ax-int 17) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:make-ax-int 19) (clj-count hkv-models:*models*)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (hkv-rel:check t-spec t-rows))))
     (is (clj-= (axv:make-ax-str "REQ-P2-SDK-003/pipelined-cancel-safety") (violated (axv:make-ax-str "client_sdk") (clj-assoc sim-pipe (axv:kw "in-flight-at-rest") (axv:make-ax-int 1)))))
     (is (clj-= (axv:make-ax-str "REQ-P2-SDK-003/pipelined-cancel-safety") (violated (axv:make-ax-str "client_sdk") (clj-assoc tcp-route (axv:kw "in-flight-at-rest") (axv:make-ax-int 1)))))
@@ -797,3 +797,35 @@
         (loop for key across keys
               for bad in '(0 1 1 0 0 0 2 2 2 0 0 2 1 1 1 0 33 31)
               do (is (axv:kw-is (result (list (row key bad))) nil "deny")))))))
+
+(deftest actor-register-reference
+  ;; Require the complete history. Each wrong result must independently deny.
+  (let* ((spec (hkv-models::model "actor"))
+         (keys (axv:ax-vec-items (axv:ax-map-get-kw
+                                 (axv:ax-map-get-kw spec "domains") "measurement")))
+         (values '(11 22 0 22 22 22 22 0 33 44 44 0 0 0 0 55 55 0)))
+    (labels ((result (rows)
+               (axv:ax-map-get-kw (hkv-rel:check spec (axv:seq->ax-vec rows)) "result"))
+             (row (key value)
+               (axv:ax-map-of "measurement" key "value" (axv:make-ax-int value))))
+      (let ((rows (map 'list #'row keys values)))
+        (is (= (length keys) (length values)))
+        (is (axv:kw-is (result rows) nil "allow"))
+        (is (axv:kw-is (result (rest rows)) nil "defer"))
+        (loop for key across keys for value in values
+              do (is (axv:kw-is (result (list (row key (1+ value)))) nil "deny")))))))
+
+(deftest separate-builds
+  (let ((model (axv:make-ax-str "builds"))
+        (raft (axv:make-ax-str "openraft"))
+        (tellus (axv:make-ax-str "tellus")))
+    (labels ((violation (mode imports)
+               (violated model (axv:ax-map-of "mode" (axv:make-ax-str mode)
+                                              "dependencies" imports))))
+      (is (clj-= (axv:make-ax-str "build/standalone")
+                 (violation "standalone" (axv:ax-set-of tellus))))
+      (is (clj-= (axv:make-ax-str "build/actor")
+                 (violation "actor" (axv:ax-set-of tellus raft))))
+      (is (clj-= (axv:make-ax-str "build/raft")
+                 (violation "raft" (axv:ax-set-of))))
+      (is (clj-nil-p (violation "actor" (axv:ax-set-of tellus)))))))

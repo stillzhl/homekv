@@ -1,0 +1,16 @@
+;; Cargo's resolved normal dependency graph, projected onto the two
+;; replication engines and the legacy gossip-only ID generator.
+{:schema/version 1 :id "homekv/cluster-builds"
+ :domains {:mode ["standalone" "default" "raft" "actor" "combined"]}
+ :observations {:dependencies :names}
+ :invariants
+ [{:id "build/standalone"
+   :assert [:implies [:= :mode "standalone"] [:= :dependencies #{}]]}
+  {:id "build/default"
+   :assert [:implies [:= :mode "default"] [:= :dependencies #{"openraft" "cool-id-generator"}]]}
+  {:id "build/raft"
+   :assert [:implies [:= :mode "raft"] [:= :dependencies #{"openraft"}]]}
+  {:id "build/actor"
+   :assert [:implies [:= :mode "actor"] [:= :dependencies #{"tellus"}]]}
+  {:id "build/combined"
+   :assert [:implies [:= :mode "combined"] [:= :dependencies #{"openraft" "tellus" "cool-id-generator"}]]}]}

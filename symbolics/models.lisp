@@ -17,12 +17,12 @@
   '("architecture" "structure" "requests" "snapshot" "snapshot_lifecycle"
     "wal" "corruption" "recovery_ops" "data_model" "shard_engine"
     "replicated_data" "deterministic_ttl" "idempotency_and_metrics"
-    "protocol_v2_wire" "protocol_v2_ingress" "client_sdk" "client_e2e"))
+    "protocol_v2_wire" "protocol_v2_ingress" "client_sdk" "client_e2e" "actor" "builds"))
 
 (defun model-path (name)
   (merge-pathnames (make-pathname :directory '(:relative "models")
                                   :name name
-                                  :type (if (string= name "client_e2e") "axl" "edn"))
+                                  :type (if (member name '("client_e2e" "actor") :test #'string=) "axl" "edn"))
                    *here*))
 
 (defun observation-path (dir name)
