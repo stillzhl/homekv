@@ -115,13 +115,42 @@ protobuf-compiler` or from
 https://github.com/protocolbuffers/protobuf/releases).
 
 ```bash
+# Default build (compiles cluster-raft + cluster-actor + legacy gossip)
 cargo build --release
+
+# Pure single-node build (zero openraft, zero tellus, zero gossip)
+cargo build --release --no-default-features
+
+# Actor-model distributed build (tellus-rs, zero openraft)
+cargo build --release --no-default-features --features cluster-actor
+
+# Traditional Raft consistency-core build (OpenRaft, zero tellus)
+cargo build --release --no-default-features --features cluster-raft
 ```
 
 Run the server:
 
 ```bash
-./target/release/homekv -h 127.0.0.1 -p 20001
+# Single-node mode
+./target/release/homekv --cluster_mode single -h 127.0.0.1 -p 20001 --compact_port 20003
+
+# Actor-model cluster mode — strongly consistent (per-shard fenced primary +
+# Bodega Roster Leases for 0-RTT local reads, 1-RTT writes, and durable
+# tellus::persistence WAL/snapshots; use mTLS in prod)
+./target/release/homekv --cluster_mode actor --actor_node_id 1 \
+  --actor_region us-east-1 --actor_zone us-east-1a \
+  --actor_bind 127.0.0.1:21001 --actor_rf 3 \
+  --actor_write_consistency linearizable --actor_read_consistency linearizable \
+  --actor_read_lease_scope all-replicas --actor_routing forward \
+  --actor_data_dir ./homekv-actor --actor_snapshot_interval 128 \
+  --actor_insecure_dev_tls
+# Optional: --actor_no_fsync disables fsync on local dev/bench runs.
+
+# Optional tunable HLC LWW mode for AP multi-region workloads:
+#   --actor_write_consistency local-quorum --actor_read_consistency local-one
+
+# Traditional Raft / Placement mode
+./target/release/homekv --cluster_mode raft --placement_data_dir ./homekv-placement
 ```
 
 Use the CLI:

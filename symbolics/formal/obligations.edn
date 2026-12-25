@@ -8,10 +8,18 @@
           "no-minority-barrier" "quorum-intersection-0" "restart-prefix-0"
           "quorum-intersection-1" "restart-prefix-1" "apply-agreement-0-1"
           "quorum-intersection-2" "restart-prefix-2" "apply-agreement-0-2"
-          "apply-agreement-1-2" "rust-install-equivalence" "rust-install-retry"]
- :witnesses ["reachable" "timeout-then-commit" "timeout-then-replace"]
+          "apply-agreement-1-2" "rust-install-equivalence" "rust-install-retry"
+          "actor-sublease-non-overlap" "actor-primary-fence-non-overlap"
+          "actor-reboot-guard-non-overlap" "actor-init" "actor-fence-elect"
+          "actor-slot-accept" "actor-slot-commit" "actor-sublease-grant"
+          "actor-crash-reopen" "actor-no-split-brain"
+          "actor-bodega-read-linearizable" "actor-recovery-quorum-safety"]
+ :witnesses ["reachable" "timeout-then-commit" "timeout-then-replace"
+             "actor-0rtt-backup-read-reachable" "actor-crash-reboot-failover-reachable"]
  :mutants ["bad-election" "bad-commit" "bad-read" "bad-ack"
-            "bad-restart" "bad-term-only"]
+            "bad-restart" "bad-term-only"
+            "bad-actor-same-node-zero-guard" "bad-actor-delayed-clear-dirty"
+            "bad-actor-unpersisted-promise" "bad-actor-zero-drift-margin"]
  :requirements {"specs/0001-homekv-v1/requirements.md" "22f8d4163e3e022e68b1dbb36c376d842e5f7ab8"
                 "specs/0005-three-node-openraft/requirements.md" "22839371d9f513a568609b70e82575c1a2a7211b"
                 "specs/0006-multi-raft-placement/requirements.md" "a96df8cd3a1859ed4a8143982dc3b8c3cdad2492"

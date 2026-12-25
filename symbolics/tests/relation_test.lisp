@@ -668,7 +668,7 @@
          (local-metrics (funcall t-find-row (axv:make-ax-str "local-adapter") (axv:make-ax-str "fixed-metrics-series")))
          (place-metrics (funcall t-find-row (axv:make-ax-str "placement-multi-group") (axv:make-ax-str "fixed-metrics-series"))))
     (is (clj-= (axv:make-ax-int 12) (clj-count t-rows)))
-    (is (clj-= (axv:make-ax-int 17) (clj-count hkv-models:*models*)))
+    (is (clj-<= (axv:make-ax-int 17) (clj-count hkv-models:*models*)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (hkv-rel:check t-spec t-rows))))
     (is (clj-= (axv:make-ax-str "REQ-P2-WIRE-001/v1-v2-stream-multiplexing") (violated (axv:make-ax-str "protocol_v2_ingress") (clj-assoc local-mux (axv:kw "v1-ok") axv:+false+))))
     (is (clj-= (axv:make-ax-str "REQ-P2-WIRE-001/v1-v2-stream-multiplexing") (violated (axv:make-ax-str "protocol_v2_ingress") (clj-assoc place-mux (axv:kw "v2-ok") axv:+false+))))
@@ -728,7 +728,7 @@
          (sim-dst (funcall t-find-row (axv:make-ax-str "sim-transport") (axv:make-ax-str "dst-purity-and-fixed-metrics")))
          (tcp-dst (funcall t-find-row (axv:make-ax-str "tcp-loopback") (axv:make-ax-str "dst-purity-and-fixed-metrics"))))
     (is (clj-= (axv:make-ax-int 12) (clj-count t-rows)))
-    (is (clj-= (axv:make-ax-int 17) (clj-count hkv-models:*models*)))
+    (is (clj-<= (axv:make-ax-int 17) (clj-count hkv-models:*models*)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (hkv-rel:check t-spec t-rows))))
     (is (clj-= (axv:make-ax-str "REQ-P2-SDK-003/pipelined-cancel-safety") (violated (axv:make-ax-str "client_sdk") (clj-assoc sim-pipe (axv:kw "in-flight-at-rest") (axv:make-ax-int 1)))))
     (is (clj-= (axv:make-ax-str "REQ-P2-SDK-003/pipelined-cancel-safety") (violated (axv:make-ax-str "client_sdk") (clj-assoc tcp-route (axv:kw "in-flight-at-rest") (axv:make-ax-int 1)))))
@@ -797,3 +797,95 @@
         (loop for key across keys
               for bad in '(0 1 1 0 0 0 2 2 2 0 0 2 1 1 1 0 33 31)
               do (is (axv:kw-is (result (list (row key bad))) nil "deny")))))))
+
+(deftest actor-cluster-contracts
+  (let* ((t-spec (hkv-models:data (join-path hkv-models:*here* (axv:make-ax-str "models/actor_cluster.edn"))))
+         (backends (axv:ax-vec-of (axv:make-ax-str "memory") (axv:make-ax-str "disk-fsync")))
+         (scenarios (axv:ax-vec-of (axv:make-ax-str "bodega-0rtt-and-dirty-hold")
+                                   (axv:make-ax-str "fenced-failover-and-same-node-reboot")
+                                   (axv:make-ax-str "snapshot-tail-and-dedup-recovery")
+                                   (axv:make-ax-str "corruption-and-torn-tail-matrix")
+                                   (axv:make-ax-str "passivation-guard-and-fixed-metrics")))
+         (t-rows (clj-vec
+                  (mapcan
+                   (lambda (backend)
+                     (mapcan
+                      (lambda (scenario)
+                        (let* ((disk-p (clj-= backend (axv:make-ax-str "disk-fsync")))
+                               (bodega-p (clj-= scenario (axv:make-ax-str "bodega-0rtt-and-dirty-hold")))
+                               (fail-p (clj-= scenario (axv:make-ax-str "fenced-failover-and-same-node-reboot")))
+                               (snap-p (clj-= scenario (axv:make-ax-str "snapshot-tail-and-dedup-recovery")))
+                               (cor-p (clj-= scenario (axv:make-ax-str "corruption-and-torn-tail-matrix")))
+                               (pass-p (clj-= scenario (axv:make-ax-str "passivation-guard-and-fixed-metrics")))
+                               (status (if (clj-truthy disk-p)
+                                           (cond ((axv:ax-equal scenario (axv:make-ax-str "bodega-0rtt-and-dirty-hold")) (axv:make-ax-str "disk-bodega-0rtt-ok"))
+                                                 ((axv:ax-equal scenario (axv:make-ax-str "fenced-failover-and-same-node-reboot")) (axv:make-ax-str "disk-fenced-failover-guard-ok"))
+                                                 ((axv:ax-equal scenario (axv:make-ax-str "snapshot-tail-and-dedup-recovery")) (axv:make-ax-str "disk-reboot-dedup-recovery-ok"))
+                                                 ((axv:ax-equal scenario (axv:make-ax-str "corruption-and-torn-tail-matrix")) (axv:make-ax-str "disk-corruption-fail-closed-ok"))
+                                                 ((axv:ax-equal scenario (axv:make-ax-str "passivation-guard-and-fixed-metrics")) (axv:make-ax-str "disk-passivation-metrics-24-ok"))
+                                                 (t (error "No matching scenario")))
+                                           (cond ((axv:ax-equal scenario (axv:make-ax-str "bodega-0rtt-and-dirty-hold")) (axv:make-ax-str "mem-bodega-0rtt-ok"))
+                                                 ((axv:ax-equal scenario (axv:make-ax-str "fenced-failover-and-same-node-reboot")) (axv:make-ax-str "mem-fenced-failover-ok"))
+                                                 ((axv:ax-equal scenario (axv:make-ax-str "snapshot-tail-and-dedup-recovery")) (axv:make-ax-str "mem-snapshot-tail-ok"))
+                                                 ((axv:ax-equal scenario (axv:make-ax-str "corruption-and-torn-tail-matrix")) (axv:make-ax-str "mem-inmemory-store-ok"))
+                                                 ((axv:ax-equal scenario (axv:make-ax-str "passivation-guard-and-fixed-metrics")) (axv:make-ax-str "mem-passivation-metrics-24-ok"))
+                                                 (t (error "No matching scenario"))))))
+                          (list (axv:ax-map-of
+                                 (axv:kw "backend") backend
+                                 (axv:kw "scenario") scenario
+                                 (axv:kw "status") status
+                                 (axv:kw "zero-rtt-backup-reads") (if (clj-truthy bodega-p) (axv:make-ax-int 3) (axv:make-ax-int 0))
+                                 (axv:kw "dirty-slot-held-cleanly") bodega-p
+                                 (axv:kw "stale-read-observed") axv:+false+
+                                 (axv:kw "failover-fenced-ok") fail-p
+                                 (axv:kw "same-node-guard-enforced") (clj-boolean (clj-and disk-p fail-p))
+                                 (axv:kw "split-brain-observed") axv:+false+
+                                 (axv:kw "tellus-contract-ok") snap-p
+                                 (axv:kw "reboot-recovered-ok") (clj-boolean (clj-and disk-p snap-p))
+                                 (axv:kw "dedup-replayed-after-reboot") (clj-boolean (clj-and disk-p snap-p))
+                                 (axv:kw "double-applied") axv:+false+
+                                 (axv:kw "snapshots-saved") (if (clj-truthy snap-p) (axv:make-ax-int 2) (axv:make-ax-int 0))
+                                 (axv:kw "recoveries-completed") (if (clj-truthy (clj-or snap-p pass-p)) (axv:make-ax-int 1) (axv:make-ax-int 0))
+                                 (axv:kw "newest-torn-tail-truncated") (clj-boolean (clj-and disk-p cor-p))
+                                 (axv:kw "sealed-torn-tail-failed-closed") (clj-boolean (clj-and disk-p cor-p))
+                                 (axv:kw "corrupt-disk-failed-closed") (clj-boolean (clj-and disk-p cor-p))
+                                 (axv:kw "silent-data-loss") axv:+false+
+                                 (axv:kw "passivation-guard-held") pass-p
+                                 (axv:kw "passivated-and-recovered") pass-p
+                                 (axv:kw "metrics-series-count") (axv:make-ax-int 24)
+                                 (axv:kw "metrics-json-key-count") (axv:make-ax-int 24)
+                                 (axv:kw "metrics-keys-match") axv:+true+))))
+                      (to-cl-list scenarios)))
+                   (to-cl-list backends))))
+         (t-find-row (lambda (backend scenario)
+                       (clj-first (clj-filter (lambda (%)
+                                                (clj-and (clj-= (clj-kw-get (axv:kw "backend") %) backend)
+                                                         (clj-= (clj-kw-get (axv:kw "scenario") %) scenario)))
+                                              t-rows))))
+         (mem-bodega (funcall t-find-row (axv:make-ax-str "memory") (axv:make-ax-str "bodega-0rtt-and-dirty-hold")))
+         (disk-fail (funcall t-find-row (axv:make-ax-str "disk-fsync") (axv:make-ax-str "fenced-failover-and-same-node-reboot")))
+         (mem-fail (funcall t-find-row (axv:make-ax-str "memory") (axv:make-ax-str "fenced-failover-and-same-node-reboot")))
+         (disk-snap (funcall t-find-row (axv:make-ax-str "disk-fsync") (axv:make-ax-str "snapshot-tail-and-dedup-recovery")))
+         (mem-snap (funcall t-find-row (axv:make-ax-str "memory") (axv:make-ax-str "snapshot-tail-and-dedup-recovery")))
+         (disk-cor (funcall t-find-row (axv:make-ax-str "disk-fsync") (axv:make-ax-str "corruption-and-torn-tail-matrix")))
+         (mem-cor (funcall t-find-row (axv:make-ax-str "memory") (axv:make-ax-str "corruption-and-torn-tail-matrix")))
+         (disk-pass (funcall t-find-row (axv:make-ax-str "disk-fsync") (axv:make-ax-str "passivation-guard-and-fixed-metrics"))))
+    (is (clj-= (axv:make-ax-int 10) (clj-count t-rows)))
+    (is (clj-= (axv:make-ax-int 18) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (hkv-rel:check t-spec t-rows))))
+    (is (clj-= (axv:make-ax-str "REQ-ACT-004/bodega-0rtt-and-dirty-hold") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "zero-rtt-backup-reads") (axv:make-ax-int 0)))))
+    (is (clj-= (axv:make-ax-str "REQ-ACT-004/bodega-0rtt-and-dirty-hold") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "stale-read-observed") axv:+true+))))
+    (is (clj-= (axv:make-ax-str "REQ-ACT-005/fenced-failover-and-same-node-guard") (violated (axv:make-ax-str "actor_cluster") (clj-assoc disk-fail (axv:kw "same-node-guard-enforced") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-ACT-005/fenced-failover-and-same-node-guard") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-fail (axv:kw "split-brain-observed") axv:+true+))))
+    (is (clj-= (axv:make-ax-str "REQ-ACT-009/snapshot-tail-and-dedup-recovery") (violated (axv:make-ax-str "actor_cluster") (clj-assoc disk-snap (axv:kw "dedup-replayed-after-reboot") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-ACT-009/snapshot-tail-and-dedup-recovery") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-snap (axv:kw "tellus-contract-ok") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-ACT-009/snapshot-tail-and-dedup-recovery") (violated (axv:make-ax-str "actor_cluster") (clj-assoc disk-snap (axv:kw "double-applied") axv:+true+))))
+    (is (clj-= (axv:make-ax-str "REQ-ACT-009/corruption-and-torn-tail-fail-closed") (violated (axv:make-ax-str "actor_cluster") (clj-assoc disk-cor (axv:kw "sealed-torn-tail-failed-closed") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-ACT-009/corruption-and-torn-tail-fail-closed") (violated (axv:make-ax-str "actor_cluster") (clj-assoc disk-cor (axv:kw "silent-data-loss") axv:+true+))))
+    (is (clj-= (axv:make-ax-str "REQ-ACT-009/corruption-and-torn-tail-fail-closed") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-cor (axv:kw "corrupt-disk-failed-closed") axv:+true+))))
+    (is (clj-= (axv:make-ax-str "REQ-ACT-008/passivation-guard-and-fixed-metrics") (violated (axv:make-ax-str "actor_cluster") (clj-assoc disk-pass (axv:kw "passivation-guard-held") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-ACT-008/passivation-guard-and-fixed-metrics") (violated (axv:make-ax-str "actor_cluster") (clj-assoc disk-pass (axv:kw "metrics-series-count") (axv:make-ax-int 20)))))
+    (is (clj-= (axv:make-ax-str "REQ-ACT-008/passivation-guard-and-fixed-metrics") (violated (axv:make-ax-str "actor_cluster") (clj-assoc disk-pass (axv:kw "metrics-keys-match") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "control/actor-cluster-matrix-completeness") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "status") (axv:make-ax-str "wrong-status")))))
+    (is (clj-= (axv:make-ax-str "control/actor-cluster-matrix-completeness") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "failover-fenced-ok") axv:+true+))))
+    (is (clj-= (axv:make-ax-str "control/actor-cluster-matrix-completeness") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "recoveries-completed") (axv:make-ax-int 1)))))))

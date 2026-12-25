@@ -1,0 +1,680 @@
+;;; HomeKV Spec 0010 — Stage 2: Adversarial counterexample model expecting :deny (exit 2).
+;;; Revision 3 (Claude Opus 5.5 review R1-R8 on top of pre-review C1-C5, H1-H4, M1-M4, L1-L3).
+;;; Uses the byte-for-byte identical `defactor-persistence-harness` macro and injects
+;;; concrete counterexamples for EVERY invariant and rule group, including real bugs
+;;; uncovered in the existing `shard_actor.rs` and `replication.rs`.
+
+(defmacro defactor-persistence-harness [project-id cfg events]
+  (let [lease-ms (get cfg :lease-duration-ms 120)
+        drift-ms (get cfg :clock-drift-guard-ms 15)
+        max-skew-pct (get cfg :max-skew-pct 12)
+        reboot-guard-ms (+ lease-ms drift-ms)
+        min-sim (get cfg :min-sim-seeds 100)
+        min-prop (get cfg :min-prop-seeds 50)
+        min-states (get cfg :min-mc-states 500)]
+    (if (or (<= lease-ms 0) (<= drift-ms 0) (<= lease-ms (* 2 drift-ms)) (<= max-skew-pct 0))
+        (error "invalid lease/drift bounds: require drift>0, skew>0 and lease>2*drift")
+        nil)
+    `(defharness ~project-id
+       :specs [(defspec "spec-0010-actor-linearizable" "r3" :verified)
+               (defspec "spec-0010-tellus-persistence" "r3" :accepted)]
+       :required-observations #{:actor/lease-trace
+                                :actor/fencing-trace
+                                :actor/wal-snapshot-trace
+                                :actor/fault-log}
+       :obligations
+       (into [(defobligation "ob-wal-contract" :test-suite
+                :suite "tellus-persistence-tests"
+                :profile "event-and-snapshot-contract")
+              (defobligation "ob-lease-drift-safe" :trace-invariant
+                :invariant :lease-drift-chain-safe)
+              (defobligation "ob-no-split-brain" :trace-invariant
+                :invariant :no-split-brain-primary)
+              (defobligation "ob-no-stale-read" :trace-invariant
+                :invariant :no-stale-bodega-read)
+              (defobligation "ob-durable-before-promise" :trace-invariant
+                :invariant :durable-before-promise)
+              (defobligation "ob-wal-append-fenced" :trace-invariant
+                :invariant :wal-append-fenced)
+              (defobligation "ob-snapshot-tail-exact" :trace-invariant
+                :invariant :snapshot-tail-recovery-exact)
+              (defobligation "ob-corrupt-fail-closed" :trace-invariant
+                :invariant :corrupt-frame-fail-closed)
+              (defobligation "ob-tellus-contract" :trace-invariant
+                :invariant :tellus-lifecycle-sound)
+              (defobligation "ob-shard-boot-isolation" :trace-invariant
+                :invariant :shard-boot-and-isolation-safe)
+              (defobligation "ob-fault-coverage" :trace-invariant
+                :invariant :fault-matrix-observed)
+              (defobligation "ob-domain-integrity" :trace-invariant
+                :invariant :domain-bindings-complete)
+              (defobligation "ob-scenario-coverage" :trace-invariant
+                :invariant :scenario-coverage-complete)
+              (defobligation "ob-safety-goal" :horn-goal
+                :goal [:actor-persistence-safe "cycle-1"])
+              (defobligation "ob-sim-campaign" :simulation
+                :suite "actor-cluster-dst"
+                :profile "deterministic"
+                :min-seeds ~min-sim)
+              (defobligation "ob-prop-linearizable" :property
+                :suite "actor-linearizability-prop"
+                :profile "multi-az-region"
+                :min-seeds ~min-prop)
+              (defobligation "ob-mc-leases" :model-check
+                :suite "z3-actor-leases"
+                :profile "unbounded-induction"
+                :min-states ~min-states)]
+             (deffault-matrix "fm-actor-durability"
+               {:faults [:torn-tail
+                         :bitflip-wal
+                         :corrupt-snapshot
+                         :primary-crash-reboot
+                         :dirty-read-race]
+                :topologies [:rf3-multi-az]
+                :durations [30]
+                :suite "actor-nemesis"
+                :profile "durability-and-linearizability"}))
+       :rules
+       [;; --- 0. Domain derivation (R1): every evidence relation derives its own ID, so a
+        ;;        relation can never escape its invariant by omitting the ID fact. ---
+        (defrule d-lease-1 [:lease-id ?x] :- [:lease-window ?x ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_])
+        (defrule d-lease-2 [:lease-id ?x] :- [:lease-capture ?x ?_])
+        (defrule d-fo-1 [:failover-id ?x] :- [:reboot-fence-guard ?x ?_ ?_ ?_])
+        (defrule d-fo-2 [:failover-id ?x] :- [:primary-failover ?x ?_ ?_ ?_ ?_])
+        (defrule d-fo-3 [:failover-id ?x] :- [:passivation-check ?x ?_ ?_])
+        (defrule d-fo-4 [:failover-id ?x] :- [:fence-recovery-commit ?x ?_ ?_])
+        (defrule d-rd-1 [:read-op-id ?x] :- [:backup-read ?x ?_ ?_ ?_ ?_ ?_])
+        (defrule d-rd-2 [:read-op-id ?x] :- [:held-read-release ?x ?_ ?_])
+        (defrule d-rd-3 [:read-op-id ?x] :- [:delayed-read-lease-reply ?x ?_])
+        (defrule d-rd-4 [:read-op-id ?x] :- [:slot-commit-roster ?x ?_ ?_])
+        (defrule d-pr-1 [:promise-id ?x] :- [:accept-reply ?x ?_ ?_ ?_ ?_ ?_ ?_])
+        (defrule d-pr-2 [:promise-id ?x] :- [:ballot-bump ?x ?_])
+        (defrule d-ap-1 [:append-id ?x] :- [:wal-append ?x ?_ ?_ ?_ ?_])
+        (defrule d-ap-2 [:append-id ?x] :- [:wal-overflow-check ?x ?_])
+        (defrule d-rec-1 [:recovery-id ?x] :- [:wal-recovery ?x ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_])
+        (defrule d-sc-1 [:store-check-id ?x] :- [:store-open-check ?x ?_ ?_ ?_ ?_ ?_])
+        (defrule d-tl-1 [:tellus-check-id ?x] :- [:tellus-decode-check ?x ?_ ?_])
+        (defrule d-tl-2 [:tellus-check-id ?x] :- [:tellus-settlement ?x ?_ ?_ ?_ ?_ ?_ ?_])
+        (defrule d-sb-1 [:shard-boot-id ?x] :- [:shard-boot-touched ?x ?_ ?_ ?_ ?_])
+        (defrule de-lease [:domain-entity ?x] :- [:lease-id ?x])
+        (defrule de-fo [:domain-entity ?x] :- [:failover-id ?x])
+        (defrule de-rd [:domain-entity ?x] :- [:read-op-id ?x])
+        (defrule de-pr [:domain-entity ?x] :- [:promise-id ?x])
+        (defrule de-ap [:domain-entity ?x] :- [:append-id ?x])
+        (defrule de-rec [:domain-entity ?x] :- [:recovery-id ?x])
+        (defrule de-sc [:domain-entity ?x] :- [:store-check-id ?x])
+        (defrule de-tl [:domain-entity ?x] :- [:tellus-check-id ?x])
+        (defrule de-sb [:domain-entity ?x] :- [:shard-boot-id ?x])
+
+        ;; --- 1. Bodega Monotonic Roster Lease Drift Chain (timestamps + margin + skew) ---
+        ;; Trust boundary (R6): Axiom builtins have no arithmetic, so ?sgap/?pgap are emitted by
+        ;; the probe; their equality with (gge-ge)/(fge-pe) is discharged by ob-mc-leases (Z3).
+        (defrule broken-drift-sublease [:broken-drift-chain ?lid] :-
+          [:lease-id ?lid]
+          [:lease-window ?lid ?_ ?_ ?_ ?_ ?ge ?gge ?_ ?_ ?_ ?_ ?_]
+          [:>= ?ge ?gge])
+        (defrule broken-drift-sublease-margin [:broken-drift-chain ?lid] :-
+          [:lease-id ?lid]
+          [:lease-window ?lid ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?sgap ?_ ?_]
+          [:< ?sgap ~drift-ms])
+        (defrule broken-drift-order [:broken-drift-chain ?lid] :-
+          [:lease-id ?lid]
+          [:lease-window ?lid ?_ ?_ ?_ ?_ ?_ ?gge ?pe ?_ ?_ ?_ ?_]
+          [:> ?gge ?pe])
+        (defrule broken-drift-primary [:broken-drift-chain ?lid] :-
+          [:lease-id ?lid]
+          [:lease-window ?lid ?_ ?_ ?_ ?_ ?_ ?_ ?pe ?fge ?_ ?_ ?_]
+          [:>= ?pe ?fge])
+        (defrule broken-drift-primary-margin [:broken-drift-chain ?lid] :-
+          [:lease-id ?lid]
+          [:lease-window ?lid ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?pgap ?_]
+          [:< ?pgap ~drift-ms])
+        (defrule broken-drift-causality-grant [:broken-drift-chain ?lid] :-
+          [:lease-id ?lid]
+          [:lease-window ?lid ?tbs ?tpg ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_]
+          [:> ?tbs ?tpg])
+        (defrule broken-drift-causality-recv [:broken-drift-chain ?lid] :-
+          [:lease-id ?lid]
+          [:lease-window ?lid ?_ ?_ ?tps ?tbr ?_ ?_ ?_ ?_ ?_ ?_ ?_]
+          [:> ?tps ?tbr])
+        (defrule broken-drift-skew [:broken-drift-chain ?lid] :-
+          [:lease-id ?lid]
+          [:lease-window ?lid ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?skew]
+          [:> ?skew ~max-skew-pct])
+        ;; R7 / audit bug #2: grant_ms and roster_guards must derive from ONE Instant::now().
+        (defrule lease-double-instant [:broken-drift-chain ?lid] :-
+          [:lease-id ?lid]
+          [:lease-capture ?lid ?mode]
+          [:not= ?mode :single-instant])
+
+        ;; --- 2. Epoch-Fenced Primary Failover & Reboot Quiet Guard ---
+        (defrule reboot-missing-guard [:split-brain-primary ?fid] :-
+          [:failover-id ?fid]
+          [:reboot-fence-guard ?fid ?guard-ms ?_ ?_]
+          [:< ?guard-ms ~reboot-guard-ms])
+        ;; R5b / audit bug #1: same node_id restart must wait the FULL guard, not merely > 0.
+        (defrule same-node-restart-short-wait [:split-brain-primary ?fid] :-
+          [:failover-id ?fid]
+          [:reboot-fence-guard ?fid ?_ ?same-node-wait ?_]
+          [:< ?same-node-wait ~reboot-guard-ms])
+        (defrule guard-wait-truncated [:split-brain-primary ?fid] :-
+          [:failover-id ?fid]
+          [:reboot-fence-guard ?fid ?_ ?_ ?rounding]
+          [:not= ?rounding :ceil-ms])
+        (defrule overlapping-primary [:split-brain-primary ?fid] :-
+          [:failover-id ?fid]
+          [:primary-failover ?fid ?old-end ?new-start ?_ ?_]
+          [:< ?new-start ?old-end])
+        (defrule guard-expired-no-renew [:split-brain-primary ?fid] :-
+          [:failover-id ?fid]
+          [:primary-failover ?fid ?_ ?_ ?rem-ms ?renew-state]
+          [:<= ?rem-ms ~drift-ms]
+          [:not= ?renew-state :renewed])
+        ;; R4: allow-list — an actor holding any active guard must be kept alive.
+        (defrule passivation-dropped-guard [:split-brain-primary ?fid] :-
+          [:failover-id ?fid]
+          [:passivation-check ?fid :guard-active ?action]
+          [:not= ?action :kept-alive])
+        ;; R5 / audit bug #7: fence-recovery SlotId{fence, seq:0} must be majority-replicated.
+        (defrule recovery-commit-not-quorum [:split-brain-primary ?fid] :-
+          [:failover-id ?fid]
+          [:fence-recovery-commit ?fid ?acks ?quorum]
+          [:< ?acks ?quorum])
+
+        ;; --- 3. Bodega Read-Hold, Roster Guards & Delayed Reply Safety ---
+        (defrule clean-read-proven [:clean-read-proven ?rid] :-
+          [:backup-read ?rid :clean :valid :match :contiguous :served-local])
+        (defrule read-status-unknown [:stale-bodega-read ?rid] :-
+          [:read-op-id ?rid]
+          [:backup-read ?rid ?st ?_ ?_ ?_ ?_]
+          [:not= ?st :dirty]
+          [:not= ?st :clean])
+        (defrule dirty-read-unheld [:stale-bodega-read ?rid] :-
+          [:read-op-id ?rid]
+          [:backup-read ?rid :dirty ?_ ?_ ?_ ?action]
+          [:not= ?action :hold])
+        ;; R4: allow-list — a clean local read is safe ONLY when valid+match+contiguous.
+        (defrule clean-read-unproven [:stale-bodega-read ?rid] :-
+          [:read-op-id ?rid]
+          [:backup-read ?rid :clean ?_ ?_ ?_ :served-local]
+          (not [:clean-read-proven ?rid]))
+        (defrule clean-read-expired-lease [:stale-bodega-read ?rid] :-
+          [:read-op-id ?rid]
+          [:backup-read ?rid :clean :expired ?_ ?_ :served-local])
+        (defrule held-read-early-release [:stale-bodega-read ?rid] :-
+          [:read-op-id ?rid]
+          [:held-read-release ?rid false :served-local])
+        ;; R4 / audit bug #3: allow-list — delayed PrimaryReadLeaseResponded preserves dirty slots.
+        (defrule delayed-reply-not-preserved [:stale-bodega-read ?rid] :-
+          [:read-op-id ?rid]
+          [:delayed-read-lease-reply ?rid ?outcome]
+          [:not= ?outcome :preserved-dirty-slots])
+        (defrule commit-roster-not-acked [:stale-bodega-read ?rid] :-
+          [:read-op-id ?rid]
+          [:slot-commit-roster ?rid ?_ ?state]
+          [:not= ?state :acked])
+
+        ;; --- 4. Durable-Before-Promise (seq AND lexicographical Ballot) ---
+        (defrule unpersisted-seq-ack [:unpersisted-promise ?pid] :-
+          [:promise-id ?pid]
+          [:accept-reply ?pid ?durable-seq ?acked-seq ?_ ?_ ?_ ?_]
+          [:< ?durable-seq ?acked-seq])
+        (defrule unpersisted-fence-round [:unpersisted-promise ?pid] :-
+          [:promise-id ?pid]
+          [:accept-reply ?pid ?_ ?_ ?pr ?_ ?dr ?_]
+          [:< ?dr ?pr])
+        (defrule unpersisted-fence-node [:unpersisted-promise ?pid] :-
+          [:promise-id ?pid]
+          [:accept-reply ?pid ?_ ?_ ?pr ?pn ?dr ?dn]
+          [:= ?dr ?pr]
+          [:< ?dn ?pn])
+        ;; Audit bug #10: ballot/seq increments must use checked_add, never saturating_add.
+        (defrule ballot-bump-unchecked [:unpersisted-promise ?pid] :-
+          [:promise-id ?pid]
+          [:ballot-bump ?pid ?mode]
+          [:not= ?mode :checked])
+
+        ;; --- 5. ActorWalStore Fencing, Overflow & Corruption vs Torn-Tail ---
+        (defrule unfenced-append-accepted [:unfenced-wal-append ?aid] :-
+          [:append-id ?aid]
+          [:wal-append ?aid ?exp ?head :accepted ?_]
+          [:not= ?exp ?head])
+        (defrule stale-append-wrong-error [:unfenced-wal-append ?aid] :-
+          [:append-id ?aid]
+          [:wal-append ?aid ?exp ?head ?outcome ?_]
+          [:not= ?exp ?head]
+          [:not= ?outcome :conflict])
+        (defrule conflict-mutated-stream [:unfenced-wal-append ?aid] :-
+          [:append-id ?aid]
+          [:wal-append ?aid ?_ ?_ :conflict true])
+        (defrule overflow-mutated-stream [:unfenced-wal-append ?aid] :-
+          [:append-id ?aid]
+          [:wal-append ?aid ?_ ?_ :overflow true])
+        (defrule overflow-bad-outcome [:unfenced-wal-append ?aid] :-
+          [:append-id ?aid]
+          [:wal-overflow-check ?aid ?outcome]
+          [:not= ?outcome :overflow-or-conflict])
+
+        (defrule recovery-snap-ahead [:recovery-state-mismatch ?recid] :-
+          [:recovery-id ?recid]
+          [:wal-recovery ?recid ?snap-seq ?wal-head ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_]
+          [:> ?snap-seq ?wal-head])
+        (defrule recovery-digest-drift [:recovery-state-mismatch ?recid] :-
+          [:recovery-id ?recid]
+          [:wal-recovery ?recid ?_ ?_ ?snap-dig ?full-dig ?_ ?_ ?_ ?_ ?_ ?_]
+          [:not= ?snap-dig ?full-dig])
+        (defrule recovery-fence-round-regress [:recovery-state-mismatch ?recid] :-
+          [:recovery-id ?recid]
+          [:wal-recovery ?recid ?_ ?_ ?_ ?_ ?pre-r ?_ ?post-r ?_ ?_ ?_]
+          [:< ?post-r ?pre-r])
+        (defrule recovery-fence-node-regress [:recovery-state-mismatch ?recid] :-
+          [:recovery-id ?recid]
+          [:wal-recovery ?recid ?_ ?_ ?_ ?_ ?pre-r ?pre-n ?post-r ?post-n ?_ ?_]
+          [:= ?post-r ?pre-r]
+          [:< ?post-n ?pre-n])
+        (defrule recovery-tokens-lost [:recovery-state-mismatch ?recid] :-
+          [:recovery-id ?recid]
+          [:wal-recovery ?recid ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?tok ?_]
+          [:not= ?tok true])
+        (defrule recovery-dedup-lost [:recovery-state-mismatch ?recid] :-
+          [:recovery-id ?recid]
+          [:wal-recovery ?recid ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?dedup]
+          [:not= ?dedup true])
+
+        (defrule torn-tail-bad-outcome [:corrupt-store-opened ?sid] :-
+          [:store-check-id ?sid]
+          [:store-open-check ?sid :wal-newest :torn-tail ?out ?_ ?_]
+          [:not= ?out :truncated-to-prefix])
+        (defrule torn-tail-no-fsync [:corrupt-store-opened ?sid] :-
+          [:store-check-id ?sid]
+          [:store-open-check ?sid :wal-newest :torn-tail :truncated-to-prefix ?_ ?fsynced]
+          [:not= ?fsynced true])
+        ;; R3: a torn tail is tolerable ONLY in the newest segment; elsewhere it is acked-data loss.
+        (defrule torn-tail-not-newest [:corrupt-store-opened ?sid] :-
+          [:store-check-id ?sid]
+          [:store-open-check ?sid ?surf :torn-tail ?out ?_ ?_]
+          [:not= ?surf :wal-newest]
+          [:not= ?out :fail-closed])
+        (defrule wal-corrupt-opened [:corrupt-store-opened ?sid] :-
+          [:store-check-id ?sid]
+          [:store-open-check ?sid ?_ :corrupt-checksum ?out ?_ ?_]
+          [:not= ?out :fail-closed])
+        (defrule wal-trunc-acked-opened [:corrupt-store-opened ?sid] :-
+          [:store-check-id ?sid]
+          [:store-open-check ?sid ?_ :trunc-acked ?out ?_ ?_]
+          [:not= ?out :fail-closed])
+        (defrule corrupt-snap-opened [:corrupt-store-opened ?sid] :-
+          [:store-check-id ?sid]
+          [:store-open-check ?sid ?_ :corrupt-snapshot ?out ?_ ?_]
+          [:not= ?out :fail-closed])
+        (defrule corrupt-id-opened [:corrupt-store-opened ?sid] :-
+          [:store-check-id ?sid]
+          [:store-open-check ?sid ?_ :corrupt-identity ?out ?_ ?_]
+          [:not= ?out :fail-closed])
+        (defrule orphan-tmp-disturbed [:corrupt-store-opened ?sid] :-
+          [:store-check-id ?sid]
+          [:store-open-check ?sid ?_ :orphan-tmp ?out ?_ ?_]
+          [:not= ?out :cleaned-preserved-prior])
+        (defrule corrupt-hurt-sibling [:corrupt-store-opened ?sid] :-
+          [:store-check-id ?sid]
+          [:store-open-check ?sid ?_ ?_ ?_ ?sibling-ok ?_]
+          [:not= ?sibling-ok true])
+
+        ;; --- 6. tellus Decode Layer vs Storage Layer & Settlement Lifecycle ---
+        (defrule snapshot-decode-wrong-action [:tellus-lifecycle-defect ?tid] :-
+          [:tellus-check-id ?tid]
+          [:tellus-decode-check ?tid :snapshot-decode-err ?action]
+          [:not= ?action :discard-and-replay-from-zero])
+        (defrule event-decode-wrong-action [:tellus-lifecycle-defect ?tid] :-
+          [:tellus-check-id ?tid]
+          [:tellus-decode-check ?tid :event-decode-err ?action]
+          [:not= ?action :fail-closed])
+        (defrule init-from-snap-wrong-action [:tellus-lifecycle-defect ?tid] :-
+          [:tellus-check-id ?tid]
+          [:tellus-decode-check ?tid :init-from-snapshot-err ?action]
+          [:not= ?action :fail-closed])
+        (defrule settlement-bad-order [:tellus-lifecycle-defect ?tid] :-
+          [:tellus-check-id ?tid]
+          [:tellus-settlement ?tid ?order ?_ ?_ ?_ ?_ ?_]
+          [:not= ?order :append-apply-then-snapshot])
+        (defrule settlement-bad-fail-action [:tellus-lifecycle-defect ?tid] :-
+          [:tellus-check-id ?tid]
+          [:tellus-settlement ?tid ?_ ?fail-act ?_ ?_ ?_ ?_]
+          [:not= ?fail-act :stop-no-apply-no-then])
+        (defrule settlement-unbounded-timeout [:tellus-lifecycle-defect ?tid] :-
+          [:tellus-check-id ?tid]
+          [:tellus-settlement ?tid ?_ ?_ ?bounded ?_ ?_ ?_]
+          [:not= ?bounded true])
+        (defrule settlement-drop-unsafe [:tellus-lifecycle-defect ?tid] :-
+          [:tellus-check-id ?tid]
+          [:tellus-settlement ?tid ?_ ?_ ?_ ?drop-safe ?_ ?_]
+          [:not= ?drop-safe true])
+        (defrule settlement-short-page [:tellus-lifecycle-defect ?tid] :-
+          [:tellus-check-id ?tid]
+          [:tellus-settlement ?tid ?_ ?_ ?_ ?_ ?paged ?_]
+          [:not= ?paged true])
+        (defrule settlement-impure-apply [:tellus-lifecycle-defect ?tid] :-
+          [:tellus-check-id ?tid]
+          [:tellus-settlement ?tid ?_ ?_ ?_ ?_ ?_ ?pure]
+          [:not= ?pure true])
+
+        ;; --- 7. Multi-Shard Isolation & Reboot touched_shards Seeding ---
+        (defrule shard-not-seeded [:shard-boot-defect ?bid] :-
+          [:shard-boot-id ?bid]
+          [:shard-boot-touched ?bid ?_ ?_ ?seeded ?_]
+          [:not= ?seeded true])
+        (defrule shard-not-isolated [:shard-boot-defect ?bid] :-
+          [:shard-boot-id ?bid]
+          [:shard-boot-touched ?bid ?_ ?_ ?_ ?isolated]
+          [:not= ?isolated true])
+
+        ;; --- 8. Required Fault-Log Coverage (R2: requirements come from the harness, not the trace) ---
+        (defrule rf-torn-tail [:required-fault :torn-tail] :- [:cycle-trace ?_])
+        (defrule rf-bitflip [:required-fault :bitflip-wal] :- [:cycle-trace ?_])
+        (defrule rf-snap [:required-fault :corrupt-snapshot] :- [:cycle-trace ?_])
+        (defrule rf-crash [:required-fault :primary-crash-reboot] :- [:cycle-trace ?_])
+        (defrule rf-dirty [:required-fault :dirty-read-race] :- [:cycle-trace ?_])
+        (defrule fault-missing [:fault-coverage-gap ?fault] :-
+          [:required-fault ?fault]
+          (not [:fault-observed ?fault]))
+
+        ;; --- 9. Domain Integrity (R1: dangling or incomplete records) ---
+        (defrule lease-no-window [:domain-gap ?lid] :-
+          [:lease-id ?lid]
+          (not [:lease-window ?lid ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_]))
+        (defrule lease-no-capture [:domain-gap ?lid] :-
+          [:lease-id ?lid]
+          (not [:lease-capture ?lid ?_]))
+        (defrule fo-no-guard [:domain-gap ?fid] :-
+          [:failover-id ?fid]
+          (not [:reboot-fence-guard ?fid ?_ ?_ ?_]))
+        (defrule fo-no-failover [:domain-gap ?fid] :-
+          [:failover-id ?fid]
+          (not [:primary-failover ?fid ?_ ?_ ?_ ?_]))
+        (defrule fo-no-passivation [:domain-gap ?fid] :-
+          [:failover-id ?fid]
+          (not [:passivation-check ?fid ?_ ?_]))
+        (defrule fo-no-recovery-commit [:domain-gap ?fid] :-
+          [:failover-id ?fid]
+          (not [:fence-recovery-commit ?fid ?_ ?_]))
+        (defrule rd-no-backup-read [:domain-gap ?rid] :-
+          [:read-op-id ?rid]
+          (not [:backup-read ?rid ?_ ?_ ?_ ?_ ?_]))
+        (defrule rd-dirty-no-release [:domain-gap ?rid] :-
+          [:backup-read ?rid :dirty ?_ ?_ ?_ ?_]
+          (not [:held-read-release ?rid ?_ ?_]))
+        (defrule rd-dirty-no-delayed [:domain-gap ?rid] :-
+          [:backup-read ?rid :dirty ?_ ?_ ?_ ?_]
+          (not [:delayed-read-lease-reply ?rid ?_]))
+        (defrule rd-dirty-no-roster [:domain-gap ?rid] :-
+          [:backup-read ?rid :dirty ?_ ?_ ?_ ?_]
+          (not [:slot-commit-roster ?rid ?_ ?_]))
+        (defrule pr-no-reply [:domain-gap ?pid] :-
+          [:promise-id ?pid]
+          (not [:accept-reply ?pid ?_ ?_ ?_ ?_ ?_ ?_]))
+        (defrule pr-no-bump [:domain-gap ?pid] :-
+          [:promise-id ?pid]
+          (not [:ballot-bump ?pid ?_]))
+        (defrule ap-no-append [:domain-gap ?aid] :-
+          [:append-id ?aid]
+          (not [:wal-append ?aid ?_ ?_ ?_ ?_]))
+        (defrule rec-dangling [:domain-gap ?recid] :-
+          [:recovery-id ?recid]
+          (not [:wal-recovery ?recid ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_]))
+        (defrule sc-dangling [:domain-gap ?sid] :-
+          [:store-check-id ?sid]
+          (not [:store-open-check ?sid ?_ ?_ ?_ ?_ ?_]))
+        (defrule sb-dangling [:domain-gap ?bid] :-
+          [:shard-boot-id ?bid]
+          (not [:shard-boot-touched ?bid ?_ ?_ ?_ ?_]))
+
+        ;; --- 10. Scenario Coverage / Non-Vacuity (R2): every safety domain must be exercised ---
+        (defrule rs-1 [:required-scenario :lease-window] :- [:cycle-trace ?_])
+        (defrule rs-2 [:required-scenario :primary-failover] :- [:cycle-trace ?_])
+        (defrule rs-3 [:required-scenario :dirty-read] :- [:cycle-trace ?_])
+        (defrule rs-4 [:required-scenario :clean-local-read] :- [:cycle-trace ?_])
+        (defrule rs-5 [:required-scenario :accept-reply] :- [:cycle-trace ?_])
+        (defrule rs-6 [:required-scenario :fenced-append] :- [:cycle-trace ?_])
+        (defrule rs-7 [:required-scenario :stale-append] :- [:cycle-trace ?_])
+        (defrule rs-8 [:required-scenario :seq-overflow] :- [:cycle-trace ?_])
+        (defrule rs-9 [:required-scenario :snapshot-tail-recovery] :- [:cycle-trace ?_])
+        (defrule rs-10 [:required-scenario :torn-tail-newest] :- [:cycle-trace ?_])
+        (defrule rs-11 [:required-scenario :wal-checksum] :- [:cycle-trace ?_])
+        (defrule rs-12 [:required-scenario :trunc-acked] :- [:cycle-trace ?_])
+        (defrule rs-13 [:required-scenario :corrupt-snapshot] :- [:cycle-trace ?_])
+        (defrule rs-14 [:required-scenario :corrupt-identity] :- [:cycle-trace ?_])
+        (defrule rs-15 [:required-scenario :orphan-tmp] :- [:cycle-trace ?_])
+        (defrule rs-16 [:required-scenario :snapshot-decode] :- [:cycle-trace ?_])
+        (defrule rs-17 [:required-scenario :event-decode] :- [:cycle-trace ?_])
+        (defrule rs-18 [:required-scenario :init-from-snapshot] :- [:cycle-trace ?_])
+        (defrule rs-19 [:required-scenario :settlement] :- [:cycle-trace ?_])
+        (defrule rs-20 [:required-scenario :shard-boot] :- [:cycle-trace ?_])
+        (defrule sc-1 [:scenario-covered :lease-window] :- [:lease-window ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_])
+        (defrule sc-2 [:scenario-covered :primary-failover] :- [:primary-failover ?_ ?_ ?_ ?_ ?_])
+        (defrule sc-3 [:scenario-covered :dirty-read] :- [:backup-read ?_ :dirty ?_ ?_ ?_ ?_])
+        (defrule sc-4 [:scenario-covered :clean-local-read] :- [:backup-read ?_ :clean ?_ ?_ ?_ :served-local])
+        (defrule sc-5 [:scenario-covered :accept-reply] :- [:accept-reply ?_ ?_ ?_ ?_ ?_ ?_ ?_])
+        (defrule sc-6 [:scenario-covered :fenced-append] :- [:wal-append ?_ ?e ?h :accepted ?_] [:= ?e ?h])
+        (defrule sc-7 [:scenario-covered :stale-append] :- [:wal-append ?_ ?e ?h ?_ ?_] [:not= ?e ?h])
+        (defrule sc-8 [:scenario-covered :seq-overflow] :- [:wal-overflow-check ?_ ?_])
+        (defrule sc-9 [:scenario-covered :snapshot-tail-recovery] :- [:wal-recovery ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_])
+        (defrule sc-10 [:scenario-covered :torn-tail-newest] :- [:store-open-check ?_ :wal-newest :torn-tail ?_ ?_ ?_])
+        (defrule sc-11 [:scenario-covered :wal-checksum] :- [:store-open-check ?_ ?_ :corrupt-checksum ?_ ?_ ?_])
+        (defrule sc-12 [:scenario-covered :trunc-acked] :- [:store-open-check ?_ ?_ :trunc-acked ?_ ?_ ?_])
+        (defrule sc-13 [:scenario-covered :corrupt-snapshot] :- [:store-open-check ?_ ?_ :corrupt-snapshot ?_ ?_ ?_])
+        (defrule sc-14 [:scenario-covered :corrupt-identity] :- [:store-open-check ?_ ?_ :corrupt-identity ?_ ?_ ?_])
+        (defrule sc-15 [:scenario-covered :orphan-tmp] :- [:store-open-check ?_ ?_ :orphan-tmp ?_ ?_ ?_])
+        (defrule sc-16 [:scenario-covered :snapshot-decode] :- [:tellus-decode-check ?_ :snapshot-decode-err ?_])
+        (defrule sc-17 [:scenario-covered :event-decode] :- [:tellus-decode-check ?_ :event-decode-err ?_])
+        (defrule sc-18 [:scenario-covered :init-from-snapshot] :- [:tellus-decode-check ?_ :init-from-snapshot-err ?_])
+        (defrule sc-19 [:scenario-covered :settlement] :- [:tellus-settlement ?_ ?_ ?_ ?_ ?_ ?_ ?_])
+        (defrule sc-20 [:scenario-covered :shard-boot] :- [:shard-boot-touched ?_ ?_ ?_ ?_ ?_])
+        (defrule scenario-missing [:scenario-gap ?s] :-
+          [:required-scenario ?s]
+          (not [:scenario-covered ?s]))
+
+        ;; --- 11. Non-existential Cycle-Wide Safety Aggregator ---
+        (defrule v-lease [:any-violation ?c] :- [:cycle-trace ?c] [:broken-drift-chain ?_])
+        (defrule v-split [:any-violation ?c] :- [:cycle-trace ?c] [:split-brain-primary ?_])
+        (defrule v-read [:any-violation ?c] :- [:cycle-trace ?c] [:stale-bodega-read ?_])
+        (defrule v-promise [:any-violation ?c] :- [:cycle-trace ?c] [:unpersisted-promise ?_])
+        (defrule v-append [:any-violation ?c] :- [:cycle-trace ?c] [:unfenced-wal-append ?_])
+        (defrule v-recovery [:any-violation ?c] :- [:cycle-trace ?c] [:recovery-state-mismatch ?_])
+        (defrule v-store [:any-violation ?c] :- [:cycle-trace ?c] [:corrupt-store-opened ?_])
+        (defrule v-tellus [:any-violation ?c] :- [:cycle-trace ?c] [:tellus-lifecycle-defect ?_])
+        (defrule v-boot [:any-violation ?c] :- [:cycle-trace ?c] [:shard-boot-defect ?_])
+        (defrule v-fault [:any-violation ?c] :- [:cycle-trace ?c] [:fault-coverage-gap ?_])
+        (defrule v-domain [:any-violation ?c] :- [:cycle-trace ?c] [:domain-gap ?_])
+        (defrule v-scenario [:any-violation ?c] :- [:cycle-trace ?c] [:scenario-gap ?_])
+        (defrule all-safe [:actor-persistence-safe ?cycle] :-
+          [:cycle-trace ?cycle]
+          [:actor/lease-trace ?cycle]
+          [:actor/fencing-trace ?cycle]
+          [:actor/wal-snapshot-trace ?cycle]
+          [:actor/fault-log ?cycle]
+          (not [:any-violation ?cycle]))]
+       :invariants
+       [(definvariant lease-drift-chain-safe
+          [:forall [?lid :lease-id] (not [:broken-drift-chain ?lid])]
+          :severity :deny)
+        (definvariant no-split-brain-primary
+          [:forall [?fid :failover-id] (not [:split-brain-primary ?fid])]
+          :severity :deny)
+        (definvariant no-stale-bodega-read
+          [:forall [?rid :read-op-id] (not [:stale-bodega-read ?rid])]
+          :severity :deny)
+        (definvariant durable-before-promise
+          [:forall [?pid :promise-id] (not [:unpersisted-promise ?pid])]
+          :severity :deny)
+        (definvariant wal-append-fenced
+          [:forall [?aid :append-id] (not [:unfenced-wal-append ?aid])]
+          :severity :deny)
+        (definvariant snapshot-tail-recovery-exact
+          [:forall [?recid :recovery-id] (not [:recovery-state-mismatch ?recid])]
+          :severity :deny)
+        (definvariant corrupt-frame-fail-closed
+          [:forall [?sid :store-check-id] (not [:corrupt-store-opened ?sid])]
+          :severity :deny)
+        (definvariant tellus-lifecycle-sound
+          [:forall [?tid :tellus-check-id] (not [:tellus-lifecycle-defect ?tid])]
+          :severity :deny)
+        (definvariant shard-boot-and-isolation-safe
+          [:forall [?bid :shard-boot-id] (not [:shard-boot-defect ?bid])]
+          :severity :deny)
+        (definvariant fault-matrix-observed
+          [:forall [?fault :required-fault] (not [:fault-coverage-gap ?fault])]
+          :severity :deny)
+        (definvariant domain-bindings-complete
+          [:forall [?dom :domain-entity] (not [:domain-gap ?dom])]
+          :severity :deny)
+        (definvariant scenario-coverage-complete
+          [:forall [?s :required-scenario] (not [:scenario-gap ?s])]
+          :severity :deny)]
+       :tasks
+       [(deftask "T1-actor-wal-snapshot-store"
+          :spec "spec-0010-tellus-persistence"
+          :scope #{"Cargo.toml" "src/cluster/actor/"}
+          :obligations #{"ob-wal-contract"
+                         "ob-wal-append-fenced"
+                         "ob-snapshot-tail-exact"
+                         "ob-corrupt-fail-closed"
+                         "ob-domain-integrity"})
+        (deftask "T2-event-sourced-shard-actor"
+          :spec "spec-0010-tellus-persistence"
+          :depends-on #{"T1-actor-wal-snapshot-store"}
+          :scope #{"src/cluster/actor/"}
+          :obligations #{"ob-lease-drift-safe"
+                         "ob-no-split-brain"
+                         "ob-no-stale-read"
+                         "ob-durable-before-promise"
+                         "ob-tellus-contract"
+                         "ob-safety-goal"})
+        (deftask "T3-node-cli-and-axiom-gate"
+          :spec "spec-0010-actor-linearizable"
+          :depends-on #{"T2-event-sourced-shard-actor"}
+          :scope #{"src/cluster/actor/" "src/bin/" "tests/" "symbolics/"}
+          :obligations #{"ob-shard-boot-isolation"
+                         "ob-fault-coverage"
+                         "ob-scenario-coverage"
+                         "ob-sim-campaign"
+                         "ob-prop-linearizable"
+                         "ob-mc-leases"
+                         "fm-actor-durability-0"
+                         "fm-actor-durability-1"
+                         "fm-actor-durability-2"
+                         "fm-actor-durability-3"
+                         "fm-actor-durability-4"})]
+       :events ~events)))
+
+(defactor-persistence-harness "homekv-actor-persistence-deny"
+  {:lease-duration-ms 120
+   :clock-drift-guard-ms 15
+   :max-skew-pct 12
+   :min-sim-seeds 100
+   :min-prop-seeds 50
+   :min-mc-states 500}
+  [{:id "ev-obs-lease-buggy"
+    :type :observation-recorded
+    :payload {:kind :actor/lease-trace
+              :complete? true
+              :facts [[:cycle-trace "cycle-1"]
+                      [:actor/lease-trace "cycle-1"]
+                      ;; Distinct witnesses for broken-drift-sublease, order, primary, causality, skew
+                      [:lease-id "lease-bad-sublease"]
+                      [:domain-entity "lease-bad-sublease"]
+                      [:lease-window "lease-bad-sublease" 1 2 3 4 105 105 120 135 0 15 1]
+                      [:lease-id "lease-bad-order"]
+                      [:domain-entity "lease-bad-order"]
+                      [:lease-window "lease-bad-order" 1 2 3 4 90 125 120 135 35 15 1]
+                      [:lease-id "lease-bad-primary"]
+                      [:domain-entity "lease-bad-primary"]
+                      [:lease-window "lease-bad-primary" 1 2 3 4 90 105 135 135 15 0 1]
+                      [:lease-id "lease-bad-skew"]
+                      [:domain-entity "lease-bad-skew"]
+                      [:lease-window "lease-bad-skew" 5 2 3 1 90 105 120 135 15 15 20]
+                      ;; Audit bug #2: grant_ms and roster_guards captured from two Instant::now() calls
+                      [:lease-capture "lease-bad-skew" :double-instant]]}}
+   {:id "ev-obs-fencing-buggy"
+    :type :observation-recorded
+    :payload {:kind :actor/fencing-trace
+              :complete? true
+              :facts [[:actor/fencing-trace "cycle-1"]
+                      ;; Reboot missing quiet guard, same-node_id zero wait (shard_actor.rs:2332), truncation (2337)
+                      [:failover-id "fo-bad-reboot"]
+                      [:reboot-fence-guard "fo-bad-reboot" 0 0 :floor-ms]
+                      [:failover-id "fo-bad-overlap"]
+                      [:primary-failover "fo-bad-overlap" 120 20 5 :skipped-renew]
+                      [:failover-id "fo-bad-passivate"]
+                      [:passivation-check "fo-bad-passivate" :guard-active :stopped]
+                      ;; R5b: same node_id restart waits only 1ms (> 0 but < lease+drift guard)
+                      [:reboot-fence-guard "fo-bad-short-wait" 135 1 :ceil-ms]
+                      ;; Audit bug #7: fence recovery SlotId{fence, seq:0} committed locally only
+                      [:fence-recovery-commit "fo-bad-local-commit" 1 2]
+                      ;; Dirty read unheld, early release, expired/fenced/gapped clean read, delayed clear (2885), skipped roster
+                      [:read-op-id "rd-bad-dirty"]
+                      [:backup-read "rd-bad-dirty" :dirty :valid :match :contiguous :served-local]
+                      [:read-op-id "rd-bad-gapped"]
+                      [:backup-read "rd-bad-gapped" :clean :expired :mismatch :gapped :served-local]
+                      [:read-op-id "rd-bad-delayed"]
+                      [:held-read-release "rd-bad-delayed" false :served-local]
+                      [:delayed-read-lease-reply "rd-bad-delayed" :cleared-dirty-slots]
+                      [:read-op-id "rd-bad-roster"]
+                      [:slot-commit-roster "rd-bad-roster" "node-2" :missing]
+                      ;; Unpersisted seq AND unpersisted Ballot (round, node_id)
+                      [:promise-id "pr-bad-seq"]
+                      [:domain-entity "pr-bad-seq"]
+                      [:accept-reply "pr-bad-seq" 3 4 5 2 5 2]
+                      [:promise-id "pr-bad-fence"]
+                      [:domain-entity "pr-bad-fence"]
+                      [:accept-reply "pr-bad-fence" 4 4 5 2 5 1]
+                      ;; Audit bug #10: saturating_add on ballot round
+                      [:ballot-bump "pr-bad-fence" :saturating]
+                      ;; R1 evasion witness: dirty local read WITHOUT a read-op-id fact is still caught
+                      [:backup-read "rd-unregistered" :dirty :valid :match :contiguous :served-local]]}}
+   {:id "ev-obs-wal-buggy"
+    :type :observation-recorded
+    :payload {:kind :actor/wal-snapshot-trace
+              :complete? true
+              :facts [[:actor/wal-snapshot-trace "cycle-1"]
+                      ;; Unfenced append, conflict mutation, overflow wrap
+                      [:append-id "ap-bad-1"]
+                      [:domain-entity "ap-bad-1"]
+                      [:wal-append "ap-bad-1" 2 3 :accepted true]
+                      [:append-id "ap-bad-conflict"]
+                      [:domain-entity "ap-bad-conflict"]
+                      [:wal-append "ap-bad-conflict" 2 3 :conflict true]
+                      [:wal-overflow-check "ap-bad-conflict" :wrapped]
+                      ;; Recovery snap>wal, digest drift, ballot regression, lost tokens, lost DedupTable (replication.rs)
+                      [:recovery-id "rec-bad-1"]
+                      [:domain-entity "rec-bad-1"]
+                      [:wal-recovery "rec-bad-1" 10 8 "dig-a" "dig-b" 5 2 5 1 false false]
+                      ;; Store open: torn-tail not fsynced, corrupt wal/snap/id opened, orphan tmp disturbed, sibling hurt
+                      [:store-check-id "sc-bad-torn"]
+                      [:store-open-check "sc-bad-torn" :wal-newest :torn-tail :truncated-to-prefix false false]
+                      [:store-check-id "sc-bad-wal"]
+                      [:store-open-check "sc-bad-wal" :wal-mid-corrupt :corrupt-checksum :opened-ok false true]
+                      [:store-check-id "sc-bad-snap"]
+                      [:store-open-check "sc-bad-snap" :snapshot :corrupt-snapshot :silently-dropped true true]
+                      [:store-check-id "sc-bad-id"]
+                      [:store-open-check "sc-bad-id" :id-bin :corrupt-identity :opened-ok true true]
+                      ;; R3: torn tail in a sealed (non-newest) segment silently truncated = acked-data loss
+                      [:store-open-check "sc-bad-sealed-torn" :wal-sealed :torn-tail :truncated-to-prefix true true]
+                      ;; Tellus decode layer & settlement
+                      [:tellus-check-id "tl-bad-snap-dec"]
+                      [:tellus-decode-check "tl-bad-snap-dec" :snapshot-decode-err :silently-empty]
+                      [:tellus-check-id "tl-bad-ev-dec"]
+                      [:tellus-decode-check "tl-bad-ev-dec" :event-decode-err :skipped-event]
+                      [:tellus-check-id "tl-bad-settle"]
+                      [:tellus-settlement "tl-bad-settle" :apply-before-append :continue-stale false false false false]
+                      ;; Shard boot touched_shards unseeded & unisolated
+                      [:shard-boot-id "sb-bad-1"]
+                      [:shard-boot-touched "sb-bad-1" 1 7 false false]
+                      ;; R1 dangling witness: recovery id asserted with no recovery evidence
+                      [:recovery-id "rec-dangling"]]}}
+   {:id "ev-obs-fault-buggy"
+    :type :observation-recorded
+    :payload {:kind :actor/fault-log
+              :complete? true
+              :facts [[:actor/fault-log "cycle-1"]
+                      ;; R2: required faults are emitted by the harness; the trace cannot shrink them
+                      [:fault-observed :torn-tail]]}}])

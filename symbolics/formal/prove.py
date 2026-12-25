@@ -5,6 +5,7 @@ import sys
 from z3 import And, Not, Solver, get_version_string, sat, unsat
 import replication
 import admission
+import actor_leases
 
 
 def query(name, formula, expected):
@@ -34,4 +35,5 @@ if __name__ == "__main__":
     passed = {}
     replication.prove(check)
     admission.prove(check, sys.argv[1])
+    actor_leases.prove(check)
     print("{" + " ".join(f"{json.dumps(key)} :{kind}" for key, kind in passed.items()) + "}")

@@ -1,0 +1,132 @@
+;; Spec 0010 REQ-ACT-004/005/008/009. Bounded 2x5 backend x scenario matrix over
+;; real ActorClusterNode, ShardReplicaActor (EventSourced), ActorWalStore,
+;; InMemoryStore, and tellus::persistence_tests.
+;; Verifies Bodega 0-RTT local backup reads & dirty-slot hold, epoch-fenced
+;; failover & same-node_id quiet-guard enforcement, official tellus persistence
+;; contracts + snapshot/WAL-tail/dedup recovery across full cluster reboot,
+;; R3 newest-only torn-tail truncation vs fail-closed sealed/meta/snapshot/WAL/id
+;; corruption, passivation guard safety, and fixed 24-series metrics cardinality.
+{:schema/version 1 :id "homekv/actor-cluster-persistence"
+ :domains {:backend ["memory" "disk-fsync"]
+           :scenario ["bodega-0rtt-and-dirty-hold"
+                      "fenced-failover-and-same-node-reboot"
+                      "snapshot-tail-and-dedup-recovery"
+                      "corruption-and-torn-tail-matrix"
+                      "passivation-guard-and-fixed-metrics"]}
+ :observations {:status :text
+                :zero-rtt-backup-reads :nat
+                :dirty-slot-held-cleanly :bool
+                :stale-read-observed :bool
+                :failover-fenced-ok :bool
+                :same-node-guard-enforced :bool
+                :split-brain-observed :bool
+                :tellus-contract-ok :bool
+                :reboot-recovered-ok :bool
+                :dedup-replayed-after-reboot :bool
+                :double-applied :bool
+                :snapshots-saved :nat
+                :recoveries-completed :nat
+                :newest-torn-tail-truncated :bool
+                :sealed-torn-tail-failed-closed :bool
+                :corrupt-disk-failed-closed :bool
+                :silent-data-loss :bool
+                :passivation-guard-held :bool
+                :passivated-and-recovered :bool
+                :metrics-series-count :nat
+                :metrics-json-key-count :nat
+                :metrics-keys-match :bool}
+ :invariants
+ [{:id "REQ-ACT-004/bodega-0rtt-and-dirty-hold"
+   :assert [:and
+            [:= :stale-read-observed false]
+            [:implies [:= :scenario "bodega-0rtt-and-dirty-hold"]
+             [:and [:<= 1 :zero-rtt-backup-reads]
+                   [:= :dirty-slot-held-cleanly true]]]]}
+  {:id "REQ-ACT-005/fenced-failover-and-same-node-guard"
+   :assert [:and
+            [:= :split-brain-observed false]
+            [:implies [:= :scenario "fenced-failover-and-same-node-reboot"]
+             [:and [:= :failover-fenced-ok true]
+                   [:implies [:= :backend "disk-fsync"]
+                    [:= :same-node-guard-enforced true]]
+                   [:implies [:= :backend "memory"]
+                    [:= :same-node-guard-enforced false]]]]]}
+  {:id "REQ-ACT-009/snapshot-tail-and-dedup-recovery"
+   :assert [:and
+            [:= :double-applied false]
+            [:implies [:= :scenario "snapshot-tail-and-dedup-recovery"]
+             [:and [:= :tellus-contract-ok true]
+                   [:<= 1 :snapshots-saved]
+                   [:<= 1 :recoveries-completed]
+                   [:implies [:= :backend "disk-fsync"]
+                    [:and [:= :reboot-recovered-ok true]
+                          [:= :dedup-replayed-after-reboot true]]]
+                   [:implies [:= :backend "memory"]
+                    [:and [:= :reboot-recovered-ok false]
+                          [:= :dedup-replayed-after-reboot false]]]]]]}
+  {:id "REQ-ACT-009/corruption-and-torn-tail-fail-closed"
+   :assert [:and
+            [:= :silent-data-loss false]
+            [:implies [:= :scenario "corruption-and-torn-tail-matrix"]
+             [:and [:implies [:= :backend "disk-fsync"]
+                    [:and [:= :newest-torn-tail-truncated true]
+                          [:= :sealed-torn-tail-failed-closed true]
+                          [:= :corrupt-disk-failed-closed true]]]
+                   [:implies [:= :backend "memory"]
+                    [:and [:= :newest-torn-tail-truncated false]
+                          [:= :sealed-torn-tail-failed-closed false]
+                          [:= :corrupt-disk-failed-closed false]]]]]]}
+  {:id "REQ-ACT-008/passivation-guard-and-fixed-metrics"
+   :assert [:and
+            [:= :metrics-series-count 24]
+            [:= :metrics-json-key-count 24]
+            [:= :metrics-keys-match true]
+            [:implies [:= :scenario "passivation-guard-and-fixed-metrics"]
+             [:and [:= :passivation-guard-held true]
+                   [:= :passivated-and-recovered true]
+                   [:<= 1 :recoveries-completed]]]]}
+  {:id "control/actor-cluster-matrix-completeness"
+   :assert [:and
+            [:implies [:not [:= :scenario "bodega-0rtt-and-dirty-hold"]]
+             [:and [:= :zero-rtt-backup-reads 0]
+                   [:= :dirty-slot-held-cleanly false]]]
+            [:implies [:not [:= :scenario "fenced-failover-and-same-node-reboot"]]
+             [:and [:= :failover-fenced-ok false]
+                   [:= :same-node-guard-enforced false]]]
+            [:implies [:not [:= :scenario "snapshot-tail-and-dedup-recovery"]]
+             [:and [:= :tellus-contract-ok false]
+                   [:= :reboot-recovered-ok false]
+                   [:= :dedup-replayed-after-reboot false]
+                   [:= :snapshots-saved 0]]]
+            [:implies [:not [:= :scenario "corruption-and-torn-tail-matrix"]]
+             [:and [:= :newest-torn-tail-truncated false]
+                   [:= :sealed-torn-tail-failed-closed false]
+                   [:= :corrupt-disk-failed-closed false]]]
+            [:implies [:not [:= :scenario "passivation-guard-and-fixed-metrics"]]
+             [:and [:= :passivation-guard-held false]
+                   [:= :passivated-and-recovered false]]]
+            [:implies [:and [:not [:= :scenario "snapshot-tail-and-dedup-recovery"]]
+                            [:not [:= :scenario "passivation-guard-and-fixed-metrics"]]]
+             [:= :recoveries-completed 0]]
+            [:implies [:= :backend "memory"]
+             [:and [:implies [:= :scenario "bodega-0rtt-and-dirty-hold"]
+                    [:= :status "mem-bodega-0rtt-ok"]]
+                   [:implies [:= :scenario "fenced-failover-and-same-node-reboot"]
+                    [:= :status "mem-fenced-failover-ok"]]
+                   [:implies [:= :scenario "snapshot-tail-and-dedup-recovery"]
+                    [:= :status "mem-snapshot-tail-ok"]]
+                   [:implies [:= :scenario "corruption-and-torn-tail-matrix"]
+                    [:= :status "mem-inmemory-store-ok"]]
+                   [:implies [:= :scenario "passivation-guard-and-fixed-metrics"]
+                    [:= :status "mem-passivation-metrics-24-ok"]]]]
+            [:implies [:= :backend "disk-fsync"]
+             [:and [:implies [:= :scenario "bodega-0rtt-and-dirty-hold"]
+                    [:= :status "disk-bodega-0rtt-ok"]]
+                   [:implies [:= :scenario "fenced-failover-and-same-node-reboot"]
+                    [:= :status "disk-fenced-failover-guard-ok"]]
+                   [:implies [:= :scenario "snapshot-tail-and-dedup-recovery"]
+                    [:= :status "disk-reboot-dedup-recovery-ok"]]
+                   [:implies [:= :scenario "corruption-and-torn-tail-matrix"]
+                    [:= :status "disk-corruption-fail-closed-ok"]]
+                   [:implies [:= :scenario "passivation-guard-and-fixed-metrics"]
+                    [:= :status "disk-passivation-metrics-24-ok"]]]]]}]}

@@ -1,3 +1,4 @@
+use crate::cluster::RouteRedirect;
 use crate::data_model::{DataError, DataResponse};
 use crate::data_plane::{
     decode_prefix, decode_prefix_versioned, decode_request, decode_request_v2, encode_response,
@@ -5,7 +6,6 @@ use crate::data_plane::{
     RequestPayloadV2, RequestV2, Response, ResponsePayloadV2, ResponseV2, Status, TopologySnapshot,
     FRAME_PREFIX_LEN, MAGIC, VERSION_V1, VERSION_V2,
 };
-use crate::routing::RouteRedirect;
 use async_trait::async_trait;
 use serde_derive::{Deserialize, Serialize};
 use std::collections::HashSet;
