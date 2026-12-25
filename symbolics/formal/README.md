@@ -11,7 +11,9 @@ Uncommitted edits are outside both inputs.
 
 ## What the induction establishes
 
-[replication.py](replication.py) models one shard with three stable voters.
+[replication.axl](replication.axl) models one shard with three stable voters
+as an Axiom SMT suite (`axsmt`, evaluated by [prove.lisp](prove.lisp) via
+Axiom's bounded Z3 `4.13.3` adapter `axadz3`).
 Ballots and log indices are mathematical integers. Position zero is the
 empty prefix. K is an arbitrary positive position, with an opaque value
 representing the deterministic image at K. A field projected at K is
@@ -42,7 +44,7 @@ failover. Ten deliberately broken predicates (six Raft, four actor) must admit
 a violating state. Some negative controls start from arbitrary inductive states,
 so their models need not be reachable traces.
 
-[actor_leases.py](actor_leases.py) proves real-time non-overlap of Bodega
+[actor_leases.axl](actor_leases.axl) proves real-time non-overlap of Bodega
 subleases, primary failover fences, and same-`node_id` reboot quiet guards
 under bounded +/-5% monotonic clock rate skew (`L=120`, `DELTA=15`, `EPS=1/20`),
 along with inductive 3-replica durable-before-promise fence safety, dirty-slot
@@ -60,13 +62,15 @@ returns, persistence call and live-state publication. Unexpected method
 structure requires reviewing the translation. Never refresh this digest
 without inspecting the normalized method and its Rust types.
 
-[admission.py](admission.py) interprets the supported expressions and checks
-equivalence to an independently written admission predicate over all u64
-indices, terms, node IDs and size bounds. Equality of data and membership
-is abstracted by identity. The proof assumes successful decoding and I/O,
-the derived ordering of OpenRaft 0.9.25 with the checked features, and
-the current field types. Removing the independent index comparison leaves
-a counterexample even when the incoming leader ballot is greater.
+[admission.axl](admission.axl) parses the exported AST inside the bounded AXL
+VM, verifies the frame SHA-256 fail-closed, interprets the supported
+expressions and checks equivalence to an independently written admission
+predicate over all u64 indices, terms, node IDs and size bounds. Equality of
+data and membership is abstracted by identity. The proof assumes successful
+decoding and I/O, the derived ordering of OpenRaft 0.9.25 with the checked
+features, and the current field types. Removing the independent index
+comparison leaves a counterexample even when the incoming leader ballot is
+greater.
 
 The eighteen additional Rust reports cover 306 observations (including 18
 `client_e2e` measurements and 10 `homekv/actor-cluster-persistence` rows). They
@@ -82,13 +86,14 @@ cross-shard transactions.
 
 ## Evidence and enforcement
 
-A proof failure, solver timeout, unsupported syntax, drift in a pinned
-requirements file, incomplete observations or a Nomos result other than
-allow fails the job. Inspect `proofs.edn`, `relations.edn`, `scenario.edn`
-and `decision.edn` in the printed evidence directory. The Nomos scenario
-checks a single tree. Its base and head are identical because no patch is
-applied by this read-only task. The workflow uses the base controller for
-the proposed merge tree and also exercises a changed candidate controller.
+A proof failure, solver timeout, solver version mismatch, unsupported syntax,
+drift in a pinned requirements file, incomplete observations or an Axiom result
+other than allow fails the job. Inspect `proofs.edn`, `formal-report.edn`,
+`relations.edn`, `scenario.edn` and `decision.edn` in the printed evidence
+directory. The Axiom scenario checks a single tree. Its base and head are
+identical because no patch is applied by this read-only task. The workflow uses
+the base controller for the proposed merge tree and also exercises a changed
+candidate controller.
 The initial installation bootstraps at base 8863b10. Treat subsequent
 changes to workflows, proof assumptions and probes as trust-boundary changes.
 

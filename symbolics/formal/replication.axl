@@ -1,0 +1,607 @@
+;;; HomeKV fixed three-voter shard inductive safety, reachability, and mutant suite.
+;;; Exact 1-to-1 Axiom SMT translation of symbolics/formal/replication.py.
+;;; All 46 obligations: 38 proofs, 3 reachability witnesses, 5 adversarial mutants.
+
+;; Arbitrary positive log position. Values are opaque identities of the complete
+;; deterministic state at this position, including membership and command.
+(def K :slot)
+(def VALUE :image)
+(def POS :position)
+(def LINKS [:reachable_0 :reachable_1 :reachable_2])
+
+(def suite-defs
+  [{:name "log-at-least"
+    :params [[:b :int] [:n :int] [:ob :int] [:on :int]]
+    :return :bool
+    :body [:or [:> :b :ob]
+           [:and [:= :b :ob] [:>= :n :on]]]}
+
+   {:name "fresh"
+    :params [[:tm :int] [:cm :int] [:b :int] [:n :int]]
+    :return :bool
+    :body [:log-at-least :b :n :tm :cm]}
+
+   {:name "replica-ok"
+    :params [[:k :int] [:ep :int] [:tm :int] [:cm :int] [:hi :int]
+             [:lb :int] [:le :int] [:ln :int]
+             [:b :int] [:e :int] [:n :int] [:a :int] [:v :int] [:s :int] [:w :int]]
+    :return :bool
+    :body [:and
+           [:>= :b 0]
+           [:<= :b :ep]
+           [:= [:= :e 0] [:= :b 0]]
+           [:>= :s 0]
+           [:<= :s :a]
+           [:<= :a :e]
+           [:<= :a :cm]
+           [:implies [:<= :k :s] [:= :w :hi]]
+           [:implies [:<= :k :a] [:and [:= :v :hi] [:= :n :hi]]]
+           ;; A sufficiently new log includes the entire committed prefix.
+           [:implies [:fresh :tm :cm :b :e]
+            [:and [:>= :e :cm]
+             [:implies [:<= :k :cm] [:= :n :hi]]]]
+           ;; Current-ballot tails come from a single append-only leader.
+           [:implies [:= :b :ep]
+            [:and [:= :lb :ep]
+             [:<= :e :le]
+             [:implies [:<= :k :e] [:= :n :ln]]]]]}
+
+   {:name "invariant"
+    :params [[:k :int] [:ep :int] [:tm :int] [:cm :int] [:hi :int]
+             [:br :int] [:ob :int] [:fl :int]
+             [:b0 :int] [:e0 :int] [:n0 :int] [:a0 :int] [:v0 :int] [:s0 :int] [:w0 :int]
+             [:b1 :int] [:e1 :int] [:n1 :int] [:a1 :int] [:v1 :int] [:s1 :int] [:w1 :int]
+             [:b2 :int] [:e2 :int] [:n2 :int] [:a2 :int] [:v2 :int] [:s2 :int] [:w2 :int]]
+    :return :bool
+    :body [:and
+           [:> :ep 0]
+           [:>= :tm 0]
+           [:<= :tm :ep]
+           [:>= :cm 0]
+           [:= [:= :tm 0] [:= :cm 0]]
+           [:>= :br -1]
+           [:<= :br :cm]
+           [:>= :ob 0]
+           [:<= :ob :cm]
+           [:>= :fl -1]
+           [:<= :fl :ob]
+           [:implies [:>= :br 0] [:and [:>= :fl 0] [:<= :fl :br]]]
+           [:fresh :tm :cm :b0 :e0]
+           [:majority
+            [:fresh :tm :cm :b0 :e0]
+            [:fresh :tm :cm :b1 :e1]
+            [:fresh :tm :cm :b2 :e2]]
+           [:replica-ok :k :ep :tm :cm :hi :b0 :e0 :n0 :b0 :e0 :n0 :a0 :v0 :s0 :w0]
+           [:replica-ok :k :ep :tm :cm :hi :b0 :e0 :n0 :b1 :e1 :n1 :a1 :v1 :s1 :w1]
+           [:replica-ok :k :ep :tm :cm :hi :b0 :e0 :n0 :b2 :e2 :n2 :a2 :v2 :s2 :w2]]}
+
+   {:name "durable"
+    :params [[:k :int] [:through :int] [:hi :int]
+             [:e0 :int] [:n0 :int] [:e1 :int] [:n1 :int] [:e2 :int] [:n2 :int]]
+    :return :bool
+    :body [:majority
+           [:and [:>= :e0 :through] [:implies [:<= :k :through] [:= :n0 :hi]]]
+           [:and [:>= :e1 :through] [:implies [:<= :k :through] [:= :n1 :hi]]]
+           [:and [:>= :e2 :through] [:implies [:<= :k :through] [:= :n2 :hi]]]]}
+
+   {:name "electorate"
+    :params [[:l0 :bool] [:l1 :bool] [:l2 :bool]
+             [:cb :int] [:ce :int]
+             [:b0 :int] [:e0 :int] [:b1 :int] [:e1 :int] [:b2 :int] [:e2 :int]]
+    :return :bool
+    :body [:majority
+           [:and :l0 [:log-at-least :cb :ce :b0 :e0]]
+           [:and :l1 [:log-at-least :cb :ce :b1 :e1]]
+           [:and :l2 [:log-at-least :cb :ce :b2 :e2]]]}])
+
+(defn mk-replica [i]
+  {:ballot  (keyword (str "ballot_" i))
+   :end     (keyword (str "end_" i))
+   :entry   (keyword (str "entry_" i))
+   :applied (keyword (str "applied_" i))
+   :view    (keyword (str "view_" i))
+   :snap    (keyword (str "snap_" i))
+   :saved   (keyword (str "saved_" i))})
+
+(def sym-state
+  {:epoch    :epoch
+   :term     :committed_ballot
+   :commit   :commit
+   :history  :history
+   :barrier  :barrier
+   :observed :observed
+   :floor    :floor
+   :nodes    [(mk-replica 0) (mk-replica 1) (mk-replica 2)]})
+
+(def zero-replica
+  {:ballot 0 :end 0 :entry 0 :applied 0 :view 0 :snap 0 :saved 0})
+
+(def initial-state
+  {:epoch    1
+   :term     0
+   :commit   0
+   :history  0
+   :barrier  -1
+   :observed 0
+   :floor    -1
+   :nodes    [zero-replica zero-replica zero-replica]})
+
+(def all-sorts
+  (let [base {K          :int
+              VALUE      :int
+              POS        :int
+              (nth LINKS 0) :bool
+              (nth LINKS 1) :bool
+              (nth LINKS 2) :bool
+              :epoch     :int
+              :committed_ballot :int
+              :commit    :int
+              :history   :int
+              :barrier   :int
+              :observed  :int
+              :floor     :int}]
+    (reduce (fn [m r]
+              (merge m {(get r :ballot)  :int
+                        (get r :end)     :int
+                        (get r :entry)   :int
+                        (get r :applied) :int
+                        (get r :view)    :int
+                        (get r :snap)    :int
+                        (get r :saved)   :int}))
+            base
+            (get sym-state :nodes))))
+
+(defn state-sorts [extra-vars]
+  (let [state-keys [:epoch :committed_ballot :commit :history :barrier :observed :floor
+                    :ballot_0 :end_0 :entry_0 :applied_0 :view_0 :snap_0 :saved_0
+                    :ballot_1 :end_1 :entry_1 :applied_1 :view_1 :snap_1 :saved_1
+                    :ballot_2 :end_2 :entry_2 :applied_2 :view_2 :snap_2 :saved_2]]
+    (select-keys all-sorts (concat state-keys extra-vars))))
+
+(defn call-fresh [s r]
+  [:fresh (get s :term) (get s :commit) (get r :ballot) (get r :end)])
+
+(defn call-durable [s through]
+  (let [ns (get s :nodes)
+        r0 (nth ns 0)
+        r1 (nth ns 1)
+        r2 (nth ns 2)]
+    [:durable K through (get s :history)
+     (get r0 :end) (get r0 :entry)
+     (get r1 :end) (get r1 :entry)
+     (get r2 :end) (get r2 :entry)]))
+
+(defn call-electorate [s i links]
+  (let [ns (get s :nodes)
+        c  (nth ns i)
+        r0 (nth ns 0)
+        r1 (nth ns 1)
+        r2 (nth ns 2)]
+    [:electorate (nth links 0) (nth links 1) (nth links 2)
+     (get c :ballot) (get c :end)
+     (get r0 :ballot) (get r0 :end)
+     (get r1 :ballot) (get r1 :end)
+     (get r2 :ballot) (get r2 :end)]))
+
+(defn replica-args [r]
+  [(get r :ballot) (get r :end) (get r :entry)
+   (get r :applied) (get r :view) (get r :snap) (get r :saved)])
+
+(defn call-inv [s]
+  (let [ns (get s :nodes)]
+    (vec (concat [:invariant K
+                  (get s :epoch) (get s :term) (get s :commit) (get s :history)
+                  (get s :barrier) (get s :observed) (get s :floor)]
+                 (replica-args (nth ns 0))
+                 (replica-args (nth ns 1))
+                 (replica-args (nth ns 2))))))
+
+(defn upd-node [s i patch]
+  (let [ns (get s :nodes)
+        r  (nth ns i)]
+    (assoc s :nodes (assoc ns i (merge r patch)))))
+
+(defn do-elect [s i]
+  (let [ns (get s :nodes)
+        swapped (assoc ns 0 (nth ns i) i (nth ns 0))]
+    (merge s {:epoch   [:+ (get s :epoch) 1]
+              :nodes   swapped
+              :barrier -1
+              :floor   -1})))
+
+(defn do-commit [s]
+  (let [l (nth (get s :nodes) 0)]
+    (merge s {:term    (get l :ballot)
+              :commit  (get l :end)
+              :history (get l :entry)})))
+
+(defn step-spec [s name pos val links]
+  (let [ns (get s :nodes)
+        l  (nth ns 0)
+        r0 (nth ns 0)
+        r1 (nth ns 1)
+        r2 (nth ns 2)]
+    (cond
+      (= name "append")
+      ;; Appending speculatively needs no quorum. Issuance of successful
+      ;; responses is a separate operation. A failed flush is a stutter.
+      {:guard (nth links 0)
+       :after (upd-node s 0 {:end    [:+ (get l :end) 1]
+                             :ballot (get s :epoch)
+                             :entry  [:ite [:= K [:+ (get l :end) 1]] val (get l :entry)]})}
+
+      (= name "commit")
+      {:guard [:and
+               [:= (get l :ballot) (get s :epoch)]
+               [:> (get l :end) (get s :commit)]
+               [:majority
+                [:and [:= (get r0 :ballot) (get s :epoch)] [:= (get r0 :end) (get l :end)]]
+                [:and [:= (get r1 :ballot) (get s :epoch)] [:= (get r1 :end) (get l :end)]]
+                [:and [:= (get r2 :ballot) (get s :epoch)] [:= (get r2 :end) (get l :end)]]]]
+       :after (do-commit s)}
+
+      (= name "write-return")
+      {:guard [:and [:> pos 0] [:<= pos (get l :applied)]]
+       :after (assoc s :observed [:ite [:> pos (get s :observed)] pos (get s :observed)])}
+
+      (= name "invoke")
+      {:guard [:= (get s :floor) -1]
+       :after (assoc s :floor (get s :observed))}
+
+      (= name "read-index")
+      {:guard [:and
+               [:>= (get s :floor) 0]
+               [:= (get s :barrier) -1]
+               [:= (get s :term) (get s :epoch)]
+               (nth links 0)
+               [:majority (nth links 0) (nth links 1) (nth links 2)]]
+       :after (assoc s :barrier (get s :commit))}
+
+      (= name "read-return")
+      {:guard [:and [:>= (get s :barrier) 0] [:>= (get l :applied) (get s :barrier)]]
+       :after (merge s {:barrier  -1
+                        :floor    -1
+                        :observed [:ite [:> (get l :applied) (get s :observed)]
+                                   (get l :applied) (get s :observed)]})}
+
+      :else
+      (let [parts (cond
+                    (starts-with? name "replicate-") [:replicate (if (= name "replicate-1") 1 2)]
+                    (starts-with? name "elect-")     [:elect     (cond (= name "elect-0") 0 (= name "elect-1") 1 :else 2)]
+                    (starts-with? name "apply-")     [:apply     (cond (= name "apply-0") 0 (= name "apply-1") 1 :else 2)]
+                    (starts-with? name "snapshot-")  [:snapshot  (cond (= name "snapshot-0") 0 (= name "snapshot-1") 1 :else 2)]
+                    (starts-with? name "install-")   [:install   (cond (= name "install-0") 0 (= name "install-1") 1 :else 2)]
+                    (starts-with? name "reopen-")    [:reopen    (cond (= name "reopen-0") 0 (= name "reopen-1") 1 :else 2)]
+                    :else (error "Unknown transition name" {:name name}))
+            kind  (nth parts 0)
+            i     (nth parts 1)
+            r     (nth ns i)
+            adv   [:and (call-fresh s r) [:<= (get r :applied) pos] [:<= pos (get s :commit)]]]
+        (cond
+          (= kind :replicate)
+          ;; Atomic durable prefix transfer. A shorter/partial transfer has
+          ;; no effect here until it establishes the matching tail.
+          {:guard [:and (nth links 0) (nth links i)]
+           :after (upd-node s i {:ballot (get l :ballot) :end (get l :end) :entry (get l :entry)})}
+
+          (= kind :elect)
+          {:guard [:and (nth links i) (call-electorate s i links)]
+           :after (do-elect s i)}
+
+          (= kind :apply)
+          {:guard adv
+           :after (upd-node s i {:applied pos :view (get r :entry)})}
+
+          (= kind :snapshot)
+          {:guard true
+           :after (upd-node s i {:snap (get r :applied) :saved (get r :view)})}
+
+          (= kind :install)
+          ;; A validated image from a matching committed prefix. Catch-up of
+          ;; the corresponding durable log is represented by replicate first.
+          {:guard adv
+           :after (upd-node s i {:snap pos :saved (get s :history)
+                                 :applied pos :view (get s :history)})}
+
+          (= kind :reopen)
+          (let [rec (upd-node s i {:applied (get r :snap) :view (get r :saved)})]
+            {:guard true
+             :after (if (= i 0) (merge rec {:barrier -1 :floor -1}) rec)}))))))
+
+(def transition-specs
+  [["append"      [K VALUE (nth LINKS 0)]]
+   ["commit"      [K]]
+   ["write-return" [K POS]]
+   ["invoke"      [K]]
+   ["read-index"  (concat [K] LINKS)]
+   ["read-return" [K]]
+   ["elect-0"     (concat [K] LINKS)]
+   ["apply-0"     [K POS]]
+   ["snapshot-0"  [K]]
+   ["install-0"   [K POS]]
+   ["reopen-0"    [K]]
+   ["replicate-1" [K (nth LINKS 0) (nth LINKS 1)]]
+   ["elect-1"     (concat [K] LINKS)]
+   ["apply-1"     [K POS]]
+   ["snapshot-1"  [K]]
+   ["install-1"   [K POS]]
+   ["reopen-1"    [K]]
+   ["replicate-2" [K (nth LINKS 0) (nth LINKS 2)]]
+   ["elect-2"     (concat [K] LINKS)]
+   ["apply-2"     [K POS]]
+   ["snapshot-2"  [K]]
+   ["install-2"   [K POS]]
+   ["reopen-2"    [K]]])
+
+(def pre [:and [:> K 0] (call-inv sym-state)])
+
+(defn mk-transition-proof [spec]
+  (let [name   (nth spec 0)
+        extras (nth spec 1)
+        st     (step-spec sym-state name POS VALUE LINKS)
+        guard  (get st :guard)
+        after  (get st :after)
+        l      (nth (get sym-state :nodes) 0)
+        ;; Prove response safety under the ACTUAL transition guard.
+        reply  (cond
+                 (= name "read-return")
+                 [:and [:>= (get sym-state :barrier) 0]
+                  [:>= (get l :applied) (get sym-state :barrier)]
+                  [:>= (get l :applied) (get sym-state :floor)]]
+
+                 (= name "write-return")
+                 [:and [:<= POS (get l :applied)] (call-durable sym-state POS)]
+
+                 (= name "read-index")
+                 [:and [:majority (nth LINKS 0) (nth LINKS 1) (nth LINKS 2)]
+                  (nth LINKS 0)
+                  [:= (get after :barrier) (get sym-state :commit)]]
+
+                 :else true)]
+    (defproof name
+      :sorts (state-sorts extras)
+      :premise [:and pre guard]
+      :conclusion [:and (call-inv after)
+                   reply
+                   [:>= (get after :commit) (get sym-state :commit)]
+                   [:>= (get after :observed) (get sym-state :observed)]
+                   [:implies [:<= K (get sym-state :commit)]
+                    [:= (get after :history) (get sym-state :history)]]
+                   [:implies [:>= (get sym-state :barrier) 0]
+                    [:or [:= (get after :barrier) -1]
+                     [:= (get after :barrier) (get sym-state :barrier)]]]])))
+
+(def init-proof
+  (defproof "init"
+    :sorts {K :int}
+    :premise [:> K 0]
+    :conclusion (call-inv initial-state)))
+
+(def property-proofs
+  (let [ns (get sym-state :nodes)
+        l  (nth ns 0)
+        base
+        [(defproof "committed-quorum"
+           :sorts (state-sorts [K])
+           :premise pre
+           :conclusion (call-durable sym-state (get sym-state :commit)))
+         (defproof "leader-completeness"
+           :sorts (state-sorts [K])
+           :premise [:and pre [:<= K (get sym-state :commit)]]
+           :conclusion [:and [:>= (get l :end) K] [:= (get l :entry) (get sym-state :history)]])
+         (defproof "write-reply"
+           :sorts (state-sorts [K])
+           :premise [:and pre [:<= K (get l :applied)]]
+           :conclusion [:and [:<= K (get sym-state :commit)]
+                        (call-durable sym-state K)
+                        [:= (get l :view) (get sym-state :history)]])
+         ;; The linearization point can be the barrier or a later commit, even
+         ;; when a concurrent write has already advanced the commit watermark.
+         (defproof "get-reply"
+           :sorts (state-sorts [K])
+           :premise [:and pre
+                     [:>= (get sym-state :barrier) 0]
+                     [:>= (get l :applied) (get sym-state :barrier)]
+                     [:= K (get l :applied)]]
+           :conclusion [:and [:<= (get sym-state :floor) K]
+                        [:<= K (get sym-state :commit)]
+                        [:= (get l :view) (get sym-state :history)]])
+         (defproof "no-minority-barrier"
+           :sorts (state-sorts (concat [K] LINKS))
+           :premise [:and pre (nth LINKS 0) [:majority (nth LINKS 0) (nth LINKS 1) (nth LINKS 2)]]
+           :conclusion [:or (nth LINKS 1) (nth LINKS 2)])]
+        per-node
+        (mapcat
+         (fn [i]
+           (let [r (nth ns i)
+                 qi (defproof (str "quorum-intersection-" i)
+                      :sorts (state-sorts (concat [K] LINKS))
+                      :premise [:and pre (call-electorate sym-state i LINKS) (nth LINKS i)]
+                      :conclusion [:and [:>= (get r :end) (get sym-state :commit)]
+                                   [:implies [:<= K (get sym-state :commit)]
+                                    [:= (get r :entry) (get sym-state :history)]]])
+                 ri (defproof (str "restart-prefix-" i)
+                      :sorts (state-sorts [K])
+                      :premise [:and pre [:<= K (get r :snap)]]
+                      :conclusion [:and [:<= K (get sym-state :commit)]
+                                   [:= (get r :saved) (get sym-state :history)]])
+                 ags (for [j (range i)]
+                       (let [peer (nth ns j)]
+                         (defproof (str "apply-agreement-" j "-" i)
+                           :sorts (state-sorts [K])
+                           :premise [:and pre [:<= K (get r :applied)] [:<= K (get peer :applied)]]
+                           :conclusion [:= (get r :view) (get peer :view)])))]
+             (concat [qi ri] ags)))
+         [0 1 2])]
+    (concat base per-node)))
+
+;; Witness 1: concrete 18-step trace matching replication.py progress().
+;; Uses 5 named SMT let bindings (e1, o5, o8, e12, o18) to avoid nested ite blowup.
+(def reachable-witness
+  (let [s0  initial-state
+        p1  (step-spec s0  "append"       (get s0 :commit) VALUE LINKS)
+        s1  (upd-node (get p1 :after) 0 {:entry :w_e1})
+        p2  (step-spec s1  "replicate-1"  (get s1 :commit) VALUE LINKS)
+        s2  (get p2 :after)
+        p3  (step-spec s2  "commit"       (get s2 :commit) VALUE LINKS)
+        s3  (get p3 :after)
+        p4  (step-spec s3  "apply-0"      (get s3 :commit) VALUE LINKS)
+        s4  (get p4 :after)
+        p5  (step-spec s4  "write-return" (get s4 :commit) VALUE LINKS)
+        s5  (assoc (get p5 :after) :observed :w_o5)
+        p6  (step-spec s5  "invoke"       (get s5 :commit) VALUE LINKS)
+        s6  (get p6 :after)
+        p7  (step-spec s6  "read-index"   (get s6 :commit) VALUE LINKS)
+        s7  (get p7 :after)
+        p8  (step-spec s7  "read-return"  (get s7 :commit) VALUE LINKS)
+        s8  (assoc (get p8 :after) :observed :w_o8)
+        p9  (step-spec s8  "snapshot-0"   (get s8 :commit) VALUE LINKS)
+        s9  (get p9 :after)
+        p10 (step-spec s9  "reopen-0"     (get s9 :commit) VALUE LINKS)
+        s10 (get p10 :after)
+        p11 (step-spec s10 "elect-1"      (get s10 :commit) VALUE LINKS)
+        s11 (get p11 :after)
+        p12 (step-spec s11 "append"       (get s11 :commit) VALUE LINKS)
+        s12 (upd-node (get p12 :after) 0 {:entry :w_e12})
+        p13 (step-spec s12 "replicate-2"  (get s12 :commit) VALUE LINKS)
+        s13 (get p13 :after)
+        p14 (step-spec s13 "commit"       (get s13 :commit) VALUE LINKS)
+        s14 (get p14 :after)
+        p15 (step-spec s14 "apply-0"      (get s14 :commit) VALUE LINKS)
+        s15 (get p15 :after)
+        p16 (step-spec s15 "invoke"       (get s15 :commit) VALUE LINKS)
+        s16 (get p16 :after)
+        p17 (step-spec s16 "read-index"   (get s16 :commit) VALUE LINKS)
+        s17 (get p17 :after)
+        p18 (step-spec s17 "read-return"  (get s17 :commit) VALUE LINKS)
+        s18 (assoc (get p18 :after) :observed :w_o18)
+        body
+        [:and
+         [:= K 1] [:= VALUE 42] (nth LINKS 0) (nth LINKS 1) (nth LINKS 2)
+         (get p1 :guard)  (call-inv s1)
+         (get p2 :guard)  (call-inv s2)
+         (get p3 :guard)  (call-inv s3)
+         (get p4 :guard)  (call-inv s4)
+         (get p5 :guard)  (call-inv s5)
+         (get p6 :guard)  (call-inv s6)
+         (get p7 :guard)  (call-inv s7)
+         (get p8 :guard)  (call-inv s8)
+         (get p9 :guard)  (call-inv s9)
+         (get p10 :guard) (call-inv s10)
+         (get p11 :guard) (call-inv s11)
+         (get p12 :guard) (call-inv s12)
+         (get p13 :guard) (call-inv s13)
+         (get p14 :guard) (call-inv s14)
+         (get p15 :guard) (call-inv s15)
+         (get p16 :guard) (call-inv s16)
+         (get p17 :guard) (call-inv s17)
+         (get p18 :guard) (call-inv s18)
+         [:= (get s18 :commit) 2]
+         [:= (get s18 :observed) 2]
+         [:= (get (nth (get s18 :nodes) 0) :view) 42]]]
+    (defwitness "reachable"
+      :sorts {K :int
+              VALUE :int
+              (nth LINKS 0) :bool
+              (nth LINKS 1) :bool
+              (nth LINKS 2) :bool}
+      :premise true
+      :conclusion
+      [:let [[:w_e1 (get (nth (get (get p1 :after) :nodes) 0) :entry)]]
+       [:let [[:w_o5 (get (get p5 :after) :observed)]]
+        [:let [[:w_o8 (get (get p8 :after) :observed)]]
+         [:let [[:w_e12 (get (nth (get (get p12 :after) :nodes) 0) :entry)]]
+          [:let [[:w_o18 (get (get p18 :after) :observed)]]
+           body]]]]])))
+
+;; Witnesses 2 & 3: one isolated, locally appended command with two possible recoveries.
+(def timeout-then-commit-witness
+  (let [s0 initial-state
+        p1 (step-spec s0 "append"      POS 7 [true false false])
+        s1 (upd-node (get p1 :after) 0 {:entry :t_e1})
+        cg (get (step-spec s1 "commit" POS 0 LINKS) :guard)
+        p2 (step-spec s1 "replicate-1" POS 0 [true true true])
+        s2 (get p2 :after)
+        p3 (step-spec s2 "commit"      POS 0 [true true true])
+        s3 (get p3 :after)]
+    (defwitness "timeout-then-commit"
+      :sorts {K :int}
+      :premise true
+      :conclusion
+      [:let [[:t_e1 (get (nth (get (get p1 :after) :nodes) 0) :entry)]]
+       [:and
+        [:= K 1]
+        (get p1 :guard) (call-inv s1)
+        [:not cg] [:= (get s1 :commit) 0] [:= (get s1 :observed) 0]
+        (get p2 :guard) (call-inv s2)
+        (get p3 :guard) (call-inv s3)
+        [:= (get s3 :commit) 1]
+        [:= (get s3 :history) 7]]])))
+
+(def timeout-then-replace-witness
+  (let [s0 initial-state
+        p1 (step-spec s0 "append"      POS 7 [true false false])
+        s1 (upd-node (get p1 :after) 0 {:entry :t_e1})
+        cg (get (step-spec s1 "commit" POS 0 LINKS) :guard)
+        p2 (step-spec s1 "elect-1"     POS 0 [false true true])
+        s2 (get p2 :after)
+        p3 (step-spec s2 "append"      POS 9 [true false true])
+        s3 (upd-node (get p3 :after) 0 {:entry :t_e3})
+        p4 (step-spec s3 "replicate-2" POS 0 [true false true])
+        s4 (get p4 :after)
+        p5 (step-spec s4 "commit"      POS 0 [true true true])
+        s5 (get p5 :after)]
+    (defwitness "timeout-then-replace"
+      :sorts {K :int}
+      :premise true
+      :conclusion
+      [:let [[:t_e1 (get (nth (get (get p1 :after) :nodes) 0) :entry)]]
+       [:let [[:t_e3 (get (nth (get (get p3 :after) :nodes) 0) :entry)]]
+        [:and
+         [:= K 1]
+         (get p1 :guard) (call-inv s1)
+         [:not cg] [:= (get s1 :commit) 0] [:= (get s1 :observed) 0]
+         (get p2 :guard) (call-inv s2)
+         (get p3 :guard) (call-inv s3)
+         (get p4 :guard) (call-inv s4)
+         (get p5 :guard) (call-inv s5)
+         [:= (get s5 :commit) 1]
+         [:= (get s5 :history) 9]]]])))
+
+;; Each broken rule must have a counterexample. They exercise the same
+;; predicates as the positive proofs, on unrestricted symbolic prestates.
+(def mutant-decls
+  (let [l (nth (get sym-state :nodes) 0)]
+    [(defmutant "bad-election"
+       :sorts (state-sorts [K])
+       :premise pre
+       :conclusion (call-inv (do-elect sym-state 1)))
+     (defmutant "bad-commit"
+       :sorts (state-sorts [K])
+       :premise [:and pre [:= (get l :ballot) (get sym-state :epoch)]
+                 [:> (get l :end) (get sym-state :commit)]]
+       :conclusion (call-inv (do-commit sym-state)))
+     (defmutant "bad-read"
+       :sorts (state-sorts [K])
+       :premise [:and pre [:> (get sym-state :barrier) 0]]
+       :conclusion [:>= (get l :applied) (get sym-state :barrier)])
+     (defmutant "bad-ack"
+       :sorts (state-sorts [K])
+       :premise [:and pre [:<= K (get sym-state :commit)]]
+       :conclusion [:<= K (get l :applied)])
+     (defmutant "bad-restart"
+       :sorts (state-sorts [K])
+       :premise [:and pre [:<= K (get sym-state :commit)]]
+       :conclusion (call-durable (upd-node sym-state 0 {:end 0 :ballot 0 :entry 0})
+                                 (get sym-state :commit)))]))
+
+(defformal-suite "replication"
+  :description "Inductive safety, reachability witnesses, and adversarial mutants for a fixed three-voter shard."
+  :timeout-ms 20000
+  :defs suite-defs
+  :declarations
+  (vec (concat [init-proof]
+               (map mk-transition-proof transition-specs)
+               property-proofs
+               [reachable-witness timeout-then-commit-witness timeout-then-replace-witness]
+               mutant-decls)))

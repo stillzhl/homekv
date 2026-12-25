@@ -10,4 +10,5 @@ if ! grep -Fxq 'openraft v0.9.25|serde,storage-v2' "$out/openraft"; then
 fi
 cargo run --quiet --locked --manifest-path "$here/../probes/structure/Cargo.toml" \
   --example admission -- "$PWD/src/raft.rs" >"$out/admission.ast"
-python3 -B "$here/prove.py" "$out/admission.ast" | tee "$out/proofs.edn"
+sbcl_bin="${2:-${AXIOM_ENGINE_DIR:?AXIOM_ENGINE_DIR must be set}/scripts/sbcl}"
+"$sbcl_bin" --disable-debugger --load "$here/prove.lisp" --end-toplevel-options "$out/admission.ast" "$out/formal-report.edn" | tee "$out/proofs.edn"

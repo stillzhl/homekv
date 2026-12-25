@@ -11,8 +11,6 @@
 (defparameter *here*
   (make-pathname :name nil :type nil :defaults *load-truename*))
 
-(load (merge-pathnames #P"relation.lisp" *here*) :verbose nil :print nil)
-
 (defparameter *models*
   '("architecture" "structure" "requests" "snapshot" "snapshot_lifecycle"
     "wal" "corruption" "recovery_ops" "data_model" "shard_engine"
@@ -47,8 +45,8 @@
 (defun check-all (dir)
   (axv:seq->ax-vec
    (mapcar (lambda (name)
-             (hkv-rel:check (model name)
-                            (data (observation-path dir name))))
+             (axrel:check (model name)
+                          (data (observation-path dir name))))
            *models*)))
 
 (defun ids ()

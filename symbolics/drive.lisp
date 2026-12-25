@@ -249,7 +249,7 @@
               "obligations" gates))
            (recipe-files
              '("plan.edn" "engine.lisp" "drive.lisp" "run" "propose" "verify"
-               "check.lisp" "models.lisp" "relation.lisp" "probe"
+               "check.lisp" "models.lisp" "probe"
                "models/architecture.edn" "models/structure.edn" "models/requests.edn"
                "models/snapshot.edn" "models/snapshot_lifecycle.edn" "models/wal.edn"
                "models/corruption.edn" "models/recovery_ops.edn" "models/data_model.edn"
