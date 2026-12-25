@@ -27,7 +27,7 @@ use homekv::cluster::sim::{run_raft_campaign, verify_all_raft_mutations};
     about = "Deterministic single-threaded VOPR failure simulator for HomeKV (cluster-actor & cluster-raft)"
 )]
 struct Args {
-    /// Backend mode: cluster-actor, cluster-raft, or all (runs every compiled backend).
+    /// Backend mode: cluster-actor, cluster-raft, all, or both (runs every compiled backend).
     #[arg(long, default_value = "all")]
     backend: String,
 
@@ -103,7 +103,7 @@ fn main() -> ExitCode {
 
 #[cfg(any(feature = "cluster-actor", feature = "cluster-raft"))]
 fn resolve_backends(raw: &str) -> Result<Vec<VoprBackendMode>, String> {
-    if raw == "all" {
+    if matches!(raw, "all" | "both") {
         let modes = VoprBackendMode::compiled_modes();
         if modes.is_empty() {
             return Err("no distributed backend features compiled".into());
@@ -124,8 +124,8 @@ fn execute(args: &Args) -> Result<(), String> {
 
     for &backend in &backends {
         let mut b_reports = run_backend_reports(args, backend, emit_trace)?;
-        if args.verify_replay {
-            verify_backend_replay(args, backend, &b_reports)?;
+        if args.verify_replay || args.emit_facts.is_some() {
+            verify_backend_replay(args, backend, &mut b_reports)?;
         }
 
         let mut b_failures = 0usize;
@@ -186,7 +186,7 @@ fn execute(args: &Args) -> Result<(), String> {
                 b_asym,
                 b_torn,
                 b_corrupt,
-                args.verify_replay
+                args.verify_replay || args.emit_facts.is_some()
             );
             if b_reports.len() == 1 {
                 let r = &b_reports[0];
@@ -389,7 +389,7 @@ fn run_backend_reports(
 fn verify_backend_replay(
     args: &Args,
     backend: VoprBackendMode,
-    reports: &[VoprRunReport],
+    reports: &mut [VoprRunReport],
 ) -> Result<(), String> {
     for r in reports {
         let profile = VoprProfile::parse_cli(&r.profile)?;
@@ -397,6 +397,7 @@ fn verify_backend_replay(
         let mut cfg = SimConfig::with_backend(r.seed, backend, profile, topology);
         cfg.fsync = args.fsync;
         let second = dispatch_simulation(cfg)?;
+        r.record_replay_witness(&second);
         if r.replay_digest != second.replay_digest || r.ticks != second.ticks {
             return Err(format!(
                 "replay mismatch backend={} seed={} profile={} topo={}: run1=({}, {}) run2=({}, {})",

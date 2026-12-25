@@ -444,6 +444,10 @@
           :head [:raft-consensus-violation :election-voter-durable-term-mismatch :?eid]
           :body [[:raft-election-check :?eid :?term :?_ :?_ :?_ :?min-voter-term :?_ :?_ :?_ :?_ :?_ :?_]
           [:not= :?min-voter-term :?term]]}
+        {:id :raft-el-cand-term-above
+          :head [:raft-consensus-violation :election-candidate-log-above-term :?eid]
+          :body [[:raft-election-check :?eid :?term :?_ :?_ :?_ :?_ :?ct :?_ :?_ :?_ :?_ :?_]
+          [:> :?ct :?term]]}
         {:id :raft-el-stale-log-term
           :head [:raft-consensus-violation :election-stale-candidate-log :?eid]
           :body [[:raft-election-check :?eid :?_ :?_ :?_ :?_ :?_ :?ct :?_ :?vt :?_ :?_ :?_]
@@ -882,7 +886,7 @@
           [:is :?quorum [:+ [:quot :?rf 2] 1]]
           [:>= :?votes :?quorum] [:<= :?votes :?rf]
           [:= :?min-voter-term :?term]
-          [:>= :?ct 0] [:>= :?ci 0] [:>= :?vt 0] [:>= :?vi 0]
+          [:>= :?ct 0] [:<= :?ct :?term] [:>= :?ci 0] [:>= :?vt 0] [:>= :?vi 0]
           [:>= :?r-leader min-rate-ppm] [:<= :?r-leader max-rate-ppm]]}
         {:id :raft-ri-rec-ok
           :head [:raft-read-index-record-ok :?rid]

@@ -181,7 +181,8 @@ fn nomos_vopr_simulation_observations() {
                             "wgl-linearizability"
                             | "dirty-slot-read-exposed"
                             | "raft-read-index-check"
-                            | "lease-skew-chain" => {
+                            | "lease-skew-chain"
+                            | "clock-rate-out-of-bounds" => {
                                 summary.stale_read_observed = true;
                                 summary.linearizable_ok = false;
                             }

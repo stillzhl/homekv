@@ -594,7 +594,7 @@ fn dual_mode_dispatch_and_jsonl_facts_emit_both_backends() {
         VoprProfile::Radioactive,
         VoprTopology::Rf3MultiAz,
     );
-    let actor_rep = dispatch_simulation(actor_cfg).expect("actor dispatch");
+    let mut actor_rep = dispatch_simulation(actor_cfg.clone()).expect("actor dispatch");
     let raft_rep = dispatch_simulation(raft_cfg).expect("raft dispatch");
     assert!(
         actor_rep.passed(),
@@ -617,14 +617,23 @@ fn dual_mode_dispatch_and_jsonl_facts_emit_both_backends() {
         "hkvsim-dual-facts-test-{}.jsonl",
         std::process::id()
     ));
-    let lines =
-        emit_axiom_jsonl_facts(&[actor_rep, raft_rep], &[], &tmp_facts).expect("emit dual facts");
+    let lines = emit_axiom_jsonl_facts(&[actor_rep.clone(), raft_rep.clone()], &[], &tmp_facts)
+        .expect("emit dual facts without replay witness");
     let text = std::fs::read_to_string(&tmp_facts).expect("read dual facts");
-    let _ = std::fs::remove_file(&tmp_facts);
     assert!(lines >= 10);
+    assert!(!text.contains("seed-replay-check"));
     assert!(text.contains(":cluster-actor"));
     assert!(text.contains(":cluster-raft"));
     assert!(text.contains("raft-election-check"));
     assert!(text.contains("raft-commit-check"));
     assert!(text.contains("raft-read-index-check"));
+
+    let actor_rep2 = dispatch_simulation(actor_cfg).expect("actor replay dispatch");
+    actor_rep.record_replay_witness(&actor_rep2);
+    let lines_with_replay = emit_axiom_jsonl_facts(&[actor_rep, raft_rep], &[], &tmp_facts)
+        .expect("emit dual facts with replay witness");
+    let text_with_replay = std::fs::read_to_string(&tmp_facts).expect("read dual facts replay");
+    let _ = std::fs::remove_file(&tmp_facts);
+    assert_eq!(lines_with_replay, lines + 1);
+    assert!(text_with_replay.contains("seed-replay-check"));
 }

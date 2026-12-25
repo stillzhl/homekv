@@ -793,6 +793,8 @@ impl SimRunner {
             rf: self.cfg.topology.rf(),
             mutation: self.mutation.map(|m| m.as_cli_name().to_string()),
             replay_digest,
+            replay_run2_digest: None,
+            replay_run2_ticks: None,
             ticks: self.tick,
             states_explored: self.visited_states.len() as u64,
             ops_completed: self

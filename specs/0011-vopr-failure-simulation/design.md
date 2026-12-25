@@ -10,7 +10,7 @@ The simulator is organized around a **shared, cluster-neutral discrete-event sim
 ```text
                        ┌────────────────────────────────────────┐
                        │         hkvsim CLI (src/bin/)          │
-                       │  --backend {actor,raft,both}           │
+                       │  --backend {actor,raft,all,both}       │
                        │  --seed / --profile / --seeds          │
                        │  --verify-replay / --verify-mutations  │
                        │  --emit-facts                          │
@@ -84,7 +84,7 @@ The `cluster-raft` simulation driver lives exclusively inside `src/cluster/sim/`
 - **Discrete-event network (`SimNetwork`)**: Priority queue ordered by `(deliver_at_ns, sequence_id)` supporting `drop`, `delay`, `jitter`, `reorder`, `duplicate`, symmetric partitions, asymmetric one-way gray partitions, and `heal_between` / `heal_core`.
 
 ### 2.2 `T2-raft-storage-fault-injector` (`REQ-SIM-004`, `REQ-SIM-009`)
-- **Dual-mode real disk storage wrappers** (`segment_max_bytes = 256`, `snapshot_every_n_events = 4`):
+- **Dual-mode real disk storage wrappers** (`ActorWalStore`: `segment_max_bytes = 256`, `snapshot_every_n_events = 4`; `HomeKvRaftLogStore`: `segment_max_bytes = 512`, `max_linger = 0ms`, `SNAPSHOT_PURGE_LAG_ENTRIES = 3`):
   - **`cluster-actor` (`ActorWalStore`, 9 fault classes)**: `HKVAID01`, `HKVAWL01`, `HKVAMT01`, `HKVASN01` (20B XXH3 header):
     - `:transient-io-error` -> `:rejected-no-mutation` (`corrupt_replicas >= 0`)
     - `:active-wal-torn-tail` -> `:truncated-and-recovered` (`torn >= 1`, `corrupt_replicas >= 0`)
@@ -119,7 +119,7 @@ The `cluster-raft` simulation driver lives exclusively inside `src/cluster/sim/`
     4. `:raft-ack-before-wal-persist` (acks before durable WAL; distinct from `replication.axl:588` `bad-ack`, which drops `applied` before write reply)
     5. `:raft-ignore-wal-or-snapshot-corruption` (matches `replication.axl:592` `bad-restart`)
     6. `:raft-drop-idempotency-dedup-on-failover` (duplicate `IdempotencyToken` apply across leader failover)
-- **`hkvsim` CLI**: `src/bin/hkvsim.rs` extended with `--backend {actor,raft,both}` alongside `--seed`, `--profile`, `--seeds`, `--verify-replay`, `--verify-mutations`, and `--emit-facts`.
+- **`hkvsim` CLI**: `src/bin/hkvsim.rs` extended with `--backend {actor,raft,all,both}` (where `both` is an alias for `all`) alongside `--seed`, `--profile`, `--seeds`, `--verify-replay`, `--verify-mutations`, and `--emit-facts`.
 
 ### 2.5 `T5-dual-mode-axiom-gate-and-ui` (`REQ-SIM-008`, `REQ-SIM-009`)
 - Wire dual-mode probes into `symbolics/models/vopr_simulation.axl`, `symbolics/probes/vopr_simulation.rs`, and `symbolics/run gate` (with Axiom pinned at `b02cdeed6ab976862dba1df75456d29762a40030`).

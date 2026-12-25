@@ -7,7 +7,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use serde_derive::{Deserialize, Serialize};
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::{xxh3_128, xxh3_64};
 
 use crate::cluster::sim::clock::{
     DEFAULT_DRIFT_MS, DEFAULT_LEASE_MS, MAX_RATE_PPM, MIN_RATE_PPM, PPM_SCALE,
@@ -287,6 +287,10 @@ pub struct VoprRunReport {
     pub rf: usize,
     pub mutation: Option<String>,
     pub replay_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_run2_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_run2_ticks: Option<u64>,
     pub ticks: u64,
     pub states_explored: u64,
     pub ops_completed: u64,
@@ -373,6 +377,12 @@ impl VoprRunReport {
     /// True when zero invariant/linearizability/liveness violations occurred.
     pub fn passed(&self) -> bool {
         self.violations.is_empty() && self.liveness.healed
+    }
+
+    /// Record the digest and tick count observed on an independent replay run.
+    pub fn record_replay_witness(&mut self, second: &Self) {
+        self.replay_run2_digest = Some(second.replay_digest.clone());
+        self.replay_run2_ticks = Some(second.ticks);
     }
 
     /// Populate network and storage counters from subsystem stats snapshots.
@@ -1275,7 +1285,7 @@ pub fn check_key_linearizable(key: &[u8], ops: &[&SimClientOp]) -> Result<(), St
     let n = sorted.len();
     let limits = DataModelLimits::default();
     let mut applied = vec![false; n];
-    let mut visited: BTreeSet<u64> = BTreeSet::new();
+    let mut visited: BTreeSet<u128> = BTreeSet::new();
     let mut steps = 0usize;
     let init_state = SimKeyState::default();
     let init_dedup = DedupTable::default();
@@ -1328,7 +1338,7 @@ fn wgl_search(
     completed_done: usize,
     state: &SimKeyState,
     dedup: &DedupTable,
-    visited: &mut BTreeSet<u64>,
+    visited: &mut BTreeSet<u128>,
     steps: &mut usize,
 ) -> bool {
     let total_completed = ops.iter().filter(|o| o.complete_ns.is_some()).count();
@@ -1411,7 +1421,7 @@ fn responses_match(
     actual == expected
 }
 
-fn wgl_memo_hash(applied: &[bool], state: &SimKeyState, dedup: &DedupTable) -> u64 {
+fn wgl_memo_hash(applied: &[bool], state: &SimKeyState, dedup: &DedupTable) -> u128 {
     let mut bytes = Vec::with_capacity(applied.len() + 64);
     for &a in applied {
         bytes.push(u8::from(a));
@@ -1419,7 +1429,7 @@ fn wgl_memo_hash(applied: &[bool], state: &SimKeyState, dedup: &DedupTable) -> u
     let rec_bytes = bincode::serialize(&(&state.record, &state.recent_tokens, &dedup.active))
         .expect("wgl memo serialization");
     bytes.extend_from_slice(&rec_bytes);
-    xxh3_64(&bytes)
+    xxh3_128(&bytes)
 }
 
 fn normalize_kw(raw: &str) -> String {
@@ -1470,19 +1480,21 @@ pub fn emit_axiom_jsonl_facts(
         e.3 += r.permanent_corruptions;
         e.4 += r.reboots;
 
-        // 1. Seed replay check (9 args).
-        write_line(serde_json::json!([
-            "seed-replay-check",
-            format!("rep-{}-{}-{}-{}", r.backend, r.profile, r.rf, r.seed),
-            r.backend_kw,
-            r.profile_kw,
-            r.topo_kw,
-            r.seed,
-            r.replay_digest,
-            r.replay_digest,
-            r.ticks,
-            r.ticks
-        ]))?;
+        // 1. Seed replay check (9 args) — emitted only when verified by an independent replay run.
+        if let (Some(d2), Some(t2)) = (&r.replay_run2_digest, r.replay_run2_ticks) {
+            write_line(serde_json::json!([
+                "seed-replay-check",
+                format!("rep-{}-{}-{}-{}", r.backend, r.profile, r.rf, r.seed),
+                r.backend_kw,
+                r.profile_kw,
+                r.topo_kw,
+                r.seed,
+                r.replay_digest,
+                d2,
+                r.ticks,
+                t2
+            ]))?;
+        }
 
         // 2. Linearizability history check (9 args) + dedup checks (5 args).
         write_line(serde_json::json!([

@@ -661,6 +661,8 @@ impl RaftSimRunner {
             rf: self.rf(),
             mutation: self.mutation.map(|m| m.as_cli_name().to_string()),
             replay_digest,
+            replay_run2_digest: None,
+            replay_run2_ticks: None,
             ticks: self.tick,
             states_explored: self.visited_states.len() as u64,
             ops_completed: self
@@ -1366,7 +1368,9 @@ impl RaftSimRunner {
                 if existing_term != entry.log_id.leader_id.term
                     && idx > self.replicas[&follower_id].commit_index
                 {
-                    let _ = self.disk.truncate(follower_id, entry.log_id);
+                    if self.disk.truncate(follower_id, entry.log_id).is_err() {
+                        return;
+                    }
                     to_append.push(entry);
                 }
             } else {
@@ -1852,7 +1856,7 @@ impl RaftSimRunner {
                 pr.hb_acks.insert(follower_id);
                 pr.max_hb_voter_term = pr.max_hb_voter_term.max(reply_term);
                 if pr.hb_acks.len() >= quorum && pr.t_hb_ack_us.is_none() {
-                    pr.t_hb_ack_us = Some(now_us.max(pr.t_min_hb_send_us));
+                    pr.t_hb_ack_us = Some(now_us);
                 }
             }
         }
@@ -1901,7 +1905,7 @@ impl RaftSimRunner {
             };
             let now = self.clocks.global_ns();
             let ack_us = pr.t_hb_ack_us.unwrap_or(pr.t_min_hb_send_us);
-            let serve_us = self.clocks.global_us().max(ack_us);
+            let serve_us = self.clocks.global_us();
             let sample_id = self.next_sample_id("rri");
             self.oracle.check_and_record_raft_read_index(
                 self.tick,
@@ -2001,8 +2005,16 @@ impl RaftSimRunner {
         let Ok((_, post_applied)) = self.disk.install_snapshot(follower_id, &meta, &bytes) else {
             return;
         };
+        if snap_lid.index > self.replicas[&follower_id].commit_index
+            && self
+                .disk
+                .save_committed(follower_id, Some(snap_lid))
+                .is_err()
+        {
+            return;
+        }
         let post_applied_idx = post_applied.map(|p| p.index).unwrap_or(0);
-        let commit_idx = leader_commit.max(snap_lid.index);
+        let commit_idx = leader_commit;
 
         let sid = self.next_sample_id("rsn");
         self.oracle.check_and_record_raft_snapshot_install(
@@ -2693,7 +2705,7 @@ impl RaftSimRunner {
                     rep.durable_vote_term = rec_vote_term;
                     rep.last_vote_term_sent = rec_vote_term;
                     rep.voted_for = rec_voted_for;
-                    rep.commit_index = rec_commit;
+                    rep.commit_index = rec_commit.max(rec_applied_idx);
                     rep.last_applied_index = rec_applied_idx;
                     rep.last_applied_term = rec_applied_term;
                     rep.corrupt_bypassed = bypassed;

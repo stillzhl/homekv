@@ -10,7 +10,7 @@ The baseline `cluster-actor` simulator landed in commit `4ecfc96`. Upgrading Spe
 
 - [x] Author baseline `cluster-actor` Spec 0011 docs and `.axl` contracts (approved by Claude Opus 5.5 in `#62`, implemented in `4ecfc96`).
 - [x] Update Spec 0011 normative docs (`requirements.md`, `design.md`, `tasks.md`, `verification.md`) to dual-mode `REQ-SIM-009` in `Status: Review`.
-- [x] Update and machine-validate `symbolics/axl/vopr_simulation_{defer,deny,allow}.axl` with byte-for-byte identical `defvopr-simulation-harness` macro (`r3`, SHA-256 `be9ba48b39ecc8dd2bfb0a53ad657db2560a8deefa70b48eb6f6458814c6cab1`), incorporating Opus `#62` notes `N6` & `N8`, 7 observation anchors, 7 invariants, 24 nemesis cells, 17 storage pairs, and 12 dual-mode mutations.
+- [x] Update and machine-validate `symbolics/axl/vopr_simulation_{defer,deny,allow}.axl` with byte-for-byte identical `defvopr-simulation-harness` macro (`r3`, SHA-256 `ca615eeb0bfedcd5a8dcde42ea38d9202c6158874eef44edafaf5e31beb3a4e3`), incorporating Opus `#62` notes `N6` & `N8`, 7 observation anchors, 7 invariants, 24 nemesis cells, 17 storage pairs, and 12 dual-mode mutations.
 - [x] **Review Gate**: Dual-mode `.axl` Round 2 review approved (`#86`, 25/25 adversarial probes passed; performed by `gemini-flash-worker-agy` after `claude-opus-5-5-high` hit third-party quota exhaustion, per user standing instruction to use another model if Claude is throttling).
 
 ## Dual-Mode Implementation DAG (`T1` -> `T2` -> `T3` -> `T4` -> `T5`)
@@ -31,7 +31,7 @@ The baseline `cluster-actor` simulator landed in commit `4ecfc96`. Upgrading Spe
 - **Scope**: `src/cluster/sim/`
 - **Obligations**: `ob-storage-corruption-quarantined`
 - **Deliverables**:
-  - Real on-disk storage fault injector over `HomeKvRaftLogStore` (`HKVWAL01`/`HKVMTA01` segmented WAL + atomic `meta`) and `HomeKvStateMachine` snapshot files (`HKVSNAP1`) under `segment_max_bytes = 256`, `snapshot_every_n_events = 4`.
+  - Real on-disk storage fault injector over `HomeKvRaftLogStore` (`HKVWAL01`/`HKVMTA01` segmented WAL + atomic `meta`) and `HomeKvStateMachine` snapshot files (`HKVSNAP1`) under `segment_max_bytes = 512`, `max_linger = 0ms`, `SNAPSHOT_PURGE_LAG_ENTRIES = 3` (while `ActorWalStore` uses `segment_max_bytes = 256`, `snapshot_every_n_events = 4`).
   - Cover all **8** Raft storage fault classes (`:active-wal-torn-tail`, `:transient-io-error`, `:wal-bitrot`, `:sealed-wal-truncation`, `:acked-prefix-truncated`, `:snapshot-ahead-of-wal`, `:corrupt-snapshot`, `:corrupt-meta` — no `:corrupt-id` on Raft) with minority quarantine (`corrupt_votes_cast == 0`, `lost_acked_writes == 0`, `corrupt_replicas <= (RF - 1) / 2`).
   - Leave all 16 `architecture.edn`/`structure.edn`/`admission.axl` protected modules **100% untouched**.
 - **Done when**: Storage fault tests exercise all 8 Raft fault classes against real on-disk Raft WAL/meta/snapshot files alongside the 9 existing `ActorWalStore` classes (`17` total).
@@ -60,7 +60,7 @@ The baseline `cluster-actor` simulator landed in commit `4ecfc96`. Upgrading Spe
     6. `:raft-drop-idempotency-dedup-on-failover`
   - Two-phase Safety Chaos -> `heal_core` liveness convergence across all 12 `(backend, profile, rf)` cells within contract-pinned `:max-heal-ms 1000`.
   - Dual-mode campaigns (`>= 72` seeds & `>= 12_500` states per backend) with non-vacuous fault counters in `RedDesert` and `Radioactive` for both backends.
-  - Extend `src/bin/hkvsim.rs` with `--backend {actor,raft,both}` (supporting `--seed`, `--profile`, `--seeds`, `--verify-replay`, `--verify-mutations`, `--emit-facts`).
+  - Extend `src/bin/hkvsim.rs` with `--backend {actor,raft,all,both}` (where `both` is an alias for `all`; supporting `--seed`, `--profile`, `--seeds`, `--verify-replay`, `--verify-mutations`, `--emit-facts`).
 - **Done when**: All 12 `(backend, mutation)` pairs are deterministically caught within `1..=32` seeds, all 12 liveness cells converge within `1000ms`, and `hkvsim --backend both --verify-replay --verify-mutations` exits `0`.
 
 ### 5. `T5-dual-mode-axiom-gate-and-ui` (`depends-on: [T4-dual-mode-mutations-and-cli]`)

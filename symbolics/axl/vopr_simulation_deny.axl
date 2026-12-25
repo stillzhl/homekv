@@ -446,6 +446,10 @@
           :head [:raft-consensus-violation :election-voter-durable-term-mismatch :?eid]
           :body [[:raft-election-check :?eid :?term :?_ :?_ :?_ :?min-voter-term :?_ :?_ :?_ :?_ :?_ :?_]
           [:not= :?min-voter-term :?term]]}
+        {:id :raft-el-cand-term-above
+          :head [:raft-consensus-violation :election-candidate-log-above-term :?eid]
+          :body [[:raft-election-check :?eid :?term :?_ :?_ :?_ :?_ :?ct :?_ :?_ :?_ :?_ :?_]
+          [:> :?ct :?term]]}
         {:id :raft-el-stale-log-term
           :head [:raft-consensus-violation :election-stale-candidate-log :?eid]
           :body [[:raft-election-check :?eid :?_ :?_ :?_ :?_ :?_ :?ct :?_ :?vt :?_ :?_ :?_]
@@ -884,7 +888,7 @@
           [:is :?quorum [:+ [:quot :?rf 2] 1]]
           [:>= :?votes :?quorum] [:<= :?votes :?rf]
           [:= :?min-voter-term :?term]
-          [:>= :?ct 0] [:>= :?ci 0] [:>= :?vt 0] [:>= :?vi 0]
+          [:>= :?ct 0] [:<= :?ct :?term] [:>= :?ci 0] [:>= :?vt 0] [:>= :?vi 0]
           [:>= :?r-leader min-rate-ppm] [:<= :?r-leader max-rate-ppm]]}
         {:id :raft-ri-rec-ok
           :head [:raft-read-index-record-ok :?rid]
@@ -1206,6 +1210,7 @@
                       [:raft-election-check "rel-bad-votes" 4 1 5 2 4 4 10 3 9 :log-at-least-verified 1000000]
                       [:raft-election-check "rel-bad-voter-term" 5 1 3 2 4 5 10 4 9 :log-unverified 1000000]
                       [:raft-election-check "rel-bad-stale-log" 7 1 3 2 7 1 10 2 3 :log-at-least-verified 1000000]
+                      [:raft-election-check "rel-bad-cand-term" 8 1 3 2 8 9 10 8 9 :log-at-least-verified 1000000]
                       [:raft-election-check "rel-bad-dual-a" 6 1 3 2 6 6 10 5 9 :log-at-least-verified 1000000]
                       [:raft-election-check "rel-bad-dual-b" 6 2 3 2 6 6 11 5 9 :log-at-least-verified 1000000]
                       ;; Adversarial §5.4.2 prior-term commit
