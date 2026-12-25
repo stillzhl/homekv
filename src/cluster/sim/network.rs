@@ -5,8 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::cluster::actor::sim::clock::align_ceil_us_ns;
-use crate::cluster::actor::sim::prng::SimPrng;
+use crate::cluster::sim::clock::align_ceil_us_ns;
+use crate::cluster::sim::prng::SimPrng;
 use crate::cluster::types::ClusterNodeId;
 
 /// Monotonic unique identifier breaking delivery-time ties deterministically.

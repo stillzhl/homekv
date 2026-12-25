@@ -27,7 +27,10 @@ use crate::cluster::actor::persistence::{
     ActorWalStore, ShardDurableSnapshot, ShardWalEvent,
 };
 use crate::cluster::actor::shard_actor::ShardDurableState;
-use crate::cluster::actor::sim::prng::SimPrng;
+use crate::cluster::sim::prng::SimPrng;
+pub use crate::cluster::sim::{
+    StorageFaultClass, StorageFaultRecord, StorageFaultStats, VoprBackendMode,
+};
 use crate::cluster::types::ClusterNodeId;
 
 const WAL_MAGIC: &[u8; 8] = b"HKVAWL01";
@@ -40,118 +43,6 @@ const SIM_SNAPSHOT_EVERY_N_EVENTS: u64 = 4;
 
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// All 9 storage fault classes matching `src/cluster/actor/persistence.rs:16-22`
-/// and `symbolics/axl/vopr_simulation_allow.axl`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum StorageFaultClass {
-    ActiveWalTornTail,
-    WalBitrot,
-    SealedWalTruncation,
-    AckedPrefixTruncated,
-    SnapshotAheadOfWal,
-    CorruptSnapshot,
-    CorruptMeta,
-    CorruptId,
-    TransientIoError,
-}
-
-impl StorageFaultClass {
-    /// Complete ordered list of all 9 supported fault classes.
-    pub const ALL: [Self; 9] = [
-        Self::ActiveWalTornTail,
-        Self::WalBitrot,
-        Self::SealedWalTruncation,
-        Self::AckedPrefixTruncated,
-        Self::SnapshotAheadOfWal,
-        Self::CorruptSnapshot,
-        Self::CorruptMeta,
-        Self::CorruptId,
-        Self::TransientIoError,
-    ];
-
-    /// The 7 fail-closed permanent corruption classes restricted to minority nodes.
-    pub const PERMANENT_CORRUPTIONS: [Self; 7] = [
-        Self::WalBitrot,
-        Self::SealedWalTruncation,
-        Self::AckedPrefixTruncated,
-        Self::SnapshotAheadOfWal,
-        Self::CorruptSnapshot,
-        Self::CorruptMeta,
-        Self::CorruptId,
-    ];
-
-    /// Axiom keyword representation (without leading colon for JSONL normalization).
-    pub const fn as_axiom_kw(self) -> &'static str {
-        match self {
-            Self::ActiveWalTornTail => ":active-wal-torn-tail",
-            Self::WalBitrot => ":wal-bitrot",
-            Self::SealedWalTruncation => ":sealed-wal-truncation",
-            Self::AckedPrefixTruncated => ":acked-prefix-truncated",
-            Self::SnapshotAheadOfWal => ":snapshot-ahead-of-wal",
-            Self::CorruptSnapshot => ":corrupt-snapshot",
-            Self::CorruptMeta => ":corrupt-meta",
-            Self::CorruptId => ":corrupt-id",
-            Self::TransientIoError => ":transient-io-error",
-        }
-    }
-
-    /// Expected Axiom recovery outcome keyword.
-    pub const fn expected_outcome_kw(self) -> &'static str {
-        match self {
-            Self::ActiveWalTornTail => ":truncated-and-recovered",
-            Self::TransientIoError => ":rejected-no-mutation",
-            Self::WalBitrot
-            | Self::SealedWalTruncation
-            | Self::AckedPrefixTruncated
-            | Self::SnapshotAheadOfWal
-            | Self::CorruptSnapshot
-            | Self::CorruptMeta
-            | Self::CorruptId => ":failed-closed-quarantined",
-        }
-    }
-
-    /// Whether this fault class counts against the `(RF - 1) / 2` permanent corruption cap.
-    pub const fn is_permanent_corruption(self) -> bool {
-        matches!(
-            self,
-            Self::WalBitrot
-                | Self::SealedWalTruncation
-                | Self::AckedPrefixTruncated
-                | Self::SnapshotAheadOfWal
-                | Self::CorruptSnapshot
-                | Self::CorruptMeta
-                | Self::CorruptId
-        )
-    }
-}
-
-/// One observed storage fault recovery record suitable for oracle checking and Axiom export.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StorageFaultRecord {
-    pub record_id: String,
-    pub node_id: ClusterNodeId,
-    pub rf: usize,
-    pub fault_class: StorageFaultClass,
-    pub outcome_kw: String,
-    pub torn_tails_truncated: u64,
-    pub lost_acked_writes: u64,
-    pub corrupt_votes_cast: u64,
-    pub corrupt_replicas_total: u64,
-}
-
-/// Cumulative storage fault counters across a simulation run.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct StorageFaultStats {
-    pub events_persisted: u64,
-    pub snapshots_saved: u64,
-    pub compactions_completed: u64,
-    pub transient_io_errors: u64,
-    pub active_torn_tails_injected: u64,
-    pub torn_tails_truncated: u64,
-    pub permanent_corruptions_injected: u64,
-    pub corrupt_quarantines: u64,
-}
-
 /// Owning temp directory guard removed automatically on drop.
 #[derive(Debug)]
 struct TempDirGuard {
@@ -159,10 +50,24 @@ struct TempDirGuard {
 }
 
 impl TempDirGuard {
-    fn create(seed: u64) -> Result<Self, String> {
+    fn create(seed: u64, force_block_fsync: bool) -> Result<Self, String> {
         let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("hkvsim-{pid}-{seed}-{seq}"));
+        let name = format!("hkvsim-{pid}-{seed}-{seq}");
+        if !force_block_fsync
+            && std::env::var_os("TMPDIR").is_none()
+            && cfg!(target_os = "linux")
+            && Path::new("/dev/shm").is_dir()
+        {
+            let shm_path = Path::new("/dev/shm").join(&name);
+            if shm_path.exists() {
+                let _ = fs::remove_dir_all(&shm_path);
+            }
+            if fs::create_dir_all(&shm_path).is_ok() {
+                return Ok(Self { path: shm_path });
+            }
+        }
+        let path = std::env::temp_dir().join(name);
         if path.exists() {
             let _ = fs::remove_dir_all(&path);
         }
@@ -219,7 +124,7 @@ impl SimDiskCluster {
         let rt = Builder::new_current_thread()
             .build()
             .map_err(|e| format!("build single-threaded tokio runtime: {e}"))?;
-        let root_guard = TempDirGuard::create(seed)?;
+        let root_guard = TempDirGuard::create(seed, fsync)?;
         let mut disks = BTreeMap::new();
 
         for &node_id in node_ids {
@@ -380,6 +285,7 @@ impl SimDiskCluster {
             let corrupt_total = self.corrupt_nodes.len() as u64;
             self.fault_records.push(StorageFaultRecord {
                 record_id: rec_id,
+                backend: VoprBackendMode::Actor,
                 node_id,
                 rf: self.rf,
                 fault_class: StorageFaultClass::TransientIoError,
@@ -651,15 +557,15 @@ impl SimDiskCluster {
     /// Reopen `node_id`'s [`ActorWalStore`], verify torn-tail recovery or fail-closed
     /// quarantine, and replay snapshot + WAL tail into a [`ShardDurableState`].
     ///
-    /// Returns `(state, wal_stats, was_corrupt_bypassed)` on `Ok`, or `Err` when the
-    /// replica fails closed and is quarantined.
+    /// Returns `(state, wal_stats, was_corrupt_bypassed, lost_acked_writes)` on `Ok`, or `Err`
+    /// when the replica fails closed and is quarantined.
     #[allow(clippy::type_complexity)]
     pub fn reopen_and_recover(
         &mut self,
         node_id: ClusterNodeId,
         expected_fault: Option<StorageFaultClass>,
         ignore_checksum_mutation: bool,
-    ) -> Result<(ShardDurableState, ActorWalStatsSnapshot, bool), ActorPersistenceError> {
+    ) -> Result<(ShardDurableState, ActorWalStatsSnapshot, bool, u64), ActorPersistenceError> {
         let (
             config,
             id,
@@ -714,13 +620,12 @@ impl SimDiskCluster {
                     }
                 }
 
-                let _meta_ok = state.epoch() >= last_epoch
+                let meta_ok = state.epoch() >= last_epoch
                     && state.next_slot_seq() >= last_next_seq
                     && state.key_stamps().len() >= last_keys
-                    && state.persisted_event_count()
-                        <= last_ev_cnt.max(state.persisted_event_count());
+                    && state.persisted_event_count() >= last_ev_cnt;
                 let lost_acked = u64::from(
-                    !_meta_ok
+                    !meta_ok
                         || last_digest.is_some_and(|d| d != state.state_digest())
                         || last_fence.is_some_and(|f| state.promised_fence() < f),
                 );
@@ -741,6 +646,7 @@ impl SimDiskCluster {
                     let corrupt_total = self.corrupt_nodes.len() as u64;
                     self.fault_records.push(StorageFaultRecord {
                         record_id: rec_id,
+                        backend: VoprBackendMode::Actor,
                         node_id,
                         rf: self.rf,
                         fault_class: StorageFaultClass::ActiveWalTornTail,
@@ -754,7 +660,7 @@ impl SimDiskCluster {
                     });
                 }
 
-                Ok((state, wal_stats, false))
+                Ok((state, wal_stats, false, lost_acked))
             }
             Err(err) => {
                 let class = expected_fault.unwrap_or(StorageFaultClass::WalBitrot);
@@ -767,14 +673,16 @@ impl SimDiskCluster {
                     disk.last_error = Some(err.to_string());
                     let rec_id = self.next_record_id("bypass");
                     let corrupt_total = self.corrupt_nodes.len() as u64;
+                    let lost_acked = u64::from(last_digest.is_some());
                     self.fault_records.push(StorageFaultRecord {
                         record_id: rec_id,
+                        backend: VoprBackendMode::Actor,
                         node_id,
                         rf: self.rf,
                         fault_class: class,
                         outcome_kw: ":bypassed-corrupt-state".to_string(),
                         torn_tails_truncated: 0,
-                        lost_acked_writes: u64::from(last_digest.is_some()),
+                        lost_acked_writes: lost_acked,
                         corrupt_votes_cast: 0,
                         corrupt_replicas_total: corrupt_total,
                     });
@@ -782,6 +690,7 @@ impl SimDiskCluster {
                         ShardDurableState::new(),
                         ActorWalStatsSnapshot::default(),
                         true,
+                        lost_acked,
                     ));
                 }
 
@@ -795,6 +704,7 @@ impl SimDiskCluster {
                 let corrupt_total = self.corrupt_nodes.len() as u64;
                 self.fault_records.push(StorageFaultRecord {
                     record_id: rec_id,
+                    backend: VoprBackendMode::Actor,
                     node_id,
                     rf: self.rf,
                     fault_class: class,

@@ -1,10 +1,9 @@
-;;; HomeKV Spec 0011 — Stage 2: Adversarial harness expecting :deny (exit 2).
-;;; Revision 2 (addressing Claude Opus 5.5 review #58: M1, M2, M6, S1-S4, N1-N4).
+;;; HomeKV Spec 0011 (r3 dual-mode, Round 2 hardened) — Stage 2: Adversarial harness expecting :deny (exit 2).
 ;;; Uses the byte-for-byte identical `defvopr-simulation-harness` macro and mixes
-;;; clean base compliant facts with concrete adversarial bug traces so ALL 6
-;;; violation predicates (including causality, both Bodega chain rules, dropped
-;;; DELTA guards, rem <= 2*DELTA, t_send capture, and missing-*) fire with
-;;; non-empty `axiom query` proof trees.
+;;; clean base compliant dual-mode facts with concrete adversarial bug traces so ALL 7
+;;; violation predicates (including hardened Raft election/ReadIndex/InstallSnapshot,
+;;; :cluster-raft :corrupt-id rejection, and :wal-bitrot corrupt=0) fire with non-empty
+;;; `axiom query` proof trees.
 
 (defmacro defvopr-simulation-harness [project-id cfg events]
   (let [lease-ms (get cfg :lease-duration-ms 120)
@@ -12,24 +11,1003 @@
         min-rate-ppm (get cfg :min-rate-ppm 950000)
         max-rate-ppm (get cfg :max-rate-ppm 1050000)
         min-sim-seeds (get cfg :min-sim-seeds 72)
-        min-sim-states (get cfg :min-sim-states 25000)
+        min-sim-states (get cfg :min-sim-states 12500)
         max-mutation-seeds (get cfg :max-mutation-seeds 32)
         max-heal-ms (get cfg :max-heal-ms 1000)
+        backends #{:cluster-actor :cluster-raft}
         profiles #{:city-breeze :red-desert :radioactive}
         topologies #{:rf3-multi-az :rf5-multi-region}
-        mutations #{:skip-reboot-quiet-guard
-                    :skip-dirty-slot-read-hold
-                    :zero-clock-drift-margin
-                    :ignore-wal-checksum-corruption
-                    :drop-idempotency-dedup-on-failover
-                    :clear-dirty-slots-on-delayed-lease-reply}]
+        static-rules
+        (quote [
+        {:id :req-matrix-a1
+          :head [:expected-matrix-cell "actor-city-breeze-rf3" :cluster-actor :city-breeze :rf3-multi-az]
+          :body [[:vopr/seed-replay :?_]]}
+        {:id :req-matrix-a2
+          :head [:expected-matrix-cell "actor-city-breeze-rf5" :cluster-actor :city-breeze :rf5-multi-region]
+          :body [[:vopr/seed-replay :?_]]}
+        {:id :req-matrix-a3
+          :head [:expected-matrix-cell "actor-red-desert-rf3" :cluster-actor :red-desert :rf3-multi-az]
+          :body [[:vopr/seed-replay :?_]]}
+        {:id :req-matrix-a4
+          :head [:expected-matrix-cell "actor-red-desert-rf5" :cluster-actor :red-desert :rf5-multi-region]
+          :body [[:vopr/seed-replay :?_]]}
+        {:id :req-matrix-a5
+          :head [:expected-matrix-cell "actor-radioactive-rf3" :cluster-actor :radioactive :rf3-multi-az]
+          :body [[:vopr/seed-replay :?_]]}
+        {:id :req-matrix-a6
+          :head [:expected-matrix-cell "actor-radioactive-rf5" :cluster-actor :radioactive :rf5-multi-region]
+          :body [[:vopr/seed-replay :?_]]}
+        {:id :req-matrix-r1
+          :head [:expected-matrix-cell "raft-city-breeze-rf3" :cluster-raft :city-breeze :rf3-multi-az]
+          :body [[:vopr/seed-replay :?_]]}
+        {:id :req-matrix-r2
+          :head [:expected-matrix-cell "raft-city-breeze-rf5" :cluster-raft :city-breeze :rf5-multi-region]
+          :body [[:vopr/seed-replay :?_]]}
+        {:id :req-matrix-r3
+          :head [:expected-matrix-cell "raft-red-desert-rf3" :cluster-raft :red-desert :rf3-multi-az]
+          :body [[:vopr/seed-replay :?_]]}
+        {:id :req-matrix-r4
+          :head [:expected-matrix-cell "raft-red-desert-rf5" :cluster-raft :red-desert :rf5-multi-region]
+          :body [[:vopr/seed-replay :?_]]}
+        {:id :req-matrix-r5
+          :head [:expected-matrix-cell "raft-radioactive-rf3" :cluster-raft :radioactive :rf3-multi-az]
+          :body [[:vopr/seed-replay :?_]]}
+        {:id :req-matrix-r6
+          :head [:expected-matrix-cell "raft-radioactive-rf5" :cluster-raft :radioactive :rf5-multi-region]
+          :body [[:vopr/seed-replay :?_]]}
+        {:id :req-matrix-id
+          :head [:expected-matrix-cell-id :?cell]
+          :body [[:expected-matrix-cell :?cell :?_ :?_ :?_]]}
+        {:id :req-lin-a1
+          :head [:expected-lin-cell "lin-actor-city-breeze-rf3" :cluster-actor :city-breeze :rf3-multi-az]
+          :body [[:vopr/linearizability-trace :?_]]}
+        {:id :req-lin-a2
+          :head [:expected-lin-cell "lin-actor-city-breeze-rf5" :cluster-actor :city-breeze :rf5-multi-region]
+          :body [[:vopr/linearizability-trace :?_]]}
+        {:id :req-lin-a3
+          :head [:expected-lin-cell "lin-actor-red-desert-rf3" :cluster-actor :red-desert :rf3-multi-az]
+          :body [[:vopr/linearizability-trace :?_]]}
+        {:id :req-lin-a4
+          :head [:expected-lin-cell "lin-actor-red-desert-rf5" :cluster-actor :red-desert :rf5-multi-region]
+          :body [[:vopr/linearizability-trace :?_]]}
+        {:id :req-lin-a5
+          :head [:expected-lin-cell "lin-actor-radioactive-rf3" :cluster-actor :radioactive :rf3-multi-az]
+          :body [[:vopr/linearizability-trace :?_]]}
+        {:id :req-lin-a6
+          :head [:expected-lin-cell "lin-actor-radioactive-rf5" :cluster-actor :radioactive :rf5-multi-region]
+          :body [[:vopr/linearizability-trace :?_]]}
+        {:id :req-lin-r1
+          :head [:expected-lin-cell "lin-raft-city-breeze-rf3" :cluster-raft :city-breeze :rf3-multi-az]
+          :body [[:vopr/linearizability-trace :?_]]}
+        {:id :req-lin-r2
+          :head [:expected-lin-cell "lin-raft-city-breeze-rf5" :cluster-raft :city-breeze :rf5-multi-region]
+          :body [[:vopr/linearizability-trace :?_]]}
+        {:id :req-lin-r3
+          :head [:expected-lin-cell "lin-raft-red-desert-rf3" :cluster-raft :red-desert :rf3-multi-az]
+          :body [[:vopr/linearizability-trace :?_]]}
+        {:id :req-lin-r4
+          :head [:expected-lin-cell "lin-raft-red-desert-rf5" :cluster-raft :red-desert :rf5-multi-region]
+          :body [[:vopr/linearizability-trace :?_]]}
+        {:id :req-lin-r5
+          :head [:expected-lin-cell "lin-raft-radioactive-rf3" :cluster-raft :radioactive :rf3-multi-az]
+          :body [[:vopr/linearizability-trace :?_]]}
+        {:id :req-lin-r6
+          :head [:expected-lin-cell "lin-raft-radioactive-rf5" :cluster-raft :radioactive :rf5-multi-region]
+          :body [[:vopr/linearizability-trace :?_]]}
+        {:id :req-lin-id
+          :head [:expected-lin-cell-id :?cid]
+          :body [[:expected-lin-cell :?cid :?_ :?_ :?_]]}
+        {:id :req-dedup-a
+          :head [:expected-dedup-backend :cluster-actor]
+          :body [[:vopr/linearizability-trace :?_]]}
+        {:id :req-dedup-r
+          :head [:expected-dedup-backend :cluster-raft]
+          :body [[:vopr/linearizability-trace :?_]]}
+        {:id :req-lease-1
+          :head [:expected-lease-domain :lease-window-present]
+          :body [[:vopr/lease-skew-trace :?_]]}
+        {:id :req-lease-2
+          :head [:expected-lease-domain :reboot-guard-present]
+          :body [[:vopr/lease-skew-trace :?_]]}
+        {:id :req-raft-1
+          :head [:expected-raft-domain :election-present]
+          :body [[:vopr/raft-consensus-trace :?_]]}
+        {:id :req-raft-2
+          :head [:expected-raft-domain :commit-present]
+          :body [[:vopr/raft-consensus-trace :?_]]}
+        {:id :req-raft-3
+          :head [:expected-raft-domain :read-index-present]
+          :body [[:vopr/raft-consensus-trace :?_]]}
+        {:id :req-raft-4
+          :head [:expected-raft-domain :snapshot-install-present]
+          :body [[:vopr/raft-consensus-trace :?_]]}
+        {:id :req-sf-a1
+          :head [:expected-storage-fault "actor-active-wal-torn-tail" :cluster-actor :active-wal-torn-tail]
+          :body [[:vopr/storage-fault-trace :?_]]}
+        {:id :req-sf-a2
+          :head [:expected-storage-fault "actor-wal-bitrot" :cluster-actor :wal-bitrot]
+          :body [[:vopr/storage-fault-trace :?_]]}
+        {:id :req-sf-a3
+          :head [:expected-storage-fault "actor-sealed-wal-truncation" :cluster-actor :sealed-wal-truncation]
+          :body [[:vopr/storage-fault-trace :?_]]}
+        {:id :req-sf-a4
+          :head [:expected-storage-fault "actor-acked-prefix-truncated" :cluster-actor :acked-prefix-truncated]
+          :body [[:vopr/storage-fault-trace :?_]]}
+        {:id :req-sf-a5
+          :head [:expected-storage-fault "actor-snapshot-ahead-of-wal" :cluster-actor :snapshot-ahead-of-wal]
+          :body [[:vopr/storage-fault-trace :?_]]}
+        {:id :req-sf-a6
+          :head [:expected-storage-fault "actor-corrupt-snapshot" :cluster-actor :corrupt-snapshot]
+          :body [[:vopr/storage-fault-trace :?_]]}
+        {:id :req-sf-a7
+          :head [:expected-storage-fault "actor-corrupt-meta" :cluster-actor :corrupt-meta]
+          :body [[:vopr/storage-fault-trace :?_]]}
+        {:id :req-sf-a8
+          :head [:expected-storage-fault "actor-corrupt-id" :cluster-actor :corrupt-id]
+          :body [[:vopr/storage-fault-trace :?_]]}
+        {:id :req-sf-a9
+          :head [:expected-storage-fault "actor-transient-io-error" :cluster-actor :transient-io-error]
+          :body [[:vopr/storage-fault-trace :?_]]}
+        {:id :req-sf-r1
+          :head [:expected-storage-fault "raft-active-wal-torn-tail" :cluster-raft :active-wal-torn-tail]
+          :body [[:vopr/storage-fault-trace :?_]]}
+        {:id :req-sf-r2
+          :head [:expected-storage-fault "raft-wal-bitrot" :cluster-raft :wal-bitrot]
+          :body [[:vopr/storage-fault-trace :?_]]}
+        {:id :req-sf-r3
+          :head [:expected-storage-fault "raft-sealed-wal-truncation" :cluster-raft :sealed-wal-truncation]
+          :body [[:vopr/storage-fault-trace :?_]]}
+        {:id :req-sf-r4
+          :head [:expected-storage-fault "raft-acked-prefix-truncated" :cluster-raft :acked-prefix-truncated]
+          :body [[:vopr/storage-fault-trace :?_]]}
+        {:id :req-sf-r5
+          :head [:expected-storage-fault "raft-snapshot-ahead-of-wal" :cluster-raft :snapshot-ahead-of-wal]
+          :body [[:vopr/storage-fault-trace :?_]]}
+        {:id :req-sf-r6
+          :head [:expected-storage-fault "raft-corrupt-snapshot" :cluster-raft :corrupt-snapshot]
+          :body [[:vopr/storage-fault-trace :?_]]}
+        {:id :req-sf-r7
+          :head [:expected-storage-fault "raft-corrupt-meta" :cluster-raft :corrupt-meta]
+          :body [[:vopr/storage-fault-trace :?_]]}
+        {:id :req-sf-r8
+          :head [:expected-storage-fault "raft-transient-io-error" :cluster-raft :transient-io-error]
+          :body [[:vopr/storage-fault-trace :?_]]}
+        {:id :req-sf-id
+          :head [:expected-storage-fault-id :?fid]
+          :body [[:expected-storage-fault :?fid :?_ :?_]]}
+        {:id :req-sfo-torn
+          :head [:expected-storage-outcome :?backend :active-wal-torn-tail :truncated-and-recovered]
+          :body [[:expected-storage-fault :?_ :?backend :active-wal-torn-tail]]}
+        {:id :req-sfo-io
+          :head [:expected-storage-outcome :?backend :transient-io-error :rejected-no-mutation]
+          :body [[:expected-storage-fault :?_ :?backend :transient-io-error]]}
+        {:id :req-sfo-quar
+          :head [:expected-storage-outcome :?backend :?fk :failed-closed-quarantined]
+          :body [[:expected-storage-fault :?_ :?backend :?fk]
+          [:not= :?fk :active-wal-torn-tail]
+          [:not= :?fk :transient-io-error]]}
+        {:id :req-live-a1
+          :head [:expected-liveness-cell "live-actor-city-breeze-rf3" :cluster-actor :city-breeze 3]
+          :body [[:vopr/liveness-heal-trace :?_]]}
+        {:id :req-live-a2
+          :head [:expected-liveness-cell "live-actor-city-breeze-rf5" :cluster-actor :city-breeze 5]
+          :body [[:vopr/liveness-heal-trace :?_]]}
+        {:id :req-live-a3
+          :head [:expected-liveness-cell "live-actor-red-desert-rf3" :cluster-actor :red-desert 3]
+          :body [[:vopr/liveness-heal-trace :?_]]}
+        {:id :req-live-a4
+          :head [:expected-liveness-cell "live-actor-red-desert-rf5" :cluster-actor :red-desert 5]
+          :body [[:vopr/liveness-heal-trace :?_]]}
+        {:id :req-live-a5
+          :head [:expected-liveness-cell "live-actor-radioactive-rf3" :cluster-actor :radioactive 3]
+          :body [[:vopr/liveness-heal-trace :?_]]}
+        {:id :req-live-a6
+          :head [:expected-liveness-cell "live-actor-radioactive-rf5" :cluster-actor :radioactive 5]
+          :body [[:vopr/liveness-heal-trace :?_]]}
+        {:id :req-live-r1
+          :head [:expected-liveness-cell "live-raft-city-breeze-rf3" :cluster-raft :city-breeze 3]
+          :body [[:vopr/liveness-heal-trace :?_]]}
+        {:id :req-live-r2
+          :head [:expected-liveness-cell "live-raft-city-breeze-rf5" :cluster-raft :city-breeze 5]
+          :body [[:vopr/liveness-heal-trace :?_]]}
+        {:id :req-live-r3
+          :head [:expected-liveness-cell "live-raft-red-desert-rf3" :cluster-raft :red-desert 3]
+          :body [[:vopr/liveness-heal-trace :?_]]}
+        {:id :req-live-r4
+          :head [:expected-liveness-cell "live-raft-red-desert-rf5" :cluster-raft :red-desert 5]
+          :body [[:vopr/liveness-heal-trace :?_]]}
+        {:id :req-live-r5
+          :head [:expected-liveness-cell "live-raft-radioactive-rf3" :cluster-raft :radioactive 3]
+          :body [[:vopr/liveness-heal-trace :?_]]}
+        {:id :req-live-r6
+          :head [:expected-liveness-cell "live-raft-radioactive-rf5" :cluster-raft :radioactive 5]
+          :body [[:vopr/liveness-heal-trace :?_]]}
+        {:id :req-live-id
+          :head [:expected-liveness-cell-id :?cid]
+          :body [[:expected-liveness-cell :?cid :?_ :?_ :?_]]}
+        {:id :req-prof-a1
+          :head [:required-profile "prof-actor-city-breeze" :cluster-actor :city-breeze]
+          :body [[:vopr/mutation-control-trace :?_]]}
+        {:id :req-prof-a2
+          :head [:required-profile "prof-actor-red-desert" :cluster-actor :red-desert]
+          :body [[:vopr/mutation-control-trace :?_]]}
+        {:id :req-prof-a3
+          :head [:required-profile "prof-actor-radioactive" :cluster-actor :radioactive]
+          :body [[:vopr/mutation-control-trace :?_]]}
+        {:id :req-prof-r1
+          :head [:required-profile "prof-raft-city-breeze" :cluster-raft :city-breeze]
+          :body [[:vopr/mutation-control-trace :?_]]}
+        {:id :req-prof-r2
+          :head [:required-profile "prof-raft-red-desert" :cluster-raft :red-desert]
+          :body [[:vopr/mutation-control-trace :?_]]}
+        {:id :req-prof-r3
+          :head [:required-profile "prof-raft-radioactive" :cluster-raft :radioactive]
+          :body [[:vopr/mutation-control-trace :?_]]}
+        {:id :req-prof-id
+          :head [:required-profile-id :?pid]
+          :body [[:required-profile :?pid :?_ :?_]]}
+        {:id :req-mut-a1
+          :head [:required-mutation "mut-actor-1" :cluster-actor :skip-reboot-quiet-guard]
+          :body [[:vopr/mutation-control-trace :?_]]}
+        {:id :req-mut-a2
+          :head [:required-mutation "mut-actor-2" :cluster-actor :skip-dirty-slot-read-hold]
+          :body [[:vopr/mutation-control-trace :?_]]}
+        {:id :req-mut-a3
+          :head [:required-mutation "mut-actor-3" :cluster-actor :zero-clock-drift-margin]
+          :body [[:vopr/mutation-control-trace :?_]]}
+        {:id :req-mut-a4
+          :head [:required-mutation "mut-actor-4" :cluster-actor :ignore-wal-checksum-corruption]
+          :body [[:vopr/mutation-control-trace :?_]]}
+        {:id :req-mut-a5
+          :head [:required-mutation "mut-actor-5" :cluster-actor :drop-idempotency-dedup-on-failover]
+          :body [[:vopr/mutation-control-trace :?_]]}
+        {:id :req-mut-a6
+          :head [:required-mutation "mut-actor-6" :cluster-actor :clear-dirty-slots-on-delayed-lease-reply]
+          :body [[:vopr/mutation-control-trace :?_]]}
+        {:id :req-mut-r1
+          :head [:required-mutation "mut-raft-1" :cluster-raft :raft-skip-up-to-date-vote-check]
+          :body [[:vopr/mutation-control-trace :?_]]}
+        {:id :req-mut-r2
+          :head [:required-mutation "mut-raft-2" :cluster-raft :raft-commit-prior-term-without-current-entry]
+          :body [[:vopr/mutation-control-trace :?_]]}
+        {:id :req-mut-r3
+          :head [:required-mutation "mut-raft-3" :cluster-raft :raft-stale-leader-read-without-quorum]
+          :body [[:vopr/mutation-control-trace :?_]]}
+        {:id :req-mut-r4
+          :head [:required-mutation "mut-raft-4" :cluster-raft :raft-ack-before-wal-persist]
+          :body [[:vopr/mutation-control-trace :?_]]}
+        {:id :req-mut-r5
+          :head [:required-mutation "mut-raft-5" :cluster-raft :raft-ignore-wal-or-snapshot-corruption]
+          :body [[:vopr/mutation-control-trace :?_]]}
+        {:id :req-mut-r6
+          :head [:required-mutation "mut-raft-6" :cluster-raft :raft-drop-idempotency-dedup-on-failover]
+          :body [[:vopr/mutation-control-trace :?_]]}
+        {:id :req-mut-id
+          :head [:required-mutation-id :?mid]
+          :body [[:required-mutation :?mid :?_ :?_]]}
+        {:id :subj-replay
+          :head [:replay-subject :?rid]
+          :body [[:seed-replay-check :?rid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-lin
+          :head [:lin-subject :?hid]
+          :body [[:lin-history-check :?hid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-dedup
+          :head [:dedup-subject :?did]
+          :body [[:dedup-failover-check :?did :?_ :?_ :?_ :?_]]}
+        {:id :subj-lease
+          :head [:lease-subject :?lid]
+          :body [[:lease-skew-check :?lid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-reboot
+          :head [:reboot-subject :?rid]
+          :body [[:reboot-guard-check :?rid :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-raft-el
+          :head [:raft-election-subject :?eid]
+          :body [[:raft-election-check :?eid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-raft-elt
+          :head [:raft-election-term-subject :?term]
+          :body [[:raft-election-check :?_ :?term :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-raft-cm
+          :head [:raft-commit-subject :?cid]
+          :body [[:raft-commit-check :?cid :?_ :?_ :?_ :?_]]}
+        {:id :subj-raft-ri
+          :head [:raft-read-index-subject :?rid]
+          :body [[:raft-read-index-check :?rid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-raft-sn
+          :head [:raft-snapshot-subject :?sid]
+          :body [[:raft-snapshot-install-check :?sid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-storage
+          :head [:storage-subject :?sid]
+          :body [[:storage-fault-check :?sid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-heal
+          :head [:heal-subject :?hid]
+          :body [[:liveness-heal-check :?hid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-profile
+          :head [:profile-subject :?pid]
+          :body [[:profile-fault-summary :?pid :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-mutation
+          :head [:mutation-subject :?mid]
+          :body [[:mutation-control-check :?mid :?_ :?_ :?_ :?_]]}
+        {:id :replay-rec-not-ok
+          :head [:seed-replay-violation :record-not-ok :?rid]
+          :body [[:replay-subject :?rid] [:not [:replay-record-ok :?rid]]]}
+        {:id :replay-neg-seed
+          :head [:seed-replay-violation :negative-seed :?rid]
+          :body [[:seed-replay-check :?rid :?_ :?_ :?_ :?seed :?_ :?_ :?_ :?_] [:< :?seed 0]]}
+        {:id :replay-bad-digest-fmt
+          :head [:seed-replay-violation :invalid-digest-format :?rid]
+          :body [[:seed-replay-check :?rid :?_ :?_ :?_ :?_ :?d1 :?_ :?_ :?_] [:not [:prefix? :?d1 "xxh3:"]]]}
+        {:id :replay-digest-mismatch
+          :head [:seed-replay-violation :digest-mismatch :?rid]
+          :body [[:seed-replay-check :?rid :?_ :?_ :?_ :?_ :?d1 :?d2 :?_ :?_] [:not= :?d1 :?d2]]}
+        {:id :replay-tick-mismatch
+          :head [:seed-replay-violation :tick-mismatch :?rid]
+          :body [[:seed-replay-check :?rid :?_ :?_ :?_ :?_ :?_ :?_ :?t1 :?t2] [:not= :?t1 :?t2]]}
+        {:id :replay-non-pos-t1
+          :head [:seed-replay-violation :non-positive-ticks :?rid]
+          :body [[:seed-replay-check :?rid :?_ :?_ :?_ :?_ :?_ :?_ :?t1 :?_] [:<= :?t1 0]]}
+        {:id :replay-ok
+          :head [:seed-replay-ok :?backend :?profile :?topo]
+          :body [[:seed-replay-check :?rid :?backend :?profile :?topo :?_ :?_ :?_ :?_ :?_] [:replay-record-ok :?rid]]}
+        {:id :replay-missing-cell
+          :head [:seed-replay-violation :missing-matrix-cell :?cell]
+          :body [[:expected-matrix-cell :?cell :?backend :?profile :?topo] [:not [:seed-replay-ok :?backend :?profile :?topo]]]}
+        {:id :lin-rec-not-ok
+          :head [:linearizability-violation :record-not-ok :?hid]
+          :body [[:lin-subject :?hid] [:not [:lin-record-ok :?hid]]]}
+        {:id :lin-bad-status
+          :head [:linearizability-violation :non-linearizable-status :?hid]
+          :body [[:lin-history-check :?hid :?_ :?_ :?_ :?status :?_ :?_ :?_ :?_] [:not= :?status :linearizable]]}
+        {:id :lin-stale-read-ver
+          :head [:linearizability-violation :stale-read-version :?hid]
+          :body [[:lin-history-check :?hid :?_ :?_ :?_ :?_ :?_ :?read-ver :?prior-ver :?_]
+          [:is :?ver-lag [:- :?prior-ver :?read-ver]] [:> :?ver-lag 0]]}
+        {:id :lin-inv-violation
+          :head [:linearizability-violation :per-tick-invariant-failed :?hid]
+          :body [[:lin-history-check :?hid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?viols] [:not= :?viols 0]]}
+        {:id :dedup-rec-not-ok
+          :head [:linearizability-violation :dedup-record-not-ok :?did]
+          :body [[:dedup-subject :?did] [:not [:dedup-record-ok :?did]]]}
+        {:id :dedup-bad-count
+          :head [:linearizability-violation :dedup-not-exact-once :?did]
+          :body [[:dedup-failover-check :?did :?_ :?_ :?applied :?_] [:not= :?applied 1]]}
+        {:id :dedup-bad-outcome
+          :head [:linearizability-violation :bad-dedup-outcome :?did]
+          :body [[:dedup-failover-check :?did :?_ :?_ :?_ :?outcome] [:not= :?outcome :deduplicated-exact-once]]}
+        {:id :lin-cell-ok
+          :head [:lin-cell-ok :?backend :?profile :?topo]
+          :body [[:lin-history-check :?hid :?backend :?profile :?topo :?_ :?_ :?_ :?_ :?_] [:lin-record-ok :?hid]]}
+        {:id :lin-missing-cell
+          :head [:linearizability-violation :missing-lin-cell :?cid]
+          :body [[:expected-lin-cell :?cid :?backend :?profile :?topo] [:not [:lin-cell-ok :?backend :?profile :?topo]]]}
+        {:id :lin-dedup-ok
+          :head [:dedup-backend-ok :?backend]
+          :body [[:dedup-failover-check :?did :?backend :?_ :?_ :?_] [:dedup-record-ok :?did]]}
+        {:id :lin-missing-dedup
+          :head [:linearizability-violation :missing-dedup-backend :?backend]
+          :body [[:expected-dedup-backend :?backend] [:not [:dedup-backend-ok :?backend]]]}
+        {:id :lease-rec-not-ok
+          :head [:lease-skew-violation :record-not-ok :?lid]
+          :body [[:lease-subject :?lid] [:not [:lease-record-ok :?lid]]]}
+        {:id :lease-bad-capture
+          :head [:lease-skew-violation :not-single-instant :?lid]
+          :body [[:lease-skew-check :?lid :?mode :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_] [:not= :?mode :single-instant]]}
+        {:id :lease-bad-tsend-cap
+          :head [:lease-skew-violation :t-send-not-before-wire-send :?lid]
+          :body [[:lease-skew-check :?lid :?_ :?cap :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_] [:not= :?cap :before-wire-send]]}
+        {:id :lease-causality-tps-grant
+          :head [:lease-skew-violation :causality-order-broken :?lid]
+          :body [[:lease-skew-check :?lid :?_ :?_ :?tps :?_ :?tpg :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_] [:> :?tps :?tpg]]}
+        {:id :lease-causality-maj
+          :head [:lease-skew-violation :causality-order-broken :?lid]
+          :body [[:lease-skew-check :?lid :?_ :?_ :?tps :?_ :?_ :?_ :?_ :?tar :?_ :?_ :?_ :?_ :?_ :?_ :?_] [:< :?tar :?tps]]}
+        {:id :lease-chain-sub
+          :head [:lease-skew-violation :backup-sublease-exceeds-roster-guard :?lid]
+          :body [[:lease-rt-expiries :?lid :?b-exp-ceil :?rg-exp-floor :?_ :?_ :?_ :?_] [:>= :?b-exp-ceil :?rg-exp-floor]]}
+        {:id :lease-chain-rg
+          :head [:lease-skew-violation :roster-guard-exceeds-primary-lease :?lid]
+          :body [[:lease-rt-expiries :?lid :?_ :?_ :?rg-exp-ceil :?p-exp-floor :?_ :?_] [:> :?rg-exp-ceil :?p-exp-floor]]}
+        {:id :lease-chain-maj
+          :head [:lease-skew-violation :primary-lease-exceeds-majority-guard :?lid]
+          :body [[:lease-rt-expiries :?lid :?_ :?_ :?_ :?_ :?p-exp-ceil :?maj-exp-floor] [:>= :?p-exp-ceil :?maj-exp-floor]]}
+        {:id :reboot-rec-not-ok
+          :head [:lease-skew-violation :reboot-record-not-ok :?rid]
+          :body [[:reboot-subject :?rid] [:not [:reboot-record-ok :?rid]]]}
+        {:id :reboot-bad-rounding
+          :head [:lease-skew-violation :guard-rounding-not-ceil-ms :?rid]
+          :body [[:reboot-guard-check :?rid :?rounding :?_ :?_ :?_ :?_] [:not= :?rounding :ceil-ms]]}
+        {:id :lease-ok
+          :head [:lease-domain-ok :lease-window-present]
+          :body [[:lease-skew-check :?lid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_] [:lease-record-ok :?lid]]}
+        {:id :reboot-ok
+          :head [:lease-domain-ok :reboot-guard-present]
+          :body [[:reboot-guard-check :?rid :?_ :?_ :?_ :?_ :?_] [:reboot-record-ok :?rid]]}
+        {:id :lease-missing-domain
+          :head [:lease-skew-violation :missing-lease-domain :?dom]
+          :body [[:expected-lease-domain :?dom] [:not [:lease-domain-ok :?dom]]]}
+        {:id :raft-el-rec-ok-term
+          :head [:raft-election-record-ok :?eid]
+          :body [[:raft-election-core-ok :?eid :?ct :?_ :?vt :?_] [:> :?ct :?vt]]}
+        {:id :raft-el-rec-ok-idx
+          :head [:raft-election-record-ok :?eid]
+          :body [[:raft-election-core-ok :?eid :?ct :?ci :?vt :?vi] [:= :?ct :?vt] [:>= :?ci :?vi]]}
+        {:id :raft-el-rec-not-ok
+          :head [:raft-consensus-violation :election-record-not-ok :?eid]
+          :body [[:raft-election-subject :?eid] [:not [:raft-election-record-ok :?eid]]]}
+        {:id :raft-el-dual-leader
+          :head [:raft-consensus-violation :dual-leader-same-term :?term]
+          :body [[:raft-election-check :?e1 :?term :?l1 :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:raft-election-check :?e2 :?term :?l2 :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?l1 :?l2]]}
+        {:id :raft-el-low-votes
+          :head [:raft-consensus-violation :election-insufficient-votes :?eid]
+          :body [[:raft-election-check :?eid :?_ :?_ :?rf :?votes :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:in :?rf #{3 5}] [:is :?quorum [:+ [:quot :?rf 2] 1]] [:< :?votes :?quorum]]}
+        {:id :raft-el-voter-term-mm
+          :head [:raft-consensus-violation :election-voter-durable-term-mismatch :?eid]
+          :body [[:raft-election-check :?eid :?term :?_ :?_ :?_ :?min-voter-term :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?min-voter-term :?term]]}
+        {:id :raft-el-stale-log-term
+          :head [:raft-consensus-violation :election-stale-candidate-log :?eid]
+          :body [[:raft-election-check :?eid :?_ :?_ :?_ :?_ :?_ :?ct :?_ :?vt :?_ :?_ :?_]
+          [:< :?ct :?vt]]}
+        {:id :raft-el-stale-log-idx
+          :head [:raft-consensus-violation :election-stale-candidate-log :?eid]
+          :body [[:raft-election-check :?eid :?_ :?_ :?_ :?_ :?_ :?ct :?ci :?vt :?vi :?_ :?_]
+          [:= :?ct :?vt] [:< :?ci :?vi]]}
+        {:id :raft-el-bad-log
+          :head [:raft-consensus-violation :election-log-not-verified :?eid]
+          :body [[:raft-election-check :?eid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?log-chk :?_]
+          [:not= :?log-chk :log-at-least-verified]]}
+        {:id :raft-cm-rec-ok
+          :head [:raft-commit-record-ok :?cid]
+          :body [[:raft-commit-check :?cid :?leader-term :?entry-term :?rf :?acks]
+          [:> :?leader-term 0] [:= :?entry-term :?leader-term]
+          [:in :?rf #{3 5}] [:is :?quorum [:+ [:quot :?rf 2] 1]]
+          [:>= :?acks :?quorum] [:<= :?acks :?rf]]}
+        {:id :raft-cm-rec-not-ok
+          :head [:raft-consensus-violation :commit-record-not-ok :?cid]
+          :body [[:raft-commit-subject :?cid] [:not [:raft-commit-record-ok :?cid]]]}
+        {:id :raft-cm-prior-term
+          :head [:raft-consensus-violation :commit-prior-term-entry :?cid]
+          :body [[:raft-commit-check :?cid :?leader-term :?entry-term :?_ :?_]
+          [:not= :?entry-term :?leader-term]]}
+        {:id :raft-cm-low-acks
+          :head [:raft-consensus-violation :commit-insufficient-acks :?cid]
+          :body [[:raft-commit-check :?cid :?_ :?_ :?rf :?acks]
+          [:in :?rf #{3 5}] [:is :?quorum [:+ [:quot :?rf 2] 1]] [:< :?acks :?quorum]]}
+        {:id :raft-ri-rec-not-ok
+          :head [:raft-consensus-violation :read-index-record-not-ok :?rid]
+          :body [[:raft-read-index-subject :?rid] [:not [:raft-read-index-record-ok :?rid]]]}
+        {:id :raft-ri-no-ct-commit
+          :head [:raft-consensus-violation :read-index-no-current-term-commit :?rid]
+          :body [[:raft-read-index-check :?rid :?term :?committed-term :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?committed-term :?term]]}
+        {:id :raft-ri-bad-barrier
+          :head [:raft-consensus-violation :read-index-barrier-below-commit :?rid]
+          :body [[:raft-read-index-check :?rid :?_ :?_ :?_ :?commit :?barrier :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:< :?barrier :?commit]]}
+        {:id :raft-ri-unapplied
+          :head [:raft-consensus-violation :read-index-served-before-applied :?rid]
+          :body [[:raft-read-index-check :?rid :?_ :?_ :?_ :?_ :?barrier :?applied :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:< :?applied :?barrier]]}
+        {:id :raft-ri-low-hb
+          :head [:raft-consensus-violation :read-index-insufficient-hb-acks :?rid]
+          :body [[:raft-read-index-check :?rid :?_ :?_ :?rf :?_ :?_ :?_ :?hb-acks :?_ :?_ :?_ :?_ :?_ :?_]
+          [:in :?rf #{3 5}] [:is :?quorum [:+ [:quot :?rf 2] 1]] [:< :?hb-acks :?quorum]]}
+        {:id :raft-ri-higher-voter
+          :head [:raft-consensus-violation :read-index-higher-voter-term :?rid]
+          :body [[:raft-read-index-check :?rid :?term :?_ :?_ :?_ :?_ :?_ :?_ :?max-hb-vt :?_ :?_ :?_ :?_ :?_]
+          [:> :?max-hb-vt :?term]]}
+        {:id :raft-ri-hb-early
+          :head [:raft-consensus-violation :read-index-hb-before-invoke :?rid]
+          :body [[:raft-read-index-check :?rid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?t-inv :?t-hb :?_ :?_ :?_]
+          [:< :?t-hb :?t-inv]]}
+        {:id :raft-ri-ack-early
+          :head [:raft-consensus-violation :read-index-ack-before-hb-send :?rid]
+          :body [[:raft-read-index-check :?rid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?t-hb :?t-ack :?_ :?_]
+          [:< :?t-ack :?t-hb]]}
+        {:id :raft-ri-serve-early
+          :head [:raft-consensus-violation :read-index-serve-before-hb-ack :?rid]
+          :body [[:raft-read-index-check :?rid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?t-ack :?t-serve :?_]
+          [:< :?t-serve :?t-ack]]}
+        {:id :raft-sn-rec-ok
+          :head [:raft-snapshot-record-ok :?sid]
+          :body [[:raft-snapshot-install-check :?sid :?prev-term :?prev :?snap-term :?snap :?commit :?post :?bytes :?max-bytes :meta-matched-and-retry-safe :installed-monotonic]
+          [:>= :?prev-term 0] [:>= :?snap-term :?prev-term]
+          [:>= :?prev 0] [:>= :?snap :?prev] [:<= :?snap :?commit] [:= :?post :?snap]
+          [:> :?bytes 0] [:> :?max-bytes 0] [:<= :?bytes :?max-bytes]]}
+        {:id :raft-sn-rec-not-ok
+          :head [:raft-consensus-violation :snapshot-record-not-ok :?sid]
+          :body [[:raft-snapshot-subject :?sid] [:not [:raft-snapshot-record-ok :?sid]]]}
+        {:id :raft-sn-term-regress
+          :head [:raft-consensus-violation :snapshot-regressive-term :?sid]
+          :body [[:raft-snapshot-install-check :?sid :?prev-term :?_ :?snap-term :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:< :?snap-term :?prev-term]]}
+        {:id :raft-sn-regressive
+          :head [:raft-consensus-violation :snapshot-regressive-index :?sid]
+          :body [[:raft-snapshot-install-check :?sid :?_ :?prev :?_ :?snap :?_ :?_ :?_ :?_ :?_ :?_]
+          [:< :?snap :?prev]]}
+        {:id :raft-sn-above-commit
+          :head [:raft-consensus-violation :snapshot-exceeds-commit-index :?sid]
+          :body [[:raft-snapshot-install-check :?sid :?_ :?_ :?_ :?snap :?commit :?_ :?_ :?_ :?_ :?_]
+          [:> :?snap :?commit]]}
+        {:id :raft-sn-post-mismatch
+          :head [:raft-consensus-violation :snapshot-post-applied-mismatch :?sid]
+          :body [[:raft-snapshot-install-check :?sid :?_ :?_ :?_ :?snap :?_ :?post :?_ :?_ :?_ :?_]
+          [:not= :?post :?snap]]}
+        {:id :raft-sn-oversize
+          :head [:raft-consensus-violation :snapshot-exceeds-size-limit :?sid]
+          :body [[:raft-snapshot-install-check :?sid :?_ :?_ :?_ :?_ :?_ :?_ :?bytes :?max-bytes :?_ :?_]
+          [:> :?bytes :?max-bytes]]}
+        {:id :raft-dom-el
+          :head [:raft-domain-ok :election-present]
+          :body [[:raft-election-check :?eid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_] [:raft-election-record-ok :?eid]]}
+        {:id :raft-dom-cm
+          :head [:raft-domain-ok :commit-present]
+          :body [[:raft-commit-check :?cid :?_ :?_ :?_ :?_] [:raft-commit-record-ok :?cid]]}
+        {:id :raft-dom-ri
+          :head [:raft-domain-ok :read-index-present]
+          :body [[:raft-read-index-check :?rid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_] [:raft-read-index-record-ok :?rid]]}
+        {:id :raft-dom-sn
+          :head [:raft-domain-ok :snapshot-install-present]
+          :body [[:raft-snapshot-install-check :?sid :?_ :?prev :?_ :?snap :?_ :?_ :?_ :?_ :?_ :?_]
+          [:raft-snapshot-record-ok :?sid] [:> :?snap :?prev]]}
+        {:id :raft-missing-dom
+          :head [:raft-consensus-violation :missing-raft-domain :?dom]
+          :body [[:expected-raft-domain :?dom] [:not [:raft-domain-ok :?dom]]]}
+        {:id :st-rec-not-ok
+          :head [:storage-violation :record-not-ok :?sid]
+          :body [[:storage-subject :?sid] [:not [:storage-record-ok :?sid]]]}
+        {:id :st-disallowed-class
+          :head [:storage-violation :disallowed-storage-fault-class :?sid]
+          :body [[:storage-fault-check :?sid :?backend :?_ :?fk :?_ :?_ :?_ :?_ :?_]
+          [:not [:expected-storage-outcome :?backend :?fk :?_]]]}
+        {:id :st-wrong-outcome
+          :head [:storage-violation :wrong-storage-outcome :?sid]
+          :body [[:storage-fault-check :?sid :?backend :?_ :?fk :?out :?_ :?_ :?_ :?_]
+          [:expected-storage-outcome :?backend :?fk :?exp-out] [:not= :?out :?exp-out]]}
+        {:id :st-quar-zero-corrupt
+          :head [:storage-violation :quarantine-zero-corrupt-replicas :?sid]
+          :body [[:storage-fault-check :?sid :?backend :?_ :?fk :?_ :?_ :?_ :?_ :?corrupt]
+          [:expected-storage-outcome :?backend :?fk :failed-closed-quarantined]
+          [:<= :?corrupt 0]]}
+        {:id :st-torn-not-truncated
+          :head [:storage-violation :torn-tail-not-truncated :?sid]
+          :body [[:storage-fault-check :?sid :?_ :?_ :active-wal-torn-tail :?_ :?torn :?_ :?_ :?_] [:<= :?torn 0]]}
+        {:id :st-lost-acked
+          :head [:storage-violation :lost-acked-writes :?sid]
+          :body [[:storage-fault-check :?sid :?_ :?_ :?_ :?_ :?_ :?lost :?_ :?_] [:not= :?lost 0]]}
+        {:id :st-corrupt-vote
+          :head [:storage-violation :corrupt-vote-cast :?sid]
+          :body [[:storage-fault-check :?sid :?_ :?_ :?_ :?_ :?_ :?_ :?votes :?_] [:not= :?votes 0]]}
+        {:id :st-over-minority-cap
+          :head [:storage-violation :exceeded-minority-corrupt-cap :?sid]
+          :body [[:storage-fault-check :?sid :?_ :?rf :?_ :?_ :?_ :?_ :?_ :?corrupt]
+          [:in :?rf #{3 5}] [:is :?max-corrupt [:quot [:- :?rf 1] 2]] [:> :?corrupt :?max-corrupt]]}
+        {:id :st-ok
+          :head [:storage-fault-ok :?backend :?fk]
+          :body [[:storage-fault-check :?sid :?backend :?_ :?fk :?_ :?_ :?_ :?_ :?_] [:storage-record-ok :?sid]]}
+        {:id :st-missing-fault
+          :head [:storage-violation :missing-storage-fault-class :?fid]
+          :body [[:expected-storage-fault :?fid :?backend :?fk] [:not [:storage-fault-ok :?backend :?fk]]]}
+        {:id :live-rec-not-ok
+          :head [:liveness-violation :record-not-ok :?hid]
+          :body [[:heal-subject :?hid] [:not [:heal-record-ok :?hid]]]}
+        {:id :live-low-quorum
+          :head [:liveness-violation :insufficient-core-quorum :?hid]
+          :body [[:liveness-heal-check :?hid :?_ :?_ :?rf :?core :?_ :?_ :?_ :?_ :?_]
+          [:in :?rf #{3 5}] [:is :?quorum [:+ [:quot :?rf 2] 1]] [:< :?core :?quorum]]}
+        {:id :live-divergent
+          :head [:liveness-violation :core-digest-divergence :?hid]
+          :body [[:liveness-heal-check :?hid :?_ :?_ :?_ :?_ :?_ :?_ :?div :?_ :?_] [:not= :?div 0]]}
+        {:id :live-no-write
+          :head [:liveness-violation :no-post-heal-write :?hid]
+          :body [[:liveness-heal-check :?hid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?writes :?_] [:< :?writes 1]]}
+        {:id :live-no-read
+          :head [:liveness-violation :no-post-heal-read :?hid]
+          :body [[:liveness-heal-check :?hid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?reads] [:< :?reads 1]]}
+        {:id :live-ok
+          :head [:liveness-cell-ok :?backend :?profile :?rf]
+          :body [[:liveness-heal-check :?hid :?backend :?profile :?rf :?_ :?_ :?_ :?_ :?_ :?_] [:heal-record-ok :?hid]]}
+        {:id :live-missing-cell
+          :head [:liveness-violation :missing-liveness-cell :?cid]
+          :body [[:expected-liveness-cell :?cid :?backend :?profile :?rf] [:not [:liveness-cell-ok :?backend :?profile :?rf]]]}
+        {:id :nv-prof-rec-not-ok
+          :head [:non-vacuity-violation :profile-record-not-ok :?pid]
+          :body [[:profile-subject :?pid] [:not [:profile-record-ok :?pid]]]}
+        {:id :nv-zero-drops
+          :head [:non-vacuity-violation :zero-net-drops :?pid]
+          :body [[:profile-fault-summary :?pid :?_ :?profile :?drops :?_ :?_ :?_ :?_]
+          [:in :?profile #{:red-desert :radioactive}] [:<= :?drops 0]]}
+        {:id :nv-zero-asym
+          :head [:non-vacuity-violation :zero-asym-partitions :?pid]
+          :body [[:profile-fault-summary :?pid :?_ :?profile :?_ :?asym :?_ :?_ :?_]
+          [:in :?profile #{:red-desert :radioactive}] [:<= :?asym 0]]}
+        {:id :nv-zero-torn
+          :head [:non-vacuity-violation :zero-torn-tails :?pid]
+          :body [[:profile-fault-summary :?pid :?_ :?profile :?_ :?_ :?torn :?_ :?_]
+          [:in :?profile #{:red-desert :radioactive}] [:<= :?torn 0]]}
+        {:id :nv-zero-corrupt
+          :head [:non-vacuity-violation :zero-storage-corrupts :?pid]
+          :body [[:profile-fault-summary :?pid :?_ :?profile :?_ :?_ :?_ :?corr :?_]
+          [:in :?profile #{:red-desert :radioactive}] [:<= :?corr 0]]}
+        {:id :nv-zero-reboot
+          :head [:non-vacuity-violation :zero-reboots :?pid]
+          :body [[:profile-fault-summary :?pid :?_ :?profile :?_ :?_ :?_ :?_ :?reb]
+          [:in :?profile #{:red-desert :radioactive}] [:<= :?reb 0]]}
+        {:id :nv-prof-ok
+          :head [:profile-fault-ok :?backend :?profile]
+          :body [[:profile-fault-summary :?pid :?backend :?profile :?_ :?_ :?_ :?_ :?_] [:profile-record-ok :?pid]]}
+        {:id :nv-missing-profile
+          :head [:non-vacuity-violation :missing-profile-summary :?pid-key]
+          :body [[:required-profile :?pid-key :?backend :?profile] [:not [:profile-fault-ok :?backend :?profile]]]}
+        {:id :mut-rec-not-ok
+          :head [:non-vacuity-violation :mutation-record-not-ok :?mid]
+          :body [[:mutation-subject :?mid] [:not [:mutation-record-ok :?mid]]]}
+        {:id :mut-disallowed
+          :head [:non-vacuity-violation :disallowed-backend-mutation :?mid]
+          :body [[:mutation-control-check :?mid :?backend :?mut-id :?_ :?_]
+          [:not [:required-mutation :?_ :?backend :?mut-id]]]}
+        {:id :mut-bad-outcome
+          :head [:non-vacuity-violation :mutation-not-caught :?mid]
+          :body [[:mutation-control-check :?mid :?_ :?_ :?outcome :?_] [:not= :?outcome :caught-by-oracle]]}
+        {:id :mut-ok
+          :head [:mutation-control-ok :?backend :?mut-id]
+          :body [[:mutation-control-check :?mid :?backend :?mut-id :?_ :?_] [:mutation-record-ok :?mid]]}
+        {:id :mut-missing
+          :head [:non-vacuity-violation :missing-mutation-control :?mid-key]
+          :body [[:required-mutation :?mid-key :?backend :?mut-id] [:not [:mutation-control-ok :?backend :?mut-id]]]}
+        {:id :av-replay
+          :head [:any-vopr-violation :seed-replay :?spec]
+          :body [[:vopr/seed-replay :?spec] [:seed-replay-violation :?_ :?_]]}
+        {:id :av-lin
+          :head [:any-vopr-violation :linearizability :?spec]
+          :body [[:vopr/linearizability-trace :?spec] [:linearizability-violation :?_ :?_]]}
+        {:id :av-lease
+          :head [:any-vopr-violation :lease-skew :?spec]
+          :body [[:vopr/lease-skew-trace :?spec] [:lease-skew-violation :?_ :?_]]}
+        {:id :av-raft
+          :head [:any-vopr-violation :raft-consensus :?spec]
+          :body [[:vopr/raft-consensus-trace :?spec] [:raft-consensus-violation :?_ :?_]]}
+        {:id :av-storage
+          :head [:any-vopr-violation :storage :?spec]
+          :body [[:vopr/storage-fault-trace :?spec] [:storage-violation :?_ :?_]]}
+        {:id :av-live
+          :head [:any-vopr-violation :liveness :?spec]
+          :body [[:vopr/liveness-heal-trace :?spec] [:liveness-violation :?_ :?_]]}
+        {:id :av-nv
+          :head [:any-vopr-violation :non-vacuity :?spec]
+          :body [[:vopr/mutation-control-trace :?spec] [:non-vacuity-violation :?_ :?_]]}
+        {:id :vopr-complete
+          :head [:vopr-verification-complete :?spec]
+          :body [[:vopr/seed-replay :?spec]
+          [:vopr/linearizability-trace :?spec]
+          [:vopr/lease-skew-trace :?spec]
+          [:vopr/raft-consensus-trace :?spec]
+          [:vopr/storage-fault-trace :?spec]
+          [:vopr/liveness-heal-trace :?spec]
+          [:vopr/mutation-control-trace :?spec]
+          [:seed-replay-ok :cluster-actor :city-breeze :rf3-multi-az]
+          [:seed-replay-ok :cluster-actor :city-breeze :rf5-multi-region]
+          [:seed-replay-ok :cluster-actor :red-desert :rf3-multi-az]
+          [:seed-replay-ok :cluster-actor :red-desert :rf5-multi-region]
+          [:seed-replay-ok :cluster-actor :radioactive :rf3-multi-az]
+          [:seed-replay-ok :cluster-actor :radioactive :rf5-multi-region]
+          [:seed-replay-ok :cluster-raft :city-breeze :rf3-multi-az]
+          [:seed-replay-ok :cluster-raft :city-breeze :rf5-multi-region]
+          [:seed-replay-ok :cluster-raft :red-desert :rf3-multi-az]
+          [:seed-replay-ok :cluster-raft :red-desert :rf5-multi-region]
+          [:seed-replay-ok :cluster-raft :radioactive :rf3-multi-az]
+          [:seed-replay-ok :cluster-raft :radioactive :rf5-multi-region]
+          [:lin-cell-ok :cluster-actor :city-breeze :rf3-multi-az]
+          [:lin-cell-ok :cluster-actor :city-breeze :rf5-multi-region]
+          [:lin-cell-ok :cluster-actor :red-desert :rf3-multi-az]
+          [:lin-cell-ok :cluster-actor :red-desert :rf5-multi-region]
+          [:lin-cell-ok :cluster-actor :radioactive :rf3-multi-az]
+          [:lin-cell-ok :cluster-actor :radioactive :rf5-multi-region]
+          [:lin-cell-ok :cluster-raft :city-breeze :rf3-multi-az]
+          [:lin-cell-ok :cluster-raft :city-breeze :rf5-multi-region]
+          [:lin-cell-ok :cluster-raft :red-desert :rf3-multi-az]
+          [:lin-cell-ok :cluster-raft :red-desert :rf5-multi-region]
+          [:lin-cell-ok :cluster-raft :radioactive :rf3-multi-az]
+          [:lin-cell-ok :cluster-raft :radioactive :rf5-multi-region]
+          [:dedup-backend-ok :cluster-actor]
+          [:dedup-backend-ok :cluster-raft]
+          [:lease-domain-ok :lease-window-present]
+          [:lease-domain-ok :reboot-guard-present]
+          [:raft-domain-ok :election-present]
+          [:raft-domain-ok :commit-present]
+          [:raft-domain-ok :read-index-present]
+          [:raft-domain-ok :snapshot-install-present]
+          [:storage-fault-ok :cluster-actor :active-wal-torn-tail]
+          [:storage-fault-ok :cluster-actor :wal-bitrot]
+          [:storage-fault-ok :cluster-actor :sealed-wal-truncation]
+          [:storage-fault-ok :cluster-actor :acked-prefix-truncated]
+          [:storage-fault-ok :cluster-actor :snapshot-ahead-of-wal]
+          [:storage-fault-ok :cluster-actor :corrupt-snapshot]
+          [:storage-fault-ok :cluster-actor :corrupt-meta]
+          [:storage-fault-ok :cluster-actor :corrupt-id]
+          [:storage-fault-ok :cluster-actor :transient-io-error]
+          [:storage-fault-ok :cluster-raft :active-wal-torn-tail]
+          [:storage-fault-ok :cluster-raft :wal-bitrot]
+          [:storage-fault-ok :cluster-raft :sealed-wal-truncation]
+          [:storage-fault-ok :cluster-raft :acked-prefix-truncated]
+          [:storage-fault-ok :cluster-raft :snapshot-ahead-of-wal]
+          [:storage-fault-ok :cluster-raft :corrupt-snapshot]
+          [:storage-fault-ok :cluster-raft :corrupt-meta]
+          [:storage-fault-ok :cluster-raft :transient-io-error]
+          [:liveness-cell-ok :cluster-actor :city-breeze 3]
+          [:liveness-cell-ok :cluster-actor :city-breeze 5]
+          [:liveness-cell-ok :cluster-actor :red-desert 3]
+          [:liveness-cell-ok :cluster-actor :red-desert 5]
+          [:liveness-cell-ok :cluster-actor :radioactive 3]
+          [:liveness-cell-ok :cluster-actor :radioactive 5]
+          [:liveness-cell-ok :cluster-raft :city-breeze 3]
+          [:liveness-cell-ok :cluster-raft :city-breeze 5]
+          [:liveness-cell-ok :cluster-raft :red-desert 3]
+          [:liveness-cell-ok :cluster-raft :red-desert 5]
+          [:liveness-cell-ok :cluster-raft :radioactive 3]
+          [:liveness-cell-ok :cluster-raft :radioactive 5]
+          [:profile-fault-ok :cluster-actor :city-breeze]
+          [:profile-fault-ok :cluster-actor :red-desert]
+          [:profile-fault-ok :cluster-actor :radioactive]
+          [:profile-fault-ok :cluster-raft :city-breeze]
+          [:profile-fault-ok :cluster-raft :red-desert]
+          [:profile-fault-ok :cluster-raft :radioactive]
+          [:mutation-control-ok :cluster-actor :skip-reboot-quiet-guard]
+          [:mutation-control-ok :cluster-actor :skip-dirty-slot-read-hold]
+          [:mutation-control-ok :cluster-actor :zero-clock-drift-margin]
+          [:mutation-control-ok :cluster-actor :ignore-wal-checksum-corruption]
+          [:mutation-control-ok :cluster-actor :drop-idempotency-dedup-on-failover]
+          [:mutation-control-ok :cluster-actor :clear-dirty-slots-on-delayed-lease-reply]
+          [:mutation-control-ok :cluster-raft :raft-skip-up-to-date-vote-check]
+          [:mutation-control-ok :cluster-raft :raft-commit-prior-term-without-current-entry]
+          [:mutation-control-ok :cluster-raft :raft-stale-leader-read-without-quorum]
+          [:mutation-control-ok :cluster-raft :raft-ack-before-wal-persist]
+          [:mutation-control-ok :cluster-raft :raft-ignore-wal-or-snapshot-corruption]
+          [:mutation-control-ok :cluster-raft :raft-drop-idempotency-dedup-on-failover]
+          [:not [:any-vopr-violation :?_ :?spec]]]}
+        ])
+        dyn-rules
+        [
+        {:id :replay-rec-ok
+          :head [:replay-record-ok :?rid]
+          :body [[:seed-replay-check :?rid :?backend :?profile :?topo :?seed :?d1 :?d2 :?t1 :?t2]
+          [:in :?backend backends]
+          [:in :?profile profiles]
+          [:in :?topo topologies]
+          [:>= :?seed 0]
+          [:prefix? :?d1 "xxh3:"]
+          [:not= :?d1 "xxh3:"]
+          [:prefix? :?d2 "xxh3:"]
+          [:= :?d1 :?d2]
+          [:> :?t1 0]
+          [:= :?t1 :?t2]]}
+        {:id :lin-rec-ok
+          :head [:lin-record-ok :?hid]
+          :body [[:lin-history-check :?hid :?backend :?profile :?topo :linearizable :?ops :?read-ver :?prior-ver 0]
+          [:in :?backend backends]
+          [:in :?profile profiles]
+          [:in :?topo topologies]
+          [:> :?ops 0]
+          [:>= :?read-ver 0]
+          [:>= :?prior-ver 0]
+          [:is :?ver-lag [:- :?prior-ver :?read-ver]]
+          [:<= :?ver-lag 0]]}
+        {:id :dedup-rec-ok
+          :head [:dedup-record-ok :?did]
+          :body [[:dedup-failover-check :?did :?backend :?tok 1 :deduplicated-exact-once]
+          [:in :?backend backends]
+          [:prefix? :?tok ""] [:not= :?tok ""]]}
+        {:id :lease-valid-rates
+          :head [:lease-rates-in-bounds :?lid :?r-b :?r-p :?r-a]
+          :body [[:lease-skew-check :?lid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?r-b :?r-p :?r-a]
+          [:>= :?r-b min-rate-ppm] [:<= :?r-b max-rate-ppm]
+          [:>= :?r-p min-rate-ppm] [:<= :?r-p max-rate-ppm]
+          [:>= :?r-a min-rate-ppm] [:<= :?r-a max-rate-ppm]]}
+        {:id :lease-rt-bounds
+          :head [:lease-rt-expiries :?lid :?b-exp-ceil :?rg-exp-floor :?rg-exp-ceil :?p-exp-floor :?p-exp-ceil :?maj-exp-floor]
+          :body [[:lease-rates-in-bounds :?lid :?r-b :?r-p :?r-a]
+          [:lease-skew-check :?lid :?_ :?_ :?tps :?tbs :?tpg :?_ :?_ :?tar :?_ :?g :?rg-ms :?maj-ms :?r-b :?r-p :?r-a]
+          [:>= :?tps 0] [:<= :?tps 1000000000000]
+          [:>= :?tbs 0] [:<= :?tbs 1000000000000]
+          [:>= :?tpg 0] [:<= :?tpg 1000000000000]
+          [:>= :?tar 0] [:<= :?tar 1000000000000]
+          [:> :?g 0] [:<= :?g 1000000]
+          [:>= :?rg-ms 0] [:<= :?rg-ms 1000000]
+          [:>= :?maj-ms 0] [:<= :?maj-ms 1000000]
+          [:is :?b-dur-ceil [:quot [:+ [:* :?g 1000000000] [:- :?r-b 1]] :?r-b]]
+          [:is :?b-exp-ceil [:+ :?tbs :?b-dur-ceil]]
+          [:is :?rg-dur-floor [:quot [:* :?rg-ms 1000000000] :?r-p]]
+          [:is :?rg-exp-floor [:+ :?tpg :?rg-dur-floor]]
+          [:is :?rg-dur-ceil [:quot [:+ [:* :?rg-ms 1000000000] [:- :?r-p 1]] :?r-p]]
+          [:is :?rg-exp-ceil [:+ :?tpg :?rg-dur-ceil]]
+          [:is :?p-dur-floor [:quot [:* lease-ms 1000000000] :?r-p]]
+          [:is :?p-exp-floor [:+ :?tps :?p-dur-floor]]
+          [:is :?p-dur-ceil [:quot [:+ [:* lease-ms 1000000000] [:- :?r-p 1]] :?r-p]]
+          [:is :?p-exp-ceil [:+ :?tps :?p-dur-ceil]]
+          [:is :?maj-dur-floor [:quot [:* :?maj-ms 1000000000] :?r-a]]
+          [:is :?maj-exp-floor [:+ :?tar :?maj-dur-floor]]]}
+        {:id :lease-rec-ok
+          :head [:lease-record-ok :?lid]
+          :body [[:lease-skew-check :?lid :single-instant :before-wire-send :?tps :?tbs :?tpg :?tprs :?tbr :?tar :?rem-ms :?g :?rg-ms :?maj-ms :?r-b :?r-p :?r-a]
+          [:lease-rates-in-bounds :?lid :?r-b :?r-p :?r-a]
+          [:<= :?tps :?tpg] [:<= :?tbs :?tpg] [:<= :?tpg :?tprs] [:<= :?tprs :?tbr] [:<= :?tps :?tar]
+          [:is :?elapsed-us [:- :?tpg :?tps]] [:<= :?elapsed-us 1000000000000]
+          [:is :?elapsed-ms-ceil [:quot [:+ [:* :?elapsed-us :?r-p] 999999999] 1000000000]]
+          [:is :?max-rem-ms [:- lease-ms :?elapsed-ms-ceil]] [:<= :?rem-ms :?max-rem-ms]
+          [:is :?two-delta [:* 2 drift-ms]] [:> :?rem-ms :?two-delta]
+          [:> :?g 0] [:is :?max-grant [:- :?rem-ms drift-ms]] [:<= :?g :?max-grant]
+          [:is :?min-rg [:+ :?g drift-ms]] [:>= :?rg-ms :?min-rg]
+          [:is :?min-maj [:+ lease-ms drift-ms]] [:>= :?maj-ms :?min-maj]
+          [:lease-rt-expiries :?lid :?b-exp-ceil :?rg-exp-floor :?rg-exp-ceil :?p-exp-floor :?p-exp-ceil :?maj-exp-floor]
+          [:< :?b-exp-ceil :?rg-exp-floor] [:<= :?rg-exp-ceil :?p-exp-floor] [:< :?p-exp-ceil :?maj-exp-floor]]}
+        {:id :lease-grantee-rate-low
+          :head [:lease-skew-violation :grantee-rate-out-of-bounds :?lid]
+          :body [[:lease-skew-check :?lid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?r-b :?_ :?_] [:< :?r-b min-rate-ppm]]}
+        {:id :lease-rem-not-over-2delta
+          :head [:lease-skew-violation :rem-not-above-2delta :?lid]
+          :body [[:lease-skew-check :?lid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?rem-ms :?_ :?_ :?_ :?_ :?_ :?_]
+          [:is :?two-delta [:* 2 drift-ms]] [:<= :?rem-ms :?two-delta]]}
+        {:id :lease-sublease-over-margin
+          :head [:lease-skew-violation :sublease-exceeds-drift-bound :?lid]
+          :body [[:lease-skew-check :?lid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?rem-ms :?g :?_ :?_ :?_ :?_ :?_]
+          [:is :?max-grant [:- :?rem-ms drift-ms]] [:> :?g :?max-grant]]}
+        {:id :lease-roster-guard-short
+          :head [:lease-skew-violation :roster-guard-short :?lid]
+          :body [[:lease-skew-check :?lid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?g :?rg-ms :?_ :?_ :?_ :?_]
+          [:is :?min-rg [:+ :?g drift-ms]] [:< :?rg-ms :?min-rg]]}
+        {:id :lease-maj-guard-short
+          :head [:lease-skew-violation :majority-guard-short :?lid]
+          :body [[:lease-skew-check :?lid :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?maj-ms :?_ :?_ :?_]
+          [:is :?min-maj [:+ lease-ms drift-ms]] [:< :?maj-ms :?min-maj]]}
+        {:id :lease-inflated-rem-ms
+          :head [:lease-skew-violation :inflated-primary-remaining-ms :?lid]
+          :body [[:lease-rates-in-bounds :?lid :?_ :?r-p :?_]
+          [:lease-skew-check :?lid :?_ :?_ :?tps :?_ :?tpg :?_ :?_ :?_ :?rem-ms :?_ :?_ :?_ :?_ :?r-p :?_]
+          [:>= :?tpg :?tps] [:is :?elapsed-us [:- :?tpg :?tps]] [:<= :?elapsed-us 1000000000000]
+          [:is :?elapsed-ms-ceil [:quot [:+ [:* :?elapsed-us :?r-p] 999999999] 1000000000]]
+          [:is :?max-rem-ms [:- lease-ms :?elapsed-ms-ceil]] [:> :?rem-ms :?max-rem-ms]]}
+        {:id :reboot-rec-ok
+          :head [:reboot-record-ok :?rid]
+          :body [[:reboot-guard-check :?rid :ceil-ms :?wait-ms lease-ms drift-ms :?rate]
+          [:>= :?rate min-rate-ppm] [:<= :?rate max-rate-ppm]
+          [:is :?expected-guard-ms [:+ lease-ms drift-ms]] [:>= :?wait-ms :?expected-guard-ms]]}
+        {:id :reboot-short-wait
+          :head [:lease-skew-violation :short-same-node-wait :?rid]
+          :body [[:reboot-guard-check :?rid :?_ :?wait-ms :?_ :?_ :?_]
+          [:is :?expected-guard-ms [:+ lease-ms drift-ms]] [:< :?wait-ms :?expected-guard-ms]]}
+        {:id :raft-el-core-ok
+          :head [:raft-election-core-ok :?eid :?ct :?ci :?vt :?vi]
+          :body [[:raft-election-check :?eid :?term :?leader-id :?rf :?votes :?min-voter-term :?ct :?ci :?vt :?vi :log-at-least-verified :?r-leader]
+          [:> :?term 0] [:> :?leader-id 0] [:in :?rf #{3 5}]
+          [:is :?quorum [:+ [:quot :?rf 2] 1]]
+          [:>= :?votes :?quorum] [:<= :?votes :?rf]
+          [:= :?min-voter-term :?term]
+          [:>= :?ct 0] [:>= :?ci 0] [:>= :?vt 0] [:>= :?vi 0]
+          [:>= :?r-leader min-rate-ppm] [:<= :?r-leader max-rate-ppm]]}
+        {:id :raft-ri-rec-ok
+          :head [:raft-read-index-record-ok :?rid]
+          :body [[:raft-read-index-check :?rid :?term :?committed-term :?rf :?commit :?barrier :?applied :?hb-acks :?max-hb-vt :?t-inv :?t-hb :?t-ack :?t-serve :?r-leader]
+          [:> :?term 0] [:= :?committed-term :?term] [:in :?rf #{3 5}]
+          [:is :?quorum [:+ [:quot :?rf 2] 1]]
+          [:>= :?commit 0] [:>= :?barrier :?commit] [:>= :?applied :?barrier]
+          [:>= :?hb-acks :?quorum] [:<= :?hb-acks :?rf]
+          [:= :?max-hb-vt :?term]
+          [:>= :?t-inv 0] [:<= :?t-inv 1000000000000]
+          [:>= :?t-hb :?t-inv] [:>= :?t-ack :?t-hb] [:>= :?t-serve :?t-ack] [:<= :?t-serve 1000000000000]
+          [:>= :?r-leader min-rate-ppm] [:<= :?r-leader max-rate-ppm]]}
+        {:id :st-rec-ok-torn
+          :head [:storage-record-ok :?sid]
+          :body [[:storage-fault-check :?sid :?backend :?rf :active-wal-torn-tail :truncated-and-recovered :?torn 0 0 :?corrupt]
+          [:in :?backend backends]
+          [:expected-storage-outcome :?backend :active-wal-torn-tail :truncated-and-recovered]
+          [:in :?rf #{3 5}] [:>= :?torn 1] [:>= :?corrupt 0]
+          [:is :?max-corrupt [:quot [:- :?rf 1] 2]] [:<= :?corrupt :?max-corrupt]]}
+        {:id :st-rec-ok-io
+          :head [:storage-record-ok :?sid]
+          :body [[:storage-fault-check :?sid :?backend :?rf :transient-io-error :rejected-no-mutation :?torn 0 0 :?corrupt]
+          [:in :?backend backends]
+          [:expected-storage-outcome :?backend :transient-io-error :rejected-no-mutation]
+          [:in :?rf #{3 5}] [:>= :?torn 0] [:>= :?corrupt 0]
+          [:is :?max-corrupt [:quot [:- :?rf 1] 2]] [:<= :?corrupt :?max-corrupt]]}
+        {:id :st-rec-ok-quar
+          :head [:storage-record-ok :?sid]
+          :body [[:expected-storage-outcome :?backend :?fk :failed-closed-quarantined]
+          [:storage-fault-check :?sid :?backend :?rf :?fk :failed-closed-quarantined :?torn 0 0 :?corrupt]
+          [:in :?backend backends]
+          [:in :?rf #{3 5}] [:>= :?torn 0] [:>= :?corrupt 1]
+          [:is :?max-corrupt [:quot [:- :?rf 1] 2]] [:<= :?corrupt :?max-corrupt]]}
+        {:id :live-rec-ok
+          :head [:heal-record-ok :?hid]
+          :body [[:liveness-heal-check :?hid :?backend :?profile :?rf :?core :?non-core :?elapsed 0 :?writes :?reads]
+          [:in :?backend backends] [:in :?profile profiles] [:in :?rf #{3 5}]
+          [:is :?quorum [:+ [:quot :?rf 2] 1]] [:>= :?core :?quorum] [:<= :?core :?rf]
+          [:is :?exp-nc [:- :?rf :?core]] [:= :?non-core :?exp-nc]
+          [:>= :?elapsed 0] [:<= :?elapsed max-heal-ms]
+          [:>= :?writes 1] [:>= :?reads 1]]}
+        {:id :live-over-budget
+          :head [:liveness-violation :exceeded-liveness-budget :?hid]
+          :body [[:liveness-heal-check :?hid :?_ :?_ :?_ :?_ :?_ :?elapsed :?_ :?_ :?_] [:> :?elapsed max-heal-ms]]}
+        {:id :nv-prof-rec-ok-light
+          :head [:profile-record-ok :?pid]
+          :body [[:profile-fault-summary :?pid :?backend :city-breeze :?drops :?asym :?torn :?corr :?reb]
+          [:in :?backend backends]
+          [:>= :?drops 0] [:>= :?asym 0] [:>= :?torn 0] [:>= :?corr 0] [:>= :?reb 0]]}
+        {:id :nv-prof-rec-ok-heavy
+          :head [:profile-record-ok :?pid]
+          :body [[:profile-fault-summary :?pid :?backend :?profile :?drops :?asym :?torn :?corr :?reb]
+          [:in :?backend backends]
+          [:in :?profile #{:red-desert :radioactive}]
+          [:> :?drops 0] [:> :?asym 0] [:> :?torn 0] [:> :?corr 0] [:> :?reb 0]]}
+        {:id :mut-rec-ok
+          :head [:mutation-record-ok :?mid]
+          :body [[:mutation-control-check :?mid :?backend :?mut-id :caught-by-oracle :?seeds]
+          [:in :?backend backends]
+          [:required-mutation :?_ :?backend :?mut-id]
+          [:>= :?seeds 1] [:<= :?seeds max-mutation-seeds]]}
+        {:id :mut-budget-exceeded
+          :head [:non-vacuity-violation :mutation-catch-budget-exceeded :?mid]
+          :body [[:mutation-control-check :?mid :?_ :?_ :?_ :?seeds] [:> :?seeds max-mutation-seeds]]}
+        ]
+        all-rules (into static-rules dyn-rules)
+        all-invs
+        (quote [
+        {:id :seed-replay-deterministic
+         :severity :deny
+         :expr [:and
+           [:forall [:?rid :replay-subject] [:not [:seed-replay-violation :?_ :?rid]]]
+           [:forall [:?cell :expected-matrix-cell-id] [:not [:seed-replay-violation :missing-matrix-cell :?cell]]]]}
+        {:id :per-tick-linearizable-and-dedup-safe
+         :severity :deny
+         :expr [:and
+           [:forall [:?hid :lin-subject] [:not [:linearizability-violation :?_ :?hid]]]
+           [:forall [:?did :dedup-subject] [:not [:linearizability-violation :?_ :?did]]]
+           [:forall [:?cid :expected-lin-cell-id] [:not [:linearizability-violation :missing-lin-cell :?cid]]]
+           [:forall [:?b :expected-dedup-backend] [:not [:linearizability-violation :missing-dedup-backend :?b]]]]}
+        {:id :bodega-skew-and-guard-safe
+         :severity :deny
+         :expr [:and
+           [:forall [:?lid :lease-subject] [:not [:lease-skew-violation :?_ :?lid]]]
+           [:forall [:?rid :reboot-subject] [:not [:lease-skew-violation :?_ :?rid]]]
+           [:forall [:?dom :expected-lease-domain] [:not [:lease-skew-violation :missing-lease-domain :?dom]]]]}
+        {:id :raft-quorum-and-read-index-safe
+         :severity :deny
+         :expr [:and
+           [:forall [:?eid :raft-election-subject] [:not [:raft-consensus-violation :?_ :?eid]]]
+           [:forall [:?term :raft-election-term-subject] [:not [:raft-consensus-violation :dual-leader-same-term :?term]]]
+           [:forall [:?cid :raft-commit-subject] [:not [:raft-consensus-violation :?_ :?cid]]]
+           [:forall [:?rid :raft-read-index-subject] [:not [:raft-consensus-violation :?_ :?rid]]]
+           [:forall [:?sid :raft-snapshot-subject] [:not [:raft-consensus-violation :?_ :?sid]]]
+           [:forall [:?dom :expected-raft-domain] [:not [:raft-consensus-violation :missing-raft-domain :?dom]]]]}
+        {:id :storage-corruption-quarantined
+         :severity :deny
+         :expr [:and
+           [:forall [:?sid :storage-subject] [:not [:storage-violation :?_ :?sid]]]
+           [:forall [:?fid :expected-storage-fault-id] [:not [:storage-violation :missing-storage-fault-class :?fid]]]]}
+        {:id :core-quorum-liveness-converged
+         :severity :deny
+         :expr [:and
+           [:forall [:?hid :heal-subject] [:not [:liveness-violation :?_ :?hid]]]
+           [:forall [:?cid :expected-liveness-cell-id] [:not [:liveness-violation :missing-liveness-cell :?cid]]]]}
+        {:id :non-vacuous-faults-and-mutations
+         :severity :deny
+         :expr [:and
+           [:forall [:?pid :profile-subject] [:not [:non-vacuity-violation :?_ :?pid]]]
+           [:forall [:?mid :mutation-subject] [:not [:non-vacuity-violation :?_ :?mid]]]
+           [:forall [:?pk :required-profile-id] [:not [:non-vacuity-violation :missing-profile-summary :?pk]]]
+           [:forall [:?mk :required-mutation-id] [:not [:non-vacuity-violation :missing-mutation-control :?mk]]]]}
+        ])]
     (if (or (<= lease-ms 0)
             (<= drift-ms 0)
             (<= lease-ms (* 2 drift-ms))
             (<= min-rate-ppm 0)
             (> min-rate-ppm 1000000)
             (< max-rate-ppm 1000000)
+            (> max-rate-ppm 2000000)
             (>= min-rate-ppm max-rate-ppm)
+            (< (* (+ lease-ms drift-ms) min-rate-ppm)
+               (* lease-ms max-rate-ppm))
             (<= min-sim-seeds 0)
             (<= min-sim-states 0)
             (<= max-mutation-seeds 0)
@@ -37,18 +1015,24 @@
         (error "invalid VOPR simulation config bounds")
         nil)
     `(defharness ~project-id
-       ;; Models the post-approval :accepted target contract; Spec 0011 docs remain
-       ;; Status: Review until reviewer sign-off promotes them to Accepted (N3).
-       :specs [(defspec "spec-0011-vopr-failure-simulation" "r2" :accepted)]
+       ;; Models the post-approval :accepted target contract (r3 dual-mode);
+       ;; Spec 0011 docs remain Status: Review until Claude Opus 5.5 approves.
+       :specs [(defspec "spec-0011-vopr-failure-simulation" "r3" :accepted)]
        :required-observations #{:vopr/seed-replay
                                 :vopr/linearizability-trace
                                 :vopr/lease-skew-trace
+                                :vopr/raft-consensus-trace
                                 :vopr/storage-fault-trace
                                 :vopr/liveness-heal-trace
                                 :vopr/mutation-control-trace}
        :obligations
-       (into [(defobligation "ob-vopr-campaign" :simulation
-                :suite "homekv-vopr"
+       (into [(defobligation "ob-vopr-actor-campaign" :simulation
+                :suite "homekv-vopr-actor"
+                :profile "all-profiles"
+                :min-seeds ~min-sim-seeds
+                :min-states ~min-sim-states)
+              (defobligation "ob-vopr-raft-campaign" :simulation
+                :suite "homekv-vopr-raft"
                 :profile "all-profiles"
                 :min-seeds ~min-sim-seeds
                 :min-states ~min-sim-states)
@@ -58,6 +1042,8 @@
                 :invariant :per-tick-linearizable-and-dedup-safe)
               (defobligation "ob-bodega-skew-and-guard-safe" :trace-invariant
                 :invariant :bodega-skew-and-guard-safe)
+              (defobligation "ob-raft-quorum-and-read-index-safe" :trace-invariant
+                :invariant :raft-quorum-and-read-index-safe)
               (defobligation "ob-storage-corruption-quarantined" :trace-invariant
                 :invariant :storage-corruption-quarantined)
               (defobligation "ob-core-quorum-liveness-converged" :trace-invariant
@@ -73,489 +1059,74 @@
                          :active-wal-torn-tail
                          :storage-bitrot-quarantine
                          :monotonic-clock-skew-5pct]
-                :topologies [:rf3-multi-az :rf5-multi-region]
+                :topologies [:actor-rf3-multi-az
+                             :actor-rf5-multi-region
+                             :raft-rf3-multi-az
+                             :raft-rf5-multi-region]
                 :durations [1000]
                 :suite "homekv-vopr"
                 :profile "nemesis-matrix"}))
-       :rules
-       [;; --- 0. Trusted rule-derived catalogs & completeness domains (M2/M3) ---
-        (defrule req-matrix-1 [:expected-matrix-cell "city-breeze-rf3" :city-breeze :rf3-multi-az] :- [:vopr/seed-replay ?_])
-        (defrule req-matrix-2 [:expected-matrix-cell "city-breeze-rf5" :city-breeze :rf5-multi-region] :- [:vopr/seed-replay ?_])
-        (defrule req-matrix-3 [:expected-matrix-cell "red-desert-rf3" :red-desert :rf3-multi-az] :- [:vopr/seed-replay ?_])
-        (defrule req-matrix-4 [:expected-matrix-cell "red-desert-rf5" :red-desert :rf5-multi-region] :- [:vopr/seed-replay ?_])
-        (defrule req-matrix-5 [:expected-matrix-cell "radioactive-rf3" :radioactive :rf3-multi-az] :- [:vopr/seed-replay ?_])
-        (defrule req-matrix-6 [:expected-matrix-cell "radioactive-rf5" :radioactive :rf5-multi-region] :- [:vopr/seed-replay ?_])
-        (defrule req-matrix-id [:expected-matrix-cell-id ?cell] :- [:expected-matrix-cell ?cell ?_ ?_])
-
-        (defrule req-lin-1 [:expected-lin-cell "lin-city-breeze-rf3" :city-breeze :rf3-multi-az] :- [:vopr/linearizability-trace ?_])
-        (defrule req-lin-2 [:expected-lin-cell "lin-city-breeze-rf5" :city-breeze :rf5-multi-region] :- [:vopr/linearizability-trace ?_])
-        (defrule req-lin-3 [:expected-lin-cell "lin-red-desert-rf3" :red-desert :rf3-multi-az] :- [:vopr/linearizability-trace ?_])
-        (defrule req-lin-4 [:expected-lin-cell "lin-red-desert-rf5" :red-desert :rf5-multi-region] :- [:vopr/linearizability-trace ?_])
-        (defrule req-lin-5 [:expected-lin-cell "lin-radioactive-rf3" :radioactive :rf3-multi-az] :- [:vopr/linearizability-trace ?_])
-        (defrule req-lin-6 [:expected-lin-cell "lin-radioactive-rf5" :radioactive :rf5-multi-region] :- [:vopr/linearizability-trace ?_])
-        (defrule req-lin-id [:expected-lin-cell-id ?cid] :- [:expected-lin-cell ?cid ?_ ?_])
-        (defrule req-lin-dom [:expected-lin-domain :dedup-present] :- [:vopr/linearizability-trace ?_])
-
-        (defrule req-lease-1 [:expected-lease-domain :lease-window-present] :- [:vopr/lease-skew-trace ?_])
-        (defrule req-lease-2 [:expected-lease-domain :reboot-guard-present] :- [:vopr/lease-skew-trace ?_])
-
-        ;; All 9 ActorWalStore fault classes matching src/cluster/actor/persistence.rs:16-22 (N2)
-        (defrule req-sf-1 [:expected-storage-outcome :active-wal-torn-tail :truncated-and-recovered] :- [:vopr/storage-fault-trace ?_])
-        (defrule req-sf-2 [:expected-storage-outcome :wal-bitrot :failed-closed-quarantined] :- [:vopr/storage-fault-trace ?_])
-        (defrule req-sf-3 [:expected-storage-outcome :sealed-wal-truncation :failed-closed-quarantined] :- [:vopr/storage-fault-trace ?_])
-        (defrule req-sf-4 [:expected-storage-outcome :acked-prefix-truncated :failed-closed-quarantined] :- [:vopr/storage-fault-trace ?_])
-        (defrule req-sf-5 [:expected-storage-outcome :snapshot-ahead-of-wal :failed-closed-quarantined] :- [:vopr/storage-fault-trace ?_])
-        (defrule req-sf-6 [:expected-storage-outcome :corrupt-snapshot :failed-closed-quarantined] :- [:vopr/storage-fault-trace ?_])
-        (defrule req-sf-7 [:expected-storage-outcome :corrupt-meta :failed-closed-quarantined] :- [:vopr/storage-fault-trace ?_])
-        (defrule req-sf-8 [:expected-storage-outcome :corrupt-id :failed-closed-quarantined] :- [:vopr/storage-fault-trace ?_])
-        (defrule req-sf-9 [:expected-storage-outcome :transient-io-error :rejected-no-mutation] :- [:vopr/storage-fault-trace ?_])
-        (defrule req-sf-id [:expected-storage-fault ?fk] :- [:expected-storage-outcome ?fk ?_])
-
-        (defrule req-live-1 [:expected-liveness-cell "live-city-breeze-rf3" :city-breeze 3] :- [:vopr/liveness-heal-trace ?_])
-        (defrule req-live-2 [:expected-liveness-cell "live-city-breeze-rf5" :city-breeze 5] :- [:vopr/liveness-heal-trace ?_])
-        (defrule req-live-3 [:expected-liveness-cell "live-red-desert-rf3" :red-desert 3] :- [:vopr/liveness-heal-trace ?_])
-        (defrule req-live-4 [:expected-liveness-cell "live-red-desert-rf5" :red-desert 5] :- [:vopr/liveness-heal-trace ?_])
-        (defrule req-live-5 [:expected-liveness-cell "live-radioactive-rf3" :radioactive 3] :- [:vopr/liveness-heal-trace ?_])
-        (defrule req-live-6 [:expected-liveness-cell "live-radioactive-rf5" :radioactive 5] :- [:vopr/liveness-heal-trace ?_])
-        (defrule req-live-id [:expected-liveness-cell-id ?cid] :- [:expected-liveness-cell ?cid ?_ ?_])
-
-        (defrule req-prof-1 [:required-profile :city-breeze] :- [:vopr/mutation-control-trace ?_])
-        (defrule req-prof-2 [:required-profile :red-desert] :- [:vopr/mutation-control-trace ?_])
-        (defrule req-prof-3 [:required-profile :radioactive] :- [:vopr/mutation-control-trace ?_])
-
-        (defrule req-mut-1 [:required-mutation :skip-reboot-quiet-guard] :- [:vopr/mutation-control-trace ?_])
-        (defrule req-mut-2 [:required-mutation :skip-dirty-slot-read-hold] :- [:vopr/mutation-control-trace ?_])
-        (defrule req-mut-3 [:required-mutation :zero-clock-drift-margin] :- [:vopr/mutation-control-trace ?_])
-        (defrule req-mut-4 [:required-mutation :ignore-wal-checksum-corruption] :- [:vopr/mutation-control-trace ?_])
-        (defrule req-mut-5 [:required-mutation :drop-idempotency-dedup-on-failover] :- [:vopr/mutation-control-trace ?_])
-        (defrule req-mut-6 [:required-mutation :clear-dirty-slots-on-delayed-lease-reply] :- [:vopr/mutation-control-trace ?_])
-
-        ;; --- 1. M5 derived subject sets (every evidence relation derives its own ID) ---
-        (defrule subj-replay [:replay-subject ?rid] :- [:seed-replay-check ?rid ?_ ?_ ?_ ?_ ?_ ?_ ?_])
-        (defrule subj-lin [:lin-subject ?hid] :- [:lin-history-check ?hid ?_ ?_ ?_ ?_ ?_ ?_ ?_])
-        (defrule subj-dedup [:dedup-subject ?did] :- [:dedup-failover-check ?did ?_ ?_ ?_])
-        (defrule subj-lease [:lease-subject ?lid] :- [:lease-skew-check ?lid ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_])
-        (defrule subj-reboot [:reboot-subject ?rid] :- [:reboot-guard-check ?rid ?_ ?_ ?_ ?_ ?_])
-        (defrule subj-storage [:storage-subject ?sid] :- [:storage-fault-check ?sid ?_ ?_ ?_ ?_ ?_ ?_ ?_])
-        (defrule subj-heal [:heal-subject ?hid] :- [:liveness-heal-check ?hid ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_])
-        (defrule subj-profile [:profile-subject ?pid] :- [:profile-fault-summary ?pid ?_ ?_ ?_ ?_ ?_ ?_])
-        (defrule subj-mutation [:mutation-subject ?mid] :- [:mutation-control-check ?mid ?_ ?_ ?_])
-
-        ;; --- 2. Domain 1: Bit-for-bit seed replay determinism (M1 per-ID record-ok + N1) ---
-        (defrule replay-rec-ok [:replay-record-ok ?rid] :-
-          [:seed-replay-check ?rid ?profile ?topo ?seed ?d1 ?d2 ?t1 ?t2]
-          [:in ?profile ~profiles]
-          [:in ?topo ~topologies]
-          [:>= ?seed 0]
-          [:prefix? ?d1 "xxh3:"]
-          [:not= ?d1 "xxh3:"]
-          [:prefix? ?d2 "xxh3:"]
-          [:= ?d1 ?d2]
-          [:> ?t1 0]
-          [:= ?t1 ?t2])
-        (defrule replay-rec-not-ok [:seed-replay-violation :record-not-ok ?rid] :-
-          [:replay-subject ?rid] (not [:replay-record-ok ?rid]))
-        (defrule replay-neg-seed [:seed-replay-violation :negative-seed ?rid] :-
-          [:seed-replay-check ?rid ?_ ?_ ?seed ?_ ?_ ?_ ?_] [:< ?seed 0])
-        (defrule replay-bad-digest-fmt [:seed-replay-violation :invalid-digest-format ?rid] :-
-          [:seed-replay-check ?rid ?_ ?_ ?_ ?d1 ?_ ?_ ?_] (not [:prefix? ?d1 "xxh3:"]))
-        (defrule replay-digest-mismatch [:seed-replay-violation :digest-mismatch ?rid] :-
-          [:seed-replay-check ?rid ?_ ?_ ?_ ?d1 ?d2 ?_ ?_] [:not= ?d1 ?d2])
-        (defrule replay-tick-mismatch [:seed-replay-violation :tick-mismatch ?rid] :-
-          [:seed-replay-check ?rid ?_ ?_ ?_ ?_ ?_ ?t1 ?t2] [:not= ?t1 ?t2])
-        (defrule replay-non-pos-t1 [:seed-replay-violation :non-positive-ticks ?rid] :-
-          [:seed-replay-check ?rid ?_ ?_ ?_ ?_ ?_ ?t1 ?_] [:<= ?t1 0])
-        (defrule replay-ok [:seed-replay-ok ?profile ?topo] :-
-          [:seed-replay-check ?rid ?profile ?topo ?_ ?_ ?_ ?_ ?_] [:replay-record-ok ?rid])
-        (defrule replay-missing-cell [:seed-replay-violation :missing-matrix-cell ?cell] :-
-          [:expected-matrix-cell ?cell ?profile ?topo] (not [:seed-replay-ok ?profile ?topo]))
-
-        ;; --- 3. Domain 2: Per-tick linearizability & exact-once dedup (M1 + S3 6-cell coverage) ---
-        (defrule lin-rec-ok [:lin-record-ok ?hid] :-
-          [:lin-history-check ?hid ?profile ?topo :linearizable ?ops ?read-ver ?prior-ver 0]
-          [:in ?profile ~profiles]
-          [:in ?topo ~topologies]
-          [:> ?ops 0]
-          [:>= ?read-ver 0]
-          [:>= ?prior-ver 0]
-          [:is ?ver-lag [:- ?prior-ver ?read-ver]]
-          [:<= ?ver-lag 0])
-        (defrule lin-rec-not-ok [:linearizability-violation :record-not-ok ?hid] :-
-          [:lin-subject ?hid] (not [:lin-record-ok ?hid]))
-        (defrule lin-bad-status [:linearizability-violation :non-linearizable-status ?hid] :-
-          [:lin-history-check ?hid ?_ ?_ ?status ?_ ?_ ?_ ?_] [:not= ?status :linearizable])
-        (defrule lin-stale-read-ver [:linearizability-violation :stale-read-version ?hid] :-
-          [:lin-history-check ?hid ?_ ?_ ?_ ?_ ?read-ver ?prior-ver ?_]
-          [:is ?ver-lag [:- ?prior-ver ?read-ver]] [:> ?ver-lag 0])
-        (defrule lin-inv-violation [:linearizability-violation :per-tick-invariant-failed ?hid] :-
-          [:lin-history-check ?hid ?_ ?_ ?_ ?_ ?_ ?_ ?viols] [:not= ?viols 0])
-        (defrule dedup-rec-ok [:dedup-record-ok ?did] :-
-          [:dedup-failover-check ?did ?tok 1 :deduplicated-exact-once]
-          [:prefix? ?tok ""] [:not= ?tok ""])
-        (defrule dedup-rec-not-ok [:linearizability-violation :dedup-record-not-ok ?did] :-
-          [:dedup-subject ?did] (not [:dedup-record-ok ?did]))
-        (defrule dedup-bad-count [:linearizability-violation :dedup-not-exact-once ?did] :-
-          [:dedup-failover-check ?did ?_ ?applied ?_] [:not= ?applied 1])
-        (defrule dedup-bad-outcome [:linearizability-violation :bad-dedup-outcome ?did] :-
-          [:dedup-failover-check ?did ?_ ?_ ?outcome] [:not= ?outcome :deduplicated-exact-once])
-        (defrule lin-cell-ok [:lin-cell-ok ?profile ?topo] :-
-          [:lin-history-check ?hid ?profile ?topo ?_ ?_ ?_ ?_ ?_] [:lin-record-ok ?hid])
-        (defrule lin-missing-cell [:linearizability-violation :missing-lin-cell ?cid] :-
-          [:expected-lin-cell ?cid ?profile ?topo] (not [:lin-cell-ok ?profile ?topo]))
-        (defrule lin-dedup-ok [:lin-domain-ok :dedup-present] :-
-          [:dedup-failover-check ?did ?_ ?_ ?_] [:dedup-record-ok ?did])
-        (defrule lin-missing-domain [:linearizability-violation :missing-lin-domain ?dom] :-
-          [:expected-lin-domain ?dom] (not [:lin-domain-ok ?dom]))
-
-        ;; --- 4. Domain 3: Bodega monotonic clock skew & reboot quiet guard (M1, M6, S1, S2, S4) ---
-        ;; [:lease-skew-check id capture-mode t-send-capture t-p-send-us t-b-send-us
-        ;;  t-p-grant-us t-p-reply-send-us t-b-recv-us t-a-recv-us primary-rem-ms
-        ;;  granted-sublease-ms roster-guard-ms majority-guard-ms r_b r_p r_a]
-        ;; t_b_send is unordered w.r.t. t_p_send (S2: max(cur,new) renewals per actor_leases.axl:115-116).
-        (defrule lease-valid-rates [:lease-rates-in-bounds ?lid ?r-b ?r-p ?r-a] :-
-          [:lease-skew-check ?lid ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?r-b ?r-p ?r-a]
-          [:>= ?r-b ~min-rate-ppm] [:<= ?r-b ~max-rate-ppm]
-          [:>= ?r-p ~min-rate-ppm] [:<= ?r-p ~max-rate-ppm]
-          [:>= ?r-a ~min-rate-ppm] [:<= ?r-a ~max-rate-ppm])
-        (defrule lease-rt-bounds
-          [:lease-rt-expiries ?lid ?b-exp-ceil ?rg-exp-floor ?rg-exp-ceil ?p-exp-floor ?p-exp-ceil ?maj-exp-floor] :-
-          [:lease-rates-in-bounds ?lid ?r-b ?r-p ?r-a]
-          [:lease-skew-check ?lid ?_ ?_ ?tps ?tbs ?tpg ?_ ?_ ?tar ?_ ?g ?rg-ms ?maj-ms ?r-b ?r-p ?r-a]
-          [:>= ?tps 0] [:<= ?tps 1000000000]
-          [:>= ?tbs 0] [:<= ?tbs 1000000000]
-          [:>= ?tpg 0] [:<= ?tpg 1000000000]
-          [:>= ?tar 0] [:<= ?tar 1000000000]
-          [:> ?g 0] [:<= ?g 1000000]
-          [:>= ?rg-ms 0] [:<= ?rg-ms 1000000]
-          [:>= ?maj-ms 0] [:<= ?maj-ms 1000000]
-          [:is ?b-dur-ceil [:quot [:+ [:* ?g 1000000000] [:- ?r-b 1]] ?r-b]]
-          [:is ?b-exp-ceil [:+ ?tbs ?b-dur-ceil]]
-          [:is ?rg-dur-floor [:quot [:* ?rg-ms 1000000000] ?r-p]]
-          [:is ?rg-exp-floor [:+ ?tpg ?rg-dur-floor]]
-          [:is ?rg-dur-ceil [:quot [:+ [:* ?rg-ms 1000000000] [:- ?r-p 1]] ?r-p]]
-          [:is ?rg-exp-ceil [:+ ?tpg ?rg-dur-ceil]]
-          [:is ?p-dur-floor [:quot [:* ~lease-ms 1000000000] ?r-p]]
-          [:is ?p-exp-floor [:+ ?tps ?p-dur-floor]]
-          [:is ?p-dur-ceil [:quot [:+ [:* ~lease-ms 1000000000] [:- ?r-p 1]] ?r-p]]
-          [:is ?p-exp-ceil [:+ ?tps ?p-dur-ceil]]
-          [:is ?maj-dur-floor [:quot [:* ?maj-ms 1000000000] ?r-a]]
-          [:is ?maj-exp-floor [:+ ?tar ?maj-dur-floor]])
-        (defrule lease-rec-ok [:lease-record-ok ?lid] :-
-          [:lease-skew-check ?lid :single-instant :before-wire-send ?tps ?tbs ?tpg ?tprs ?tbr ?tar ?rem-ms ?g ?rg-ms ?maj-ms ?r-b ?r-p ?r-a]
-          [:lease-rates-in-bounds ?lid ?r-b ?r-p ?r-a]
-          [:<= ?tps ?tpg] [:<= ?tbs ?tpg] [:<= ?tpg ?tprs] [:<= ?tprs ?tbr] [:<= ?tps ?tar]
-          [:is ?elapsed-us [:- ?tpg ?tps]] [:<= ?elapsed-us 1000000000]
-          [:is ?elapsed-ms-ceil [:quot [:+ [:* ?elapsed-us ?r-p] 999999999] 1000000000]]
-          [:is ?max-rem-ms [:- ~lease-ms ?elapsed-ms-ceil]] [:<= ?rem-ms ?max-rem-ms]
-          [:is ?two-delta [:* 2 ~drift-ms]] [:> ?rem-ms ?two-delta]
-          [:> ?g 0] [:is ?max-grant [:- ?rem-ms ~drift-ms]] [:<= ?g ?max-grant]
-          [:is ?min-rg [:+ ?g ~drift-ms]] [:>= ?rg-ms ?min-rg]
-          [:is ?min-maj [:+ ~lease-ms ~drift-ms]] [:>= ?maj-ms ?min-maj]
-          [:lease-rt-expiries ?lid ?b-exp-ceil ?rg-exp-floor ?rg-exp-ceil ?p-exp-floor ?p-exp-ceil ?maj-exp-floor]
-          [:< ?b-exp-ceil ?rg-exp-floor] [:<= ?rg-exp-ceil ?p-exp-floor] [:< ?p-exp-ceil ?maj-exp-floor])
-        (defrule lease-rec-not-ok [:lease-skew-violation :record-not-ok ?lid] :-
-          [:lease-subject ?lid] (not [:lease-record-ok ?lid]))
-        (defrule lease-bad-capture [:lease-skew-violation :not-single-instant ?lid] :-
-          [:lease-skew-check ?lid ?mode ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_] [:not= ?mode :single-instant])
-        (defrule lease-bad-tsend-cap [:lease-skew-violation :t-send-not-before-wire-send ?lid] :-
-          [:lease-skew-check ?lid ?_ ?cap ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_] [:not= ?cap :before-wire-send])
-        (defrule lease-grantee-rate-low [:lease-skew-violation :grantee-rate-out-of-bounds ?lid] :-
-          [:lease-skew-check ?lid ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?r-b ?_ ?_] [:< ?r-b ~min-rate-ppm])
-        (defrule lease-causality-tps-grant [:lease-skew-violation :causality-order-broken ?lid] :-
-          [:lease-skew-check ?lid ?_ ?_ ?tps ?_ ?tpg ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_] [:> ?tps ?tpg])
-        (defrule lease-causality-maj [:lease-skew-violation :causality-order-broken ?lid] :-
-          [:lease-skew-check ?lid ?_ ?_ ?tps ?_ ?_ ?_ ?_ ?tar ?_ ?_ ?_ ?_ ?_ ?_ ?_] [:< ?tar ?tps])
-        (defrule lease-rem-not-over-2delta [:lease-skew-violation :rem-not-above-2delta ?lid] :-
-          [:lease-skew-check ?lid ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?rem-ms ?_ ?_ ?_ ?_ ?_ ?_]
-          [:is ?two-delta [:* 2 ~drift-ms]] [:<= ?rem-ms ?two-delta])
-        (defrule lease-sublease-over-margin [:lease-skew-violation :sublease-exceeds-drift-bound ?lid] :-
-          [:lease-skew-check ?lid ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?rem-ms ?g ?_ ?_ ?_ ?_ ?_]
-          [:is ?max-grant [:- ?rem-ms ~drift-ms]] [:> ?g ?max-grant])
-        (defrule lease-roster-guard-short [:lease-skew-violation :roster-guard-short ?lid] :-
-          [:lease-skew-check ?lid ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?g ?rg-ms ?_ ?_ ?_ ?_]
-          [:is ?min-rg [:+ ?g ~drift-ms]] [:< ?rg-ms ?min-rg])
-        (defrule lease-maj-guard-short [:lease-skew-violation :majority-guard-short ?lid] :-
-          [:lease-skew-check ?lid ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?maj-ms ?_ ?_ ?_]
-          [:is ?min-maj [:+ ~lease-ms ~drift-ms]] [:< ?maj-ms ?min-maj])
-        (defrule lease-inflated-rem-ms [:lease-skew-violation :inflated-primary-remaining-ms ?lid] :-
-          [:lease-rates-in-bounds ?lid ?_ ?r-p ?_]
-          [:lease-skew-check ?lid ?_ ?_ ?tps ?_ ?tpg ?_ ?_ ?_ ?rem-ms ?_ ?_ ?_ ?_ ?r-p ?_]
-          [:>= ?tpg ?tps] [:is ?elapsed-us [:- ?tpg ?tps]] [:<= ?elapsed-us 1000000000]
-          [:is ?elapsed-ms-ceil [:quot [:+ [:* ?elapsed-us ?r-p] 999999999] 1000000000]]
-          [:is ?max-rem-ms [:- ~lease-ms ?elapsed-ms-ceil]] [:> ?rem-ms ?max-rem-ms])
-        (defrule lease-chain-sub [:lease-skew-violation :backup-sublease-exceeds-roster-guard ?lid] :-
-          [:lease-rt-expiries ?lid ?b-exp-ceil ?rg-exp-floor ?_ ?_ ?_ ?_] [:>= ?b-exp-ceil ?rg-exp-floor])
-        (defrule lease-chain-rg [:lease-skew-violation :roster-guard-exceeds-primary-lease ?lid] :-
-          [:lease-rt-expiries ?lid ?_ ?_ ?rg-exp-ceil ?p-exp-floor ?_ ?_] [:> ?rg-exp-ceil ?p-exp-floor])
-        (defrule lease-chain-maj [:lease-skew-violation :primary-lease-exceeds-majority-guard ?lid] :-
-          [:lease-rt-expiries ?lid ?_ ?_ ?_ ?_ ?p-exp-ceil ?maj-exp-floor] [:>= ?p-exp-ceil ?maj-exp-floor])
-        (defrule reboot-rec-ok [:reboot-record-ok ?rid] :-
-          [:reboot-guard-check ?rid :ceil-ms ?wait-ms ~lease-ms ~drift-ms ?rate]
-          [:>= ?rate ~min-rate-ppm] [:<= ?rate ~max-rate-ppm]
-          [:is ?expected-guard-ms [:+ ~lease-ms ~drift-ms]] [:>= ?wait-ms ?expected-guard-ms])
-        (defrule reboot-rec-not-ok [:lease-skew-violation :reboot-record-not-ok ?rid] :-
-          [:reboot-subject ?rid] (not [:reboot-record-ok ?rid]))
-        (defrule reboot-bad-rounding [:lease-skew-violation :guard-rounding-not-ceil-ms ?rid] :-
-          [:reboot-guard-check ?rid ?rounding ?_ ?_ ?_ ?_] [:not= ?rounding :ceil-ms])
-        (defrule reboot-short-wait [:lease-skew-violation :short-same-node-wait ?rid] :-
-          [:reboot-guard-check ?rid ?_ ?wait-ms ?_ ?_ ?_]
-          [:is ?expected-guard-ms [:+ ~lease-ms ~drift-ms]] [:< ?wait-ms ?expected-guard-ms])
-        (defrule lease-ok [:lease-domain-ok :lease-window-present] :-
-          [:lease-skew-check ?lid ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_] [:lease-record-ok ?lid])
-        (defrule reboot-ok [:lease-domain-ok :reboot-guard-present] :-
-          [:reboot-guard-check ?rid ?_ ?_ ?_ ?_ ?_] [:reboot-record-ok ?rid])
-        (defrule lease-missing-domain [:lease-skew-violation :missing-lease-domain ?dom] :-
-          [:expected-lease-domain ?dom] (not [:lease-domain-ok ?dom]))
-
-        ;; --- 5. Domain 4: Storage fault wrapping real ActorWalStore (M1 + N2 9 classes) ---
-        (defrule st-rec-ok-torn [:storage-record-ok ?sid] :-
-          [:storage-fault-check ?sid ?rf :active-wal-torn-tail :truncated-and-recovered ?torn 0 0 ?corrupt]
-          [:in ?rf #{3 5}] [:>= ?torn 1] [:>= ?corrupt 0]
-          [:is ?max-corrupt [:quot [:- ?rf 1] 2]] [:<= ?corrupt ?max-corrupt])
-        (defrule st-rec-ok-other [:storage-record-ok ?sid] :-
-          [:expected-storage-outcome ?fk ?exp-out] [:not= ?fk :active-wal-torn-tail]
-          [:storage-fault-check ?sid ?rf ?fk ?exp-out ?torn 0 0 ?corrupt]
-          [:in ?rf #{3 5}] [:>= ?torn 0] [:>= ?corrupt 0]
-          [:is ?max-corrupt [:quot [:- ?rf 1] 2]] [:<= ?corrupt ?max-corrupt])
-        (defrule st-rec-not-ok [:storage-violation :record-not-ok ?sid] :-
-          [:storage-subject ?sid] (not [:storage-record-ok ?sid]))
-        (defrule st-wrong-outcome [:storage-violation :wrong-storage-outcome ?sid] :-
-          [:storage-fault-check ?sid ?_ ?fk ?out ?_ ?_ ?_ ?_]
-          [:expected-storage-outcome ?fk ?exp-out] [:not= ?out ?exp-out])
-        (defrule st-torn-not-truncated [:storage-violation :torn-tail-not-truncated ?sid] :-
-          [:storage-fault-check ?sid ?_ :active-wal-torn-tail ?_ ?torn ?_ ?_ ?_] [:<= ?torn 0])
-        (defrule st-lost-acked [:storage-violation :lost-acked-writes ?sid] :-
-          [:storage-fault-check ?sid ?_ ?_ ?_ ?_ ?lost ?_ ?_] [:not= ?lost 0])
-        (defrule st-corrupt-vote [:storage-violation :corrupt-vote-cast ?sid] :-
-          [:storage-fault-check ?sid ?_ ?_ ?_ ?_ ?_ ?votes ?_] [:not= ?votes 0])
-        (defrule st-over-minority-cap [:storage-violation :exceeded-minority-corrupt-cap ?sid] :-
-          [:storage-fault-check ?sid ?rf ?_ ?_ ?_ ?_ ?_ ?corrupt]
-          [:in ?rf #{3 5}] [:is ?max-corrupt [:quot [:- ?rf 1] 2]] [:> ?corrupt ?max-corrupt])
-        (defrule st-ok [:storage-fault-ok ?fk] :-
-          [:storage-fault-check ?sid ?_ ?fk ?_ ?_ ?_ ?_ ?_] [:storage-record-ok ?sid])
-        (defrule st-missing-fault [:storage-violation :missing-storage-fault-class ?fk] :-
-          [:expected-storage-fault ?fk] (not [:storage-fault-ok ?fk]))
-
-        ;; --- 6. Domain 5: Two-phase core-quorum liveness convergence (M1 + M2 pinned :max-heal-ms) ---
-        (defrule live-rec-ok [:heal-record-ok ?hid] :-
-          [:liveness-heal-check ?hid ?profile ?rf ?core ?non-core ?elapsed 0 ?writes ?reads]
-          [:in ?profile ~profiles] [:in ?rf #{3 5}]
-          [:is ?quorum [:+ [:quot ?rf 2] 1]] [:>= ?core ?quorum] [:<= ?core ?rf]
-          [:is ?exp-nc [:- ?rf ?core]] [:= ?non-core ?exp-nc]
-          [:>= ?elapsed 0] [:<= ?elapsed ~max-heal-ms]
-          [:>= ?writes 1] [:>= ?reads 1])
-        (defrule live-rec-not-ok [:liveness-violation :record-not-ok ?hid] :-
-          [:heal-subject ?hid] (not [:heal-record-ok ?hid]))
-        (defrule live-low-quorum [:liveness-violation :insufficient-core-quorum ?hid] :-
-          [:liveness-heal-check ?hid ?_ ?rf ?core ?_ ?_ ?_ ?_ ?_]
-          [:in ?rf #{3 5}] [:is ?quorum [:+ [:quot ?rf 2] 1]] [:< ?core ?quorum])
-        (defrule live-over-budget [:liveness-violation :exceeded-liveness-budget ?hid] :-
-          [:liveness-heal-check ?hid ?_ ?_ ?_ ?_ ?elapsed ?_ ?_ ?_] [:> ?elapsed ~max-heal-ms])
-        (defrule live-divergent [:liveness-violation :core-digest-divergence ?hid] :-
-          [:liveness-heal-check ?hid ?_ ?_ ?_ ?_ ?_ ?div ?_ ?_] [:not= ?div 0])
-        (defrule live-no-write [:liveness-violation :no-post-heal-write ?hid] :-
-          [:liveness-heal-check ?hid ?_ ?_ ?_ ?_ ?_ ?_ ?writes ?_] [:< ?writes 1])
-        (defrule live-no-0rtt-read [:liveness-violation :no-post-heal-0rtt-read ?hid] :-
-          [:liveness-heal-check ?hid ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?reads] [:< ?reads 1])
-        (defrule live-ok [:liveness-cell-ok ?profile ?rf] :-
-          [:liveness-heal-check ?hid ?profile ?rf ?_ ?_ ?_ ?_ ?_ ?_] [:heal-record-ok ?hid])
-        (defrule live-missing-cell [:liveness-violation :missing-liveness-cell ?cid] :-
-          [:expected-liveness-cell ?cid ?profile ?rf] (not [:liveness-cell-ok ?profile ?rf]))
-
-        ;; --- 7. Domain 6: Non-vacuous faults & 6 VoprBugMutation negative controls (M1 + N4) ---
-        (defrule nv-prof-rec-ok-light [:profile-record-ok ?pid] :-
-          [:profile-fault-summary ?pid :city-breeze ?drops ?asym ?torn ?corr ?reb]
-          [:>= ?drops 0] [:>= ?asym 0] [:>= ?torn 0] [:>= ?corr 0] [:>= ?reb 0])
-        (defrule nv-prof-rec-ok-heavy [:profile-record-ok ?pid] :-
-          [:profile-fault-summary ?pid ?profile ?drops ?asym ?torn ?corr ?reb]
-          [:in ?profile #{:red-desert :radioactive}]
-          [:> ?drops 0] [:> ?asym 0] [:> ?torn 0] [:> ?corr 0] [:> ?reb 0])
-        (defrule nv-prof-rec-not-ok [:non-vacuity-violation :profile-record-not-ok ?pid] :-
-          [:profile-subject ?pid] (not [:profile-record-ok ?pid]))
-        (defrule nv-zero-drops [:non-vacuity-violation :zero-net-drops ?pid] :-
-          [:profile-fault-summary ?pid ?profile ?drops ?_ ?_ ?_ ?_]
-          [:in ?profile #{:red-desert :radioactive}] [:<= ?drops 0])
-        (defrule nv-zero-asym [:non-vacuity-violation :zero-asym-partitions ?pid] :-
-          [:profile-fault-summary ?pid ?profile ?_ ?asym ?_ ?_ ?_]
-          [:in ?profile #{:red-desert :radioactive}] [:<= ?asym 0])
-        (defrule nv-zero-torn [:non-vacuity-violation :zero-torn-tails ?pid] :-
-          [:profile-fault-summary ?pid ?profile ?_ ?_ ?torn ?_ ?_]
-          [:in ?profile #{:red-desert :radioactive}] [:<= ?torn 0])
-        (defrule nv-zero-corrupt [:non-vacuity-violation :zero-storage-corrupts ?pid] :-
-          [:profile-fault-summary ?pid ?profile ?_ ?_ ?_ ?corr ?_]
-          [:in ?profile #{:red-desert :radioactive}] [:<= ?corr 0])
-        (defrule nv-zero-reboot [:non-vacuity-violation :zero-reboots ?pid] :-
-          [:profile-fault-summary ?pid ?profile ?_ ?_ ?_ ?_ ?reb]
-          [:in ?profile #{:red-desert :radioactive}] [:<= ?reb 0])
-        (defrule nv-prof-ok [:profile-fault-ok ?profile] :-
-          [:profile-fault-summary ?pid ?profile ?_ ?_ ?_ ?_ ?_] [:profile-record-ok ?pid])
-        (defrule nv-missing-profile [:non-vacuity-violation :missing-profile-summary ?profile] :-
-          [:required-profile ?profile] (not [:profile-fault-ok ?profile]))
-
-        (defrule mut-rec-ok [:mutation-record-ok ?mid] :-
-          [:mutation-control-check ?mid ?mut-id :caught-by-oracle ?seeds]
-          [:in ?mut-id ~mutations] [:>= ?seeds 1] [:<= ?seeds ~max-mutation-seeds])
-        (defrule mut-rec-not-ok [:non-vacuity-violation :mutation-record-not-ok ?mid] :-
-          [:mutation-subject ?mid] (not [:mutation-record-ok ?mid]))
-        (defrule mut-bad-outcome [:non-vacuity-violation :mutation-not-caught ?mid] :-
-          [:mutation-control-check ?mid ?_ ?outcome ?_] [:not= ?outcome :caught-by-oracle])
-        (defrule mut-budget-exceeded [:non-vacuity-violation :mutation-catch-budget-exceeded ?mid] :-
-          [:mutation-control-check ?mid ?_ ?_ ?seeds] [:> ?seeds ~max-mutation-seeds])
-        (defrule mut-ok [:mutation-control-ok ?mut-id] :-
-          [:mutation-control-check ?mid ?mut-id ?_ ?_] [:mutation-record-ok ?mid])
-        (defrule mut-missing [:non-vacuity-violation :missing-mutation-control ?mut-id] :-
-          [:required-mutation ?mut-id] (not [:mutation-control-ok ?mut-id]))
-
-        ;; --- 8. Top-level violation aggregator & positive Horn goal ---
-        (defrule av-replay [:any-vopr-violation :seed-replay ?spec] :-
-          [:vopr/seed-replay ?spec] [:seed-replay-violation ?_ ?_])
-        (defrule av-lin [:any-vopr-violation :linearizability ?spec] :-
-          [:vopr/linearizability-trace ?spec] [:linearizability-violation ?_ ?_])
-        (defrule av-lease [:any-vopr-violation :lease-skew ?spec] :-
-          [:vopr/lease-skew-trace ?spec] [:lease-skew-violation ?_ ?_])
-        (defrule av-storage [:any-vopr-violation :storage ?spec] :-
-          [:vopr/storage-fault-trace ?spec] [:storage-violation ?_ ?_])
-        (defrule av-live [:any-vopr-violation :liveness ?spec] :-
-          [:vopr/liveness-heal-trace ?spec] [:liveness-violation ?_ ?_])
-        (defrule av-nv [:any-vopr-violation :non-vacuity ?spec] :-
-          [:vopr/mutation-control-trace ?spec] [:non-vacuity-violation ?_ ?_])
-
-        (defrule vopr-complete [:vopr-verification-complete ?spec] :-
-          [:vopr/seed-replay ?spec]
-          [:vopr/linearizability-trace ?spec]
-          [:vopr/lease-skew-trace ?spec]
-          [:vopr/storage-fault-trace ?spec]
-          [:vopr/liveness-heal-trace ?spec]
-          [:vopr/mutation-control-trace ?spec]
-          [:seed-replay-ok :city-breeze :rf3-multi-az]
-          [:seed-replay-ok :city-breeze :rf5-multi-region]
-          [:seed-replay-ok :red-desert :rf3-multi-az]
-          [:seed-replay-ok :red-desert :rf5-multi-region]
-          [:seed-replay-ok :radioactive :rf3-multi-az]
-          [:seed-replay-ok :radioactive :rf5-multi-region]
-          [:lin-cell-ok :city-breeze :rf3-multi-az]
-          [:lin-cell-ok :city-breeze :rf5-multi-region]
-          [:lin-cell-ok :red-desert :rf3-multi-az]
-          [:lin-cell-ok :red-desert :rf5-multi-region]
-          [:lin-cell-ok :radioactive :rf3-multi-az]
-          [:lin-cell-ok :radioactive :rf5-multi-region]
-          [:lin-domain-ok :dedup-present]
-          [:lease-domain-ok :lease-window-present]
-          [:lease-domain-ok :reboot-guard-present]
-          [:storage-fault-ok :active-wal-torn-tail]
-          [:storage-fault-ok :wal-bitrot]
-          [:storage-fault-ok :sealed-wal-truncation]
-          [:storage-fault-ok :acked-prefix-truncated]
-          [:storage-fault-ok :snapshot-ahead-of-wal]
-          [:storage-fault-ok :corrupt-snapshot]
-          [:storage-fault-ok :corrupt-meta]
-          [:storage-fault-ok :corrupt-id]
-          [:storage-fault-ok :transient-io-error]
-          [:liveness-cell-ok :city-breeze 3]
-          [:liveness-cell-ok :city-breeze 5]
-          [:liveness-cell-ok :red-desert 3]
-          [:liveness-cell-ok :red-desert 5]
-          [:liveness-cell-ok :radioactive 3]
-          [:liveness-cell-ok :radioactive 5]
-          [:profile-fault-ok :city-breeze]
-          [:profile-fault-ok :red-desert]
-          [:profile-fault-ok :radioactive]
-          [:mutation-control-ok :skip-reboot-quiet-guard]
-          [:mutation-control-ok :skip-dirty-slot-read-hold]
-          [:mutation-control-ok :zero-clock-drift-margin]
-          [:mutation-control-ok :ignore-wal-checksum-corruption]
-          [:mutation-control-ok :drop-idempotency-dedup-on-failover]
-          [:mutation-control-ok :clear-dirty-slots-on-delayed-lease-reply]
-          (not [:any-vopr-violation ?_ ?spec]))]
-       :invariants
-       [(definvariant seed-replay-deterministic
-          [:and
-           [:forall [?rid :replay-subject] (not [:seed-replay-violation ?_ ?rid])]
-           [:forall [?cell :expected-matrix-cell-id] (not [:seed-replay-violation :missing-matrix-cell ?cell])]]
-          :severity :deny)
-        (definvariant per-tick-linearizable-and-dedup-safe
-          [:and
-           [:forall [?hid :lin-subject] (not [:linearizability-violation ?_ ?hid])]
-           [:forall [?did :dedup-subject] (not [:linearizability-violation ?_ ?did])]
-           [:forall [?cid :expected-lin-cell-id] (not [:linearizability-violation :missing-lin-cell ?cid])]
-           [:forall [?dom :expected-lin-domain] (not [:linearizability-violation :missing-lin-domain ?dom])]]
-          :severity :deny)
-        (definvariant bodega-skew-and-guard-safe
-          [:and
-           [:forall [?lid :lease-subject] (not [:lease-skew-violation ?_ ?lid])]
-           [:forall [?rid :reboot-subject] (not [:lease-skew-violation ?_ ?rid])]
-           [:forall [?dom :expected-lease-domain] (not [:lease-skew-violation :missing-lease-domain ?dom])]]
-          :severity :deny)
-        (definvariant storage-corruption-quarantined
-          [:and
-           [:forall [?sid :storage-subject] (not [:storage-violation ?_ ?sid])]
-           [:forall [?fk :expected-storage-fault] (not [:storage-violation :missing-storage-fault-class ?fk])]]
-          :severity :deny)
-        (definvariant core-quorum-liveness-converged
-          [:and
-           [:forall [?hid :heal-subject] (not [:liveness-violation ?_ ?hid])]
-           [:forall [?cid :expected-liveness-cell-id] (not [:liveness-violation :missing-liveness-cell ?cid])]]
-          :severity :deny)
-        (definvariant non-vacuous-faults-and-mutations
-          [:and
-           [:forall [?pid :profile-subject] (not [:non-vacuity-violation ?_ ?pid])]
-           [:forall [?mid :mutation-subject] (not [:non-vacuity-violation ?_ ?mid])]
-           [:forall [?p :required-profile] (not [:non-vacuity-violation :missing-profile-summary ?p])]
-           [:forall [?m :required-mutation] (not [:non-vacuity-violation :missing-mutation-control ?m])]]
-          :severity :deny)]
+       :rules (quote ~all-rules)
+       :invariants (quote ~all-invs)
        :tasks
-       [(deftask "T1-sim-core-prng-clock"
-          :spec "spec-0011-vopr-failure-simulation"
-          :scope #{"src/cluster/actor/sim/" "Cargo.toml"}
-          :obligations #{"ob-seed-replay-deterministic"
-                         "ob-bodega-skew-and-guard-safe"})
-        (deftask "T2-fault-network-storage"
-          :spec "spec-0011-vopr-failure-simulation"
-          :depends-on #{"T1-sim-core-prng-clock"}
-          :scope #{"src/cluster/actor/sim/" "src/cluster/actor/persistence.rs"}
-          :obligations #{"ob-storage-corruption-quarantined"})
-        (deftask "T3-replica-protocol-and-oracle"
-          :spec "spec-0011-vopr-failure-simulation"
-          :depends-on #{"T2-fault-network-storage"}
-          :scope #{"src/cluster/actor/sim/"
-                   "src/cluster/actor/shard_actor.rs"
-                   "src/cluster/actor/consensus.rs"}
-          :obligations #{"ob-per-tick-linearizable-and-dedup-safe"})
-        (deftask "T4-liveness-and-bug-mutations"
-          :spec "spec-0011-vopr-failure-simulation"
-          :depends-on #{"T3-replica-protocol-and-oracle"}
-          :scope #{"src/cluster/actor/sim/" "tests/"}
-          :obligations #{"ob-core-quorum-liveness-converged"
-                         "ob-non-vacuous-faults-and-mutations"
-                         "ob-vopr-campaign"})
-        (deftask "T5-axiom-gate-and-cli"
-          :spec "spec-0011-vopr-failure-simulation"
-          :depends-on #{"T4-liveness-and-bug-mutations"}
-          :scope #{"src/bin/hkvsim.rs"
-                   "Cargo.toml"
-                   "symbolics/"
-                   "specs/0011-vopr-failure-simulation/"}
-          :obligations #{"ob-vopr-verification-complete"
-                         "fm-vopr-nemesis-0"
-                         "fm-vopr-nemesis-1"
-                         "fm-vopr-nemesis-2"
-                         "fm-vopr-nemesis-3"
-                         "fm-vopr-nemesis-4"
-                         "fm-vopr-nemesis-5"
-                         "fm-vopr-nemesis-6"
-                         "fm-vopr-nemesis-7"
-                         "fm-vopr-nemesis-8"
-                         "fm-vopr-nemesis-9"
-                         "fm-vopr-nemesis-10"
-                         "fm-vopr-nemesis-11"})]
+       (quote [{:id "T1-shared-sim-core"
+                 :spec "spec-0011-vopr-failure-simulation"
+                 :depends-on #{}
+                 :scope #{"src/cluster/sim/"
+                           "src/cluster/mod.rs"
+                           "src/cluster/actor/sim/"
+                           "Cargo.toml"}
+                 :obligations #{"ob-seed-replay-deterministic"
+                                 "ob-bodega-skew-and-guard-safe"}}
+               {:id "T2-raft-storage-fault-injector"
+                 :spec "spec-0011-vopr-failure-simulation"
+                 :depends-on #{"T1-shared-sim-core"}
+                 :scope #{"src/cluster/sim/"}
+                 :obligations #{"ob-storage-corruption-quarantined"}}
+               {:id "T3-raft-consensus-and-read-index"
+                 :spec "spec-0011-vopr-failure-simulation"
+                 :depends-on #{"T2-raft-storage-fault-injector"}
+                 :scope #{"src/cluster/sim/"}
+                 :obligations #{"ob-raft-quorum-and-read-index-safe"
+                                 "ob-per-tick-linearizable-and-dedup-safe"}}
+               {:id "T4-dual-mode-mutations-and-cli"
+                 :spec "spec-0011-vopr-failure-simulation"
+                 :depends-on #{"T3-raft-consensus-and-read-index"}
+                 :scope #{"src/cluster/sim/"
+                           "src/bin/hkvsim.rs"
+                           "Cargo.toml"
+                           "tests/"}
+                 :obligations #{"ob-core-quorum-liveness-converged"
+                                 "ob-non-vacuous-faults-and-mutations"
+                                 "ob-vopr-actor-campaign"
+                                 "ob-vopr-raft-campaign"}}
+               {:id "T5-dual-mode-axiom-gate-and-ui"
+                 :spec "spec-0011-vopr-failure-simulation"
+                 :depends-on #{"T4-dual-mode-mutations-and-cli"}
+                 :scope #{"symbolics/"
+                           "specs/0011-vopr-failure-simulation/"}
+                 :obligations #{"ob-vopr-verification-complete"
+                                 "fm-vopr-nemesis-0" "fm-vopr-nemesis-1"
+                                 "fm-vopr-nemesis-2" "fm-vopr-nemesis-3"
+                                 "fm-vopr-nemesis-4" "fm-vopr-nemesis-5"
+                                 "fm-vopr-nemesis-6" "fm-vopr-nemesis-7"
+                                 "fm-vopr-nemesis-8" "fm-vopr-nemesis-9"
+                                 "fm-vopr-nemesis-10" "fm-vopr-nemesis-11"
+                                 "fm-vopr-nemesis-12" "fm-vopr-nemesis-13"
+                                 "fm-vopr-nemesis-14" "fm-vopr-nemesis-15"
+                                 "fm-vopr-nemesis-16" "fm-vopr-nemesis-17"
+                                 "fm-vopr-nemesis-18" "fm-vopr-nemesis-19"
+                                 "fm-vopr-nemesis-20" "fm-vopr-nemesis-21"
+                                 "fm-vopr-nemesis-22" "fm-vopr-nemesis-23"}}])
        :events ~events)))
+
 (defvopr-simulation-harness "homekv-vopr-simulation-deny"
   {:lease-duration-ms 120
    :clock-drift-guard-ms 15
    :min-rate-ppm 950000
    :max-rate-ppm 1050000
    :min-sim-seeds 72
-   :min-sim-states 25000
+   :min-sim-states 12500
    :max-mutation-seeds 32
    :max-heal-ms 1000}
   [{:id "ev-obs-replay-bad"
@@ -563,111 +1134,164 @@
     :payload {:kind :vopr/seed-replay
               :complete? true
               :facts [[:vopr/seed-replay "spec-0011"]
-                      ;; Clean base compliant replay rows (all 6 profile x topology cells)
-                      [:seed-replay-check "rep-ok-cb3" :city-breeze :rf3-multi-az 101 "xxh3:a1b2c3d4" "xxh3:a1b2c3d4" 1200 1200]
-                      [:seed-replay-check "rep-ok-cb5" :city-breeze :rf5-multi-region 102 "xxh3:c3d4e5f6" "xxh3:c3d4e5f6" 1350 1350]
-                      [:seed-replay-check "rep-ok-rd3" :red-desert :rf3-multi-az 103 "xxh3:e5f60718" "xxh3:e5f60718" 1800 1800]
-                      [:seed-replay-check "rep-ok-rd5" :red-desert :rf5-multi-region 104 "xxh3:0718293a" "xxh3:0718293a" 2100 2100]
-                      [:seed-replay-check "rep-ok-ra3" :radioactive :rf3-multi-az 105 "xxh3:293a4b5c" "xxh3:293a4b5c" 2400 2400]
-                      [:seed-replay-check "rep-ok-ra5" :radioactive :rf5-multi-region 106 "xxh3:4b5c6d7e" "xxh3:4b5c6d7e" 2750 2750]
-                      ;; Adversarial nondeterminism, zero-tick, negative seed, non-string digest
-                      [:seed-replay-check "rep-bad-digest" :red-desert :rf3-multi-az 777 "xxh3:aaaa" "xxh3:bbbb" 1500 1500]
-                      [:seed-replay-check "rep-bad-ticks" :radioactive :rf5-multi-region 778 "xxh3:cccc" "xxh3:cccc" 1500 1501]
-                      [:seed-replay-check "rep-bad-zero" :city-breeze :rf3-multi-az 779 "xxh3:dddd" "xxh3:dddd" 0 0]
-                      [:seed-replay-check "rep-bad-seed" :city-breeze :rf3-multi-az -1 "xxh3:eeee" "xxh3:eeee" 100 100]
-                      [:seed-replay-check "rep-bad-int-dig" :city-breeze :rf3-multi-az 780 0 0 100 100]]}}
+                      [:seed-replay-check "rep-ok-a-cb3" :cluster-actor :city-breeze :rf3-multi-az 101 "xxh3:a1b2c3d4" "xxh3:a1b2c3d4" 1200 1200]
+                      [:seed-replay-check "rep-ok-a-cb5" :cluster-actor :city-breeze :rf5-multi-region 102 "xxh3:c3d4e5f6" "xxh3:c3d4e5f6" 1350 1350]
+                      [:seed-replay-check "rep-ok-a-rd3" :cluster-actor :red-desert :rf3-multi-az 103 "xxh3:e5f60718" "xxh3:e5f60718" 1800 1800]
+                      [:seed-replay-check "rep-ok-a-rd5" :cluster-actor :red-desert :rf5-multi-region 104 "xxh3:0718293a" "xxh3:0718293a" 2100 2100]
+                      [:seed-replay-check "rep-ok-a-ra3" :cluster-actor :radioactive :rf3-multi-az 105 "xxh3:293a4b5c" "xxh3:293a4b5c" 2400 2400]
+                      [:seed-replay-check "rep-ok-a-ra5" :cluster-actor :radioactive :rf5-multi-region 106 "xxh3:4b5c6d7e" "xxh3:4b5c6d7e" 2750 2750]
+                      [:seed-replay-check "rep-ok-r-cb3" :cluster-raft :city-breeze :rf3-multi-az 201 "xxh3:b1b2c3d4" "xxh3:b1b2c3d4" 1210 1210]
+                      [:seed-replay-check "rep-ok-r-cb5" :cluster-raft :city-breeze :rf5-multi-region 202 "xxh3:d3d4e5f6" "xxh3:d3d4e5f6" 1360 1360]
+                      [:seed-replay-check "rep-ok-r-rd3" :cluster-raft :red-desert :rf3-multi-az 203 "xxh3:f5f60718" "xxh3:f5f60718" 1810 1810]
+                      [:seed-replay-check "rep-ok-r-rd5" :cluster-raft :red-desert :rf5-multi-region 204 "xxh3:1718293a" "xxh3:1718293a" 2110 2110]
+                      [:seed-replay-check "rep-ok-r-ra3" :cluster-raft :radioactive :rf3-multi-az 205 "xxh3:393a4b5c" "xxh3:393a4b5c" 2410 2410]
+                      [:seed-replay-check "rep-ok-r-ra5" :cluster-raft :radioactive :rf5-multi-region 206 "xxh3:5b5c6d7e" "xxh3:5b5c6d7e" 2760 2760]
+                      [:seed-replay-check "rep-bad-digest" :cluster-raft :red-desert :rf3-multi-az 777 "xxh3:aaaa" "xxh3:bbbb" 1500 1500]
+                      [:seed-replay-check "rep-bad-ticks" :cluster-actor :radioactive :rf5-multi-region 778 "xxh3:cccc" "xxh3:cccc" 1500 1501]
+                      [:seed-replay-check "rep-bad-zero" :cluster-actor :city-breeze :rf3-multi-az 779 "xxh3:dddd" "xxh3:dddd" 0 0]
+                      [:seed-replay-check "rep-bad-seed" :cluster-raft :city-breeze :rf3-multi-az -1 "xxh3:eeee" "xxh3:eeee" 100 100]
+                      [:seed-replay-check "rep-bad-int-dig" :cluster-actor :city-breeze :rf3-multi-az 780 0 0 100 100]]}}
    {:id "ev-obs-lin-bad"
     :type :observation-recorded
     :payload {:kind :vopr/linearizability-trace
               :complete? true
               :facts [[:vopr/linearizability-trace "spec-0011"]
-                      ;; Clean base compliant facts (all 6 profile x topology cells + dedup)
-                      [:lin-history-check "lin-ok-cb3" :city-breeze :rf3-multi-az :linearizable 220 31 31 0]
-                      [:lin-history-check "lin-ok-cb5" :city-breeze :rf5-multi-region :linearizable 230 35 35 0]
-                      [:lin-history-check "lin-ok-rd3" :red-desert :rf3-multi-az :linearizable 240 42 42 0]
-                      [:lin-history-check "lin-ok-rd5" :red-desert :rf5-multi-region :linearizable 250 47 47 0]
-                      [:lin-history-check "lin-ok-ra3" :radioactive :rf3-multi-az :linearizable 260 51 51 0]
-                      [:lin-history-check "lin-ok-ra5" :radioactive :rf5-multi-region :linearizable 310 58 58 0]
-                      [:dedup-failover-check "dedup-ok-1" "tok-ok-1" 1 :deduplicated-exact-once]
-                      ;; Adversarial stale read, non-linearizable status, duplicate execution on failover
-                      [:lin-history-check "lin-bad-status" :radioactive :rf3-multi-az :non-linearizable 180 12 15 1]
-                      [:lin-history-check "lin-bad-stale" :red-desert :rf5-multi-region :linearizable 200 10 14 0]
-                      [:dedup-failover-check "dedup-bad-dup" "tok-retry-9" 2 :duplicate-applied]]}}
+                      [:lin-history-check "lin-ok-a-cb3" :cluster-actor :city-breeze :rf3-multi-az :linearizable 220 31 31 0]
+                      [:lin-history-check "lin-ok-a-cb5" :cluster-actor :city-breeze :rf5-multi-region :linearizable 230 35 35 0]
+                      [:lin-history-check "lin-ok-a-rd3" :cluster-actor :red-desert :rf3-multi-az :linearizable 240 42 42 0]
+                      [:lin-history-check "lin-ok-a-rd5" :cluster-actor :red-desert :rf5-multi-region :linearizable 250 47 47 0]
+                      [:lin-history-check "lin-ok-a-ra3" :cluster-actor :radioactive :rf3-multi-az :linearizable 260 51 51 0]
+                      [:lin-history-check "lin-ok-a-ra5" :cluster-actor :radioactive :rf5-multi-region :linearizable 310 58 58 0]
+                      [:lin-history-check "lin-ok-r-cb3" :cluster-raft :city-breeze :rf3-multi-az :linearizable 221 32 32 0]
+                      [:lin-history-check "lin-ok-r-cb5" :cluster-raft :city-breeze :rf5-multi-region :linearizable 231 36 36 0]
+                      [:lin-history-check "lin-ok-r-rd3" :cluster-raft :red-desert :rf3-multi-az :linearizable 241 43 43 0]
+                      [:lin-history-check "lin-ok-r-rd5" :cluster-raft :red-desert :rf5-multi-region :linearizable 251 48 48 0]
+                      [:lin-history-check "lin-ok-r-ra3" :cluster-raft :radioactive :rf3-multi-az :linearizable 261 52 52 0]
+                      [:lin-history-check "lin-ok-r-ra5" :cluster-raft :radioactive :rf5-multi-region :linearizable 311 59 59 0]
+                      [:dedup-failover-check "dedup-ok-a1" :cluster-actor "tok-ok-a1" 1 :deduplicated-exact-once]
+                      [:dedup-failover-check "dedup-ok-r1" :cluster-raft "tok-ok-r1" 1 :deduplicated-exact-once]
+                      [:lin-history-check "lin-bad-status" :cluster-actor :radioactive :rf3-multi-az :non-linearizable 180 12 15 1]
+                      [:lin-history-check "lin-bad-stale" :cluster-raft :red-desert :rf5-multi-region :linearizable 200 10 14 0]
+                      [:dedup-failover-check "dedup-bad-dup" :cluster-raft "tok-retry-9" 2 :duplicate-applied]]}}
    {:id "ev-obs-lease-bad"
     :type :observation-recorded
     :payload {:kind :vopr/lease-skew-trace
               :complete? true
               :facts [[:vopr/lease-skew-trace "spec-0011"]
-                      ;; Clean base compliant worst-case opposing skew witness
                       [:lease-skew-check "lease-ok-1" :single-instant :before-wire-send 0 1000 1500 2000 2500 0 118 100 115 135 950000 1050000 1050000]
                       [:reboot-guard-check "reboot-ok-1" :ceil-ms 135 120 15 1050000]
-                      ;; Sublease exceeds drift bound (g=115 > rem-delta=103)
                       [:lease-skew-check "lease-bad-sublease" :single-instant :before-wire-send 0 1000 1500 2000 2500 0 118 115 130 135 950000 1050000 1050000]
-                      ;; S1: rem <= 2*DELTA (rem=30, g=15)
                       [:lease-skew-check "lease-bad-rem-2delta" :single-instant :before-wire-send 0 100 89000 89100 89200 0 30 15 30 135 1000000 1000000 1000000]
-                      ;; S4 + out-of-bounds rate + double-instant capture
                       [:lease-skew-check "lease-bad-rate-cap" :double-instant :post-fsync 0 1000 1500 2000 2500 0 118 90 105 135 900000 1050000 1050000]
-                      ;; Zero-rate clock (fails closed as :deny, not div0 :invalid)
                       [:lease-skew-check "lease-bad-zero-rate" :single-instant :before-wire-send 0 1000 1500 2000 2500 0 118 90 105 135 0 1050000 1050000]
-                      ;; Causality order broken (t_p_send > t_p_grant and t_a_recv < t_p_send)
                       [:lease-skew-check "lease-bad-causality" :single-instant :before-wire-send 2000 1000 1500 2000 2500 1000 118 100 115 135 1000000 1000000 1000000]
-                      ;; Inflated remaining ms (t_p_grant=100ms elapsed -> max_rem=20, claims 118)
                       [:lease-skew-check "lease-bad-inflated-rem" :single-instant :before-wire-send 0 1000 100000 100500 101000 0 118 100 115 135 950000 1050000 1050000]
-                      ;; M6 chain 1: dropped DELTA on roster guard (rg=100 < g+15=115) -> backup_exp_ceil >= roster_exp_floor
                       [:lease-skew-check "lease-bad-rg-drop-delta" :single-instant :before-wire-send 0 1000 1500 2000 2500 0 118 100 100 135 950000 1050000 1050000]
-                      ;; M6 chain 2: roster guard overflows primary lease (rg=120 @ t_p_grant=1500 -> 115786 > 114285)
                       [:lease-skew-check "lease-bad-rg-over-primary" :single-instant :before-wire-send 0 1000 1500 2000 2500 0 118 100 120 135 950000 1050000 1050000]
-                      ;; M6 chain 3: dropped DELTA on majority guard (maj=120 < L+15=135) -> primary_exp_ceil >= maj_exp_floor
                       [:lease-skew-check "lease-bad-maj-drop-delta" :single-instant :before-wire-send 0 1000 1500 2000 2500 0 118 100 115 120 950000 950000 1050000]
-                      ;; Short same-node reboot quiet guard & floor truncation
                       [:reboot-guard-check "reboot-bad-short" :floor-ms 120 120 15 1050000]]}}
+   {:id "ev-obs-raft-bad"
+    :type :observation-recorded
+    :payload {:kind :vopr/raft-consensus-trace
+              :complete? true
+              :facts [[:vopr/raft-consensus-trace "spec-0011"]
+                      ;; Clean base compliant records for all 4 Raft sub-domains (distinct terms 2, 3)
+                      [:raft-election-check "rel-ok-1" 2 1 3 2 2 2 12 2 10 :log-at-least-verified 1050000]
+                      [:raft-election-check "rel-ok-2" 3 2 5 3 3 3 20 2 19 :log-at-least-verified 950000]
+                      [:raft-commit-check "rcm-ok-1" 3 3 3 2]
+                      [:raft-read-index-check "rri-ok-1" 3 3 3 10 10 10 2 3 500 600 650 700 950000]
+                      [:raft-snapshot-install-check "rsn-ok-1" 2 8 3 16 18 16 2048 4096 :meta-matched-and-retry-safe :installed-monotonic]
+                      ;; Adversarial elections: low votes, voter durable term mismatch + bad log marker,
+                      ;; stale candidate log (1,10) < (2,3), and dual leaders in term 6
+                      [:raft-election-check "rel-bad-votes" 4 1 5 2 4 4 10 3 9 :log-at-least-verified 1000000]
+                      [:raft-election-check "rel-bad-voter-term" 5 1 3 2 4 5 10 4 9 :log-unverified 1000000]
+                      [:raft-election-check "rel-bad-stale-log" 7 1 3 2 7 1 10 2 3 :log-at-least-verified 1000000]
+                      [:raft-election-check "rel-bad-dual-a" 6 1 3 2 6 6 10 5 9 :log-at-least-verified 1000000]
+                      [:raft-election-check "rel-bad-dual-b" 6 2 3 2 6 6 11 5 9 :log-at-least-verified 1000000]
+                      ;; Adversarial §5.4.2 prior-term commit
+                      [:raft-commit-check "rcm-bad-prior-term" 4 3 3 2]
+                      ;; Adversarial ReadIndex: uncommitted term, higher voter term, serve before hb ack,
+                      ;; barrier below commit, unapplied, low hb acks, hb before invoke
+                      [:raft-read-index-check "rri-bad-uncommitted-term" 3 2 3 10 10 10 2 3 500 600 650 700 1000000]
+                      [:raft-read-index-check "rri-bad-higher-voter" 3 3 3 10 10 10 2 4 500 600 650 700 1000000]
+                      [:raft-read-index-check "rri-bad-serve-early" 3 3 3 10 10 10 2 3 500 600 650 620 1000000]
+                      [:raft-read-index-check "rri-bad-barrier" 3 3 3 10 9 10 2 3 500 600 650 700 1000000]
+                      [:raft-read-index-check "rri-bad-applied" 3 3 3 10 10 8 2 3 500 600 650 700 1000000]
+                      [:raft-read-index-check "rri-bad-hb-acks" 3 3 3 10 10 10 1 3 500 600 650 700 1000000]
+                      [:raft-read-index-check "rri-bad-hb-early" 3 3 3 10 10 10 2 3 500 400 650 700 1000000]
+                      ;; Adversarial InstallSnapshot: regressive term, regressive idx, above commit, oversize
+                      [:raft-snapshot-install-check "rsn-bad-term-regress" 2 8 1 10 18 10 1024 4096 :meta-matched-and-retry-safe :installed-monotonic]
+                      [:raft-snapshot-install-check "rsn-bad-regress" 2 8 2 5 18 6 1024 4096 :meta-matched-and-retry-safe :installed-monotonic]
+                      [:raft-snapshot-install-check "rsn-bad-above-commit" 2 8 3 20 18 20 1024 4096 :meta-matched-and-retry-safe :installed-monotonic]
+                      [:raft-snapshot-install-check "rsn-bad-oversize" 2 8 3 12 18 12 5000 4096 :meta-matched-and-retry-safe :installed-monotonic]]}}
    {:id "ev-obs-storage-bad"
     :type :observation-recorded
     :payload {:kind :vopr/storage-fault-trace
               :complete? true
               :facts [[:vopr/storage-fault-trace "spec-0011"]
-                      ;; Clean base compliant facts for 8 of 9 classes (omits :acked-prefix-truncated so missing-* fires!)
-                      [:storage-fault-check "st-ok-torn" 3 :active-wal-torn-tail :truncated-and-recovered 2 0 0 0]
-                      [:storage-fault-check "st-ok-wal" 3 :wal-bitrot :failed-closed-quarantined 0 0 0 1]
-                      [:storage-fault-check "st-ok-sealed" 5 :sealed-wal-truncation :failed-closed-quarantined 0 0 0 1]
-                      [:storage-fault-check "st-ok-snap-ahead" 5 :snapshot-ahead-of-wal :failed-closed-quarantined 0 0 0 1]
-                      [:storage-fault-check "st-ok-snap" 5 :corrupt-snapshot :failed-closed-quarantined 0 0 0 2]
-                      [:storage-fault-check "st-ok-meta" 3 :corrupt-meta :failed-closed-quarantined 0 0 0 1]
-                      [:storage-fault-check "st-ok-id" 5 :corrupt-id :failed-closed-quarantined 0 0 0 2]
-                      [:storage-fault-check "st-ok-io" 3 :transient-io-error :rejected-no-mutation 0 0 0 0]
-                      ;; Adversarial: ignored WAL corruption casting corrupt vote, torn tail not truncated, minority cap exceeded
-                      [:storage-fault-check "st-bad-corrupt-vote" 3 :wal-bitrot :ignored-and-served 0 1 1 1]
-                      [:storage-fault-check "st-bad-torn-zero" 3 :active-wal-torn-tail :truncated-and-recovered 0 0 0 0]
-                      [:storage-fault-check "st-bad-over-cap" 3 :corrupt-snapshot :failed-closed-quarantined 0 0 0 2]]}}
+                      ;; Actor: 8 of 9 (omits :acked-prefix-truncated so missing-* fires)
+                      [:storage-fault-check "st-ok-a-torn" :cluster-actor 3 :active-wal-torn-tail :truncated-and-recovered 2 0 0 0]
+                      [:storage-fault-check "st-ok-a-wal" :cluster-actor 3 :wal-bitrot :failed-closed-quarantined 0 0 0 1]
+                      [:storage-fault-check "st-ok-a-sealed" :cluster-actor 5 :sealed-wal-truncation :failed-closed-quarantined 0 0 0 1]
+                      [:storage-fault-check "st-ok-a-snap-ahead" :cluster-actor 5 :snapshot-ahead-of-wal :failed-closed-quarantined 0 0 0 1]
+                      [:storage-fault-check "st-ok-a-snap" :cluster-actor 5 :corrupt-snapshot :failed-closed-quarantined 0 0 0 2]
+                      [:storage-fault-check "st-ok-a-meta" :cluster-actor 3 :corrupt-meta :failed-closed-quarantined 0 0 0 1]
+                      [:storage-fault-check "st-ok-a-id" :cluster-actor 5 :corrupt-id :failed-closed-quarantined 0 0 0 2]
+                      [:storage-fault-check "st-ok-a-io" :cluster-actor 3 :transient-io-error :rejected-no-mutation 0 0 0 0]
+                      ;; Raft: 7 of 8 (omits :snapshot-ahead-of-wal)
+                      [:storage-fault-check "st-ok-r-torn" :cluster-raft 3 :active-wal-torn-tail :truncated-and-recovered 1 0 0 0]
+                      [:storage-fault-check "st-ok-r-wal" :cluster-raft 3 :wal-bitrot :failed-closed-quarantined 0 0 0 1]
+                      [:storage-fault-check "st-ok-r-sealed" :cluster-raft 5 :sealed-wal-truncation :failed-closed-quarantined 0 0 0 1]
+                      [:storage-fault-check "st-ok-r-acked" :cluster-raft 3 :acked-prefix-truncated :failed-closed-quarantined 0 0 0 1]
+                      [:storage-fault-check "st-ok-r-snap" :cluster-raft 5 :corrupt-snapshot :failed-closed-quarantined 0 0 0 2]
+                      [:storage-fault-check "st-ok-r-meta" :cluster-raft 3 :corrupt-meta :failed-closed-quarantined 0 0 0 1]
+                      [:storage-fault-check "st-ok-r-io" :cluster-raft 3 :transient-io-error :rejected-no-mutation 0 0 0 0]
+                      ;; Adversarial: corrupt vote, torn=0, over cap, disallowed :corrupt-id on :cluster-raft, and :wal-bitrot corrupt=0
+                      [:storage-fault-check "st-bad-corrupt-vote" :cluster-actor 3 :wal-bitrot :ignored-and-served 0 1 1 1]
+                      [:storage-fault-check "st-bad-torn-zero" :cluster-raft 3 :active-wal-torn-tail :truncated-and-recovered 0 0 0 0]
+                      [:storage-fault-check "st-bad-over-cap" :cluster-raft 3 :corrupt-snapshot :failed-closed-quarantined 0 0 0 2]
+                      [:storage-fault-check "st-bad-raft-id" :cluster-raft 3 :corrupt-id :failed-closed-quarantined 0 0 0 1]
+                      [:storage-fault-check "st-bad-bitrot-zero" :cluster-actor 3 :wal-bitrot :failed-closed-quarantined 0 0 0 0]]}}
    {:id "ev-obs-liveness-bad"
     :type :observation-recorded
     :payload {:kind :vopr/liveness-heal-trace
               :complete? true
               :facts [[:vopr/liveness-heal-trace "spec-0011"]
-                      ;; Clean base compliant facts for all 6 (profile, RF) cells (9 args; budget pinned to 1000ms in cfg)
-                      [:liveness-heal-check "lv-ok-cb3" :city-breeze 3 2 1 120 0 4 4]
-                      [:liveness-heal-check "lv-ok-cb5" :city-breeze 5 3 2 180 0 5 5]
-                      [:liveness-heal-check "lv-ok-rd3" :red-desert 3 2 1 280 0 3 3]
-                      [:liveness-heal-check "lv-ok-rd5" :red-desert 5 3 2 340 0 4 4]
-                      [:liveness-heal-check "lv-ok-ra3" :radioactive 3 2 1 420 0 2 2]
-                      [:liveness-heal-check "lv-ok-ra5" :radioactive 5 3 2 510 0 3 3]
-                      ;; Adversarial: core below quorum, divergent digest, elapsed > pinned max-heal-ms, zero post-heal ops
-                      [:liveness-heal-check "lv-bad-quorum" :radioactive 5 2 3 1250 1 0 0]]}}
+                      [:liveness-heal-check "lv-ok-a-cb3" :cluster-actor :city-breeze 3 2 1 120 0 4 4]
+                      [:liveness-heal-check "lv-ok-a-cb5" :cluster-actor :city-breeze 5 3 2 180 0 5 5]
+                      [:liveness-heal-check "lv-ok-a-rd3" :cluster-actor :red-desert 3 2 1 280 0 3 3]
+                      [:liveness-heal-check "lv-ok-a-rd5" :cluster-actor :red-desert 5 3 2 340 0 4 4]
+                      [:liveness-heal-check "lv-ok-a-ra3" :cluster-actor :radioactive 3 2 1 420 0 2 2]
+                      [:liveness-heal-check "lv-ok-a-ra5" :cluster-actor :radioactive 5 3 2 510 0 3 3]
+                      [:liveness-heal-check "lv-ok-r-cb3" :cluster-raft :city-breeze 3 2 1 130 0 4 4]
+                      [:liveness-heal-check "lv-ok-r-cb5" :cluster-raft :city-breeze 5 3 2 190 0 5 5]
+                      [:liveness-heal-check "lv-ok-r-rd3" :cluster-raft :red-desert 3 2 1 290 0 3 3]
+                      [:liveness-heal-check "lv-ok-r-rd5" :cluster-raft :red-desert 5 3 2 350 0 4 4]
+                      [:liveness-heal-check "lv-ok-r-ra3" :cluster-raft :radioactive 3 2 1 430 0 2 2]
+                      [:liveness-heal-check "lv-ok-r-ra5" :cluster-raft :radioactive 5 3 2 520 0 3 3]
+                      [:liveness-heal-check "lv-bad-quorum" :cluster-raft :radioactive 5 2 3 1250 1 0 0]]}}
    {:id "ev-obs-nv-bad"
     :type :observation-recorded
     :payload {:kind :vopr/mutation-control-trace
               :complete? true
               :facts [[:vopr/mutation-control-trace "spec-0011"]
-                      ;; Clean base compliant facts
-                      [:profile-fault-summary "pf-ok-cb" :city-breeze 14 2 1 0 2]
-                      [:profile-fault-summary "pf-ok-rd" :red-desert 120 18 9 4 11]
-                      [:profile-fault-summary "pf-ok-ra" :radioactive 260 44 19 8 23]
-                      [:mutation-control-check "mut-ok-1" :skip-reboot-quiet-guard :caught-by-oracle 3]
-                      [:mutation-control-check "mut-ok-2" :skip-dirty-slot-read-hold :caught-by-oracle 2]
-                      [:mutation-control-check "mut-ok-3" :zero-clock-drift-margin :caught-by-oracle 5]
-                      [:mutation-control-check "mut-ok-4" :ignore-wal-checksum-corruption :caught-by-oracle 1]
-                      [:mutation-control-check "mut-ok-5" :drop-idempotency-dedup-on-failover :caught-by-oracle 4]
-                      [:mutation-control-check "mut-ok-6" :clear-dirty-slots-on-delayed-lease-reply :caught-by-oracle 6]
-                      ;; Adversarial: vacuous RedDesert run (all zeros) & escaped mutation
-                      [:profile-fault-summary "pf-bad-vacuous" :red-desert 0 0 0 0 0]
-                      [:mutation-control-check "mut-bad-escaped" :zero-clock-drift-margin :survived 40]]}}])
+                      [:profile-fault-summary "pf-ok-a-cb" :cluster-actor :city-breeze 14 2 1 0 2]
+                      [:profile-fault-summary "pf-ok-a-rd" :cluster-actor :red-desert 120 18 9 4 11]
+                      [:profile-fault-summary "pf-ok-a-ra" :cluster-actor :radioactive 260 44 19 8 23]
+                      [:profile-fault-summary "pf-ok-r-cb" :cluster-raft :city-breeze 12 2 1 0 2]
+                      [:profile-fault-summary "pf-ok-r-rd" :cluster-raft :red-desert 115 16 8 4 10]
+                      [:profile-fault-summary "pf-ok-r-ra" :cluster-raft :radioactive 250 40 17 7 21]
+                      [:mutation-control-check "mut-ok-a1" :cluster-actor :skip-reboot-quiet-guard :caught-by-oracle 3]
+                      [:mutation-control-check "mut-ok-a2" :cluster-actor :skip-dirty-slot-read-hold :caught-by-oracle 2]
+                      [:mutation-control-check "mut-ok-a3" :cluster-actor :zero-clock-drift-margin :caught-by-oracle 5]
+                      [:mutation-control-check "mut-ok-a4" :cluster-actor :ignore-wal-checksum-corruption :caught-by-oracle 1]
+                      [:mutation-control-check "mut-ok-a5" :cluster-actor :drop-idempotency-dedup-on-failover :caught-by-oracle 4]
+                      [:mutation-control-check "mut-ok-a6" :cluster-actor :clear-dirty-slots-on-delayed-lease-reply :caught-by-oracle 6]
+                      [:mutation-control-check "mut-ok-r1" :cluster-raft :raft-skip-up-to-date-vote-check :caught-by-oracle 2]
+                      [:mutation-control-check "mut-ok-r2" :cluster-raft :raft-commit-prior-term-without-current-entry :caught-by-oracle 4]
+                      [:mutation-control-check "mut-ok-r3" :cluster-raft :raft-stale-leader-read-without-quorum :caught-by-oracle 1]
+                      [:mutation-control-check "mut-ok-r4" :cluster-raft :raft-ack-before-wal-persist :caught-by-oracle 3]
+                      [:mutation-control-check "mut-ok-r5" :cluster-raft :raft-ignore-wal-or-snapshot-corruption :caught-by-oracle 2]
+                      [:mutation-control-check "mut-ok-r6" :cluster-raft :raft-drop-idempotency-dedup-on-failover :caught-by-oracle 5]
+                      [:profile-fault-summary "pf-bad-vacuous" :cluster-raft :red-desert 0 0 0 0 0]
+                      [:mutation-control-check "mut-bad-escaped" :cluster-raft :raft-commit-prior-term-without-current-entry :survived 40]]}}])

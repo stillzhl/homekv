@@ -13,176 +13,58 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::cluster::actor::consensus::{
     eval_command_on_key_state, majority_quorum, merge_dedup_table, merge_fence_snapshots, Ballot,
-    CommittedKeyState, LinearizableKeySnapshot, SlotId,
+    CommittedKeyState, LinearizableKeySnapshot, SlotId, DEFAULT_CLOCK_DRIFT_GUARD,
+    DEFAULT_LEASE_DURATION,
 };
 use crate::cluster::actor::persistence::ShardWalEvent;
 use crate::cluster::actor::replication::{ReplicaStamp, ShardReplicaSnapshot};
 use crate::cluster::actor::shard_actor::ShardDurableState;
 use crate::cluster::actor::sharding::TopologyLocation;
-use crate::cluster::actor::sim::clock::{
+use crate::cluster::sim::actor_storage::SimDiskCluster;
+use crate::cluster::sim::clock::{
     align_ceil_us_ns, ceil_ns_to_ms, local_grantee_valid_until_ns, local_grantor_guard_until_ns,
     local_sublease_grant_ms, SimClockCluster, DEFAULT_DRIFT_MS, DEFAULT_LEASE_MS,
 };
-use crate::cluster::actor::sim::network::{LinkPolicy, SimNetwork};
-use crate::cluster::actor::sim::oracle::{
+use crate::cluster::sim::network::{LinkPolicy, SimNetwork};
+use crate::cluster::sim::oracle::{
     LeaseSkewSample, LinHistorySample, LivenessHealSummary, MutationCatchResult, RebootGuardSample,
     ReplicaTickState, SimClientOp, SimCommandKind, StorageFaultRecordOwned, TraceEvent, VoprOracle,
     VoprRunReport,
 };
-use crate::cluster::actor::sim::prng::SimPrng;
-use crate::cluster::actor::sim::storage::{SimDiskCluster, StorageFaultClass};
+use crate::cluster::sim::prng::SimPrng;
+use crate::cluster::sim::{
+    SimConfig, SimLogSlot, SimTermBallot, StorageFaultClass, VoprBackendMode, VoprProfile,
+    VoprTopology,
+};
 use crate::cluster::types::ClusterNodeId;
 use crate::data_model::{
     DataCommand, DataError, DataModelLimits, DataResponse, DedupLookup, DedupTable,
     IdempotencyToken,
 };
 
+const _: () = assert!(DEFAULT_LEASE_MS == DEFAULT_LEASE_DURATION.as_millis() as u64);
+const _: () = assert!(DEFAULT_DRIFT_MS == DEFAULT_CLOCK_DRIFT_GUARD.as_millis() as u64);
+
 const SIM_SHARD_ID: u16 = 0;
-const DEFAULT_LIVENESS_BUDGET_NS: u64 = 1_000_000_000; // 1000ms contract-pinned
 const HOLD_TIMEOUT_LOCAL_NS: u64 = 60_000_000; // 60ms read-hold timeout before fallback
 const MAX_CONCURRENT_KEY_OPS: usize = 4;
 const SIM_KEYS: &[&[u8]] = &[b"alpha", b"beta", b"gamma"];
 
-/// TigerBeetle-inspired fault profile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum VoprProfile {
-    CityBreeze,
-    RedDesert,
-    Radioactive,
-}
-
-impl VoprProfile {
-    pub const ALL: [Self; 3] = [Self::CityBreeze, Self::RedDesert, Self::Radioactive];
-
-    pub const fn as_cli_name(self) -> &'static str {
-        match self {
-            Self::CityBreeze => "city-breeze",
-            Self::RedDesert => "red-desert",
-            Self::Radioactive => "radioactive",
-        }
-    }
-
-    pub const fn as_axiom_kw(self) -> &'static str {
-        match self {
-            Self::CityBreeze => ":city-breeze",
-            Self::RedDesert => ":red-desert",
-            Self::Radioactive => ":radioactive",
-        }
-    }
-
-    pub fn parse_cli(s: &str) -> Result<Self, String> {
-        match s {
-            "city-breeze" | "CityBreeze" => Ok(Self::CityBreeze),
-            "red-desert" | "RedDesert" => Ok(Self::RedDesert),
-            "radioactive" | "Radioactive" => Ok(Self::Radioactive),
-            other => Err(format!("unknown profile '{other}'")),
-        }
-    }
-
-    fn base_link_policy(self) -> LinkPolicy {
-        match self {
-            Self::CityBreeze => LinkPolicy {
-                partitioned: false,
-                drop_ppm: 10_000,
-                dup_ppm: 5_000,
-                reorder_ppm: 15_000,
-                min_delay_ns: 1_000_000,
-                max_delay_ns: 4_000_000,
-            },
-            Self::RedDesert => LinkPolicy {
-                partitioned: false,
-                drop_ppm: 60_000,
-                dup_ppm: 35_000,
-                reorder_ppm: 60_000,
-                min_delay_ns: 2_000_000,
-                max_delay_ns: 9_000_000,
-            },
-            Self::Radioactive => LinkPolicy {
-                partitioned: false,
-                drop_ppm: 90_000,
-                dup_ppm: 70_000,
-                reorder_ppm: 90_000,
-                min_delay_ns: 2_000_000,
-                max_delay_ns: 12_000_000,
-            },
-        }
-    }
-
-    const fn chaos_ops(self) -> usize {
-        match self {
-            Self::CityBreeze => 130,
-            Self::RedDesert => 165,
-            Self::Radioactive => 195,
-        }
-    }
-
-    const fn adversarial_clock_extremes(self) -> bool {
-        matches!(self, Self::Radioactive)
-    }
-
-    const fn ensure_clock_spread(self) -> bool {
-        matches!(self, Self::RedDesert)
+const fn ballot_to_sim(b: Ballot) -> SimTermBallot {
+    SimTermBallot {
+        round: b.round,
+        node_id: b.node_id,
     }
 }
 
-/// Multi-AZ / Multi-Region replica topology.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum VoprTopology {
-    Rf3MultiAz,
-    Rf5MultiRegion,
-}
-
-impl VoprTopology {
-    pub const ALL: [Self; 2] = [Self::Rf3MultiAz, Self::Rf5MultiRegion];
-
-    pub const fn rf(self) -> usize {
-        match self {
-            Self::Rf3MultiAz => 3,
-            Self::Rf5MultiRegion => 5,
-        }
-    }
-
-    pub const fn as_cli_name(self) -> &'static str {
-        match self {
-            Self::Rf3MultiAz => "rf3-multi-az",
-            Self::Rf5MultiRegion => "rf5-multi-region",
-        }
-    }
-
-    pub const fn as_axiom_kw(self) -> &'static str {
-        match self {
-            Self::Rf3MultiAz => ":rf3-multi-az",
-            Self::Rf5MultiRegion => ":rf5-multi-region",
-        }
-    }
-
-    pub fn parse_cli(s: &str) -> Result<Self, String> {
-        match s {
-            "rf3-multi-az" | "rf3" => Ok(Self::Rf3MultiAz),
-            "rf5-multi-region" | "rf5" => Ok(Self::Rf5MultiRegion),
-            other => Err(format!("unknown topology '{other}'")),
-        }
-    }
-
-    fn nodes(self) -> Vec<(ClusterNodeId, TopologyLocation)> {
-        match self {
-            Self::Rf3MultiAz => vec![
-                (1, TopologyLocation::new("us-east-1", "a")),
-                (2, TopologyLocation::new("us-east-1", "b")),
-                (3, TopologyLocation::new("us-east-1", "c")),
-            ],
-            Self::Rf5MultiRegion => vec![
-                (1, TopologyLocation::new("us-east-1", "a")),
-                (2, TopologyLocation::new("us-east-1", "b")),
-                (3, TopologyLocation::new("us-west-2", "a")),
-                (4, TopologyLocation::new("us-west-2", "b")),
-                (5, TopologyLocation::new("eu-central-1", "a")),
-            ],
-        }
+const fn slot_to_sim(s: SlotId) -> SimLogSlot {
+    SimLogSlot {
+        ballot: ballot_to_sim(s.fence),
+        seq: s.seq,
     }
 }
 
-/// Six built-in negative-control bug mutations that the oracle MUST catch.
+/// Six built-in Actor negative-control bug mutations that the oracle MUST catch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum VoprBugMutation {
     SkipRebootQuietGuard,
@@ -224,38 +106,24 @@ impl VoprBugMutation {
             Self::ClearDirtySlotsOnDelayedLeaseReply => ":clear-dirty-slots-on-delayed-lease-reply",
         }
     }
-}
 
-/// Configuration for a single deterministic simulation run.
-#[derive(Clone, Debug)]
-pub struct SimConfig {
-    pub seed: u64,
-    pub profile: VoprProfile,
-    pub topology: VoprTopology,
-    pub chaos_ops: usize,
-    pub liveness_budget_ns: u64,
-    pub mutation: Option<VoprBugMutation>,
-    /// Optional simulated pre-send fsync delay (ns) for `S4` regression testing.
-    pub inject_presend_fsync_delay_ns: u64,
-    /// Optional explicit permanent/torn storage fault class to exercise in Phase 1.
-    pub forced_storage_fault: Option<StorageFaultClass>,
-    pub fsync: bool,
-    pub enable_trace_events: bool,
-}
-
-impl SimConfig {
-    pub fn new(seed: u64, profile: VoprProfile, topology: VoprTopology) -> Self {
-        Self {
-            seed,
-            profile,
-            topology,
-            chaos_ops: profile.chaos_ops(),
-            liveness_budget_ns: DEFAULT_LIVENESS_BUDGET_NS,
-            mutation: None,
-            inject_presend_fsync_delay_ns: 0,
-            forced_storage_fault: None,
-            fsync: false,
-            enable_trace_events: false,
+    pub fn parse_cli(s: &str) -> Result<Self, String> {
+        match s {
+            "skip-reboot-quiet-guard" | "SkipRebootQuietGuard" => Ok(Self::SkipRebootQuietGuard),
+            "skip-dirty-slot-read-hold" | "SkipDirtySlotReadHold" => {
+                Ok(Self::SkipDirtySlotReadHold)
+            }
+            "zero-clock-drift-margin" | "ZeroClockDriftMargin" => Ok(Self::ZeroClockDriftMargin),
+            "ignore-wal-checksum-corruption" | "IgnoreWalChecksumCorruption" => {
+                Ok(Self::IgnoreWalChecksumCorruption)
+            }
+            "drop-idempotency-dedup-on-failover" | "DropIdempotencyDedupOnFailover" => {
+                Ok(Self::DropIdempotencyDedupOnFailover)
+            }
+            "clear-dirty-slots-on-delayed-lease-reply" | "ClearDirtySlotsOnDelayedLeaseReply" => {
+                Ok(Self::ClearDirtySlotsOnDelayedLeaseReply)
+            }
+            other => Err(format!("unknown actor mutation '{other}'")),
         }
     }
 }
@@ -551,6 +419,7 @@ impl SimReplica {
 /// Core discrete-event simulation runner.
 pub struct SimRunner {
     cfg: SimConfig,
+    mutation: Option<VoprBugMutation>,
     prng: SimPrng,
     clocks: SimClockCluster,
     net: SimNetwork<SimWireMsg>,
@@ -586,8 +455,28 @@ pub struct SimRunner {
 impl SimRunner {
     /// Construct a new deterministic simulation runner.
     pub fn new(cfg: SimConfig) -> Result<Self, String> {
+        if cfg.backend != VoprBackendMode::Actor {
+            return Err(format!(
+                "actor SimRunner requires backend=:cluster-actor, got {}",
+                cfg.backend.as_axiom_kw()
+            ));
+        }
+        let mutation = match cfg.mutation_tag.as_deref() {
+            Some(tag) => Some(VoprBugMutation::parse_cli(tag)?),
+            None => None,
+        };
         let mut prng = SimPrng::from_seed(cfg.seed);
-        let nodes = cfg.topology.nodes();
+        let nodes: Vec<(ClusterNodeId, TopologyLocation)> = cfg
+            .topology
+            .node_locations()
+            .iter()
+            .map(|n| {
+                (
+                    n.node_id,
+                    TopologyLocation::new(n.cloud_region, n.availability_zone),
+                )
+            })
+            .collect();
         let node_ids: Vec<ClusterNodeId> = nodes.iter().map(|(id, _)| *id).collect();
         let clocks = SimClockCluster::new(
             &node_ids,
@@ -611,6 +500,7 @@ impl SimRunner {
         let oracle = VoprOracle::new(cfg.seed);
         Ok(Self {
             cfg,
+            mutation,
             prng,
             clocks,
             net,
@@ -645,7 +535,7 @@ impl SimRunner {
     }
 
     fn effective_drift_ms(&self) -> u64 {
-        if self.cfg.mutation == Some(VoprBugMutation::ZeroClockDriftMargin) {
+        if self.mutation == Some(VoprBugMutation::ZeroClockDriftMargin) {
             0
         } else {
             DEFAULT_DRIFT_MS
@@ -707,9 +597,9 @@ impl SimRunner {
             states.push(ReplicaTickState {
                 node_id: id,
                 quarantined_corrupt: matches!(rep.status, ReplicaStatus::QuarantinedCorrupt),
-                durable_promised_fence: rep.durable.promised_fence(),
-                last_promised_fence_sent: rep.last_promised_fence_sent,
-                primary_fence,
+                durable_promised_fence: ballot_to_sim(rep.durable.promised_fence()),
+                last_promised_fence_sent: ballot_to_sim(rep.last_promised_fence_sent),
+                primary_fence: primary_fence.map(ballot_to_sim),
                 primary_lease_exp_floor_ns: lease_floor,
                 primary_lease_exp_ceil_ns: lease_ceil,
             });
@@ -736,24 +626,24 @@ impl SimRunner {
             false,
         );
         self.pump_until(self.clocks.global_ns() + 140_000_000, 80);
-        if self.cfg.inject_presend_fsync_delay_ns > 0 {
+        if self.cfg.presend_fsync_delay_ns > 0 {
             // Push remaining primary lease <= 2*DELTA so backup sublease request triggers proactive PrimaryLeaseRenew.
             self.clocks.advance_by(96_000_000);
         }
         self.request_backup_sublease(2, b"alpha", false);
         self.pump_until(self.clocks.global_ns() + 260_000_000, 140);
-        if self.cfg.inject_presend_fsync_delay_ns > 0 {
+        if self.cfg.presend_fsync_delay_ns > 0 {
             self.issue_client_read(2, b"alpha", SimCommandKind::Get, false);
             self.pump_until(self.clocks.global_ns() + 120_000_000, 80);
         }
 
         // Seed 1 extra write + delayed reply hook when testing ClearDirtySlotsOnDelayedLeaseReply.
-        if self.cfg.mutation == Some(VoprBugMutation::ClearDirtySlotsOnDelayedLeaseReply) {
+        if self.mutation == Some(VoprBugMutation::ClearDirtySlotsOnDelayedLeaseReply) {
             self.run_delayed_lease_reply_scenario();
         }
 
         // Phase 1: Safety Chaos
-        let chaos_ops = self.cfg.chaos_ops;
+        let chaos_ops = self.cfg.chaos_steps;
         let mut injected_storage_fault = false;
         let mut injected_asym_part = false;
         let mut injected_sym_part = false;
@@ -835,15 +725,15 @@ impl SimRunner {
             self.pump_until(step_start + 75_000_000, 60);
 
             // Inject extra backup read while a dirty slot may exist for mutation sensitivity.
-            if self.cfg.mutation == Some(VoprBugMutation::SkipDirtySlotReadHold)
-                || self.cfg.mutation == Some(VoprBugMutation::ClearDirtySlotsOnDelayedLeaseReply)
+            if self.mutation == Some(VoprBugMutation::SkipDirtySlotReadHold)
+                || self.mutation == Some(VoprBugMutation::ClearDirtySlotsOnDelayedLeaseReply)
             {
                 self.trigger_dirty_backup_read_probe();
             }
 
             // Specific SkipRebootQuietGuard probe: force node 2 crash while promised, reboot immediately,
             // and trigger competing election on node 3 while primary 1's lease is still live.
-            if self.cfg.mutation == Some(VoprBugMutation::SkipRebootQuietGuard) && step == 5 {
+            if self.mutation == Some(VoprBugMutation::SkipRebootQuietGuard) && step == 5 {
                 self.run_reboot_quiet_guard_probe();
             }
 
@@ -861,7 +751,7 @@ impl SimRunner {
         }
 
         // Ensure any remaining in-flight failover retry token gets retried once in Phase 1/2.
-        if self.cfg.mutation == Some(VoprBugMutation::DropIdempotencyDedupOnFailover) {
+        if self.mutation == Some(VoprBugMutation::DropIdempotencyDedupOnFailover) {
             self.run_failover_idempotency_scenario();
         }
 
@@ -874,7 +764,9 @@ impl SimRunner {
             .verify_linearizability(self.tick, self.clocks.global_ns(), &self.history);
 
         let replay_digest = self.oracle.replay_digest();
-        let dedup_samples = self.oracle.dedup_samples(self.cfg.seed);
+        let dedup_samples = self
+            .oracle
+            .dedup_samples(self.cfg.seed, VoprBackendMode::Actor);
         let storage_samples: Vec<StorageFaultRecordOwned> = self
             .disk
             .fault_records()
@@ -891,13 +783,15 @@ impl SimRunner {
         };
 
         let mut report = VoprRunReport {
+            backend: VoprBackendMode::Actor.as_cli_name().to_string(),
+            backend_kw: VoprBackendMode::Actor.as_axiom_kw().to_string(),
             seed: self.cfg.seed,
             profile: self.cfg.profile.as_cli_name().to_string(),
             profile_kw: self.cfg.profile.as_axiom_kw().to_string(),
             topology: self.cfg.topology.as_cli_name().to_string(),
             topo_kw: self.cfg.topology.as_axiom_kw().to_string(),
             rf: self.cfg.topology.rf(),
-            mutation: self.cfg.mutation.map(|m| m.as_cli_name().to_string()),
+            mutation: self.mutation.map(|m| m.as_cli_name().to_string()),
             replay_digest,
             ticks: self.tick,
             states_explored: self.visited_states.len() as u64,
@@ -913,10 +807,16 @@ impl SimRunner {
                 .count() as u64,
             backup_0rtt_reads: self.backup_0rtt_reads,
             primary_0rtt_reads: self.primary_0rtt_reads,
+            post_heal_read_index_reads: 0,
             dirty_read_holds: self.dirty_read_holds,
             hold_fallbacks: self.hold_fallbacks,
             lease_renewals: self.lease_renewals,
             fence_elections: self.fence_elections,
+            raft_elections: 0,
+            raft_commits: 0,
+            raft_read_index_reads: 0,
+            raft_snapshot_installs: 0,
+            raft_snapshot_catchups: 0,
             reboots: self.reboots,
             presend_fsync_delays: self.presend_fsync_delays,
             packets_sent: 0,
@@ -940,11 +840,12 @@ impl SimRunner {
             liveness,
             lin_history: LinHistorySample {
                 id: format!(
-                    "lin-{}-{}-{}",
+                    "lin-actor-{}-{}-{}",
                     self.cfg.profile.as_cli_name(),
                     self.cfg.topology.rf(),
                     self.cfg.seed
                 ),
+                backend_kw: VoprBackendMode::Actor.as_axiom_kw().to_string(),
                 profile_kw: self.cfg.profile.as_axiom_kw().to_string(),
                 topo_kw: self.cfg.topology.as_axiom_kw().to_string(),
                 status_kw: status_kw.to_string(),
@@ -972,6 +873,10 @@ impl SimRunner {
             dedup_samples,
             lease_samples: self.oracle.lease_samples.clone(),
             reboot_samples: self.oracle.reboot_samples.clone(),
+            raft_election_samples: Vec::new(),
+            raft_commit_samples: Vec::new(),
+            raft_read_index_samples: Vec::new(),
+            raft_snapshot_samples: Vec::new(),
             storage_samples,
             violations: self.oracle.violations.clone(),
             trace_events: self.trace_events.clone(),
@@ -1128,7 +1033,7 @@ impl SimRunner {
             let _ = self.disk.force_snapshot(node_id, &st);
         }
         self.disk.crash_and_close(node_id);
-        let ignore_cap = self.cfg.mutation == Some(VoprBugMutation::IgnoreWalChecksumCorruption);
+        let ignore_cap = self.mutation == Some(VoprBugMutation::IgnoreWalChecksumCorruption);
         if let Ok(true) = self
             .disk
             .inject_permanent_corruption(node_id, class, ignore_cap)
@@ -1194,26 +1099,37 @@ impl SimRunner {
     }
 
     fn reboot_node(&mut self, node_id: ClusterNodeId, pending_fault: Option<StorageFaultClass>) {
-        let ignore_checksum =
-            self.cfg.mutation == Some(VoprBugMutation::IgnoreWalChecksumCorruption);
+        let ignore_checksum = self.mutation == Some(VoprBugMutation::IgnoreWalChecksumCorruption);
         match self
             .disk
             .reopen_and_recover(node_id, pending_fault, ignore_checksum)
         {
-            Ok((recovered_state, wal_stats, was_bypassed)) => {
+            Ok((recovered_state, wal_stats, was_bypassed, lost_acked)) => {
                 let now_g = self.clocks.global_ns();
+                if lost_acked > 0 {
+                    self.oracle.lost_acked_writes =
+                        self.oracle.lost_acked_writes.saturating_add(lost_acked);
+                    if !was_bypassed {
+                        self.oracle.record_violation(
+                            self.tick,
+                            now_g,
+                            "lost-acked-write-recovery",
+                            format!("node {node_id} lost {lost_acked} acked write(s) across WAL recovery"),
+                        );
+                    }
+                }
                 let now_local = self.clocks.local_ns(node_id);
                 let rate_ppm = self.clocks.node(node_id).rate_ppm;
-                let guard_wait_ms =
-                    if self.cfg.mutation == Some(VoprBugMutation::SkipRebootQuietGuard) {
-                        0
-                    } else {
-                        ceil_ns_to_ms(
-                            DEFAULT_LEASE_MS
-                                .saturating_add(DEFAULT_DRIFT_MS)
-                                .saturating_mul(1_000_000),
-                        )
-                    };
+                let guard_wait_ms = if self.mutation == Some(VoprBugMutation::SkipRebootQuietGuard)
+                {
+                    0
+                } else {
+                    ceil_ns_to_ms(
+                        DEFAULT_LEASE_MS
+                            .saturating_add(DEFAULT_DRIFT_MS)
+                            .saturating_mul(1_000_000),
+                    )
+                };
                 let promised = recovered_state.promised_fence();
                 let rep = self.replicas.get_mut(&node_id).unwrap();
                 rep.durable = recovered_state;
@@ -1569,7 +1485,7 @@ impl SimRunner {
             && self.post_heal_0rtt_reads >= 1
             && heal_elapsed_ms <= budget_ms;
 
-        if !healed && self.cfg.mutation.is_none() {
+        if !healed && self.mutation.is_none() {
             self.oracle.record_violation(
                 self.tick,
                 self.clocks.global_ns(),
@@ -1583,11 +1499,12 @@ impl SimRunner {
 
         LivenessHealSummary {
             id: format!(
-                "live-{}-{}-{}",
+                "live-actor-{}-{}-{}",
                 self.cfg.profile.as_cli_name(),
                 self.cfg.topology.rf(),
                 self.cfg.seed
             ),
+            backend_kw: VoprBackendMode::Actor.as_axiom_kw().to_string(),
             profile_kw: self.cfg.profile.as_axiom_kw().to_string(),
             rf,
             core_nodes: core.len(),
@@ -1657,9 +1574,8 @@ impl SimRunner {
 
         // Simulate optional pre-send disk-fsync delay (S4 regression test):
         // capture `t_p_send` strictly AFTER persist and immediately BEFORE wire send!
-        if self.cfg.inject_presend_fsync_delay_ns > 0 {
-            self.clocks
-                .advance_by(self.cfg.inject_presend_fsync_delay_ns);
+        if self.cfg.presend_fsync_delay_ns > 0 {
+            self.clocks.advance_by(self.cfg.presend_fsync_delay_ns);
             self.presend_fsync_delays = self.presend_fsync_delays.saturating_add(1);
         }
         let send_global = align_ceil_us_ns(self.clocks.global_ns());
@@ -1766,9 +1682,8 @@ impl SimRunner {
         if self.disk.persist_event(node_id, &ev, &next_state).is_err() {
             return;
         }
-        if self.cfg.inject_presend_fsync_delay_ns > 0 {
-            self.clocks
-                .advance_by(self.cfg.inject_presend_fsync_delay_ns);
+        if self.cfg.presend_fsync_delay_ns > 0 {
+            self.clocks.advance_by(self.cfg.presend_fsync_delay_ns);
             self.presend_fsync_delays = self.presend_fsync_delays.saturating_add(1);
         }
         let send_global = align_ceil_us_ns(self.clocks.global_ns());
@@ -2185,7 +2100,7 @@ impl SimRunner {
         let mut max_clk = self.replicas[&to].durable.data().logical_clock_ms;
         for v in votes.values() {
             max_clk = max_clk.max(v.max_clock_ms);
-            if self.cfg.mutation != Some(VoprBugMutation::DropIdempotencyDedupOnFailover) {
+            if self.mutation != Some(VoprBugMutation::DropIdempotencyDedupOnFailover) {
                 merge_dedup_table(&mut merged_dedup, &v.dedup, &self.limits);
             }
         }
@@ -2203,7 +2118,7 @@ impl SimRunner {
         let mut sealed_lk = Vec::with_capacity(merged_keys.len());
         let mut next_seq = 1u64;
         for (k, mut st) in merged_keys {
-            if self.cfg.mutation == Some(VoprBugMutation::DropIdempotencyDedupOnFailover) {
+            if self.mutation == Some(VoprBugMutation::DropIdempotencyDedupOnFailover) {
                 st.recent_tokens.clear();
             }
             sealed_lk.push(LinearizableKeySnapshot {
@@ -2221,7 +2136,7 @@ impl SimRunner {
             });
             next_seq += 1;
         }
-        if self.cfg.mutation == Some(VoprBugMutation::DropIdempotencyDedupOnFailover) {
+        if self.mutation == Some(VoprBugMutation::DropIdempotencyDedupOnFailover) {
             merged_dedup = DedupTable::default();
         }
         let mut base_snap = self.replicas[&to].durable.build_snapshot();
@@ -2238,7 +2153,7 @@ impl SimRunner {
             snapshot_bincode: bincode::serialize(&base_snap).expect("snapshot serializes"),
         };
         let mut next_state = self.replicas[&to].durable.clone().apply_event(ev.clone());
-        if self.cfg.mutation == Some(VoprBugMutation::DropIdempotencyDedupOnFailover) {
+        if self.mutation == Some(VoprBugMutation::DropIdempotencyDedupOnFailover) {
             // Ensure fresh state does not retain pre-failover dedup entries.
             let mut stripped = next_state.to_durable_snapshot();
             let mut rep_snap: ShardReplicaSnapshot =
@@ -2726,10 +2641,10 @@ impl SimRunner {
             self.tick,
             commit_g,
             &slot.key,
-            SlotId {
+            slot_to_sim(SlotId {
                 fence: slot.fence,
                 seq: slot.seq,
-            },
+            }),
             version,
         );
         if let Some(tok) = slot.token {
@@ -3072,7 +2987,7 @@ impl SimRunner {
 
         // Mutation ClearDirtySlotsOnDelayedLeaseReply: blindly clear all dirty slots on a same-fence reply!
         if ok && active_fence == self.replicas[&to].durable.promised_fence() {
-            if self.cfg.mutation == Some(VoprBugMutation::ClearDirtySlotsOnDelayedLeaseReply) {
+            if self.mutation == Some(VoprBugMutation::ClearDirtySlotsOnDelayedLeaseReply) {
                 let rep = self.replicas.get_mut(&to).unwrap();
                 if !rep.dirty_keys.is_empty() {
                     let leaked_key = rep.dirty_keys.keys().next().unwrap().clone();
@@ -3101,15 +3016,24 @@ impl SimRunner {
             .unwrap()
             .pending_backup_reads
             .remove(&req_id);
+        let mut snap_persist_ok = true;
         if let Some(snap) = sync_snapshot {
-            if ok {
-                let mut next = self.replicas[&to].durable.clone();
-                next.install_snapshot_data(snap);
-                self.replicas.get_mut(&to).unwrap().durable = next;
+            if ok && active_fence >= self.replicas[&to].durable.promised_fence() {
+                let ev = ShardWalEvent::SnapshotMerged {
+                    epoch: self.replicas[&to].durable.epoch(),
+                    snapshot_bincode: bincode::serialize(&snap)
+                        .expect("ShardReplicaSnapshot serializes"),
+                };
+                let next_state = self.replicas[&to].durable.clone().apply_event(ev.clone());
+                if self.disk.persist_event(to, &ev, &next_state).is_ok() {
+                    self.replicas.get_mut(&to).unwrap().durable = next_state;
+                } else {
+                    snap_persist_ok = false;
+                }
             }
         }
 
-        if ok && granted_lease_ms > 0 {
+        if ok && snap_persist_ok && granted_lease_ms > 0 {
             if let Some(meta) = lease_meta {
                 let r_b_ppm = self.clocks.node(to).rate_ppm;
                 // Record and verify Bodega lease skew chain against tightest (earliest maj_exp_floor) voter (N7)
@@ -3352,9 +3276,8 @@ impl SimRunner {
         }
 
         // Capture send_now strictly AFTER persist, immediately BEFORE wire send!
-        if self.cfg.inject_presend_fsync_delay_ns > 0 {
-            self.clocks
-                .advance_by(self.cfg.inject_presend_fsync_delay_ns);
+        if self.cfg.presend_fsync_delay_ns > 0 {
+            self.clocks.advance_by(self.cfg.presend_fsync_delay_ns);
             self.presend_fsync_delays = self.presend_fsync_delays.saturating_add(1);
         }
         let send_g = align_ceil_us_ns(self.clocks.global_ns());
@@ -3498,7 +3421,7 @@ impl SimRunner {
         if is_backup_leased {
             let is_dirty = self.replicas[&node_id].dirty_keys.contains_key(key);
             if is_dirty {
-                if self.cfg.mutation == Some(VoprBugMutation::SkipDirtySlotReadHold) {
+                if self.mutation == Some(VoprBugMutation::SkipDirtySlotReadHold) {
                     // Bug mutation: skip dirty-slot read hold and expose stale pre-commit value!
                     self.oracle.record_dirty_read_violation(
                         self.tick,
@@ -3838,7 +3761,8 @@ pub fn run_campaign(
         for (t_idx, &topology) in VoprTopology::ALL.iter().enumerate() {
             for s in 0..seeds_per_cell {
                 let seed = base_seed + (p_idx as u64) * 1_000 + (t_idx as u64) * 100 + (s as u64);
-                let mut cfg = SimConfig::new(seed, profile, topology);
+                let mut cfg =
+                    SimConfig::with_backend(seed, VoprBackendMode::Actor, profile, topology);
                 cfg.fsync = fsync;
                 reports.push(run_simulation(cfg)?);
             }
@@ -3850,9 +3774,14 @@ pub fn run_campaign(
 /// Verify deterministic `send_now` / proactive sublease renewal under simulated
 /// `80ms` pre-send fsync delay (`S4` regression).
 pub fn run_presend_fsync_regression(seed: u64) -> Result<VoprRunReport, String> {
-    let mut cfg = SimConfig::new(seed, VoprProfile::CityBreeze, VoprTopology::Rf3MultiAz);
-    cfg.inject_presend_fsync_delay_ns = 80_000_000;
-    cfg.chaos_ops = 8;
+    let mut cfg = SimConfig::with_backend(
+        seed,
+        VoprBackendMode::Actor,
+        VoprProfile::CityBreeze,
+        VoprTopology::Rf3MultiAz,
+    );
+    cfg.presend_fsync_delay_ns = 80_000_000;
+    cfg.chaos_steps = 8;
     run_simulation(cfg)
 }
 
@@ -3860,14 +3789,20 @@ pub fn run_presend_fsync_regression(seed: u64) -> Result<VoprRunReport, String> 
 /// deterministically caught by the oracle within `max_seeds` (`1..=32`).
 pub fn verify_all_mutations(max_seeds: usize) -> Result<Vec<MutationCatchResult>, String> {
     let limit = max_seeds.max(1);
+    let backend_kw = VoprBackendMode::Actor.as_axiom_kw().to_string();
     let mut results = Vec::with_capacity(VoprBugMutation::ALL.len());
     for mutation in VoprBugMutation::ALL {
         let mut caught_at: Option<(usize, u64, String, String)> = None;
         for idx in 0..limit {
             let seed = 4_000 + (idx as u64);
-            let mut cfg = SimConfig::new(seed, VoprProfile::Radioactive, VoprTopology::Rf3MultiAz);
-            cfg.mutation = Some(mutation);
-            cfg.chaos_ops = 18;
+            let mut cfg = SimConfig::with_backend(
+                seed,
+                VoprBackendMode::Actor,
+                VoprProfile::Radioactive,
+                VoprTopology::Rf3MultiAz,
+            );
+            cfg.mutation_tag = Some(mutation.as_cli_name().to_string());
+            cfg.chaos_steps = 18;
             let report = run_simulation(cfg)?;
             if !report.violations.is_empty() {
                 let v = &report.violations[0];
@@ -3877,6 +3812,7 @@ pub fn verify_all_mutations(max_seeds: usize) -> Result<Vec<MutationCatchResult>
         }
         if let Some((seeds_to_catch, catch_seed, category, detail)) = caught_at {
             results.push(MutationCatchResult {
+                backend_kw: backend_kw.clone(),
                 mutation_name: mutation.as_cli_name().to_string(),
                 mutation_kw: mutation.as_axiom_kw().to_string(),
                 caught: true,
@@ -3887,6 +3823,7 @@ pub fn verify_all_mutations(max_seeds: usize) -> Result<Vec<MutationCatchResult>
             });
         } else {
             results.push(MutationCatchResult {
+                backend_kw: backend_kw.clone(),
                 mutation_name: mutation.as_cli_name().to_string(),
                 mutation_kw: mutation.as_axiom_kw().to_string(),
                 caught: false,

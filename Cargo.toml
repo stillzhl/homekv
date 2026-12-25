@@ -90,7 +90,6 @@ required-features = ["cluster-raft"]
 [[bin]]
 name = "hkvsim"
 path = "src/bin/hkvsim.rs"
-required-features = ["cluster-actor"]
 
 [[test]]
 name = "m3_leader_failover"
@@ -235,7 +234,6 @@ required-features = ["cluster-actor"]
 [[test]]
 name = "vopr_simulation"
 path = "tests/vopr_simulation.rs"
-required-features = ["cluster-actor"]
 
 # Faster local iteration: keep line tables for useful backtraces, but skip
 # full debuginfo (variable inspection) in dev/test builds. This speeds up

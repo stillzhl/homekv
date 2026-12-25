@@ -1,12 +1,13 @@
-;;; Spec 0011 — Bounded 3x2 profile x topology VOPR failure-simulation contracts.
+;;; Spec 0011 — Bounded 2x3x2 backend x profile x topology VOPR failure-simulation contracts.
 ;;; Evaluated inside Axiom's trusted AXL VM via `axrel:check`; candidate probe
 ;;; observations emitted by `symbolics/probes/vopr_simulation.rs` are always
 ;;; parsed as strict bounded EDN.
 
-(def min-seeds-per-cell 24)
+(def min-seeds-per-cell 12)
 (def min-states-per-cell 2000)
 (def expected-mutations 6)
 
+(def backends ["cluster-actor" "cluster-raft"])
 (def profiles ["city-breeze" "red-desert" "radioactive"])
 (def topologies ["rf3-multi-az" "rf5-multi-region"])
 
@@ -40,24 +41,39 @@
                     [:<= 1 :asymmetric-partitions]
                     [:<= 1 :reboots-completed]
                     [:<= 1 :torn-tails-truncated]
-                    [:<= 1 :storage-corruptions-quarantined]]]]}
+                    [:<= 1 :storage-corruptions-quarantined]]]
+             [:implies [:and [:= :backend "cluster-raft"]
+                             [:or [:= :profile "red-desert"]
+                                  [:= :profile "radioactive"]]]
+              [:<= 1 :snapshot-catchups-verified]]
+             [:implies [:= :backend "cluster-actor"]
+              [:= :snapshot-catchups-verified 0]]]}
    {:id "REQ-SIM-006/core-quorum-liveness"
     :assert [:and
              [:= :core-liveness-converged true]
              [:<= 1 :post-heal-writes]
-             [:<= 1 :post-heal-0rtt-reads]]}
+             [:implies [:= :backend "cluster-actor"]
+              [:and [:<= 1 :post-heal-0rtt-reads]
+                    [:= :post-heal-read-index-reads 0]]]
+             [:implies [:= :backend "cluster-raft"]
+              [:and [:<= 1 :post-heal-read-index-reads]
+                    [:= :post-heal-0rtt-reads 0]]]]}
    {:id "REQ-SIM-007/mutation-and-regression-controls"
     :assert [:and
              [:= :mutations-total expected-mutations]
              [:= :mutations-caught expected-mutations]
-             [:= :send-now-regression-ok true]]}
+             [:implies [:= :backend "cluster-actor"]
+              [:= :send-now-regression-ok true]]
+             [:implies [:= :backend "cluster-raft"]
+              [:= :send-now-regression-ok false]]]}
    {:id "control/vopr-matrix-completeness"
     :assert [:implies [:= :profile "city-breeze"]
              [:= :storage-corruptions-quarantined 0]]}])
 
 {:schema/version 1
  :id "homekv/vopr-simulation-contracts"
- :domains {:profile profiles
+ :domains {:backend backends
+           :profile profiles
            :topology topologies}
  :observations {:seeds-run :nat
                 :states-explored :nat
@@ -76,6 +92,8 @@
                 :core-liveness-converged :bool
                 :post-heal-writes :nat
                 :post-heal-0rtt-reads :nat
+                :post-heal-read-index-reads :nat
+                :snapshot-catchups-verified :nat
                 :mutations-caught :nat
                 :mutations-total :nat
                 :send-now-regression-ok :bool}

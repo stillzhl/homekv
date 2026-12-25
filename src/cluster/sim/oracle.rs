@@ -9,21 +9,26 @@ use std::path::Path;
 use serde_derive::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::cluster::actor::consensus::{
-    eval_command_on_key_state, Ballot, CommittedKeyState, SlotId,
-};
-use crate::cluster::actor::replication::ReplicaStamp;
-use crate::cluster::actor::sim::clock::{
+use crate::cluster::sim::clock::{
     DEFAULT_DRIFT_MS, DEFAULT_LEASE_MS, MAX_RATE_PPM, MIN_RATE_PPM, PPM_SCALE,
 };
-use crate::cluster::actor::sim::network::NetworkStats;
-use crate::cluster::actor::sim::storage::{StorageFaultRecord, StorageFaultStats};
+use crate::cluster::sim::network::NetworkStats;
+use crate::cluster::sim::{
+    SimLogSlot, SimTermBallot, StorageFaultRecord, StorageFaultStats, VoprBackendMode,
+};
 use crate::cluster::types::ClusterNodeId;
 use crate::data_model::{
-    DataCommand, DataError, DataModelLimits, DataResponse, DedupTable, IdempotencyToken, TtlSpec,
+    DataCommand, DataError, DataModelLimits, DataResponse, DedupLookup, DedupTable, EntryRecord,
+    IdempotencyToken, ShardData, TtlSpec,
 };
 
 const MAX_WGL_BACKTRACK_STEPS: usize = 120_000;
+
+/// Maximum microsecond timestamp accepted by integer lease/ReadIndex skew rules (`1e12 us`).
+pub const MAX_SAMPLE_TS_US: u64 = 1_000_000_000_000;
+
+/// Maximum inline recent-token entries tracked per key by the pure WGL evaluator.
+pub const MAX_SIM_KEY_RECENT_TOKENS: usize = 16;
 
 /// Client operation issued against the simulated cluster and checked by WGL.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,6 +163,7 @@ pub struct RebootGuardSample {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DedupFailoverSample {
     pub id: String,
+    pub backend_kw: String,
     pub token_str: String,
     pub applied_count: u64,
     pub outcome_kw: String,
@@ -167,6 +173,7 @@ pub struct DedupFailoverSample {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinHistorySample {
     pub id: String,
+    pub backend_kw: String,
     pub profile_kw: String,
     pub topo_kw: String,
     pub status_kw: String,
@@ -176,10 +183,73 @@ pub struct LinHistorySample {
     pub invariant_violations: u64,
 }
 
+/// Observed Raft leader election quorum & up-to-date log check (12-arg JSONL).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaftElectionSample {
+    pub id: String,
+    pub term: u64,
+    pub leader_id: ClusterNodeId,
+    pub rf: usize,
+    pub votes_granted: usize,
+    pub min_voter_durable_term: u64,
+    pub cand_last_term: u64,
+    pub cand_last_idx: u64,
+    pub max_voter_last_term: u64,
+    pub max_voter_last_idx: u64,
+    pub log_check_kw: String,
+    pub r_leader_ppm: u32,
+}
+
+/// Observed Raft §5.4.2 commit rule check (5-arg JSONL).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaftCommitSample {
+    pub id: String,
+    pub leader_term: u64,
+    pub entry_term: u64,
+    pub rf: usize,
+    pub acks: usize,
+}
+
+/// Observed Raft heartbeat ReadIndex check (14-arg JSONL).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaftReadIndexSample {
+    pub id: String,
+    pub term: u64,
+    pub committed_term: u64,
+    pub rf: usize,
+    pub commit_at_invoke: u64,
+    pub barrier_idx: u64,
+    pub applied_at_serve: u64,
+    pub hb_acks: usize,
+    pub max_hb_voter_term: u64,
+    pub t_invoke_us: u64,
+    pub t_min_hb_send_us: u64,
+    pub t_hb_ack_us: u64,
+    pub t_serve_us: u64,
+    pub r_leader_ppm: u32,
+}
+
+/// Observed Raft InstallSnapshot monotonic catch-up check (11-arg JSONL).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaftSnapshotInstallSample {
+    pub id: String,
+    pub prev_term: u64,
+    pub prev_applied_idx: u64,
+    pub snap_term: u64,
+    pub snap_idx: u64,
+    pub commit_idx: u64,
+    pub post_applied_idx: u64,
+    pub snap_bytes: u64,
+    pub max_bytes: u64,
+    pub meta_check_kw: String,
+    pub status_kw: String,
+}
+
 /// Observed Phase 2 core-quorum liveness healing summary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LivenessHealSummary {
     pub id: String,
+    pub backend_kw: String,
     pub profile_kw: String,
     pub rf: usize,
     pub core_nodes: usize,
@@ -204,9 +274,11 @@ pub struct TraceEvent {
     pub detail: String,
 }
 
-/// Complete report for one deterministic `(seed, profile, topology)` run.
+/// Complete report for one deterministic `(backend, seed, profile, topology)` run.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VoprRunReport {
+    pub backend: String,
+    pub backend_kw: String,
     pub seed: u64,
     pub profile: String,
     pub profile_kw: String,
@@ -221,10 +293,16 @@ pub struct VoprRunReport {
     pub ops_in_flight: u64,
     pub backup_0rtt_reads: u64,
     pub primary_0rtt_reads: u64,
+    pub post_heal_read_index_reads: u64,
     pub dirty_read_holds: u64,
     pub hold_fallbacks: u64,
     pub lease_renewals: u64,
     pub fence_elections: u64,
+    pub raft_elections: u64,
+    pub raft_commits: u64,
+    pub raft_read_index_reads: u64,
+    pub raft_snapshot_installs: u64,
+    pub raft_snapshot_catchups: u64,
     pub reboots: u64,
     pub presend_fsync_delays: u64,
     pub packets_sent: u64,
@@ -250,6 +328,10 @@ pub struct VoprRunReport {
     pub dedup_samples: Vec<DedupFailoverSample>,
     pub lease_samples: Vec<LeaseSkewSample>,
     pub reboot_samples: Vec<RebootGuardSample>,
+    pub raft_election_samples: Vec<RaftElectionSample>,
+    pub raft_commit_samples: Vec<RaftCommitSample>,
+    pub raft_read_index_samples: Vec<RaftReadIndexSample>,
+    pub raft_snapshot_samples: Vec<RaftSnapshotInstallSample>,
     pub storage_samples: Vec<StorageFaultRecordOwned>,
     pub violations: Vec<OracleViolation>,
     pub trace_events: Vec<TraceEvent>,
@@ -259,6 +341,7 @@ pub struct VoprRunReport {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageFaultRecordOwned {
     pub record_id: String,
+    pub backend_kw: String,
     pub node_id: ClusterNodeId,
     pub rf: usize,
     pub fault_class_kw: String,
@@ -273,6 +356,7 @@ impl From<&StorageFaultRecord> for StorageFaultRecordOwned {
     fn from(r: &StorageFaultRecord) -> Self {
         Self {
             record_id: r.record_id.clone(),
+            backend_kw: r.backend.as_axiom_kw().to_string(),
             node_id: r.node_id,
             rf: r.rf,
             fault_class_kw: r.fault_class.as_axiom_kw().to_string(),
@@ -314,6 +398,7 @@ impl VoprRunReport {
 /// Summary of one negative-control bug mutation sweep.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MutationCatchResult {
+    pub backend_kw: String,
     pub mutation_name: String,
     pub mutation_kw: String,
     pub caught: bool,
@@ -328,9 +413,9 @@ pub struct MutationCatchResult {
 pub struct ReplicaTickState {
     pub node_id: ClusterNodeId,
     pub quarantined_corrupt: bool,
-    pub durable_promised_fence: Ballot,
-    pub last_promised_fence_sent: Ballot,
-    pub primary_fence: Option<Ballot>,
+    pub durable_promised_fence: SimTermBallot,
+    pub last_promised_fence_sent: SimTermBallot,
+    pub primary_fence: Option<SimTermBallot>,
     /// Conservative global real-time expiry of the primary lease (earliest, floor).
     pub primary_lease_exp_floor_ns: Option<u64>,
     /// Conservative global real-time expiry of the primary lease (latest, ceil).
@@ -345,13 +430,18 @@ pub struct VoprOracle {
     pub token_seen_failover: BTreeSet<(u64, u64)>,
     pub lease_samples: Vec<LeaseSkewSample>,
     pub reboot_samples: Vec<RebootGuardSample>,
+    pub raft_election_samples: Vec<RaftElectionSample>,
+    pub raft_commit_samples: Vec<RaftCommitSample>,
+    pub raft_read_index_samples: Vec<RaftReadIndexSample>,
+    pub raft_snapshot_samples: Vec<RaftSnapshotInstallSample>,
+    pub raft_term_leaders: BTreeMap<u64, ClusterNodeId>,
     pub corrupt_votes_cast: u64,
     pub lost_acked_writes: u64,
     pub max_prior_committed_ver: BTreeMap<Vec<u8>, u64>,
     pub max_observed_read_ver: u64,
     pub max_prior_ver_overall: u64,
     /// Per-key authoritative committed slot for lost-acked-write detection.
-    pub acked_slots: BTreeMap<Vec<u8>, SlotId>,
+    pub acked_slots: BTreeMap<Vec<u8>, SimLogSlot>,
     digest_acc: u64,
 }
 
@@ -536,7 +626,7 @@ impl VoprOracle {
         tick: u64,
         global_ns: u64,
         key: &[u8],
-        slot: SlotId,
+        slot: SimLogSlot,
         version: u64,
     ) {
         if let Some(&prev) = self.acked_slots.get(key) {
@@ -557,6 +647,74 @@ impl VoprOracle {
             .or_insert(0);
         *entry = (*entry).max(version);
         self.max_prior_ver_overall = self.max_prior_ver_overall.max(version);
+    }
+
+    /// Record and validate a Raft leader election quorum & up-to-date log sample,
+    /// rejecting dual distinct leaders within the same term.
+    pub fn check_and_record_raft_election(
+        &mut self,
+        tick: u64,
+        global_ns: u64,
+        sample: RaftElectionSample,
+    ) {
+        if let Err(msg) = validate_raft_election_sample(&sample) {
+            self.record_violation(tick, global_ns, "raft-election-check", msg);
+        }
+        if let Some(&existing_leader) = self.raft_term_leaders.get(&sample.term) {
+            if existing_leader != sample.leader_id {
+                self.record_violation(
+                    tick,
+                    global_ns,
+                    "raft-dual-leader-same-term",
+                    format!(
+                        "{}: dual leaders in term {}: {} vs {}",
+                        sample.id, sample.term, existing_leader, sample.leader_id
+                    ),
+                );
+            }
+        } else {
+            self.raft_term_leaders.insert(sample.term, sample.leader_id);
+        }
+        self.raft_election_samples.push(sample);
+    }
+
+    /// Record and validate a Raft §5.4.2 commit rule sample.
+    pub fn check_and_record_raft_commit(
+        &mut self,
+        tick: u64,
+        global_ns: u64,
+        sample: RaftCommitSample,
+    ) {
+        if let Err(msg) = validate_raft_commit_sample(&sample) {
+            self.record_violation(tick, global_ns, "raft-commit-check", msg);
+        }
+        self.raft_commit_samples.push(sample);
+    }
+
+    /// Record and validate a Raft heartbeat ReadIndex sample.
+    pub fn check_and_record_raft_read_index(
+        &mut self,
+        tick: u64,
+        global_ns: u64,
+        sample: RaftReadIndexSample,
+    ) {
+        if let Err(msg) = validate_raft_read_index_sample(&sample) {
+            self.record_violation(tick, global_ns, "raft-read-index-check", msg);
+        }
+        self.raft_read_index_samples.push(sample);
+    }
+
+    /// Record and validate a Raft InstallSnapshot monotonic catch-up sample.
+    pub fn check_and_record_raft_snapshot_install(
+        &mut self,
+        tick: u64,
+        global_ns: u64,
+        sample: RaftSnapshotInstallSample,
+    ) {
+        if let Err(msg) = validate_raft_snapshot_install_sample(&sample) {
+            self.record_violation(tick, global_ns, "raft-snapshot-install-check", msg);
+        }
+        self.raft_snapshot_samples.push(sample);
     }
 
     /// Track an actual state-mutating execution for an idempotency token.
@@ -598,7 +756,9 @@ impl VoprOracle {
     }
 
     /// Build Axiom dedup failover sample records for all exercised failover tokens.
-    pub fn dedup_samples(&self, seed: u64) -> Vec<DedupFailoverSample> {
+    pub fn dedup_samples(&self, seed: u64, backend: VoprBackendMode) -> Vec<DedupFailoverSample> {
+        let backend_kw = backend.as_axiom_kw().to_string();
+        let backend_name = backend.as_cli_name();
         let mut out = Vec::new();
         for &(cid, seq) in &self.token_seen_failover {
             let applied = self
@@ -612,7 +772,8 @@ impl VoprOracle {
                 ":duplicate-applied"
             };
             out.push(DedupFailoverSample {
-                id: format!("dedup-s{seed}-{cid}-{seq}"),
+                id: format!("dedup-{backend_name}-s{seed}-{cid}-{seq}"),
+                backend_kw: backend_kw.clone(),
                 token_str: format!("tok-{cid}-{seq}"),
                 applied_count: applied,
                 outcome_kw: outcome_kw.to_string(),
@@ -697,6 +858,30 @@ pub fn validate_lease_skew_sample(
                 s.id
             ));
         }
+    }
+    for (label, ts) in [
+        ("t_p_send_us", s.t_p_send_us),
+        ("t_b_send_us", s.t_b_send_us),
+        ("t_p_grant_us", s.t_p_grant_us),
+        ("t_p_reply_send_us", s.t_p_reply_send_us),
+        ("t_b_recv_us", s.t_b_recv_us),
+        ("t_a_recv_us", s.t_a_recv_us),
+    ] {
+        if ts > MAX_SAMPLE_TS_US {
+            return Err(format!(
+                "{}: {label}={ts} exceeds MAX_SAMPLE_TS_US={MAX_SAMPLE_TS_US}",
+                s.id
+            ));
+        }
+    }
+    if s.granted_sublease_ms > 1_000_000
+        || s.roster_guard_ms > 1_000_000
+        || s.majority_guard_ms > 1_000_000
+    {
+        return Err(format!(
+            "{}: lease/guard duration exceeds 1_000_000ms bound",
+            s.id
+        ));
     }
     if s.t_p_send_us > s.t_p_grant_us {
         return Err(format!(
@@ -802,6 +987,279 @@ pub fn validate_lease_skew_sample(
     Ok(())
 }
 
+/// Pure validation of a [`RaftElectionSample`] matching
+/// `symbolics/axl/vopr_simulation_allow.axl` (`raft-el-core-ok` + log-at-least check).
+pub fn validate_raft_election_sample(s: &RaftElectionSample) -> Result<(), String> {
+    if s.term == 0 {
+        return Err(format!("{}: term must be > 0", s.id));
+    }
+    if s.leader_id == 0 {
+        return Err(format!("{}: leader_id must be > 0", s.id));
+    }
+    if s.rf != 3 && s.rf != 5 {
+        return Err(format!("{}: invalid rf={} (expected 3 or 5)", s.id, s.rf));
+    }
+    let quorum = (s.rf / 2) + 1;
+    if s.votes_granted < quorum || s.votes_granted > s.rf {
+        return Err(format!(
+            "{}: votes_granted={} outside [{quorum}, {}]",
+            s.id, s.votes_granted, s.rf
+        ));
+    }
+    if s.min_voter_durable_term != s.term {
+        return Err(format!(
+            "{}: min_voter_durable_term={} != term={}",
+            s.id, s.min_voter_durable_term, s.term
+        ));
+    }
+    if s.cand_last_term > s.term {
+        return Err(format!(
+            "{}: cand_last_term={} > term={}",
+            s.id, s.cand_last_term, s.term
+        ));
+    }
+    if (s.cand_last_term, s.cand_last_idx) < (s.max_voter_last_term, s.max_voter_last_idx) {
+        return Err(format!(
+            "{}: stale candidate log ({}, {}) < max voter ({}, {})",
+            s.id, s.cand_last_term, s.cand_last_idx, s.max_voter_last_term, s.max_voter_last_idx
+        ));
+    }
+    if s.log_check_kw != ":log-at-least-verified" {
+        return Err(format!(
+            "{}: log_check_kw={} != :log-at-least-verified",
+            s.id, s.log_check_kw
+        ));
+    }
+    if !(MIN_RATE_PPM..=MAX_RATE_PPM).contains(&s.r_leader_ppm) {
+        return Err(format!(
+            "{}: r_leader_ppm={} outside [{MIN_RATE_PPM}, {MAX_RATE_PPM}]",
+            s.id, s.r_leader_ppm
+        ));
+    }
+    Ok(())
+}
+
+/// Pure validation of a [`RaftCommitSample`] matching Raft §5.4.2 and
+/// `symbolics/axl/vopr_simulation_allow.axl` (`raft-cm-rec-ok`).
+pub fn validate_raft_commit_sample(s: &RaftCommitSample) -> Result<(), String> {
+    if s.leader_term == 0 {
+        return Err(format!("{}: leader_term must be > 0", s.id));
+    }
+    if s.entry_term != s.leader_term {
+        return Err(format!(
+            "{}: entry_term={} != leader_term={} (Raft §5.4.2)",
+            s.id, s.entry_term, s.leader_term
+        ));
+    }
+    if s.rf != 3 && s.rf != 5 {
+        return Err(format!("{}: invalid rf={} (expected 3 or 5)", s.id, s.rf));
+    }
+    let quorum = (s.rf / 2) + 1;
+    if s.acks < quorum || s.acks > s.rf {
+        return Err(format!(
+            "{}: acks={} outside [{quorum}, {}]",
+            s.id, s.acks, s.rf
+        ));
+    }
+    Ok(())
+}
+
+/// Pure validation of a [`RaftReadIndexSample`] matching
+/// `symbolics/axl/vopr_simulation_allow.axl` (`raft-ri-rec-ok`).
+pub fn validate_raft_read_index_sample(s: &RaftReadIndexSample) -> Result<(), String> {
+    if s.term == 0 {
+        return Err(format!("{}: term must be > 0", s.id));
+    }
+    if s.rf != 3 && s.rf != 5 {
+        return Err(format!("{}: invalid rf={} (expected 3 or 5)", s.id, s.rf));
+    }
+    if s.committed_term != s.term {
+        return Err(format!(
+            "{}: committed_term={} != term={}",
+            s.id, s.committed_term, s.term
+        ));
+    }
+    if s.barrier_idx < s.commit_at_invoke {
+        return Err(format!(
+            "{}: barrier_idx={} < commit_at_invoke={}",
+            s.id, s.barrier_idx, s.commit_at_invoke
+        ));
+    }
+    if s.applied_at_serve < s.barrier_idx {
+        return Err(format!(
+            "{}: applied_at_serve={} < barrier_idx={}",
+            s.id, s.applied_at_serve, s.barrier_idx
+        ));
+    }
+    let quorum = (s.rf / 2) + 1;
+    if s.hb_acks < quorum || s.hb_acks > s.rf {
+        return Err(format!(
+            "{}: hb_acks={} outside [{quorum}, {}]",
+            s.id, s.hb_acks, s.rf
+        ));
+    }
+    if s.max_hb_voter_term != s.term {
+        return Err(format!(
+            "{}: max_hb_voter_term={} != term={}",
+            s.id, s.max_hb_voter_term, s.term
+        ));
+    }
+    if s.t_invoke_us > s.t_min_hb_send_us
+        || s.t_min_hb_send_us > s.t_hb_ack_us
+        || s.t_hb_ack_us > s.t_serve_us
+        || s.t_serve_us > MAX_SAMPLE_TS_US
+    {
+        return Err(format!(
+            "{}: ReadIndex timestamps out of order/bounds inv={} hb={} ack={} serve={}",
+            s.id, s.t_invoke_us, s.t_min_hb_send_us, s.t_hb_ack_us, s.t_serve_us
+        ));
+    }
+    if !(MIN_RATE_PPM..=MAX_RATE_PPM).contains(&s.r_leader_ppm) {
+        return Err(format!(
+            "{}: r_leader_ppm={} outside [{MIN_RATE_PPM}, {MAX_RATE_PPM}]",
+            s.id, s.r_leader_ppm
+        ));
+    }
+    Ok(())
+}
+
+/// Pure validation of a [`RaftSnapshotInstallSample`] matching
+/// `symbolics/axl/vopr_simulation_allow.axl` (`raft-sn-rec-ok`).
+pub fn validate_raft_snapshot_install_sample(s: &RaftSnapshotInstallSample) -> Result<(), String> {
+    if s.snap_term < s.prev_term {
+        return Err(format!(
+            "{}: snap_term={} < prev_term={}",
+            s.id, s.snap_term, s.prev_term
+        ));
+    }
+    if s.snap_idx < s.prev_applied_idx {
+        return Err(format!(
+            "{}: snap_idx={} < prev_applied_idx={}",
+            s.id, s.snap_idx, s.prev_applied_idx
+        ));
+    }
+    if s.snap_idx > s.commit_idx {
+        return Err(format!(
+            "{}: snap_idx={} > commit_idx={}",
+            s.id, s.snap_idx, s.commit_idx
+        ));
+    }
+    if s.post_applied_idx != s.snap_idx {
+        return Err(format!(
+            "{}: post_applied_idx={} != snap_idx={}",
+            s.id, s.post_applied_idx, s.snap_idx
+        ));
+    }
+    if s.snap_bytes == 0 || s.max_bytes == 0 || s.snap_bytes > s.max_bytes {
+        return Err(format!(
+            "{}: snap_bytes={} invalid for max_bytes={}",
+            s.id, s.snap_bytes, s.max_bytes
+        ));
+    }
+    if s.meta_check_kw != ":meta-matched-and-retry-safe" {
+        return Err(format!(
+            "{}: meta_check_kw={} != :meta-matched-and-retry-safe",
+            s.id, s.meta_check_kw
+        ));
+    }
+    if s.status_kw != ":installed-monotonic" {
+        return Err(format!(
+            "{}: status_kw={} != :installed-monotonic",
+            s.id, s.status_kw
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SimCommittedToken {
+    token: IdempotencyToken,
+    command_hash: u64,
+    outcome: Result<DataResponse, DataError>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SimKeyState {
+    record: Option<EntryRecord>,
+    recent_tokens: Vec<SimCommittedToken>,
+}
+
+impl SimKeyState {
+    fn lookup_recent_token(
+        &self,
+        token: IdempotencyToken,
+        command_hash: u64,
+    ) -> Option<Result<DataResponse, DataError>> {
+        self.recent_tokens
+            .iter()
+            .find(|rec| rec.token == token)
+            .map(|rec| {
+                if rec.command_hash == command_hash {
+                    rec.outcome.clone()
+                } else {
+                    Err(DataError::IdempotencyConflict)
+                }
+            })
+    }
+
+    fn push_recent_token(&mut self, record: SimCommittedToken) {
+        if self.recent_tokens.iter().any(|r| r.token == record.token) {
+            return;
+        }
+        if self.recent_tokens.len() >= MAX_SIM_KEY_RECENT_TOKENS {
+            let overflow = self.recent_tokens.len() + 1 - MAX_SIM_KEY_RECENT_TOKENS;
+            self.recent_tokens.drain(..overflow);
+        }
+        self.recent_tokens.push(record);
+    }
+}
+
+fn eval_command_on_sim_key_state(
+    base: &SimKeyState,
+    committed_dedup: &DedupTable,
+    limits: DataModelLimits,
+    ts_ms: u64,
+    token: Option<IdempotencyToken>,
+    op: DataCommand,
+) -> (SimKeyState, Result<DataResponse, DataError>) {
+    let command_hash = op.command_hash();
+    if let Some(tok) = token {
+        if let Some(outcome) = base.lookup_recent_token(tok, command_hash) {
+            return (base.clone(), outcome);
+        }
+        match committed_dedup.lookup(tok, command_hash) {
+            DedupLookup::Hit(outcome) => return (base.clone(), outcome),
+            DedupLookup::Conflict => {
+                return (base.clone(), Err(DataError::IdempotencyConflict));
+            }
+            DedupLookup::WindowExpired => {
+                return (base.clone(), Err(DataError::IdempotencyWindowExpired));
+            }
+            DedupLookup::Miss => {}
+        }
+    }
+
+    let key = op.key().to_vec();
+    let mut sandbox = ShardData::with_limits(limits);
+    if let Some(rec) = base.record.clone() {
+        sandbox.sync_entry_record(ts_ms, key.clone(), Some(rec));
+    }
+    let outcome = sandbox.apply_command(ts_ms, None, op);
+    let new_record = sandbox.entries.remove(&key);
+    let mut next_state = SimKeyState {
+        record: new_record,
+        recent_tokens: base.recent_tokens.clone(),
+    };
+    if let Some(tok) = token {
+        next_state.push_recent_token(SimCommittedToken {
+            token: tok,
+            command_hash,
+            outcome: outcome.clone(),
+        });
+    }
+    (next_state, outcome)
+}
+
 /// Exact Wing-Gong-Lowe (WGL) real-time linearizability check for a single key.
 ///
 /// Handles completed operations (MUST execute exactly once within
@@ -819,7 +1277,7 @@ pub fn check_key_linearizable(key: &[u8], ops: &[&SimClientOp]) -> Result<(), St
     let mut applied = vec![false; n];
     let mut visited: BTreeSet<u64> = BTreeSet::new();
     let mut steps = 0usize;
-    let init_state = CommittedKeyState::default();
+    let init_state = SimKeyState::default();
     let init_dedup = DedupTable::default();
 
     let ok = wgl_search(
@@ -868,7 +1326,7 @@ fn wgl_search(
     limits: &DataModelLimits,
     applied: &mut [bool],
     completed_done: usize,
-    state: &CommittedKeyState,
+    state: &SimKeyState,
     dedup: &DedupTable,
     visited: &mut BTreeSet<u64>,
     steps: &mut usize,
@@ -908,20 +1366,8 @@ fn wgl_search(
     for idx in candidates {
         let op = ops[idx];
         let cmd = op.command.to_data_command(key);
-        let stamp = ReplicaStamp {
-            hlc_ts_ms: op.effective_ts_ms,
-            origin_node_id: 1,
-            origin_seq: op.op_id,
-        };
-        let (next_state, produced) = eval_command_on_key_state(
-            state,
-            dedup,
-            *limits,
-            op.effective_ts_ms,
-            stamp,
-            op.token,
-            cmd,
-        );
+        let (next_state, produced) =
+            eval_command_on_sim_key_state(state, dedup, *limits, op.effective_ts_ms, op.token, cmd);
 
         if let Some(expected) = &op.result {
             if !responses_match(expected, &produced) {
@@ -932,10 +1378,7 @@ fn wgl_search(
         let mut next_dedup = dedup.clone();
         if let Some(tok) = op.token {
             let cmd_hash = op.command.to_data_command(key).command_hash();
-            if matches!(
-                next_dedup.lookup(tok, cmd_hash),
-                crate::data_model::DedupLookup::Miss
-            ) {
+            if matches!(next_dedup.lookup(tok, cmd_hash), DedupLookup::Miss) {
                 let _ = next_dedup.record(tok, cmd_hash, produced.clone(), limits);
             }
         }
@@ -968,7 +1411,7 @@ fn responses_match(
     actual == expected
 }
 
-fn wgl_memo_hash(applied: &[bool], state: &CommittedKeyState, dedup: &DedupTable) -> u64 {
+fn wgl_memo_hash(applied: &[bool], state: &SimKeyState, dedup: &DedupTable) -> u64 {
     let mut bytes = Vec::with_capacity(applied.len() + 64);
     for &a in applied {
         bytes.push(u8::from(a));
@@ -979,10 +1422,19 @@ fn wgl_memo_hash(applied: &[bool], state: &CommittedKeyState, dedup: &DedupTable
     xxh3_64(&bytes)
 }
 
+fn normalize_kw(raw: &str) -> String {
+    if raw.starts_with(':') {
+        raw.to_string()
+    } else {
+        format!(":{raw}")
+    }
+}
+
 /// Emit JSONL trace tuples consumable directly by `axiom ingest --kind jsonl-facts`.
 ///
 /// Format constraints enforced by Axiom: no floats, no nulls, predicate head as
-/// plain string, keywords prefixed with `:`.
+/// plain string, keywords prefixed with `:`. Matches Revision 4
+/// `symbolics/axl/vopr_simulation_allow.axl` 1-to-1.
 pub fn emit_axiom_jsonl_facts(
     reports: &[VoprRunReport],
     mutations: &[MutationCatchResult],
@@ -1006,11 +1458,11 @@ pub fn emit_axiom_jsonl_facts(
         Ok(())
     };
 
-    // Aggregate fault counts per profile for non-vacuity checks.
-    let mut prof_totals: BTreeMap<String, (u64, u64, u64, u64, u64)> = BTreeMap::new();
+    // Aggregate fault counts per (backend_kw, profile_kw) for non-vacuity checks.
+    let mut prof_totals: BTreeMap<(String, String), (u64, u64, u64, u64, u64)> = BTreeMap::new();
     for r in reports {
         let e = prof_totals
-            .entry(r.profile_kw.clone())
+            .entry((r.backend_kw.clone(), r.profile_kw.clone()))
             .or_insert((0, 0, 0, 0, 0));
         e.0 += r.packets_dropped;
         e.1 += r.asymmetric_partitions;
@@ -1018,10 +1470,11 @@ pub fn emit_axiom_jsonl_facts(
         e.3 += r.permanent_corruptions;
         e.4 += r.reboots;
 
-        // 1. Seed replay check (self-contained single-report row; replay tests verify equality).
+        // 1. Seed replay check (9 args).
         write_line(serde_json::json!([
             "seed-replay-check",
-            format!("rep-{}-{}-{}", r.profile, r.rf, r.seed),
+            format!("rep-{}-{}-{}-{}", r.backend, r.profile, r.rf, r.seed),
+            r.backend_kw,
             r.profile_kw,
             r.topo_kw,
             r.seed,
@@ -1031,10 +1484,11 @@ pub fn emit_axiom_jsonl_facts(
             r.ticks
         ]))?;
 
-        // 2. Linearizability history check.
+        // 2. Linearizability history check (9 args) + dedup checks (5 args).
         write_line(serde_json::json!([
             "lin-history-check",
             r.lin_history.id,
+            r.lin_history.backend_kw,
             r.lin_history.profile_kw,
             r.lin_history.topo_kw,
             r.lin_history.status_kw,
@@ -1048,19 +1502,20 @@ pub fn emit_axiom_jsonl_facts(
             write_line(serde_json::json!([
                 "dedup-failover-check",
                 d.id,
+                d.backend_kw,
                 d.token_str,
                 d.applied_count,
                 d.outcome_kw
             ]))?;
         }
 
-        // 3. Lease skew & reboot guard checks.
+        // 3. Lease skew (16 args) & reboot guard checks (6 args).
         for l in &r.lease_samples {
             write_line(serde_json::json!([
                 "lease-skew-check",
                 l.id,
-                format!(":{}", l.capture_mode),
-                format!(":{}", l.t_send_capture),
+                normalize_kw(&l.capture_mode),
+                normalize_kw(&l.t_send_capture),
                 l.t_p_send_us,
                 l.t_b_send_us,
                 l.t_p_grant_us,
@@ -1080,7 +1535,7 @@ pub fn emit_axiom_jsonl_facts(
             write_line(serde_json::json!([
                 "reboot-guard-check",
                 rb.id,
-                format!(":{}", rb.rounding),
+                normalize_kw(&rb.rounding),
                 rb.wait_ms,
                 rb.lease_ms,
                 rb.drift_ms,
@@ -1088,14 +1543,84 @@ pub fn emit_axiom_jsonl_facts(
             ]))?;
         }
 
-        // 4. Storage fault checks.
+        // 4. Raft consensus sub-domains (election=12, commit=5, read-index=14, snapshot=11).
+        for e in &r.raft_election_samples {
+            write_line(serde_json::json!([
+                "raft-election-check",
+                e.id,
+                e.term,
+                e.leader_id,
+                e.rf,
+                e.votes_granted,
+                e.min_voter_durable_term,
+                e.cand_last_term,
+                e.cand_last_idx,
+                e.max_voter_last_term,
+                e.max_voter_last_idx,
+                normalize_kw(&e.log_check_kw),
+                e.r_leader_ppm
+            ]))?;
+        }
+        for c in &r.raft_commit_samples {
+            write_line(serde_json::json!([
+                "raft-commit-check",
+                c.id,
+                c.leader_term,
+                c.entry_term,
+                c.rf,
+                c.acks
+            ]))?;
+        }
+        for ri in &r.raft_read_index_samples {
+            write_line(serde_json::json!([
+                "raft-read-index-check",
+                ri.id,
+                ri.term,
+                ri.committed_term,
+                ri.rf,
+                ri.commit_at_invoke,
+                ri.barrier_idx,
+                ri.applied_at_serve,
+                ri.hb_acks,
+                ri.max_hb_voter_term,
+                ri.t_invoke_us,
+                ri.t_min_hb_send_us,
+                ri.t_hb_ack_us,
+                ri.t_serve_us,
+                ri.r_leader_ppm
+            ]))?;
+        }
+        for sn in &r.raft_snapshot_samples {
+            write_line(serde_json::json!([
+                "raft-snapshot-install-check",
+                sn.id,
+                sn.prev_term,
+                sn.prev_applied_idx,
+                sn.snap_term,
+                sn.snap_idx,
+                sn.commit_idx,
+                sn.post_applied_idx,
+                sn.snap_bytes,
+                sn.max_bytes,
+                normalize_kw(&sn.meta_check_kw),
+                normalize_kw(&sn.status_kw)
+            ]))?;
+        }
+
+        // 5. Storage fault checks (9 args).
         for st in &r.storage_samples {
+            let st_backend_kw = if st.backend_kw.is_empty() {
+                r.backend_kw.as_str()
+            } else {
+                st.backend_kw.as_str()
+            };
             write_line(serde_json::json!([
                 "storage-fault-check",
-                format!("{}-s{}", st.record_id, r.seed),
+                format!("{}-{}-s{}", st.record_id, r.backend, r.seed),
+                st_backend_kw,
                 st.rf,
-                st.fault_class_kw,
-                st.outcome_kw,
+                normalize_kw(&st.fault_class_kw),
+                normalize_kw(&st.outcome_kw),
                 st.torn_tails_truncated,
                 st.lost_acked_writes,
                 st.corrupt_votes_cast,
@@ -1103,10 +1628,16 @@ pub fn emit_axiom_jsonl_facts(
             ]))?;
         }
 
-        // 5. Phase 2 core-quorum liveness healing summary.
+        // 6. Phase 2 core-quorum liveness healing summary (10 args).
+        let post_heal_reads = if r.post_heal_read_index_reads > 0 {
+            r.post_heal_read_index_reads
+        } else {
+            r.liveness.post_heal_0rtt_reads
+        };
         write_line(serde_json::json!([
             "liveness-heal-check",
             r.liveness.id,
+            r.liveness.backend_kw,
             r.liveness.profile_kw,
             r.liveness.rf,
             r.liveness.core_nodes,
@@ -1114,15 +1645,18 @@ pub fn emit_axiom_jsonl_facts(
             r.liveness.heal_elapsed_ms,
             r.liveness.core_divergent_replicas,
             r.liveness.post_heal_writes,
-            r.liveness.post_heal_0rtt_reads
+            post_heal_reads
         ]))?;
     }
 
-    for (prof_kw, (drops, asym, torn, corr, reboots)) in prof_totals {
-        let short = prof_kw.trim_start_matches(':');
+    // 7. Profile fault summary (8 args).
+    for ((backend_kw, prof_kw), (drops, asym, torn, corr, reboots)) in prof_totals {
+        let backend_short = backend_kw.trim_start_matches(":cluster-");
+        let prof_short = prof_kw.trim_start_matches(':');
         write_line(serde_json::json!([
             "profile-fault-summary",
-            format!("pf-{short}"),
+            format!("pf-{backend_short}-{prof_short}"),
+            backend_kw,
             prof_kw,
             drops,
             asym,
@@ -1132,16 +1666,19 @@ pub fn emit_axiom_jsonl_facts(
         ]))?;
     }
 
+    // 8. Mutation control check (5 args).
     for m in mutations {
         let outcome = if m.caught {
             ":caught-by-oracle"
         } else {
             ":missed-by-oracle"
         };
+        let backend_short = m.backend_kw.trim_start_matches(":cluster-");
         write_line(serde_json::json!([
             "mutation-control-check",
-            format!("mut-{}", m.mutation_name),
-            m.mutation_kw,
+            format!("mut-{backend_short}-{}", m.mutation_name),
+            m.backend_kw,
+            normalize_kw(&m.mutation_kw),
             outcome,
             m.seeds_to_catch
         ]))?;

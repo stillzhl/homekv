@@ -1,68 +1,75 @@
 # Spec 0011 — Tasks
 
-- Status: Verified
+- Status: Verified (dual-mode `cluster-actor` + `cluster-raft`; all 5 DAG tasks implemented and verified)
 - Requirements: [`requirements.md`](requirements.md)
 - Design: [`design.md`](design.md)
 
-Implementation is strictly gated on Claude Opus 5.5 approval of the pre-implementation Axiom `.axl` meta-harness contracts (`symbolics/axl/vopr_simulation_{defer,deny,allow}.axl`). Tasks follow the exact 5-step DAG declared in `defvopr-simulation-harness`:
+The baseline `cluster-actor` simulator landed in commit `4ecfc96`. Upgrading Spec 0011 to dual-mode (`cluster-actor` + `cluster-raft`) followed the exact 5-step dual-mode DAG declared in `defvopr-simulation-harness`:
 
-## Pre-Implementation Gate (Wave 1A + 1B + Wave 2 Re-Review)
+## Pre-Implementation Gate (Wave 1 Docs & `.axl` -> Wave 2 Review)
 
-- [x] Author Spec 0011 normative docs (`requirements.md`, `design.md`, `tasks.md`, `verification.md`) in `Status: Review`.
-- [x] Author and machine-validate `symbolics/axl/vopr_simulation_{defer,deny,allow}.axl` with byte-for-byte identical `defvopr-simulation-harness` macro.
-- [x] Address all Claude Opus 5.5 review findings (`#58`: M1, M2, M6, S1–S4, N1–N4).
-- [x] **Review Gate**: Claude Opus 5.5 re-review & approval of Spec 0011 and `vopr_simulation_{defer,deny,allow}.axl` before writing any Rust or Lisp implementation code.
+- [x] Author baseline `cluster-actor` Spec 0011 docs and `.axl` contracts (approved by Claude Opus 5.5 in `#62`, implemented in `4ecfc96`).
+- [x] Update Spec 0011 normative docs (`requirements.md`, `design.md`, `tasks.md`, `verification.md`) to dual-mode `REQ-SIM-009` in `Status: Review`.
+- [x] Update and machine-validate `symbolics/axl/vopr_simulation_{defer,deny,allow}.axl` with byte-for-byte identical `defvopr-simulation-harness` macro (`r3`, SHA-256 `be9ba48b39ecc8dd2bfb0a53ad657db2560a8deefa70b48eb6f6458814c6cab1`), incorporating Opus `#62` notes `N6` & `N8`, 7 observation anchors, 7 invariants, 24 nemesis cells, 17 storage pairs, and 12 dual-mode mutations.
+- [x] **Review Gate**: Dual-mode `.axl` Round 2 review approved (`#86`, 25/25 adversarial probes passed; performed by `gemini-flash-worker-agy` after `claude-opus-5-5-high` hit third-party quota exhaustion, per user standing instruction to use another model if Claude is throttling).
 
-## Implementation DAG (`T1` -> `T2` -> `T3` -> `T4` -> `T5`)
+## Dual-Mode Implementation DAG (`T1` -> `T2` -> `T3` -> `T4` -> `T5`)
 
-### 1. `T1-sim-core-prng-clock` (`depends-on: []`)
-- **Requirements**: `REQ-SIM-001`, `REQ-SIM-002`
-- **Scope**: `src/cluster/actor/sim/`, `Cargo.toml`
+### 1. `T1-shared-sim-core` (`depends-on: []`)
+- **Requirements**: `REQ-SIM-001`, `REQ-SIM-002`, `REQ-SIM-003`, `REQ-SIM-009`
+- **Scope**: `src/cluster/sim/`, `src/cluster/mod.rs`, `src/cluster/actor/sim/`, `Cargo.toml`
 - **Obligations**: `ob-seed-replay-deterministic`, `ob-bodega-skew-and-guard-safe`
 - **Deliverables**:
-  - Single-threaded deterministic simulation event loop keyed by `(tick_ns, seq_id)` with zero `HashMap`, `HashSet`, `Instant::now()`, `SystemTime::now()`, or multi-thread scheduling.
-  - Seedable 64-bit PRNG (`u64 >= 0`) and canonical `"xxh3:<hex>"` state/trace digest computation.
-  - Virtual monotonic clock with per-node `rate_ppm` in `[950_000, 1_050_000]` + base offset, HLC clock, trace-observed `roster_guard_ms`, `majority_guard_ms`, and `voter_rate_ppm`, `t_send_capture == :before-wire-send`, `rem > 2 * DELTA`, and same-`node_id` `ceil(L + DELTA)` quiet guard tracking.
-- **Done when**: Replay unit tests confirm `digest_run1 == digest_run2` and `ticks_run1 == ticks_run2 > 0`, and clock-skew tests verify exact conservative `ceil`/`floor` worst-case `0.95x`/`1.05x` ordering (including `t_b_send < t_p_send <= t_p_grant`).
+  - Extract shared cluster-neutral simulation core into `src/cluster/sim/` under `#[cfg(any(feature = "cluster-actor", feature = "cluster-raft"))]`, re-exported at `crate::cluster::actor::sim` when `cluster-actor` is enabled.
+  - Expose `SimPrng`, `SimClockCluster` (`±5%` `[950_000, 1_050_000]` ppm), `SimNetwork`, `VoprOracle` (pure `ShardData` + `DedupTable` WGL real-time linearizability & exact-once `IdempotencyToken` verifier, cluster-neutral `SimTermBallot` / `SimLogSlot`), `VoprBackendMode::{Actor, Raft}`, `VoprProfile::{CityBreeze, RedDesert, Radioactive}`, and `VoprTopology::{Rf3MultiAz, Rf5MultiRegion}`.
+  - Emit one lease record per fence voter (or earliest guard expiry across the quorum) per Opus `#62` note `N7`.
+  - Keep zero `HashMap`, `HashSet`, `Instant::now()`, `SystemTime::now()`, or multi-thread scheduling.
+- **Done when**: Feature-isolated builds (`--features cluster-actor`, `--features cluster-raft`, and both) compile cleanly, existing `cluster-actor` sim tests stay green via re-exports, and clock-skew tests verify `1e11` µs timestamps (`N6`) and `N8` macro bounds.
 
-### 2. `T2-fault-network-storage` (`depends-on: [T1-sim-core-prng-clock]`)
-- **Requirements**: `REQ-SIM-003`, `REQ-SIM-004`
-- **Scope**: `src/cluster/actor/sim/`, `src/cluster/actor/persistence.rs`
+### 2. `T2-raft-storage-fault-injector` (`depends-on: [T1-shared-sim-core]`)
+- **Requirements**: `REQ-SIM-004`, `REQ-SIM-009`
+- **Scope**: `src/cluster/sim/`
 - **Obligations**: `ob-storage-corruption-quarantined`
 - **Deliverables**:
-  - Discrete-event packet-switched network fault injector supporting `drop`, `delay`, `jitter`, `reorder`, `duplicate`, symmetric partitions, asymmetric one-way gray partitions, and `heal_between`.
-  - Storage fault injector wrapping real on-disk `ActorWalStore` (`segment_max_bytes = 256`, `snapshot_every_n_events = 4`) supporting all 9 fault classes: transient `AppendError`, newest active-segment torn WAL tail truncation, and minority fail-closed permanent corruption (`wal_*.log` bitrot, sealed-segment truncation, acked-prefix truncation, snapshot-ahead-of-WAL, corrupt `snapshot.dat`/`meta.bin`/`id.bin`) with quarantine (`corrupt_votes_cast == 0`, `lost_acked_writes == 0`).
-- **Done when**: Network fault tests prove asymmetric gray partition isolation + healing, and storage fault tests exercise all 9 fault classes against real `ActorWalStore` files.
+  - Real on-disk storage fault injector over `HomeKvRaftLogStore` (`HKVWAL01`/`HKVMTA01` segmented WAL + atomic `meta`) and `HomeKvStateMachine` snapshot files (`HKVSNAP1`) under `segment_max_bytes = 256`, `snapshot_every_n_events = 4`.
+  - Cover all **8** Raft storage fault classes (`:active-wal-torn-tail`, `:transient-io-error`, `:wal-bitrot`, `:sealed-wal-truncation`, `:acked-prefix-truncated`, `:snapshot-ahead-of-wal`, `:corrupt-snapshot`, `:corrupt-meta` — no `:corrupt-id` on Raft) with minority quarantine (`corrupt_votes_cast == 0`, `lost_acked_writes == 0`, `corrupt_replicas <= (RF - 1) / 2`).
+  - Leave all 16 `architecture.edn`/`structure.edn`/`admission.axl` protected modules **100% untouched**.
+- **Done when**: Storage fault tests exercise all 8 Raft fault classes against real on-disk Raft WAL/meta/snapshot files alongside the 9 existing `ActorWalStore` classes (`17` total).
 
-### 3. `T3-replica-protocol-and-oracle` (`depends-on: [T2-fault-network-storage]`)
-- **Requirements**: `REQ-SIM-007`, `REQ-SIM-008`
-- **Scope**: `src/cluster/actor/sim/`, `src/cluster/actor/shard_actor.rs`, `src/cluster/actor/consensus.rs`
-- **Obligations**: `ob-per-tick-linearizable-and-dedup-safe`
+### 3. `T3-raft-consensus-and-read-index` (`depends-on: [T2-raft-storage-fault-injector]`)
+- **Requirements**: `REQ-SIM-002`, `REQ-SIM-007`, `REQ-SIM-009`
+- **Scope**: `src/cluster/sim/`
+- **Obligations**: `ob-raft-quorum-and-read-index-safe`, `ob-per-tick-linearizable-and-dedup-safe`
 - **Deliverables**:
-  - Simulated replica actor protocol state machine (fencing, sealing, slot accept/commit, Bodega subleases, dirty-slot holds, delayed-reply pruning, `DedupTable` replay).
-  - Per-tick white-box invariant checker.
-  - WGL real-time linearizability oracle over `[invoke_ns, complete_ns]` covering all 6 `(profile, topology)` cells for `Set`, `Set IfAbsent/IfVersion`, `Incr`, `Del`, `Get`, `GetInt`, `GetWithMeta`, and `IdempotencyToken` dedup across failover.
-  - Fix the `shard_actor.rs` `send_now` / sublease-renewal timing race under `disk-fsync` `zero-rtt-backup-reads`, ensuring `t_send` is always captured at or before wire send (`:before-wire-send`, preserving `t_p_send <= t_a_recv`) and renewals trigger proactively before `rem <= 2 * DELTA`.
-- **Done when**: Linearizability oracle validates all 6 `(profile, topology)` cells, rejects synthetic stale reads/dup executions, and `disk-fsync` `zero-rtt-backup-reads` passes reliably (including a dedicated `hkvsim` regression seed).
+  - Deterministic `cluster-raft` protocol driver over real `HomeKvStateMachine` (`HKVSNAP1` + `ShardData` + `PlacementCatalog` `Bootstrap`/`SetDesiredLeader` epoch CAS) and real `HomeKvRaftLogStore`.
+  - Implement Raft `RequestVote` (`log-at-least` + durable `save_vote`), `AppendEntries` (conflict `truncate`, `blocking_append`, Raft §5.4.2 current-term `EntryPayload::Blank` barrier commit rule, `save_committed`, `apply`), linearizable `ReadIndex` majority-heartbeat reads (`t_min_hb_send_us >= t_read_invoke_us` and `applied_idx >= read_barrier_idx`), periodic `build_snapshot` + `purge_through_snapshot` + lagging-follower `InstallSnapshot` monotonic catch-up, and `±5%` clock-skew election/heartbeat timers.
+  - Wire Raft histories and failover `IdempotencyToken` dedup checks into the shared `VoprOracle`.
+- **Done when**: All 12 `(backend, profile, topology)` cells pass WGL linearizability and failover dedup checks, all 4 Raft consensus sub-domains emit verified records, and all 16 protected modules remain unchanged (`git diff` empty across protected files).
 
-### 4. `T4-liveness-and-bug-mutations` (`depends-on: [T3-replica-protocol-and-oracle]`)
-- **Requirements**: `REQ-SIM-005`, `REQ-SIM-006`, `REQ-SIM-007`
-- **Scope**: `src/cluster/actor/sim/`, `tests/`
-- **Obligations**: `ob-core-quorum-liveness-converged`, `ob-non-vacuous-faults-and-mutations`, `ob-vopr-campaign`
+### 4. `T4-dual-mode-mutations-and-cli` (`depends-on: [T3-raft-consensus-and-read-index]`)
+- **Requirements**: `REQ-SIM-005`, `REQ-SIM-006`, `REQ-SIM-007`, `REQ-SIM-008`, `REQ-SIM-009`
+- **Scope**: `src/cluster/sim/`, `src/bin/hkvsim.rs`, `Cargo.toml`, `tests/`
+- **Obligations**: `ob-core-quorum-liveness-converged`, `ob-non-vacuous-faults-and-mutations`, `ob-vopr-actor-campaign`, `ob-vopr-raft-campaign`
 - **Deliverables**:
-  - Fault profiles `CityBreeze`, `RedDesert`, and `Radioactive` across `rf3-multi-az` (`RF=3`) and `rf5-multi-region` (`RF=5`).
-  - Two-phase Safety Chaos -> `heal_core` majority core-quorum liveness healing (`core_divergent_replicas == 0`, `post_heal_writes >= 1`, `post_heal_0rtt_reads >= 1` within contract-pinned `:max-heal-ms 1000` / `liveness_budget_ns = 1_000_000_000`).
-  - All 6 `VoprBugMutation` negative controls (`SkipRebootQuietGuard`, `SkipDirtySlotReadHold`, `ZeroClockDriftMargin`, `IgnoreWalChecksumCorruption`, `DropIdempotencyDedupOnFailover`, `ClearDirtySlotsOnDelayedLeaseReply`).
-  - Multi-seed campaign (`>= 72` seeds, `>= 25_000` explored states) and integration tests under `tests/`.
-- **Done when**: All 6 `(profile, topology)` cells pass with non-vacuous fault counts in `RedDesert`/`Radioactive` and all 6 mutations are deterministically caught within `<= 32` seeds.
+  - Implement all **6** Raft negative bug mutations (inspired by `replication.axl`/`admission.axl`):
+    1. `:raft-skip-up-to-date-vote-check` (matches `replication.axl:575` `bad-election`)
+    2. `:raft-commit-prior-term-without-current-entry` (Raft §5.4.2 Figure 8; distinct from `replication.axl:579` `bad-commit`, which drops majority)
+    3. `:raft-stale-leader-read-without-quorum` (drops heartbeat quorum; distinct from `replication.axl:584` `bad-read`, which drops `applied >= barrier`)
+    4. `:raft-ack-before-wal-persist` (acks before durable WAL; distinct from `replication.axl:588` `bad-ack`, which drops `applied` before write reply)
+    5. `:raft-ignore-wal-or-snapshot-corruption` (matches `replication.axl:592` `bad-restart`)
+    6. `:raft-drop-idempotency-dedup-on-failover`
+  - Two-phase Safety Chaos -> `heal_core` liveness convergence across all 12 `(backend, profile, rf)` cells within contract-pinned `:max-heal-ms 1000`.
+  - Dual-mode campaigns (`>= 72` seeds & `>= 12_500` states per backend) with non-vacuous fault counters in `RedDesert` and `Radioactive` for both backends.
+  - Extend `src/bin/hkvsim.rs` with `--backend {actor,raft,both}` (supporting `--seed`, `--profile`, `--seeds`, `--verify-replay`, `--verify-mutations`, `--emit-facts`).
+- **Done when**: All 12 `(backend, mutation)` pairs are deterministically caught within `1..=32` seeds, all 12 liveness cells converge within `1000ms`, and `hkvsim --backend both --verify-replay --verify-mutations` exits `0`.
 
-### 5. `T5-axiom-gate-and-cli` (`depends-on: [T4-liveness-and-bug-mutations]`)
-- **Requirements**: `REQ-SIM-008`
-- **Scope**: `src/bin/hkvsim.rs`, `Cargo.toml`, `symbolics/`, `specs/0011-vopr-failure-simulation/`
-- **Obligations**: `ob-vopr-verification-complete`, `fm-vopr-nemesis-0..11`
+### 5. `T5-dual-mode-axiom-gate-and-ui` (`depends-on: [T4-dual-mode-mutations-and-cli]`)
+- **Requirements**: `REQ-SIM-008`, `REQ-SIM-009`
+- **Scope**: `symbolics/`, `specs/0011-vopr-failure-simulation/`
+- **Obligations**: `ob-vopr-verification-complete`, `fm-vopr-nemesis-0..23`
 - **Deliverables**:
-  - `hkvsim` CLI (`--seed`, `--profile`, `--seeds`, `--verify-replay`, `--verify-mutations`, `--emit-facts`) including a regression seed for the `disk-fsync` `send_now` / sublease-renewal fix.
-  - **First** update `symbolics/run`'s Axiom `pin=` from `7ed8dcb6741b4d2d131e9a37cee5467e81fc21ae` to `b02cdeed6ab976862dba1df75456d29762a40030`, **then** wire `symbolics/models/vopr_simulation.axl` and `symbolics/probes/vopr_simulation.rs` into `symbolics/run gate`.
-  - Real `hkvsim` trace ingestion discharging `vopr_simulation_allow.axl` and passing `symbolics/run gate`.
-  - Standalone interactive HTML visualizer artifact for inspecting seeds, faults, leases, and WAL events.
+  - Update `symbolics/models/vopr_simulation.axl`, `symbolics/probes/vopr_simulation.rs`, and `symbolics/run gate` for dual-mode verification (`cluster-actor` + `cluster-raft`).
+  - Discharge `vopr_simulation_allow.axl` with real dual-mode `hkvsim --emit-facts` slices (bounded under Axiom's `max-nodes=20000` single-event limit).
+  - Verify `symbolics/run gate` exits `0` (confirming all 16 protected modules pass `architecture.edn`/`structure.edn`/`admission.axl` untouched).
+  - Update the standalone interactive HTML visualizer artifact to inspect both Actor leases and Raft election/commit/ReadIndex/snapshot traces.
 - **Done when**: `axiom agent-gate` returns `"verdict": "allow"` (`"decision": "approve"` under `--protocol claude-stop-hook`, exit `0`), `symbolics/run gate` exits `0`, and spec status advances to `Verified`.

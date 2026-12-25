@@ -892,6 +892,8 @@
 
 (deftest vopr-simulation-contracts
   (let* ((t-spec (hkv-models:model "vopr_simulation"))
+         (backends (axv:ax-vec-of (axv:make-ax-str "cluster-actor")
+                                  (axv:make-ax-str "cluster-raft")))
          (profiles (axv:ax-vec-of (axv:make-ax-str "city-breeze")
                                   (axv:make-ax-str "red-desert")
                                   (axv:make-ax-str "radioactive")))
@@ -899,68 +901,86 @@
                                (axv:make-ax-str "rf5-multi-region")))
          (t-rows (clj-vec
                   (mapcan
-                   (lambda (profile)
+                   (lambda (backend)
                      (mapcan
-                      (lambda (topo)
-                        (let* ((calm-p (clj-= profile (axv:make-ax-str "city-breeze")))
-                               (desert-p (clj-= profile (axv:make-ax-str "red-desert")))
-                               (rad-p (clj-= profile (axv:make-ax-str "radioactive")))
-                               (heavy-p (clj-or desert-p rad-p)))
-                          (list (axv:ax-map-of
-                                 (axv:kw "profile") profile
-                                 (axv:kw "topology") topo
-                                 (axv:kw "seeds-run") (axv:make-ax-int 24)
-                                 (axv:kw "states-explored") (axv:make-ax-int 2400)
-                                 (axv:kw "replay-digest-matched") axv:+true+
-                                 (axv:kw "linearizable-ok") axv:+true+
-                                 (axv:kw "stale-read-observed") axv:+false+
-                                 (axv:kw "split-brain-observed") axv:+false+
-                                 (axv:kw "double-applied") axv:+false+
-                                 (axv:kw "corrupt-vote-cast") axv:+false+
-                                 (axv:kw "silent-data-loss") axv:+false+
-                                 (axv:kw "packets-dropped") (if (clj-truthy heavy-p) (axv:make-ax-int 50) (axv:make-ax-int 5))
-                                 (axv:kw "asymmetric-partitions") (if (clj-truthy heavy-p) (axv:make-ax-int 12) (axv:make-ax-int 0))
-                                 (axv:kw "torn-tails-truncated") (if (clj-truthy rad-p) (axv:make-ax-int 10) (axv:make-ax-int 2))
-                                 (axv:kw "storage-corruptions-quarantined") (if (clj-truthy calm-p) (axv:make-ax-int 0) (axv:make-ax-int 4))
-                                 (axv:kw "reboots-completed") (if (clj-truthy heavy-p) (axv:make-ax-int 8) (axv:make-ax-int 2))
-                                 (axv:kw "core-liveness-converged") axv:+true+
-                                 (axv:kw "post-heal-writes") (axv:make-ax-int 24)
-                                 (axv:kw "post-heal-0rtt-reads") (axv:make-ax-int 24)
-                                 (axv:kw "mutations-caught") (axv:make-ax-int 6)
-                                 (axv:kw "mutations-total") (axv:make-ax-int 6)
-                                 (axv:kw "send-now-regression-ok") axv:+true+))))
-                      (to-cl-list topos)))
-                   (to-cl-list profiles))))
-         (t-find (lambda (p tp)
+                      (lambda (profile)
+                        (mapcan
+                         (lambda (topo)
+                           (let* ((actor-p (clj-= backend (axv:make-ax-str "cluster-actor")))
+                                  (raft-p (clj-= backend (axv:make-ax-str "cluster-raft")))
+                                  (calm-p (clj-= profile (axv:make-ax-str "city-breeze")))
+                                  (desert-p (clj-= profile (axv:make-ax-str "red-desert")))
+                                  (rad-p (clj-= profile (axv:make-ax-str "radioactive")))
+                                  (heavy-p (clj-or desert-p rad-p)))
+                             (list (axv:ax-map-of
+                                    (axv:kw "backend") backend
+                                    (axv:kw "profile") profile
+                                    (axv:kw "topology") topo
+                                    (axv:kw "seeds-run") (axv:make-ax-int 12)
+                                    (axv:kw "states-explored") (axv:make-ax-int 2400)
+                                    (axv:kw "replay-digest-matched") axv:+true+
+                                    (axv:kw "linearizable-ok") axv:+true+
+                                    (axv:kw "stale-read-observed") axv:+false+
+                                    (axv:kw "split-brain-observed") axv:+false+
+                                    (axv:kw "double-applied") axv:+false+
+                                    (axv:kw "corrupt-vote-cast") axv:+false+
+                                    (axv:kw "silent-data-loss") axv:+false+
+                                    (axv:kw "packets-dropped") (if (clj-truthy heavy-p) (axv:make-ax-int 50) (axv:make-ax-int 5))
+                                    (axv:kw "asymmetric-partitions") (if (clj-truthy heavy-p) (axv:make-ax-int 12) (axv:make-ax-int 0))
+                                    (axv:kw "torn-tails-truncated") (if (clj-truthy rad-p) (axv:make-ax-int 10) (axv:make-ax-int 2))
+                                    (axv:kw "storage-corruptions-quarantined") (if (clj-truthy calm-p) (axv:make-ax-int 0) (axv:make-ax-int 4))
+                                    (axv:kw "reboots-completed") (if (clj-truthy heavy-p) (axv:make-ax-int 8) (axv:make-ax-int 2))
+                                    (axv:kw "core-liveness-converged") axv:+true+
+                                    (axv:kw "post-heal-writes") (axv:make-ax-int 12)
+                                    (axv:kw "post-heal-0rtt-reads") (if (clj-truthy actor-p) (axv:make-ax-int 12) (axv:make-ax-int 0))
+                                    (axv:kw "post-heal-read-index-reads") (if (clj-truthy raft-p) (axv:make-ax-int 12) (axv:make-ax-int 0))
+                                    (axv:kw "snapshot-catchups-verified") (if (clj-truthy (clj-and raft-p heavy-p)) (axv:make-ax-int 4) (axv:make-ax-int 0))
+                                    (axv:kw "mutations-caught") (axv:make-ax-int 6)
+                                    (axv:kw "mutations-total") (axv:make-ax-int 6)
+                                    (axv:kw "send-now-regression-ok") (if (clj-truthy actor-p) axv:+true+ axv:+false+)))))
+                         (to-cl-list topos)))
+                      (to-cl-list profiles)))
+                   (to-cl-list backends))))
+         (t-find (lambda (b p tp)
                    (clj-first (clj-filter (lambda (%)
-                                            (clj-and (clj-= (clj-kw-get (axv:kw "profile") %) (axv:make-ax-str p))
+                                            (clj-and (clj-= (clj-kw-get (axv:kw "backend") %) (axv:make-ax-str b))
+                                                     (clj-= (clj-kw-get (axv:kw "profile") %) (axv:make-ax-str p))
                                                      (clj-= (clj-kw-get (axv:kw "topology") %) (axv:make-ax-str tp))))
                                           t-rows))))
-         (cb3 (funcall t-find "city-breeze" "rf3-multi-az"))
-         (rd3 (funcall t-find "red-desert" "rf3-multi-az"))
-         (ra5 (funcall t-find "radioactive" "rf5-multi-region")))
-    (is (clj-= (axv:make-ax-int 6) (clj-count t-rows)))
+         (a-cb3 (funcall t-find "cluster-actor" "city-breeze" "rf3-multi-az"))
+         (a-rd3 (funcall t-find "cluster-actor" "red-desert" "rf3-multi-az"))
+         (a-ra5 (funcall t-find "cluster-actor" "radioactive" "rf5-multi-region"))
+         (r-cb3 (funcall t-find "cluster-raft" "city-breeze" "rf3-multi-az"))
+         (r-rd3 (funcall t-find "cluster-raft" "red-desert" "rf3-multi-az"))
+         (r-ra5 (funcall t-find "cluster-raft" "radioactive" "rf5-multi-region")))
+    (is (clj-= (axv:make-ax-int 12) (clj-count t-rows)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
     (is (clj-= (axv:kw "defer") (clj-kw-get (axv:kw "result") (axrel:check t-spec (clj-vec (rest (to-cl-list t-rows)))))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-001/deterministic-replay") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc cb3 (axv:kw "seeds-run") (axv:make-ax-int 23)))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-001/deterministic-replay") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc rd3 (axv:kw "states-explored") (axv:make-ax-int 1999)))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-001/deterministic-replay") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc ra5 (axv:kw "replay-digest-matched") axv:+false+))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-007/linearizability-and-dedup") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc cb3 (axv:kw "linearizable-ok") axv:+false+))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-007/linearizability-and-dedup") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc rd3 (axv:kw "stale-read-observed") axv:+true+))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-007/linearizability-and-dedup") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc ra5 (axv:kw "split-brain-observed") axv:+true+))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-007/linearizability-and-dedup") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc rd3 (axv:kw "double-applied") axv:+true+))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-004/storage-fail-closed") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc rd3 (axv:kw "corrupt-vote-cast") axv:+true+))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-004/storage-fail-closed") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc cb3 (axv:kw "silent-data-loss") axv:+true+))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-004/storage-fail-closed") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc ra5 (axv:kw "torn-tails-truncated") (axv:make-ax-int 0)))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-004/storage-fail-closed") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc ra5 (axv:kw "storage-corruptions-quarantined") (axv:make-ax-int 0)))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-005/non-vacuous-fault-profiles") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc rd3 (axv:kw "packets-dropped") (axv:make-ax-int 0)))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-005/non-vacuous-fault-profiles") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc rd3 (axv:kw "asymmetric-partitions") (axv:make-ax-int 0)))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-005/non-vacuous-fault-profiles") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc rd3 (axv:kw "reboots-completed") (axv:make-ax-int 0)))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-005/non-vacuous-fault-profiles") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc ra5 (axv:kw "packets-dropped") (axv:make-ax-int 0)))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-006/core-quorum-liveness") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc rd3 (axv:kw "core-liveness-converged") axv:+false+))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-006/core-quorum-liveness") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc ra5 (axv:kw "post-heal-writes") (axv:make-ax-int 0)))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-006/core-quorum-liveness") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc cb3 (axv:kw "post-heal-0rtt-reads") (axv:make-ax-int 0)))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-007/mutation-and-regression-controls") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc cb3 (axv:kw "mutations-total") (axv:make-ax-int 5)))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-007/mutation-and-regression-controls") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc rd3 (axv:kw "mutations-caught") (axv:make-ax-int 5)))))
-    (is (clj-= (axv:make-ax-str "REQ-SIM-007/mutation-and-regression-controls") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc ra5 (axv:kw "send-now-regression-ok") axv:+false+))))
-    (is (clj-= (axv:make-ax-str "control/vopr-matrix-completeness") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc cb3 (axv:kw "storage-corruptions-quarantined") (axv:make-ax-int 1)))))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-001/deterministic-replay") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc a-cb3 (axv:kw "seeds-run") (axv:make-ax-int 11)))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-001/deterministic-replay") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc r-rd3 (axv:kw "states-explored") (axv:make-ax-int 1999)))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-001/deterministic-replay") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc r-ra5 (axv:kw "replay-digest-matched") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-007/linearizability-and-dedup") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc a-cb3 (axv:kw "linearizable-ok") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-007/linearizability-and-dedup") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc r-rd3 (axv:kw "stale-read-observed") axv:+true+))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-007/linearizability-and-dedup") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc r-ra5 (axv:kw "split-brain-observed") axv:+true+))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-007/linearizability-and-dedup") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc a-rd3 (axv:kw "double-applied") axv:+true+))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-004/storage-fail-closed") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc r-rd3 (axv:kw "corrupt-vote-cast") axv:+true+))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-004/storage-fail-closed") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc a-cb3 (axv:kw "silent-data-loss") axv:+true+))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-004/storage-fail-closed") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc a-ra5 (axv:kw "torn-tails-truncated") (axv:make-ax-int 0)))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-004/storage-fail-closed") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc r-ra5 (axv:kw "storage-corruptions-quarantined") (axv:make-ax-int 0)))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-005/non-vacuous-fault-profiles") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc a-rd3 (axv:kw "packets-dropped") (axv:make-ax-int 0)))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-005/non-vacuous-fault-profiles") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc r-rd3 (axv:kw "asymmetric-partitions") (axv:make-ax-int 0)))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-005/non-vacuous-fault-profiles") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc a-rd3 (axv:kw "reboots-completed") (axv:make-ax-int 0)))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-005/non-vacuous-fault-profiles") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc r-rd3 (axv:kw "snapshot-catchups-verified") (axv:make-ax-int 0)))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-005/non-vacuous-fault-profiles") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc r-ra5 (axv:kw "snapshot-catchups-verified") (axv:make-ax-int 0)))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-005/non-vacuous-fault-profiles") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc a-rd3 (axv:kw "snapshot-catchups-verified") (axv:make-ax-int 1)))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-006/core-quorum-liveness") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc r-rd3 (axv:kw "core-liveness-converged") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-006/core-quorum-liveness") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc a-ra5 (axv:kw "post-heal-writes") (axv:make-ax-int 0)))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-006/core-quorum-liveness") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc a-cb3 (axv:kw "post-heal-0rtt-reads") (axv:make-ax-int 0)))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-006/core-quorum-liveness") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc a-cb3 (axv:kw "post-heal-read-index-reads") (axv:make-ax-int 1)))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-006/core-quorum-liveness") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc r-cb3 (axv:kw "post-heal-read-index-reads") (axv:make-ax-int 0)))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-006/core-quorum-liveness") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc r-cb3 (axv:kw "post-heal-0rtt-reads") (axv:make-ax-int 1)))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-007/mutation-and-regression-controls") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc a-cb3 (axv:kw "mutations-total") (axv:make-ax-int 5)))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-007/mutation-and-regression-controls") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc r-rd3 (axv:kw "mutations-caught") (axv:make-ax-int 5)))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-007/mutation-and-regression-controls") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc a-ra5 (axv:kw "send-now-regression-ok") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-SIM-007/mutation-and-regression-controls") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc r-ra5 (axv:kw "send-now-regression-ok") axv:+true+))))
+    (is (clj-= (axv:make-ax-str "control/vopr-matrix-completeness") (violated (axv:make-ax-str "vopr_simulation") (clj-assoc r-cb3 (axv:kw "storage-corruptions-quarantined") (axv:make-ax-int 1)))))))

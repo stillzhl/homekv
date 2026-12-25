@@ -1,20 +1,36 @@
 //! `hkvsim` — Deterministic VOPR-style failure simulator CLI for HomeKV.
+//!
+//! Supports both `cluster-actor` and `cluster-raft` replication backends,
+//! compiling cleanly with a clear error message in `single-node` builds.
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::Parser;
-use homekv::cluster::actor::sim::{
-    emit_axiom_jsonl_facts, run_campaign, run_presend_fsync_regression, run_simulation,
-    verify_all_mutations, MutationCatchResult, SimConfig, VoprProfile, VoprRunReport, VoprTopology,
-};
+#[cfg(any(feature = "cluster-actor", feature = "cluster-raft"))]
+use std::path::PathBuf;
 
+#[cfg(any(feature = "cluster-actor", feature = "cluster-raft"))]
+use clap::Parser;
+#[cfg(any(feature = "cluster-actor", feature = "cluster-raft"))]
+use homekv::cluster::sim::{
+    dispatch_simulation, emit_axiom_jsonl_facts, MutationCatchResult, SimConfig, VoprBackendMode,
+    VoprProfile, VoprRunReport, VoprTopology,
+};
+#[cfg(feature = "cluster-actor")]
+use homekv::cluster::sim::{run_campaign, run_presend_fsync_regression, verify_all_mutations};
+#[cfg(feature = "cluster-raft")]
+use homekv::cluster::sim::{run_raft_campaign, verify_all_raft_mutations};
+
+#[cfg(any(feature = "cluster-actor", feature = "cluster-raft"))]
 #[derive(Parser, Debug)]
 #[command(
     name = "hkvsim",
-    about = "Deterministic single-threaded VOPR failure simulator for HomeKV cluster-actor"
+    about = "Deterministic single-threaded VOPR failure simulator for HomeKV (cluster-actor & cluster-raft)"
 )]
 struct Args {
+    /// Backend mode: cluster-actor, cluster-raft, or all (runs every compiled backend).
+    #[arg(long, default_value = "all")]
+    backend: String,
+
     /// Starting u64 seed for simulation replay or campaign sweeps.
     #[arg(long, default_value_t = 1)]
     seed: u64,
@@ -27,7 +43,7 @@ struct Args {
     #[arg(long, default_value = "rf3-multi-az")]
     topology: String,
 
-    /// Total number of seeds to run (when > 1 and profile/topology=all, sweeps all 6 cells).
+    /// Total number of seeds per backend (when profile/topology=all, sweeps all 6 cells).
     #[arg(long, default_value_t = 1)]
     seeds: usize,
 
@@ -35,7 +51,7 @@ struct Args {
     #[arg(long, default_value_t = false)]
     verify_replay: bool,
 
-    /// Sweep all 6 negative-control VoprBugMutations and assert oracle catches all.
+    /// Sweep all compiled negative-control mutations (6 Actor and/or 6 Raft) and assert all caught.
     #[arg(long, default_value_t = false)]
     verify_mutations: bool,
 
@@ -43,7 +59,7 @@ struct Args {
     #[arg(long, default_value_t = 32)]
     max_mutation_seeds: usize,
 
-    /// Also run the disk-fsync pre-send delay regression check (S4).
+    /// Also run the disk-fsync pre-send delay regression check (S4, cluster-actor).
     #[arg(long, default_value_t = false)]
     verify_fsync_regression: bool,
 
@@ -58,8 +74,22 @@ struct Args {
     /// Write full JSON run report(s) including timeline trace events (for HTML visualizer).
     #[arg(long)]
     emit_trace_json: Option<PathBuf>,
+
+    /// Print machine-readable JSON summary to stdout.
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
+#[cfg(not(any(feature = "cluster-actor", feature = "cluster-raft")))]
+fn main() -> ExitCode {
+    eprintln!(
+        "hkvsim requires at least one distributed backend feature enabled \
+         (`--features cluster-actor` and/or `--features cluster-raft`)."
+    );
+    ExitCode::FAILURE
+}
+
+#[cfg(any(feature = "cluster-actor", feature = "cluster-raft"))]
 fn main() -> ExitCode {
     let args = Args::parse();
     match execute(&args) {
@@ -71,180 +101,181 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(any(feature = "cluster-actor", feature = "cluster-raft"))]
+fn resolve_backends(raw: &str) -> Result<Vec<VoprBackendMode>, String> {
+    if raw == "all" {
+        let modes = VoprBackendMode::compiled_modes();
+        if modes.is_empty() {
+            return Err("no distributed backend features compiled".into());
+        }
+        Ok(modes)
+    } else {
+        Ok(vec![VoprBackendMode::parse_cli(raw)?])
+    }
+}
+
+#[cfg(any(feature = "cluster-actor", feature = "cluster-raft"))]
 fn execute(args: &Args) -> Result<(), String> {
+    let backends = resolve_backends(&args.backend)?;
     let emit_trace = args.emit_trace_json.is_some();
     let mut reports: Vec<VoprRunReport> = Vec::new();
+    let mut mutations: Vec<MutationCatchResult> = Vec::new();
+    let mut failures = 0usize;
 
-    if args.profile == "all" || args.topology == "all" {
-        let per_cell = (args.seeds / 6).max(1);
-        if emit_trace {
-            for (p_idx, &profile) in VoprProfile::ALL.iter().enumerate() {
-                for (t_idx, &topology) in VoprTopology::ALL.iter().enumerate() {
-                    for s in 0..per_cell {
-                        let seed =
-                            args.seed + (p_idx as u64) * 1_000 + (t_idx as u64) * 100 + (s as u64);
-                        let mut cfg = SimConfig::new(seed, profile, topology);
-                        cfg.fsync = args.fsync;
-                        cfg.enable_trace_events = true;
-                        reports.push(run_simulation(cfg)?);
-                    }
+    for &backend in &backends {
+        let mut b_reports = run_backend_reports(args, backend, emit_trace)?;
+        if args.verify_replay {
+            verify_backend_replay(args, backend, &b_reports)?;
+        }
+
+        let mut b_failures = 0usize;
+        let mut b_states = 0u64;
+        let mut b_ops = 0u64;
+        let mut b_drops = 0u64;
+        let mut b_asym = 0u64;
+        let mut b_torn = 0u64;
+        let mut b_corrupt = 0u64;
+        let mut b_0rtt_backup = 0u64;
+        let mut b_ri_reads = 0u64;
+        let mut b_snap_catchups = 0u64;
+
+        for r in &b_reports {
+            b_states += r.states_explored;
+            b_ops += r.ops_completed;
+            b_drops += r.packets_dropped;
+            b_asym += r.asymmetric_partitions;
+            b_torn += r.torn_tails_truncated;
+            b_corrupt += r.permanent_corruptions;
+            b_0rtt_backup += r.backup_0rtt_reads;
+            b_ri_reads += r.raft_read_index_reads;
+            b_snap_catchups += r.raft_snapshot_catchups;
+            if !r.passed() {
+                b_failures += 1;
+                eprintln!(
+                    "FAIL backend={} seed={} profile={} topo={} violations={} healed={}",
+                    r.backend,
+                    r.seed,
+                    r.profile,
+                    r.topology,
+                    r.violations.len(),
+                    r.liveness.healed
+                );
+                for v in &r.violations {
+                    eprintln!(
+                        "  [tick {} @ {}ns] {}: {}",
+                        v.tick, v.global_ns, v.category, v.detail
+                    );
                 }
             }
-        } else {
-            reports = run_campaign(per_cell, args.seed, args.fsync)?;
         }
-    } else {
-        let profile = VoprProfile::parse_cli(&args.profile)?;
-        let topology = VoprTopology::parse_cli(&args.topology)?;
-        for s in 0..args.seeds.max(1) {
-            let seed = args.seed + (s as u64);
-            let mut cfg = SimConfig::new(seed, profile, topology);
-            cfg.fsync = args.fsync;
-            cfg.enable_trace_events = emit_trace;
-            let report = run_simulation(cfg.clone())?;
-            if args.verify_replay {
-                let second = run_simulation(cfg)?;
-                if report.replay_digest != second.replay_digest || report.ticks != second.ticks {
-                    return Err(format!(
-                        "replay mismatch seed={seed}: run1=({}, {}) run2=({}, {})",
-                        report.replay_digest, report.ticks, second.replay_digest, second.ticks
-                    ));
-                }
-            }
-            reports.push(report);
-        }
-    }
+        failures += b_failures;
 
-    if args.verify_replay && (args.profile == "all" || args.topology == "all") {
-        for r in &reports {
-            let profile = VoprProfile::parse_cli(&r.profile)?;
-            let topology = VoprTopology::parse_cli(&r.topology)?;
-            let mut cfg = SimConfig::new(r.seed, profile, topology);
-            cfg.fsync = args.fsync;
-            let second = run_simulation(cfg)?;
-            if r.replay_digest != second.replay_digest || r.ticks != second.ticks {
-                return Err(format!(
-                    "replay mismatch seed={} profile={} topo={}: run1=({}, {}) run2=({}, {})",
+        if !args.json {
+            println!(
+                "hkvsim [{}]: runs={} passed={} failed={} states={} ops_completed={} backup_0rtt_reads={} read_index_reads={} snap_catchups={} drops={} asym_parts={} torn_truncated={} permanent_corrupts={} replay_verified={}",
+                backend.as_cli_name(),
+                b_reports.len(),
+                b_reports.len() - b_failures,
+                b_failures,
+                b_states,
+                b_ops,
+                b_0rtt_backup,
+                b_ri_reads,
+                b_snap_catchups,
+                b_drops,
+                b_asym,
+                b_torn,
+                b_corrupt,
+                args.verify_replay
+            );
+            if b_reports.len() == 1 {
+                let r = &b_reports[0];
+                println!(
+                    "  seed={} profile={} topo={} digest={} ticks={} states={} heal_ms={} divergent={} post_heal_writes={} post_heal_0rtt_reads={} post_heal_ri_reads={} wal_snaps={} wal_compactions={}",
                     r.seed,
                     r.profile,
                     r.topology,
                     r.replay_digest,
                     r.ticks,
-                    second.replay_digest,
-                    second.ticks
-                ));
-            }
-        }
-    }
-
-    let mut failures = 0usize;
-    let mut total_states = 0u64;
-    let mut total_ops = 0u64;
-    let mut total_drops = 0u64;
-    let mut total_asym = 0u64;
-    let mut total_torn = 0u64;
-    let mut total_corrupt = 0u64;
-    let mut total_0rtt_backup = 0u64;
-
-    for r in &reports {
-        total_states += r.states_explored;
-        total_ops += r.ops_completed;
-        total_drops += r.packets_dropped;
-        total_asym += r.asymmetric_partitions;
-        total_torn += r.torn_tails_truncated;
-        total_corrupt += r.permanent_corruptions;
-        total_0rtt_backup += r.backup_0rtt_reads;
-        if !r.passed() {
-            failures += 1;
-            eprintln!(
-                "FAIL seed={} profile={} topo={} violations={} healed={}",
-                r.seed,
-                r.profile,
-                r.topology,
-                r.violations.len(),
-                r.liveness.healed
-            );
-            for v in &r.violations {
-                eprintln!(
-                    "  [tick {} @ {}ns] {}: {}",
-                    v.tick, v.global_ns, v.category, v.detail
+                    r.states_explored,
+                    r.liveness.heal_elapsed_ms,
+                    r.liveness.core_divergent_replicas,
+                    r.liveness.post_heal_writes,
+                    r.liveness.post_heal_0rtt_reads,
+                    r.post_heal_read_index_reads,
+                    r.wal_snapshots_saved,
+                    r.wal_compactions,
                 );
             }
         }
+
+        reports.append(&mut b_reports);
     }
 
-    println!(
-        "hkvsim campaign: runs={} passed={} failed={} states={} ops_completed={} backup_0rtt_reads={} drops={} asym_parts={} torn_truncated={} permanent_corrupts={} replay_verified={}",
-        reports.len(),
-        reports.len() - failures,
-        failures,
-        total_states,
-        total_ops,
-        total_0rtt_backup,
-        total_drops,
-        total_asym,
-        total_torn,
-        total_corrupt,
-        args.verify_replay
-    );
-    if reports.len() == 1 {
-        let r = &reports[0];
-        println!(
-            "  seed={} profile={} topo={} digest={} ticks={} states={} heal_ms={} divergent={} post_heal_writes={} post_heal_0rtt_reads={} wal_segs_saved={} wal_compactions={} lease_samples={} reboot_samples={}",
-            r.seed,
-            r.profile,
-            r.topology,
-            r.replay_digest,
-            r.ticks,
-            r.states_explored,
-            r.liveness.heal_elapsed_ms,
-            r.liveness.core_divergent_replicas,
-            r.liveness.post_heal_writes,
-            r.liveness.post_heal_0rtt_reads,
-            r.wal_snapshots_saved,
-            r.wal_compactions,
-            r.lease_samples.len(),
-            r.reboot_samples.len()
-        );
-    }
-
-    let mut mutations: Vec<MutationCatchResult> = Vec::new();
     if args.verify_mutations {
-        mutations = verify_all_mutations(args.max_mutation_seeds)?;
-        for m in &mutations {
-            println!(
-                "  mutation {:42} caught={} seeds={} catch_seed={:?} category={:?}",
-                m.mutation_name, m.caught, m.seeds_to_catch, m.catch_seed, m.violation_category
-            );
-            if !m.caught {
-                failures += 1;
+        for &backend in &backends {
+            let b_muts = run_backend_mutations(backend, args.max_mutation_seeds)?;
+            for m in &b_muts {
+                if !args.json {
+                    println!(
+                        "  mutation [{}] {:44} caught={} seeds={} catch_seed={:?} category={:?}",
+                        backend.as_cli_name(),
+                        m.mutation_name,
+                        m.caught,
+                        m.seeds_to_catch,
+                        m.catch_seed,
+                        m.violation_category
+                    );
+                }
+                if !m.caught {
+                    failures += 1;
+                }
+            }
+            mutations.extend(b_muts);
+        }
+    }
+
+    #[cfg_attr(not(feature = "cluster-actor"), allow(unused_mut))]
+    let mut fsync_ok: Option<bool> = None;
+    if args.verify_fsync_regression {
+        #[cfg(feature = "cluster-actor")]
+        if backends.contains(&VoprBackendMode::Actor) {
+            let fsync_rep = run_presend_fsync_regression(args.seed)?;
+            let passed = fsync_rep.passed()
+                && fsync_rep.backup_0rtt_reads > 0
+                && fsync_rep.lease_renewals > 0;
+            fsync_ok = Some(passed);
+            if !args.json {
+                println!(
+                    "  fsync_s4_regression [actor] seed={} passed={} presend_delays={} lease_renewals={} backup_0rtt_reads={} lease_samples={}",
+                    fsync_rep.seed,
+                    fsync_rep.passed(),
+                    fsync_rep.presend_fsync_delays,
+                    fsync_rep.lease_renewals,
+                    fsync_rep.backup_0rtt_reads,
+                    fsync_rep.lease_samples.len()
+                );
+            }
+            if !passed {
+                return Err("fsync S4 regression failed".into());
             }
         }
-    }
-
-    if args.verify_fsync_regression {
-        let fsync_rep = run_presend_fsync_regression(args.seed)?;
-        println!(
-            "  fsync_s4_regression seed={} passed={} presend_delays={} lease_renewals={} backup_0rtt_reads={} lease_samples={}",
-            fsync_rep.seed,
-            fsync_rep.passed(),
-            fsync_rep.presend_fsync_delays,
-            fsync_rep.lease_renewals,
-            fsync_rep.backup_0rtt_reads,
-            fsync_rep.lease_samples.len()
-        );
-        if !fsync_rep.passed() || fsync_rep.backup_0rtt_reads == 0 || fsync_rep.lease_renewals == 0
-        {
-            return Err("fsync S4 regression failed".into());
+        #[cfg(not(feature = "cluster-actor"))]
+        if !args.json {
+            println!("  fsync_s4_regression skipped (cluster-actor not enabled in this build)");
         }
     }
 
+    let mut emitted_fact_lines: Option<usize> = None;
     if let Some(path) = &args.emit_facts {
         let lines = emit_axiom_jsonl_facts(&reports, &mutations, path)?;
-        println!(
-            "  emitted {lines} Axiom JSONL fact tuples to {}",
-            path.display()
-        );
+        emitted_fact_lines = Some(lines);
+        if !args.json {
+            println!(
+                "  emitted {lines} Axiom JSONL fact tuples to {}",
+                path.display()
+            );
+        }
     }
 
     if let Some(path) = &args.emit_trace_json {
@@ -262,12 +293,152 @@ fn execute(args: &Args) -> Result<(), String> {
             .map_err(|e| format!("serialize trace json: {e}"))?;
         std::fs::write(path, text)
             .map_err(|e| format!("write trace json {}: {e}", path.display()))?;
-        println!("  emitted trace JSON to {}", path.display());
+        if !args.json {
+            println!("  emitted trace JSON to {}", path.display());
+        }
+    }
+
+    if args.json {
+        let summary = serde_json::json!({
+            "backends": backends.iter().map(|b| b.as_cli_name()).collect::<Vec<_>>(),
+            "runs": reports.len(),
+            "failures": failures,
+            "states_explored": reports.iter().map(|r| r.states_explored).sum::<u64>(),
+            "mutations_total": mutations.len(),
+            "mutations_caught": mutations.iter().filter(|m| m.caught).count(),
+            "fsync_s4_passed": fsync_ok,
+            "emitted_fact_lines": emitted_fact_lines,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary)
+                .map_err(|e| format!("serialize json summary: {e}"))?
+        );
     }
 
     if failures > 0 {
         Err(format!("{failures} simulation/mutation failure(s)"))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(any(feature = "cluster-actor", feature = "cluster-raft"))]
+fn run_backend_reports(
+    args: &Args,
+    backend: VoprBackendMode,
+    emit_trace: bool,
+) -> Result<Vec<VoprRunReport>, String> {
+    if args.profile == "all" || args.topology == "all" {
+        let per_cell = (args.seeds / 6).max(1);
+        if emit_trace {
+            let mut out = Vec::with_capacity(per_cell * 6);
+            for (p_idx, &profile) in VoprProfile::ALL.iter().enumerate() {
+                for (t_idx, &topology) in VoprTopology::ALL.iter().enumerate() {
+                    for s in 0..per_cell {
+                        let seed =
+                            args.seed + (p_idx as u64) * 1_000 + (t_idx as u64) * 100 + (s as u64);
+                        let mut cfg = SimConfig::with_backend(seed, backend, profile, topology);
+                        cfg.fsync = args.fsync;
+                        cfg.enable_trace_events = true;
+                        out.push(dispatch_simulation(cfg)?);
+                    }
+                }
+            }
+            Ok(out)
+        } else {
+            match backend {
+                VoprBackendMode::Actor => {
+                    #[cfg(feature = "cluster-actor")]
+                    {
+                        run_campaign(per_cell, args.seed, args.fsync)
+                    }
+                    #[cfg(not(feature = "cluster-actor"))]
+                    {
+                        Err("cluster-actor not enabled".into())
+                    }
+                }
+                VoprBackendMode::Raft => {
+                    #[cfg(feature = "cluster-raft")]
+                    {
+                        run_raft_campaign(per_cell, args.seed)
+                    }
+                    #[cfg(not(feature = "cluster-raft"))]
+                    {
+                        Err("cluster-raft not enabled".into())
+                    }
+                }
+            }
+        }
+    } else {
+        let profile = VoprProfile::parse_cli(&args.profile)?;
+        let topology = VoprTopology::parse_cli(&args.topology)?;
+        let mut out = Vec::with_capacity(args.seeds.max(1));
+        for s in 0..args.seeds.max(1) {
+            let seed = args.seed + (s as u64);
+            let mut cfg = SimConfig::with_backend(seed, backend, profile, topology);
+            cfg.fsync = args.fsync;
+            cfg.enable_trace_events = emit_trace;
+            out.push(dispatch_simulation(cfg)?);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(any(feature = "cluster-actor", feature = "cluster-raft"))]
+fn verify_backend_replay(
+    args: &Args,
+    backend: VoprBackendMode,
+    reports: &[VoprRunReport],
+) -> Result<(), String> {
+    for r in reports {
+        let profile = VoprProfile::parse_cli(&r.profile)?;
+        let topology = VoprTopology::parse_cli(&r.topology)?;
+        let mut cfg = SimConfig::with_backend(r.seed, backend, profile, topology);
+        cfg.fsync = args.fsync;
+        let second = dispatch_simulation(cfg)?;
+        if r.replay_digest != second.replay_digest || r.ticks != second.ticks {
+            return Err(format!(
+                "replay mismatch backend={} seed={} profile={} topo={}: run1=({}, {}) run2=({}, {})",
+                backend.as_cli_name(),
+                r.seed,
+                r.profile,
+                r.topology,
+                r.replay_digest,
+                r.ticks,
+                second.replay_digest,
+                second.ticks
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "cluster-actor", feature = "cluster-raft"))]
+fn run_backend_mutations(
+    backend: VoprBackendMode,
+    max_seeds: usize,
+) -> Result<Vec<MutationCatchResult>, String> {
+    match backend {
+        VoprBackendMode::Actor => {
+            #[cfg(feature = "cluster-actor")]
+            {
+                verify_all_mutations(max_seeds)
+            }
+            #[cfg(not(feature = "cluster-actor"))]
+            {
+                Err("cluster-actor not enabled".into())
+            }
+        }
+        VoprBackendMode::Raft => {
+            #[cfg(feature = "cluster-raft")]
+            {
+                verify_all_raft_mutations(max_seeds)
+            }
+            #[cfg(not(feature = "cluster-raft"))]
+            {
+                Err("cluster-raft not enabled".into())
+            }
+        }
     }
 }

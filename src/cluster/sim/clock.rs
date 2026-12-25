@@ -8,8 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::cluster::actor::consensus::{DEFAULT_CLOCK_DRIFT_GUARD, DEFAULT_LEASE_DURATION};
-use crate::cluster::actor::sim::prng::SimPrng;
+use crate::cluster::sim::prng::SimPrng;
 use crate::cluster::types::ClusterNodeId;
 use crate::data_model::Clock;
 
@@ -23,10 +22,10 @@ pub const MIN_RATE_PPM: u32 = 950_000;
 pub const MAX_RATE_PPM: u32 = 1_050_000;
 
 /// Default lease duration in milliseconds (`L = 120ms`).
-pub const DEFAULT_LEASE_MS: u64 = DEFAULT_LEASE_DURATION.as_millis() as u64;
+pub const DEFAULT_LEASE_MS: u64 = 120;
 
 /// Default drift guard in milliseconds (`DELTA = 15ms`).
-pub const DEFAULT_DRIFT_MS: u64 = DEFAULT_CLOCK_DRIFT_GUARD.as_millis() as u64;
+pub const DEFAULT_DRIFT_MS: u64 = 15;
 
 /// Align a nanosecond timestamp down to a microsecond boundary.
 pub const fn align_floor_us_ns(ns: u64) -> u64 {
