@@ -4,7 +4,7 @@
 (defpackage #:homekv.symbolics.models
   (:nicknames #:hkv-models)
   (:use #:cl)
-  (:export #:*here* #:*models* #:data #:check-all #:ids #:decide #:report))
+  (:export #:*here* #:*models* #:data #:model #:check-all #:ids #:decide #:report))
 
 (in-package #:homekv.symbolics.models)
 
@@ -16,12 +16,15 @@
     "wal" "corruption" "recovery_ops" "data_model" "shard_engine"
     "replicated_data" "deterministic_ttl" "idempotency_and_metrics"
     "protocol_v2_wire" "protocol_v2_ingress" "client_sdk" "client_e2e"
-    "actor_cluster"))
+    "actor_cluster" "vopr_simulation"))
 
 (defun model-path (name)
   (merge-pathnames (make-pathname :directory '(:relative "models")
                                   :name name
-                                  :type (if (string= name "client_e2e") "axl" "edn"))
+                                  :type (if (member name '("client_e2e" "vopr_simulation")
+                                                    :test #'string=)
+                                            "axl"
+                                            "edn"))
                    *here*))
 
 (defun observation-path (dir name)

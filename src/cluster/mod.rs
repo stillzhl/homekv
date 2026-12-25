@@ -22,6 +22,9 @@ pub mod raft_backend;
 #[cfg(feature = "cluster-actor")]
 pub mod actor;
 
+#[cfg(any(feature = "cluster-actor", feature = "cluster-raft"))]
+pub mod sim;
+
 pub use traits::{ClusterIngressNode, ShardRouteJudge};
 pub use types::{
     ClusterBackendKind, ClusterNodeId, PlacementEpoch, RouteDecision, RouteRedirect,

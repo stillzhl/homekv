@@ -3,7 +3,7 @@
 ;;; missing-evidence rules, violation aggregators, and helper rules).
 
 (defmacro defhomekv-formal-migration-harness [project-id events]
-  (let [axiom-pin "25a1259a8d92abc0538efb124935bc217164795f"
+  (let [axiom-pin "b02cdeed6ab976862dba1df75456d29762a40030"
         z3-pin "4.13.3"
         frame-sha "sha256:a2863fed060cba7a40238740ebba704275778439e619ddb907b0c49e33dbb2ba"
         frame-guards 4
@@ -370,11 +370,11 @@
               :facts [[:relation/suite-audit "migration-1"]
                       [:relation-suite-id "homekv-relations"]
                       [:relation-suite-check "homekv-relations" "0000000000000000000000000000000000000000" 18 306 :allow]
-                      [:relation-suite-check "homekv-relations" "25a1259a8d92abc0538efb124935bc217164795f" 17 306 :allow]
-                      [:relation-suite-check "homekv-relations" "25a1259a8d92abc0538efb124935bc217164795f" 18 305 :allow]
-                      [:relation-suite-check "homekv-relations" "25a1259a8d92abc0538efb124935bc217164795f" 18 306 :deny]
+                      [:relation-suite-check "homekv-relations" "b02cdeed6ab976862dba1df75456d29762a40030" 17 306 :allow]
+                      [:relation-suite-check "homekv-relations" "b02cdeed6ab976862dba1df75456d29762a40030" 18 305 :allow]
+                      [:relation-suite-check "homekv-relations" "b02cdeed6ab976862dba1df75456d29762a40030" 18 306 :deny]
                       [:relation-suite-id "synth-relation-missing"]
-                      [:relation-suite-check "synth-orphan-relations" "25a1259a8d92abc0538efb124935bc217164795f" 18 306 :allow]]}}
+                      [:relation-suite-check "synth-orphan-relations" "b02cdeed6ab976862dba1df75456d29762a40030" 18 306 :allow]]}}
    {:id "ev-obs-ci-bad"
     :type :observation-recorded
     :payload {:kind :ci/gate-audit
