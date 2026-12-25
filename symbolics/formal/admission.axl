@@ -1,0 +1,164 @@
+;;; HomeKV install_snapshot admission control equivalence proofs.
+;;; Exact 1-to-1 Axiom SMT translation of symbolics/formal/admission.py.
+;;; Verifies the syn-extracted Rust control-flow frame SHA-256 fail-closed
+;;; before translating the four extracted guard ASTs into SMT constraints.
+
+(def expected-frame-sha
+  "sha256:a2863fed060cba7a40238740ebba704275778439e619ddb907b0c49e33dbb2ba")
+
+(def op-table
+  {"&&" :and
+   "||" :or
+   "<"  :<
+   ">"  :>
+   "<=" :<=
+   ">=" :>=
+   "==" :=
+   "!=" :not=})
+
+(defn find-newline-from [text start n]
+  (if (>= start n)
+      nil
+      (let [end (if (< (+ start 1024) n) (+ start 1024) n)
+            hit (some (fn [idx]
+                        (if (= (subs text idx (+ idx 1)) "\n")
+                            idx
+                            nil))
+                      (range start end))]
+        (if (nil? hit)
+            (find-newline-from text end n)
+            hit))))
+
+(defn translate-guard [tree leaves]
+  (cond
+    (string? tree)
+    (if (contains? leaves tree)
+        (get leaves tree)
+        (error "Unknown leaf expression in admission guard AST." {:leaf tree}))
+
+    (and (vector? tree) (= (count tree) 3) (string? (nth tree 0)))
+    (let [op-str (nth tree 0)
+          op-kw (get op-table op-str)]
+      (if (nil? op-kw)
+          (error "Unsupported operator in admission guard AST." {:op op-str})
+          [op-kw
+           (translate-guard (nth tree 1) leaves)
+           (translate-guard (nth tree 2) leaves)]))
+
+    :else
+    (error "Malformed node in admission guard AST.")))
+
+(def blob (get *inputs* "admission"))
+(def raw-text
+  (if (and (map? blob) (string? (get blob :text)))
+      (get blob :text)
+      (error "Missing --blob admission=<path> input.")))
+
+(def nl-idx (find-newline-from raw-text 0 (count raw-text)))
+(def guards-json
+  (if (nil? nl-idx)
+      (error "install_snapshot control flow changed. Review the translation.")
+      (subs raw-text 0 nl-idx)))
+(def frame-text (subs raw-text (+ nl-idx 1)))
+
+(def frame-check
+  (if (= (sha256-text frame-text) expected-frame-sha)
+      true
+      (error "install_snapshot control flow changed. Review the translation.")))
+
+(def guard-trees (json-parse guards-json))
+(def guard-count-check
+  (if (and (vector? guard-trees) (= (count guard-trees) 4))
+      true
+      (error "Expected exactly four extracted install_snapshot guard predicates.")))
+
+(def radix [:pow2 64])
+(def new-id [:+ [:* [:+ [:* :t radix] :node] radix] :i])
+(def old-id [:+ [:* [:+ [:* :t0 radix] :node0] radix] :i0])
+(def nullable [:ite :has_incoming new-id -1])
+
+(def leaves
+  {"bytes . len ()"                    :size
+   "self . snapshot_receive_limit_bytes" :limit
+   "image . last_applied"              nullable
+   "meta . last_log_id"                :meta_id
+   "image . membership"                :membership
+   "meta . last_membership"            :metadata
+   "state . membership"                :prior
+   "incoming . index"                  :i
+   "current . index"                   :i0
+   "incoming"                          new-id
+   "current"                           old-id
+   "image . data"                      :payload
+   "state . data"                      :old_payload})
+
+(def oversized (translate-guard (nth guard-trees 0) leaves))
+(def mismatch  (translate-guard (nth guard-trees 1) leaves))
+(def regress   (translate-guard (nth guard-trees 2) leaves))
+(def conflict  (translate-guard (nth guard-trees 3) leaves))
+
+(def u64-vars [:size :limit :t :node :i :t0 :node0 :i0])
+(def bounds
+  (into [:and]
+        (for [v u64-vars]
+          [:and [:>= v 0] [:< v radix]])))
+
+(def sorts
+  {:size         :int
+   :limit        :int
+   :t            :int
+   :node         :int
+   :i            :int
+   :t0           :int
+   :node0        :int
+   :i0           :int
+   :membership   :int
+   :metadata     :int
+   :prior        :int
+   :payload      :int
+   :old_payload  :int
+   :meta_id      :int
+   :has_current  :bool
+   :has_incoming :bool})
+
+;; Condition on successful decode and persistence. The pinned Rust frame
+;; contains both Option branches and the early returns for all four guards.
+(def accept
+  [:and [:not oversized] [:not mismatch]
+   [:implies :has_current [:and :has_incoming [:not regress] [:not conflict]]]])
+
+;; Independent lexicographic specification. Only a strictly newer index
+;; or an exact retry is admissible when state already exists.
+(def metadata
+  [:and [:= nullable :meta_id] [:= :membership :metadata]])
+
+(def newer
+  [:and [:> :i :i0]
+   [:or [:> :t :t0]
+    [:and [:= :t :t0] [:>= :node :node0]]]])
+
+(def retry
+  [:and [:= :i :i0] [:= :t :t0] [:= :node :node0]
+   [:= :membership :prior] [:= :payload :old_payload]])
+
+(def ideal
+  [:and [:<= :size :limit] metadata
+   [:implies :has_current [:and :has_incoming [:or newer retry]]]])
+
+(defformal-suite "admission"
+  :description "Equivalence of syn-extracted install_snapshot rejection predicates with the install contract."
+  :timeout-ms 20000
+  :declarations
+  [(defproof "rust-install-equivalence"
+     :sorts sorts
+     :premise bounds
+     :conclusion [:iff accept ideal])
+   (defproof "rust-install-retry"
+     :sorts sorts
+     :premise [:and bounds :has_current :has_incoming retry [:= :size :limit] metadata]
+     :conclusion accept)
+   (defmutant "bad-term-only"
+     :sorts sorts
+     :premise [:and bounds :has_current :has_incoming metadata
+               [:<= :size :limit] [:> new-id old-id] [:< :i :i0]]
+     :conclusion ideal)])

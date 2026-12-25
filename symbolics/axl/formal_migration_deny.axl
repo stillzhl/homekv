@@ -1,0 +1,386 @@
+;;; HomeKV Wave 4B — Stage 2: Adversarial counterexample harness expecting :deny (exit 2).
+;;; Exercises every non-goal rule (all allowlist leaks, orphan undeclared check facts,
+;;; missing-evidence rules, violation aggregators, and helper rules).
+
+(defmacro defhomekv-formal-migration-harness [project-id events]
+  (let [axiom-pin "25a1259a8d92abc0538efb124935bc217164795f"
+        z3-pin "4.13.3"
+        frame-sha "sha256:a2863fed060cba7a40238740ebba704275778439e619ddb907b0c49e33dbb2ba"
+        frame-guards 4
+        frame-fallbacks 0
+        total-proofs 52
+        total-witnesses 5
+        total-mutants 10
+        rel-models 18
+        rel-obs 306]
+    `(defharness ~project-id
+       :specs [(defspec "spec-pure-axiom-formal" "r1" :accepted)]
+       :required-observations #{:formal/suite-audit
+                                :formal/ast-frame-audit
+                                :repo/hygiene-audit
+                                :relation/suite-audit
+                                :ci/gate-audit}
+       :obligations
+       [(defobligation "ob-relation-tests" :test-suite
+          :suite "homekv-relation-tests"
+          :profile "axiom-axrel-18-models")
+        (defobligation "ob-formal-negative-controls" :test-suite
+          :suite "homekv-formal-negative-controls"
+          :profile "axiom-smt-mutants-and-tampering")
+        (defobligation "ob-no-unpinned-or-inconclusive-formal-run" :trace-invariant
+          :invariant :no-unpinned-or-inconclusive-formal-run)
+        (defobligation "ob-no-unverified-ast-frame" :trace-invariant
+          :invariant :no-unverified-ast-frame)
+        (defobligation "ob-no-legacy-solver-or-duplicate-relation" :trace-invariant
+          :invariant :no-legacy-solver-or-duplicate-relation)
+        (defobligation "ob-no-ci-controller-regression" :trace-invariant
+          :invariant :no-ci-controller-regression)
+        (defobligation "ob-no-missing-migration-evidence" :trace-invariant
+          :invariant :no-missing-migration-evidence)
+        (defobligation "ob-homekv-pure-axiom-verified" :horn-goal
+          :goal [:homekv-pure-axiom-verified "migration-1"])]
+       :rules
+       [;; --- 0. Trusted expected suite counts (rule heads, protected by M3) ---
+        (defrule expected-replication [:expected-suite-counts "replication" 38 3 5] :-
+          [:formal/suite-audit ?_])
+        (defrule expected-admission [:expected-suite-counts "admission" 2 0 1] :-
+          [:formal/suite-audit ?_])
+        (defrule expected-actor-leases [:expected-suite-counts "actor_leases" 12 2 4] :-
+          [:formal/suite-audit ?_])
+        (defrule formal-suite-run-ok [:formal-suite-run-ok ?sid] :-
+          [:expected-suite-counts ?sid ?ep ?ew ?em]
+          [:formal-suite-run ?sid ~z3-pin :allow ?ep ?ew ?em 0 0 :admitted])
+
+        ;; --- 1. M5 derived subject sets ---
+        (defrule run-subject [:run-subject ?sid] :-
+          [:formal-suite-run ?sid ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_])
+        (defrule frame-subject [:frame-subject ?fid] :-
+          [:ast-frame-check ?fid ?_ ?_ ?_ ?_])
+        (defrule retired-subject [:retired-subject ?path] :-
+          [:retired-file-state ?path ?_])
+        (defrule kept-subject [:kept-subject ?path] :-
+          [:kept-file-state ?path ?_])
+        (defrule rel-subject [:rel-subject ?id] :-
+          [:relation-suite-check ?id ?_ ?_ ?_ ?_])
+        (defrule gate-subject [:gate-subject ?role] :-
+          [:ci-gate-check ?role ?_])
+
+        ;; --- 2. M1 strict allowlist checks: formal suites ---
+        (defrule unpinned-z3-leak [:unpinned-or-inconclusive-formal-run :unpinned-z3 ?sid] :-
+          [:formal-suite-run ?sid ?ver ?_ ?_ ?_ ?_ ?_ ?_ :admitted]
+          [:not= ?ver ~z3-pin])
+        (defrule non-allow-suite-status-leak [:unpinned-or-inconclusive-formal-run :non-allow-status ?sid] :-
+          [:formal-suite-run ?sid ?_ ?status ?_ ?_ ?_ ?_ ?_ :admitted]
+          [:not= ?status :allow])
+        (defrule vacuous-suite-count-leak [:unpinned-or-inconclusive-formal-run :vacuous-count ?sid] :-
+          [:formal-suite-run ?sid ?_ ?_ ?_ ?_ ?_ ?vacuous ?_ :admitted]
+          [:not= ?vacuous 0])
+        (defrule surviving-mutant-count-leak [:unpinned-or-inconclusive-formal-run :surviving-mutant ?sid] :-
+          [:formal-suite-run ?sid ?_ ?_ ?_ ?_ ?_ ?_ ?surviving :admitted]
+          [:not= ?surviving 0])
+        (defrule suite-proof-count-mismatch-leak [:unpinned-or-inconclusive-formal-run :proof-count-mismatch ?sid] :-
+          [:expected-suite-counts ?sid ?ep ?_ ?_]
+          [:formal-suite-run ?sid ?_ ?_ ?p ?_ ?_ ?_ ?_ :admitted]
+          [:not= ?p ?ep])
+        (defrule suite-witness-count-mismatch-leak [:unpinned-or-inconclusive-formal-run :witness-count-mismatch ?sid] :-
+          [:expected-suite-counts ?sid ?_ ?ew ?_]
+          [:formal-suite-run ?sid ?_ ?_ ?_ ?w ?_ ?_ ?_ :admitted]
+          [:not= ?w ?ew])
+        (defrule suite-mutant-count-mismatch-leak [:unpinned-or-inconclusive-formal-run :mutant-count-mismatch ?sid] :-
+          [:expected-suite-counts ?sid ?_ ?_ ?em]
+          [:formal-suite-run ?sid ?_ ?_ ?_ ?_ ?m ?_ ?_ :admitted]
+          [:not= ?m ?em])
+        (defrule orphan-suite-id-leak [:unpinned-or-inconclusive-formal-run :orphan-suite-id ?sid] :-
+          [:formal-suite-run ?sid ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_]
+          (not [:in ?sid #{"replication" "admission" "actor_leases"}]))
+
+        ;; --- 3. M1 strict allowlist checks: install_snapshot AST frame ---
+        (defrule frame-sha-mismatch-leak [:unverified-ast-frame :sha-mismatch ?fid] :-
+          [:ast-frame-check ?fid ?sha ?_ ?_ :admitted]
+          [:not= ?sha ~frame-sha])
+        (defrule frame-guard-count-leak [:unverified-ast-frame :guard-count-mismatch ?fid] :-
+          [:ast-frame-check ?fid ?_ ?guards ?_ :admitted]
+          [:not= ?guards ~frame-guards])
+        (defrule frame-fallback-leak [:unverified-ast-frame :nonzero-fallback ?fid] :-
+          [:ast-frame-check ?fid ?_ ?_ ?fallbacks :admitted]
+          [:not= ?fallbacks ~frame-fallbacks])
+        (defrule orphan-frame-id-leak [:unverified-ast-frame :orphan-frame-id ?fid] :-
+          [:ast-frame-check ?fid ?_ ?_ ?_ ?_]
+          (not [:in ?fid #{"install_snapshot"}]))
+
+        ;; --- 4. M1 strict allowlist checks: repo hygiene & relation suite ---
+        (defrule retired-file-not-absent-leak [:retired-file-present :not-absent ?path] :-
+          [:retired-file-state ?path ?state]
+          [:not= ?state :absent])
+        (defrule orphan-retired-file-leak [:retired-file-present :orphan-retired-file ?path] :-
+          [:retired-file-state ?path ?_]
+          (not [:in ?path #{"symbolics/formal/prove.py"
+                            "symbolics/formal/replication.py"
+                            "symbolics/formal/admission.py"
+                            "symbolics/formal/actor_leases.py"
+                            "symbolics/formal/requirements.txt"
+                            "symbolics/relation.lisp"}]))
+        (defrule kept-file-not-present-leak [:kept-file-missing :not-present ?path] :-
+          [:kept-file-state ?path ?state]
+          [:not= ?state :present])
+        (defrule orphan-kept-file-leak [:kept-file-missing :orphan-kept-file ?path] :-
+          [:kept-file-state ?path ?_]
+          (not [:in ?path #{"symbolics/formal/protection.py"
+                            "symbolics/formal/gate.lisp"}]))
+        (defrule relation-pin-mismatch-leak [:relation-suite-invalid :pin-mismatch ?id] :-
+          [:relation-suite-check ?id ?pin ?_ ?_ ?_]
+          [:not= ?pin ~axiom-pin])
+        (defrule relation-model-count-leak [:relation-suite-invalid :model-count-mismatch ?id] :-
+          [:relation-suite-check ?id ?_ ?models ?_ ?_]
+          [:not= ?models ~rel-models])
+        (defrule relation-obs-count-leak [:relation-suite-invalid :obs-count-mismatch ?id] :-
+          [:relation-suite-check ?id ?_ ?_ ?obs ?_]
+          [:not= ?obs ~rel-obs])
+        (defrule relation-result-leak [:relation-suite-invalid :non-allow-result ?id] :-
+          [:relation-suite-check ?id ?_ ?_ ?_ ?result]
+          [:not= ?result :allow])
+        (defrule orphan-relation-id-leak [:relation-suite-invalid :orphan-relation-id ?id] :-
+          [:relation-suite-check ?id ?_ ?_ ?_ ?_]
+          (not [:in ?id #{"homekv-relations"}]))
+
+        ;; --- 5. M1 strict allowlist checks: CI controllers ---
+        (defrule ci-gate-verdict-leak [:ci-controller-regression :non-allow-verdict ?role] :-
+          [:ci-gate-check ?role ?verdict]
+          [:not= ?verdict :allow])
+        (defrule ci-gate-role-leak [:ci-controller-regression :orphan-role ?role] :-
+          [:ci-gate-check ?role ?_]
+          (not [:in ?role #{:base-controller :candidate-controller}]))
+
+        ;; --- 6. M2 missing-evidence checks (guarded by :required-observations predicates) ---
+        (defrule missing-suite-check [:missing-migration-evidence :suite ?sid] :-
+          [:formal/suite-audit ?_]
+          [:suite-id ?sid]
+          (not [:formal-suite-run-ok ?sid]))
+        (defrule missing-frame-check [:missing-migration-evidence :frame ?fid] :-
+          [:formal/ast-frame-audit ?_]
+          [:frame-id ?fid]
+          (not [:ast-frame-check ?fid ~frame-sha ~frame-guards ~frame-fallbacks :admitted]))
+        (defrule missing-retired-file-check [:missing-migration-evidence :retired-file ?path] :-
+          [:repo/hygiene-audit ?_]
+          [:retired-file ?path]
+          (not [:retired-file-state ?path :absent]))
+        (defrule missing-kept-file-check [:missing-migration-evidence :kept-file ?path] :-
+          [:repo/hygiene-audit ?_]
+          [:kept-file ?path]
+          (not [:kept-file-state ?path :present]))
+        (defrule missing-relation-check [:missing-migration-evidence :relation ?id] :-
+          [:relation/suite-audit ?_]
+          [:relation-suite-id ?id]
+          (not [:relation-suite-check ?id ~axiom-pin ~rel-models ~rel-obs :allow]))
+        (defrule missing-ci-gate-check [:missing-migration-evidence :ci-gate ?role] :-
+          [:ci/gate-audit ?_]
+          [:gate-role ?role]
+          (not [:ci-gate-check ?role :allow]))
+
+        ;; --- 7. Non-existential violation aggregator & positive Horn goal ---
+        (defrule mv-suite [:any-migration-violation :suite ?run] :-
+          [:formal/suite-audit ?run]
+          [:unpinned-or-inconclusive-formal-run ?_ ?_])
+        (defrule mv-frame [:any-migration-violation :frame ?run] :-
+          [:formal/suite-audit ?run]
+          [:unverified-ast-frame ?_ ?_])
+        (defrule mv-retired [:any-migration-violation :retired-file ?run] :-
+          [:formal/suite-audit ?run]
+          [:retired-file-present ?_ ?_])
+        (defrule mv-kept [:any-migration-violation :kept-file ?run] :-
+          [:formal/suite-audit ?run]
+          [:kept-file-missing ?_ ?_])
+        (defrule mv-rel [:any-migration-violation :relation ?run] :-
+          [:formal/suite-audit ?run]
+          [:relation-suite-invalid ?_ ?_])
+        (defrule mv-ci [:any-migration-violation :ci-gate ?run] :-
+          [:formal/suite-audit ?run]
+          [:ci-controller-regression ?_ ?_])
+        (defrule mv-missing [:any-migration-violation :missing-evidence ?run] :-
+          [:formal/suite-audit ?run]
+          [:missing-migration-evidence ?_ ?_])
+        (defrule migration-verified [:homekv-pure-axiom-verified ?run] :-
+          [:formal/suite-audit ?run]
+          [:formal/ast-frame-audit ?run]
+          [:repo/hygiene-audit ?run]
+          [:relation/suite-audit ?run]
+          [:ci/gate-audit ?run]
+          [:suite-id "replication"]
+          [:formal-suite-run "replication" ~z3-pin :allow ?p-rep ?w-rep ?m-rep 0 0 :admitted]
+          [:expected-suite-counts "replication" ?p-rep ?w-rep ?m-rep]
+          [:suite-id "admission"]
+          [:formal-suite-run "admission" ~z3-pin :allow ?p-adm ?w-adm ?m-adm 0 0 :admitted]
+          [:expected-suite-counts "admission" ?p-adm ?w-adm ?m-adm]
+          [:suite-id "actor_leases"]
+          [:formal-suite-run "actor_leases" ~z3-pin :allow ?p-act ?w-act ?m-act 0 0 :admitted]
+          [:expected-suite-counts "actor_leases" ?p-act ?w-act ?m-act]
+          [:is ?p-total [:+ ?p-rep ?p-adm ?p-act]]
+          [:= ?p-total ~total-proofs]
+          [:is ?w-total [:+ ?w-rep ?w-adm ?w-act]]
+          [:= ?w-total ~total-witnesses]
+          [:is ?m-total [:+ ?m-rep ?m-adm ?m-act]]
+          [:= ?m-total ~total-mutants]
+          [:frame-id "install_snapshot"]
+          [:ast-frame-check "install_snapshot" ~frame-sha ~frame-guards ~frame-fallbacks :admitted]
+          [:retired-file "symbolics/formal/prove.py"]
+          [:retired-file-state "symbolics/formal/prove.py" :absent]
+          [:retired-file "symbolics/formal/replication.py"]
+          [:retired-file-state "symbolics/formal/replication.py" :absent]
+          [:retired-file "symbolics/formal/admission.py"]
+          [:retired-file-state "symbolics/formal/admission.py" :absent]
+          [:retired-file "symbolics/formal/actor_leases.py"]
+          [:retired-file-state "symbolics/formal/actor_leases.py" :absent]
+          [:retired-file "symbolics/formal/requirements.txt"]
+          [:retired-file-state "symbolics/formal/requirements.txt" :absent]
+          [:retired-file "symbolics/relation.lisp"]
+          [:retired-file-state "symbolics/relation.lisp" :absent]
+          [:kept-file "symbolics/formal/protection.py"]
+          [:kept-file-state "symbolics/formal/protection.py" :present]
+          [:kept-file "symbolics/formal/gate.lisp"]
+          [:kept-file-state "symbolics/formal/gate.lisp" :present]
+          [:relation-suite-id "homekv-relations"]
+          [:relation-suite-check "homekv-relations" ~axiom-pin ~rel-models ~rel-obs :allow]
+          [:gate-role :base-controller]
+          [:ci-gate-check :base-controller :allow]
+          [:gate-role :candidate-controller]
+          [:ci-gate-check :candidate-controller :allow]
+          (not [:any-migration-violation ?_ ?run]))]
+       :invariants
+       [(definvariant no-unpinned-or-inconclusive-formal-run
+          [:forall [?sid :run-subject]
+            (not [:unpinned-or-inconclusive-formal-run ?_ ?sid])]
+          :severity :deny)
+        (definvariant no-unverified-ast-frame
+          [:forall [?fid :frame-subject]
+            (not [:unverified-ast-frame ?_ ?fid])]
+          :severity :deny)
+        (definvariant no-legacy-solver-or-duplicate-relation
+          [:and
+           [:forall [?path :retired-subject]
+             (not [:retired-file-present ?_ ?path])]
+           [:forall [?path :kept-subject]
+             (not [:kept-file-missing ?_ ?path])]
+           [:forall [?id :rel-subject]
+             (not [:relation-suite-invalid ?_ ?id])]]
+          :severity :deny)
+        (definvariant no-ci-controller-regression
+          [:forall [?role :gate-subject]
+            (not [:ci-controller-regression ?_ ?role])]
+          :severity :deny)
+        (definvariant no-missing-migration-evidence
+          [:and
+           [:forall [?sid :suite-id]
+             (not [:missing-migration-evidence :suite ?sid])]
+           [:forall [?fid :frame-id]
+             (not [:missing-migration-evidence :frame ?fid])]
+           [:forall [?path :retired-file]
+             (not [:missing-migration-evidence :retired-file ?path])]
+           [:forall [?path :kept-file]
+             (not [:missing-migration-evidence :kept-file ?path])]
+           [:forall [?id :relation-suite-id]
+             (not [:missing-migration-evidence :relation ?id])]
+           [:forall [?role :gate-role]
+             (not [:missing-migration-evidence :ci-gate ?role])]]
+          :severity :deny)]
+       :tasks
+       [(deftask "T1-engine-and-relation-cutover"
+          :spec "spec-pure-axiom-formal"
+          :scope #{"symbolics/run"
+                   "symbolics/engine.lisp"
+                   "symbolics/models.lisp"
+                   "symbolics/drive.lisp"
+                   "symbolics/tests/relation_test.lisp"
+                   "symbolics/relation.lisp"}
+          :obligations #{"ob-relation-tests"
+                         "ob-no-legacy-solver-or-duplicate-relation"})
+        (deftask "T2-raft-and-admission-axl"
+          :spec "spec-pure-axiom-formal"
+          :depends-on #{"T1-engine-and-relation-cutover"}
+          :scope #{"symbolics/formal/replication.axl"
+                   "symbolics/formal/admission.axl"}
+          :obligations #{"ob-no-unverified-ast-frame"})
+        (deftask "T3-actor-leases-axl"
+          :spec "spec-pure-axiom-formal"
+          :depends-on #{"T1-engine-and-relation-cutover"}
+          :scope #{"symbolics/formal/actor_leases.axl"}
+          :obligations #{"ob-no-unpinned-or-inconclusive-formal-run"})
+        (deftask "T4-formal-driver-and-ci-gate"
+          :spec "spec-pure-axiom-formal"
+          :depends-on #{"T2-raft-and-admission-axl" "T3-actor-leases-axl"}
+          :scope #{"symbolics/formal/"
+                   "symbolics/drive.lisp"
+                   ".github/workflows/safety.yml"
+                   "symbolics/README.md"}
+          :obligations #{"ob-formal-negative-controls"
+                         "ob-no-ci-controller-regression"
+                         "ob-no-missing-migration-evidence"
+                         "ob-homekv-pure-axiom-verified"})]
+       :events ~events)))
+
+(defhomekv-formal-migration-harness "homekv-formal-migration-deny"
+  [{:id "ev-obs-formal-bad"
+    :type :observation-recorded
+    :payload {:kind :formal/suite-audit
+              :complete? true
+              :facts [[:formal/suite-audit "migration-1"]
+                      ;; Valid actor_leases run exercises formal-suite-run-ok.
+                      [:suite-id "actor_leases"]
+                      [:formal-suite-run "actor_leases" "4.13.3" :allow 12 2 4 0 0 :admitted]
+                      ;; Every suite leak fires on declared suites.
+                      [:suite-id "replication"]
+                      [:formal-suite-run "replication" "4.13.2" :allow 38 3 5 0 0 :admitted]
+                      [:formal-suite-run "replication" "4.13.3" :deny 38 3 5 0 0 :admitted]
+                      [:formal-suite-run "replication" "4.13.3" :allow 38 3 5 1 0 :admitted]
+                      [:formal-suite-run "replication" "4.13.3" :allow 38 3 5 0 1 :admitted]
+                      [:formal-suite-run "replication" "4.13.3" :allow 37 3 5 0 0 :admitted]
+                      [:suite-id "admission"]
+                      [:formal-suite-run "admission" "4.13.3" :allow 2 1 1 0 0 :admitted]
+                      [:formal-suite-run "admission" "4.13.3" :allow 2 0 2 0 0 :admitted]
+                      ;; Missing check fact & orphan undeclared suite.
+                      [:suite-id "synth-suite-missing"]
+                      [:formal-suite-run "synth-orphan-suite" "4.13.2" :deny 1 0 0 1 1 :admitted]]}}
+   {:id "ev-obs-frame-bad"
+    :type :observation-recorded
+    :payload {:kind :formal/ast-frame-audit
+              :complete? true
+              :facts [[:formal/ast-frame-audit "migration-1"]
+                      [:frame-id "install_snapshot"]
+                      [:ast-frame-check "install_snapshot" "sha256:0000000000000000000000000000000000000000000000000000000000000000" 4 0 :admitted]
+                      [:ast-frame-check "install_snapshot" "sha256:a2863fed060cba7a40238740ebba704275778439e619ddb907b0c49e33dbb2ba" 3 0 :admitted]
+                      [:ast-frame-check "install_snapshot" "sha256:a2863fed060cba7a40238740ebba704275778439e619ddb907b0c49e33dbb2ba" 4 1 :admitted]
+                      [:frame-id "synth-frame-missing"]
+                      [:ast-frame-check "synth-orphan-frame" "sha256:deadbeef" 2 1 :admitted]]}}
+   {:id "ev-obs-hygiene-bad"
+    :type :observation-recorded
+    :payload {:kind :repo/hygiene-audit
+              :complete? true
+              :facts [[:repo/hygiene-audit "migration-1"]
+                      [:retired-file "symbolics/formal/prove.py"]
+                      [:retired-file-state "symbolics/formal/prove.py" :present]
+                      [:retired-file "symbolics/formal/synth_missing.py"]
+                      [:retired-file-state "symbolics/formal/synth_orphan.py" :absent]
+                      [:kept-file "symbolics/formal/protection.py"]
+                      [:kept-file-state "symbolics/formal/protection.py" :absent]
+                      [:kept-file "symbolics/formal/synth_kept_missing.py"]
+                      [:kept-file-state "symbolics/formal/synth_kept_orphan.py" :present]]}}
+   {:id "ev-obs-relation-bad"
+    :type :observation-recorded
+    :payload {:kind :relation/suite-audit
+              :complete? true
+              :facts [[:relation/suite-audit "migration-1"]
+                      [:relation-suite-id "homekv-relations"]
+                      [:relation-suite-check "homekv-relations" "0000000000000000000000000000000000000000" 18 306 :allow]
+                      [:relation-suite-check "homekv-relations" "25a1259a8d92abc0538efb124935bc217164795f" 17 306 :allow]
+                      [:relation-suite-check "homekv-relations" "25a1259a8d92abc0538efb124935bc217164795f" 18 305 :allow]
+                      [:relation-suite-check "homekv-relations" "25a1259a8d92abc0538efb124935bc217164795f" 18 306 :deny]
+                      [:relation-suite-id "synth-relation-missing"]
+                      [:relation-suite-check "synth-orphan-relations" "25a1259a8d92abc0538efb124935bc217164795f" 18 306 :allow]]}}
+   {:id "ev-obs-ci-bad"
+    :type :observation-recorded
+    :payload {:kind :ci/gate-audit
+              :complete? true
+              :facts [[:ci/gate-audit "migration-1"]
+                      [:gate-role :base-controller]
+                      [:ci-gate-check :base-controller :deny]
+                      [:gate-role :synth-role-missing]
+                      [:ci-gate-check :synth-orphan-controller :allow]]}}])

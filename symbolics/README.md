@@ -1,24 +1,23 @@
 # Executable architecture for HomeKV
 
 Axiom chooses eligible work and supervises a candidate patch. This directory
-defines what HomeKV may do. The EDN models and a trusted Axiom language (AXL) module specify
-these checks. The Rust probes produce observations. A separate Common Lisp checker
-evaluates those observations, and the supervised run gives each relation its
-own Nomos obligation. Production builds have no Lisp runtime dependency.
+defines what HomeKV may do. The EDN models and trusted Axiom language (AXL) modules specify
+these checks. The Rust probes produce observations. Axiom's built-in relation
+checker (`axrel`) evaluates those observations, and the supervised run gives each
+relation its own Axiom obligation. Production builds have no Lisp runtime dependency.
 
 ## Prove safety and check a merge candidate
 
-[The formal gate](formal/README.md) runs induction for a fixed three-voter
-shard, proves equivalence of the extracted Rust snapshot rejection guards
-to the admission specification, executes the eighteen Rust models and requires
-Nomos to allow the tested tree. See the linked guide for assumptions,
-counterexamples and the separate GitHub ruleset.
+[The formal gate](formal/README.md) runs pure-Axiom `.axl` SMT suites
+(`replication.axl`, `admission.axl`, and `actor_leases.axl`) through Axiom's
+`axsmt`/`axadz3` engine and pinned Z3 `4.13.3`, proves equivalence of the
+extracted Rust snapshot rejection guards to the admission specification,
+executes the eighteen Rust models, and requires Axiom to allow the tested tree.
+See the linked guide for assumptions, counterexamples and the separate GitHub
+ruleset.
 
 ```bash
-# Linux x86_64, with Axiom next to HomeKV and the tools below installed
-python3 -m venv ../homekv-solver
-source ../homekv-solver/bin/activate
-python3 -m pip install --only-binary=:all: --require-hashes -r symbolics/formal/requirements.txt
+# Linux x86_64, with Axiom next to HomeKV and pinned Z3 4.13.3 on PATH
 bash symbolics/run prove HEAD
 bash symbolics/run gate HEAD
 ```
@@ -27,10 +26,10 @@ bash symbolics/run gate HEAD
 
 Use a trusted checkout containing this directory. The controller reads
 committed Git objects and ignores uncommitted candidate changes. It needs
-Bash, Git, tar, SBCL, `libsqlite3-0`, HomeKV's pinned Rust toolchain
-with rustfmt and Clippy, and protoc with its standard includes. The first
-run compiles a local FASL cache for the pinned Axiom engine and downloads
-locked Cargo dependencies.
+Bash, Git, tar, SBCL, `libsqlite3-0`, Z3 `4.13.3` (for `prove`/`gate`),
+HomeKV's pinned Rust toolchain with rustfmt and Clippy, and protoc with its
+standard includes. The first run compiles a local FASL cache for the pinned
+Axiom engine and downloads locked Cargo dependencies.
 
 ```bash
 # From the HomeKV root, with Axiom next to it
@@ -41,11 +40,11 @@ bash symbolics/run check main
 ```
 
 Set `AXIOM_DIR` to use a different local Axiom clone. The launcher exports
-Axiom commit `4debfa2cbe649214c7d272b199fc57412dea7e0a`, regardless of
+Axiom commit `7ed8dcb6741b4d2d131e9a37cee5467e81fc21ae`, regardless of
 which version is checked out. It uses Axiom's bounded EDN reader, canonical
-digests, Nomos dependency and evidence evaluation, process supervisor and
-patch admission. The finite predicate language in [relation.lisp](relation.lisp)
-is a HomeKV extension. No changes to Axiom are required.
+digests, dependency and evidence evaluation, process supervisor, patch
+admission, finite relation checker (`axrel`), SMT compiler (`axsmt`), and
+bounded Z3 adapter (`axadz3`).
 
 `check` runs all eighteen models on a commit. It prints the path to a fresh
 evidence directory, then the decision. Exit 0 means complete and allowed,
@@ -197,7 +196,7 @@ worker replays those committed blobs in a disposable copy of the base.
 Axiom checks the proposal, content digests and actual patch. The trusted
 recipe pins the regression corpus, runs formatting, the eighteen models,
 focused tests, the complete locked Rust suite and Clippy. The controller
-recomputes the relations from raw evidence before calling Nomos. The
+recomputes the relations from raw evidence before calling Axiom. The
 directory also contains `report.edn`, `scenario.edn` and verification logs.
 Clippy warnings are visible and do not fail the command by default.
 

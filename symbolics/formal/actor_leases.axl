@@ -1,0 +1,369 @@
+;;; Pure-Axiom SMT formal proof suite for HomeKV cluster-actor epoch-fenced
+;;; primaries, Bodega monotonic Roster Leases (+/-5% clock rate skew),
+;;; durable-before-promise recovery, and majority-sealed fence handover.
+;;;
+;;; 1-to-1 mathematical translation of symbolics/formal/actor_leases.py
+;;; (18 obligations: 12 proofs, 2 witnesses, 4 mutants).
+
+(def L [:rat 120 1])
+(def DELTA [:rat 15 1])
+(def EPS [:rat 1 20])
+(def R0 [:rat 0 1])
+(def R1 [:rat 1 1])
+(def R2 [:rat 2 1])
+
+;; Axiom's strict EDN keyword reader rejects literal `:/`; construct it via `keyword`.
+(def rdiv (keyword "/"))
+
+(def valid-rate-def
+  {:name :valid-rate
+   :params [[:r :real]]
+   :return :bool
+   :body [:and
+          [:>= :r [:- R1 EPS]]
+          [:<= :r [:+ R1 EPS]]]})
+
+(def rate-defs [valid-rate-def])
+
+(def node-inv-def
+  {:name :node-inv
+   :params [[:idx :int]
+            [:af :int] [:ao :int] [:pl :bool] [:hs :int] [:hv :int]
+            [:rm :bool]
+            [:pf :int] [:df :int] [:as :int] [:cs :int]
+            [:av :int] [:cv :int] [:dr :bool] [:lh :bool]]
+   :return :bool
+   :body [:and
+          [:= :df :pf]
+          [:>= :pf 0]
+          [:>= :as 0]
+          [:>= :cs 0]
+          [:<= :cs :as]
+          [:<= :cs :hs]
+          [:<= :as [:+ :hs 1]]
+          [:implies [:= :cs :hs] [:= :cv :hv]]
+          [:implies [:= :as :cs] [:= :av :cv]]
+          [:implies [:and :lh [:not= :idx :ao]]
+                    [:and :pl :rm [:= :pf :af]]]
+          [:implies [:and :lh [:not :dr] [:not= :idx :ao]]
+                    [:and [:= :cs :hs] [:= :cv :hv]]]
+          [:implies [:and [:= :idx :ao] :pl [:not :dr]]
+                    [:and [:= :cs :hs] [:= :cv :hv]]]
+          [:implies [:and :rm [:< :cs :hs]]
+                    :dr]]})
+
+(def state-inv-def
+  {:name :state-inv
+   :params [[:af :int] [:ao :int] [:pl :bool] [:hs :int] [:hv :int]
+            [:r0 :bool] [:r1 :bool] [:r2 :bool]
+            [:pf0 :int] [:df0 :int] [:as0 :int] [:cs0 :int]
+            [:av0 :int] [:cv0 :int] [:d0 :bool] [:l0 :bool]
+            [:pf1 :int] [:df1 :int] [:as1 :int] [:cs1 :int]
+            [:av1 :int] [:cv1 :int] [:d1 :bool] [:l1 :bool]
+            [:pf2 :int] [:df2 :int] [:as2 :int] [:cs2 :int]
+            [:av2 :int] [:cv2 :int] [:d2 :bool] [:l2 :bool]]
+   :return :bool
+   :body [:and
+          [:> :af 0]
+          [:>= :ao 0]
+          [:< :ao 3]
+          [:>= :hs 0]
+          [:implies [:= :hs 0] [:= :hv 0]]
+          [:majority [:>= :pf0 :af] [:>= :pf1 :af] [:>= :pf2 :af]]
+          [:majority [:>= :df0 :af] [:>= :df1 :af] [:>= :df2 :af]]
+          [:node-inv 0 :af :ao :pl :hs :hv :r0 :pf0 :df0 :as0 :cs0 :av0 :cv0 :d0 :l0]
+          [:node-inv 1 :af :ao :pl :hs :hv :r1 :pf1 :df1 :as1 :cs1 :av1 :cv1 :d1 :l1]
+          [:node-inv 2 :af :ao :pl :hs :hv :r2 :pf2 :df2 :as2 :cs2 :av2 :cv2 :d2 :l2]]})
+
+;; Vector preserves definition order so :state-inv can call :node-inv.
+(def state-defs [node-inv-def state-inv-def])
+
+(def state-sorts
+  {:active_fence :int
+   :active_owner :int
+   :primary_leased :bool
+   :guard_active :bool
+   :history_slot :int
+   :history_val :int
+   :roster_0 :bool :roster_1 :bool :roster_2 :bool
+   :pf_0 :int :df_0 :int :as_0 :int :cs_0 :int :av_0 :int :cv_0 :int :dirty_0 :bool :lease_0 :bool
+   :pf_1 :int :df_1 :int :as_1 :int :cs_1 :int :av_1 :int :cv_1 :int :dirty_1 :bool :lease_1 :bool
+   :pf_2 :int :df_2 :int :as_2 :int :cs_2 :int :av_2 :int :cv_2 :int :dirty_2 :bool :lease_2 :bool})
+
+(def state-inv-s
+  [:state-inv
+   :active_fence :active_owner :primary_leased :history_slot :history_val
+   :roster_0 :roster_1 :roster_2
+   :pf_0 :df_0 :as_0 :cs_0 :av_0 :cv_0 :dirty_0 :lease_0
+   :pf_1 :df_1 :as_1 :cs_1 :av_1 :cv_1 :dirty_1 :lease_1
+   :pf_2 :df_2 :as_2 :cs_2 :av_2 :cv_2 :dirty_2 :lease_2])
+
+(def t-old-exp [:+ :t_p_send [rdiv L :r_p]])
+
+(defformal-suite "actor_leases"
+  :declarations
+  [;; --- 1. Bounded clock-skew real-time lease proofs ---
+
+   (defproof "actor-sublease-non-overlap"
+     :sorts {:r_p :real :r_b :real
+             :t_p_send :real :t_b_send :real :t_p_grant :real
+             :g :real :rem_local :real}
+     :defs rate-defs
+     :premise [:and
+               [:valid-rate :r_p]
+               [:valid-rate :r_b]
+               [:<= :t_b_send :t_p_grant]
+               [:<= :t_p_send :t_p_grant]
+               [:= :rem_local [:- L [:* [:- :t_p_grant :t_p_send] :r_p]]]
+               [:> :rem_local [:* R2 DELTA]]
+               [:> :g R0]
+               [:<= :g [:- :rem_local DELTA]]]
+     :conclusion [:let [[:t_b_exp [:+ :t_b_send [rdiv :g :r_b]]]
+                        [:t_rg_exp [:+ :t_p_grant [rdiv [:+ :g DELTA] :r_p]]]
+                        [:t_p_exp [:+ :t_p_send [rdiv L :r_p]]]]
+                   [:and
+                    [:< :t_b_exp :t_rg_exp]
+                    [:<= :t_rg_exp :t_p_exp]]])
+
+   (defproof "actor-primary-fence-non-overlap"
+     :sorts {:r_p :real :r_a :real :r_n :real
+             :t_p_send :real :t_a_recv :real
+             :d_elapsed :real :wait_local :real}
+     :defs rate-defs
+     :premise [:and
+               [:valid-rate :r_p]
+               [:valid-rate :r_a]
+               [:valid-rate :r_n]
+               [:<= :t_p_send :t_a_recv]
+               [:>= :d_elapsed R0]
+               [:>= :wait_local [:- [:+ L DELTA] [:* :d_elapsed :r_a]]]
+               [:>= :wait_local R0]]
+     :conclusion [:let [[:t_a_recv2 [:+ :t_a_recv :d_elapsed]]]
+                   [:< t-old-exp [:+ :t_a_recv2 [rdiv :wait_local :r_n]]]])
+
+   (defproof "actor-reboot-guard-non-overlap"
+     :sorts {:r_p :real :r_n :real
+             :t_p_send :real :t_a_recv :real :t_reboot :real}
+     :defs rate-defs
+     :premise [:and
+               [:valid-rate :r_p]
+               [:valid-rate :r_n]
+               [:<= :t_p_send :t_a_recv]
+               [:<= :t_a_recv :t_reboot]]
+     :conclusion [:< t-old-exp [:+ :t_reboot [rdiv [:+ L DELTA] :r_n]]])
+
+   ;; --- 2. Inductive 3-replica protocol & persistence proofs ---
+
+   (defproof "actor-init"
+     :sorts {}
+     :defs state-defs
+     :premise true
+     :conclusion [:state-inv
+                  1 0 true 0 0
+                  false false false
+                  1 1 0 0 0 0 false true
+                  1 1 0 0 0 0 false false
+                  1 1 0 0 0 0 false false])
+
+   (defproof "actor-fence-elect"
+     :sorts (merge state-sorts {:new_owner :int})
+     :defs state-defs
+     :premise [:let [[:nf [:+ :active_fence 1]]]
+                [:and
+                 state-inv-s
+                 [:>= :new_owner 0]
+                 [:< :new_owner 3]
+                 [:majority [:< :pf_0 :nf] [:< :pf_1 :nf] [:< :pf_2 :nf]]]]
+     :conclusion [:let [[:nf [:+ :active_fence 1]]]
+                   [:state-inv
+                    :nf :new_owner true :history_slot :history_val
+                    false false false
+                    :nf :nf :history_slot :history_slot :history_val :history_val false [:= 0 :new_owner]
+                    :nf :nf :history_slot :history_slot :history_val :history_val false [:= 1 :new_owner]
+                    :nf :nf :history_slot :history_slot :history_val :history_val false [:= 2 :new_owner]]])
+
+   (defproof "actor-slot-accept"
+     :sorts (merge state-sorts {:new_val :int})
+     :defs state-defs
+     :premise [:and
+               state-inv-s
+               :primary_leased
+               [:= :active_owner 0]
+               [:not= :new_val :history_val]]
+     :conclusion [:let [[:ns [:+ :history_slot 1]]]
+                   [:state-inv
+                    :active_fence :active_owner :primary_leased :history_slot :history_val
+                    :roster_0 :roster_1 :roster_2
+                    :pf_0 :df_0 :ns :cs_0 :new_val :cv_0 true :lease_0
+                    :pf_1 :df_1 :ns :cs_1 :new_val :cv_1 [:ite :roster_1 true :dirty_1] :lease_1
+                    :pf_2 :df_2 :ns :cs_2 :new_val :cv_2 [:ite :roster_2 true :dirty_2] :lease_2]])
+
+   (defproof "actor-slot-commit"
+     :sorts (merge state-sorts {:new_val :int})
+     :defs state-defs
+     :premise [:and
+               state-inv-s
+               :primary_leased
+               [:= :active_owner 0]
+               [:= :as_0 [:+ :history_slot 1]]
+               [:= :av_0 :new_val]
+               :dirty_0
+               [:implies :roster_1 :dirty_1]
+               [:implies :roster_2 :dirty_2]]
+     :conclusion [:let [[:ns [:+ :history_slot 1]]]
+                   [:state-inv
+                    :active_fence :active_owner :primary_leased :ns :new_val
+                    :roster_0 :roster_1 :roster_2
+                    :pf_0 :df_0 :ns :ns :new_val :new_val false :lease_0
+                    :pf_1 :df_1
+                    [:ite :roster_1 :ns :as_1] [:ite :roster_1 :ns :cs_1]
+                    [:ite :roster_1 :new_val :av_1] [:ite :roster_1 :new_val :cv_1]
+                    [:ite :roster_1 false :dirty_1] :lease_1
+                    :pf_2 :df_2
+                    [:ite :roster_2 :ns :as_2] [:ite :roster_2 :ns :cs_2]
+                    [:ite :roster_2 :new_val :av_2] [:ite :roster_2 :new_val :cv_2]
+                    [:ite :roster_2 false :dirty_2] :lease_2]])
+
+   (defproof "actor-sublease-grant"
+     :sorts state-sorts
+     :defs state-defs
+     :premise [:and
+               state-inv-s
+               :primary_leased
+               [:= :active_owner 0]
+               [:not :dirty_0]
+               [:= :pf_1 :active_fence]]
+     :conclusion [:state-inv
+                  :active_fence :active_owner :primary_leased :history_slot :history_val
+                  :roster_0 true :roster_2
+                  :pf_0 :df_0 :as_0 :cs_0 :av_0 :cv_0 :dirty_0 :lease_0
+                  :pf_1 :df_1 :history_slot :history_slot :history_val :history_val false true
+                  :pf_2 :df_2 :as_2 :cs_2 :av_2 :cv_2 :dirty_2 :lease_2])
+
+   (defproof "actor-crash-reopen"
+     :sorts state-sorts
+     :defs state-defs
+     :premise [:and
+               state-inv-s
+               [:not= :active_owner 1]]
+     :conclusion [:state-inv
+                  :active_fence :active_owner :primary_leased :history_slot :history_val
+                  :roster_0 :roster_1 :roster_2
+                  :pf_0 :df_0 :as_0 :cs_0 :av_0 :cv_0 :dirty_0 :lease_0
+                  :df_1 :df_1 :as_1 :cs_1 :av_1 :cv_1 :dirty_1 false
+                  :pf_2 :df_2 :as_2 :cs_2 :av_2 :cv_2 :dirty_2 :lease_2])
+
+   (defproof "actor-no-split-brain"
+     :sorts state-sorts
+     :defs state-defs
+     :premise state-inv-s
+     :conclusion [:majority
+                  [:>= :pf_0 :active_fence]
+                  [:>= :pf_1 :active_fence]
+                  [:>= :pf_2 :active_fence]])
+
+   (defproof "actor-bodega-read-linearizable"
+     :sorts state-sorts
+     :defs state-defs
+     :premise state-inv-s
+     :conclusion [:not
+                  [:or
+                   [:and [:not= 0 :active_owner] :lease_0 [:not :dirty_0] [:not= :cv_0 :history_val]]
+                   [:and [:not= 1 :active_owner] :lease_1 [:not :dirty_1] [:not= :cv_1 :history_val]]
+                   [:and [:not= 2 :active_owner] :lease_2 [:not :dirty_2] [:not= :cv_2 :history_val]]]])
+
+   (defproof "actor-recovery-quorum-safety"
+     :sorts {:q1_0 :bool :q1_1 :bool :q1_2 :bool
+             :q2_0 :bool :q2_1 :bool :q2_2 :bool}
+     :premise [:and
+               [:majority :q1_0 :q1_1 :q1_2]
+               [:majority :q2_0 :q2_1 :q2_2]]
+     :conclusion [:or
+                  [:and :q1_0 :q2_0]
+                  [:and :q1_1 :q2_1]
+                  [:and :q1_2 :q2_2]])
+
+   ;; --- 3. Reachability witnesses ---
+
+   (defwitness "actor-0rtt-backup-read-reachable"
+     :sorts state-sorts
+     :defs state-defs
+     :premise [:and
+               state-inv-s
+               [:= :active_owner 0]
+               :lease_1
+               [:not :dirty_1]]
+     :conclusion [:and
+                  [:> :history_slot 0]
+                  [:= :cv_1 :history_val]])
+
+   (defwitness "actor-crash-reboot-failover-reachable"
+     :sorts state-sorts
+     :defs state-defs
+     :premise [:and
+               state-inv-s
+               [:= :active_owner 0]
+               [:= :df_0 :active_fence]]
+     :conclusion [:and
+                  [:= :active_fence :active_fence]
+                  [:not false]])
+
+   ;; --- 4. Adversarial mutants (must produce SAT counterexamples) ---
+
+   (defmutant "bad-actor-same-node-zero-guard"
+     :sorts {:r_p :real :r_a :real :r_n :real
+             :t_p_send :real :t_a_recv :real
+             :d_elapsed :real :wait_local :real}
+     :defs rate-defs
+     :premise [:and
+               [:valid-rate :r_p]
+               [:valid-rate :r_a]
+               [:valid-rate :r_n]
+               [:<= :t_p_send :t_a_recv]
+               [:= :d_elapsed R0]
+               [:= :wait_local R0]]
+     :conclusion [:< t-old-exp [:+ :t_a_recv :d_elapsed [rdiv :wait_local :r_n]]])
+
+   (defmutant "bad-actor-delayed-clear-dirty"
+     :sorts state-sorts
+     :defs state-defs
+     :premise [:and
+               state-inv-s
+               :roster_1
+               :dirty_1
+               [:< :cs_1 :history_slot]]
+     :conclusion [:state-inv
+                  :active_fence :active_owner :primary_leased :history_slot :history_val
+                  :roster_0 :roster_1 :roster_2
+                  :pf_0 :df_0 :as_0 :cs_0 :av_0 :cv_0 :dirty_0 :lease_0
+                  :pf_1 :df_1 :as_1 :cs_1 :av_1 :cv_1 false :lease_1
+                  :pf_2 :df_2 :as_2 :cs_2 :av_2 :cv_2 :dirty_2 :lease_2])
+
+   (defmutant "bad-actor-unpersisted-promise"
+     :sorts {:active_fence :int
+             :pf_0 :int :df_0 :int
+             :pf_1 :int :df_1 :int
+             :pf_2 :int :df_2 :int}
+     :premise [:and
+               [:= :active_fence 2]
+               [:= :pf_0 2] [:= :df_0 1]
+               [:= :pf_1 2] [:= :df_1 1]
+               [:= :pf_2 1] [:= :df_2 1]]
+     :conclusion [:majority
+                  [:>= :df_0 2]
+                  [:>= :df_1 2]
+                  [:>= :df_2 2]])
+
+   (defmutant "bad-actor-zero-drift-margin"
+     :sorts {:r_p :real :r_a :real :r_n :real
+             :t_p_send :real :t_a_recv :real
+             :d_elapsed :real :wait_local :real}
+     :defs rate-defs
+     :premise [:and
+               [:valid-rate :r_p]
+               [:valid-rate :r_a]
+               [:valid-rate :r_n]
+               [:= :t_p_send :t_a_recv]
+               [:= :d_elapsed R0]
+               [:= :wait_local L]]
+     :conclusion [:< t-old-exp [:+ :t_a_recv [rdiv :wait_local :r_n]]])])

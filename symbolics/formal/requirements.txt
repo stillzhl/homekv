@@ -1,2 +1,0 @@
-# CPython, Linux x86_64. Use a disposable venv and pip --require-hashes.
-z3-solver==4.13.3.0 --hash=sha256:794843e4946ade1561e40a75ffc1163b45d36b493fd6cc269ad1d6a65bddb8e5

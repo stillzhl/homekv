@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: stillzhl/Axiom
-          ref: 4debfa2cbe649214c7d272b199fc57412dea7e0a
+          ref: 7ed8dcb6741b4d2d131e9a37cee5467e81fc21ae
           path: engine
           fetch-depth: 0
           persist-credentials: false
@@ -48,7 +48,14 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends sbcl libsqlite3-0 protobuf-compiler libprotobuf-dev
           python3 -m venv "$RUNNER_TEMP/solver"
-          "$RUNNER_TEMP/solver/bin/python" -m pip install --only-binary=:all: --require-hashes -r controller/symbolics/formal/requirements.txt
+          if [[ -f controller/symbolics/formal/requirements.txt ]]; then
+            "$RUNNER_TEMP/solver/bin/python" -m pip install --only-binary=:all: --require-hashes -r controller/symbolics/formal/requirements.txt
+          else
+            printf '%s\n' \
+              'z3-solver==4.13.3.0 --hash=sha256:794843e4946ade1561e40a75ffc1163b45d36b493fd6cc269ad1d6a65bddb8e5' \
+              > "$RUNNER_TEMP/z3-requirements.txt"
+            "$RUNNER_TEMP/solver/bin/python" -m pip install --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/z3-requirements.txt"
+          fi
           echo "$RUNNER_TEMP/solver/bin" >> "$GITHUB_PATH"
       - name: Check merge tree against the base contract
         working-directory: controller
