@@ -1063,7 +1063,7 @@ checksum = "d231dfb89cfffdbc30e7fc41579ed6066ad03abda9e567ccafae602b97ec5024"
 
 [[package]]
 name = "homekv"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1072,6 +1072,7 @@ dependencies = [
  "clap",
  "config",
  "cool-id-generator",
+ "libc",
  "log",
  "md-5",
  "openraft",
