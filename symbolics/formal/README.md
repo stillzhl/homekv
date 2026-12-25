@@ -4,7 +4,7 @@ Run [the commands in the parent guide](../README.md) from a committed,
 trusted HomeKV checkout. Set `AXIOM_DIR` to an Axiom clone containing the
 pinned revision if necessary. `prove REF` runs the solver and Rust extraction.
 `gate REF` also runs the checker tests, compiles the candidate in a fresh
-directory, gathers and rechecks all seventeen Rust relations, then evaluates
+directory, gathers and rechecks all eighteen Rust relations, then evaluates
 [the obligations](obligations.edn) with Axiom. Both commands use the
 **committed controller at HEAD** and the Git object named by REF.
 Uncommitted edits are outside both inputs.
@@ -34,12 +34,21 @@ transitions, without an execution-length cutoff.
 | Read | A distinguished GET records the largest version returned before invocation. It acquires a quorum barrier in the current ballot and waits for local application. A completed read sees the committed image at a position between that barrier and the current commit. |
 | Snapshot and reopen | Saving copies the applied projection. Installing a matching committed image advances local state. Reopen restores the last saved prefix, discards a local pending read and preserves durable log entries. |
 
-The solver checks 40 proof obligations and nine controls. Three concrete
+The solver checks 52 proof obligations and 15 controls (40 Raft + 12 `cluster-actor` proofs; 5 witnesses; 10 mutants). Three Raft concrete
 traces witness normal operation across restart and election, delayed commit
 after connectivity returns, and replacement of a timed-out command by
-another leader. Six deliberately broken predicates must admit a violating
-state. Some negative controls start from arbitrary inductive states, so
-their models need not be reachable traces.
+another leader; two actor witnesses cover 0-RTT backup reads and crash/reboot
+failover. Ten deliberately broken predicates (six Raft, four actor) must admit
+a violating state. Some negative controls start from arbitrary inductive states,
+so their models need not be reachable traces.
+
+[actor_leases.py](actor_leases.py) proves real-time non-overlap of Bodega
+subleases, primary failover fences, and same-`node_id` reboot quiet guards
+under bounded +/-5% monotonic clock rate skew (`L=120`, `DELTA=15`, `EPS=1/20`),
+along with inductive 3-replica durable-before-promise fence safety, dirty-slot
+read holding, majority recovery quorum intersection, and 4 adversarial mutants
+(`bad-actor-same-node-zero-guard`, `bad-actor-delayed-clear-dirty`,
+`bad-actor-unpersisted-promise`, `bad-actor-zero-drift-margin`).
 
 ## Connecting proof to Rust
 
@@ -59,8 +68,10 @@ the derived ordering of OpenRaft 0.9.25 with the checked features, and
 the current field types. Removing the independent index comparison leaves
 a counterexample even when the incoming leader ballot is greater.
 
-The seventeen additional Rust reports cover 296 observations. They exercise the
-actual request, storage and snapshot paths and inspect source dependencies.
+The eighteen additional Rust reports cover 306 observations (including 18
+`client_e2e` measurements and 10 `homekv/actor-cluster-persistence` rows). They
+exercise the actual request, storage, snapshot, client history, and
+`cluster-actor` `EventSourced` persistence paths and inspect source dependencies.
 The induction abstracts away message scheduling, partial transfers,
 uncommitted suffixes on restart and concurrent elections. It assumes one
 authorized leader per ordered ballot, faithful durable storage, log matching

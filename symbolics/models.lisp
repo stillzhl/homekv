@@ -17,7 +17,8 @@
   '("architecture" "structure" "requests" "snapshot" "snapshot_lifecycle"
     "wal" "corruption" "recovery_ops" "data_model" "shard_engine"
     "replicated_data" "deterministic_ttl" "idempotency_and_metrics"
-    "protocol_v2_wire" "protocol_v2_ingress" "client_sdk" "client_e2e"))
+    "protocol_v2_wire" "protocol_v2_ingress" "client_sdk" "client_e2e"
+    "actor_cluster"))
 
 (defun model-path (name)
   (merge-pathnames (make-pathname :directory '(:relative "models")

@@ -1926,6 +1926,27 @@ impl ShardData {
         self.remove_entry(key).is_some()
     }
 
+    /// Synchronize a single key's authoritative [`EntryRecord`] (or tombstone
+    /// deletion when `None`) while preserving `type_counts` and `logical_bytes`
+    /// invariants. Used by leaderless replica LWW entry sync and read repair.
+    pub fn sync_entry_record(
+        &mut self,
+        as_of_ts_ms: u64,
+        key: Vec<u8>,
+        record: Option<EntryRecord>,
+    ) {
+        self.logical_clock_ms = self.logical_clock_ms.max(as_of_ts_ms);
+        self.remove_entry(&key);
+        if let Some(rec) = record {
+            if !rec.is_expired(self.logical_clock_ms) {
+                let added_bytes = rec.logical_bytes(&key);
+                self.type_counts.inc(rec.value.value_type());
+                self.logical_bytes = self.logical_bytes.saturating_add(added_bytes);
+                self.entries.insert(key, rec);
+            }
+        }
+    }
+
     pub fn apply_expire_batch(&mut self, as_of_ts_ms: u64, keys: &[Vec<u8>]) -> u64 {
         self.logical_clock_ms = self.logical_clock_ms.max(as_of_ts_ms);
         let mut expired: u64 = 0;

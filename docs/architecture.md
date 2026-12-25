@@ -221,3 +221,17 @@ After v1 correctness and performance are established, possible research directio
 - value log / tiered persistence
 - cross-shard transactions
 - Zig implementations of selected hot components
+
+## Modular Distributed Backends (Spec 0010)
+
+Single-node storage, Data Model v2, Compact Data Plane v1+v2, and `HomeKvClient` are isolated behind `src/cluster/` (`ClusterBackendKind`, `ClusterNodeId`, `PlacementEpoch`, `RouteRedirect`, `RouteDecision`, `ShardRouteJudge`, and `ClusterIngressNode`) so distributed runtimes are selectable at build time:
+
+- `--no-default-features` (alias: `single-node`): compiles [`SingleNodeEngine`](../src/single_node.rs) with zero `openraft`, zero `tellus`, and zero `honey_bees` gossip dependencies.
+- `--features cluster-raft`: compiles the traditional OpenRaft Multi-Raft + Placement consistency-core backend (`src/cluster/raft_backend.rs` plus the `symbolics`-verified modules).
+- `--features cluster-actor`: compiles the multi-AZ / multi-region `tellus-rs` Actor cluster backend (`src/cluster/actor/`), combining decentralized topology-aware sharding (`RegionAndZoneSpread` + locality ordering across 1,024 shards) with durable `tellus::persistence` (`EventSourced` `ShardReplicaActor` + `ActorWalStore` segmented WAL, atomic `meta.bin`/`snapshot.dat`, R3 newest-only torn-tail truncation, fail-closed corruption detection, shard-wide `DedupTable` persistence, and 24-series metrics) and dual-mode replication:
+  - **`Linearizable` (strong consistency)**: per-shard epoch-fenced single-writer primary actors (`Ballot` fencing + drift-safe guard windows + durable-before-promise `Effect::persist(...).then(...)`, 1-parallel-RTT writes covering `majority_quorum(RF) ∪ active_leased_roster`, inline `recent_tokens` + shard-wide `DedupTable` idempotency across failover/reboot) plus **Bodega-style monotonic Roster Leases** (`ReadLeaseScope::{AllReplicas, SameRegion}`) for **0-RTT local linearizable reads** anywhere with dirty-key read holding.
+  - **Tunable HLC LWW**: symmetric leaderless `One` / `LocalQuorum` / `Quorum` / `All` writes and `LocalOne` / `LocalQuorum` / `Quorum` reads with delete tombstones and automatic async read repair, plus zero-election Death Watch membership updates and multi-process QUIC remoting.
+- `--features gossip`: compiles legacy advisory `honey_bees` UDP gossip and `consistent_hash`.
+- `default`: `["cluster-raft", "cluster-actor", "gossip"]` for full compatibility across CI and `symbolics` safety gates.
+
+See [ADR 0005](adr/0005-tellus-actor-cluster-model.md) and [Spec 0010](../specs/0010-modular-cluster-and-tellus-actor-mode/requirements.md) for trade-offs and failure semantics.

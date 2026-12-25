@@ -1,0 +1,40 @@
+name: Cluster builds
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  features:
+    name: HomeKV ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: standalone
+            command: test --no-default-features --no-fail-fast
+          - name: cluster-actor
+            command: test --no-default-features --features cluster-actor --no-fail-fast
+          - name: cluster-raft
+            command: check --no-default-features --features cluster-raft --all-targets
+          - name: combined
+            command: check --all-features --all-targets
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install protoc
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
+      - name: Verify the selected build
+        run: cargo ${{ matrix.command }} --locked

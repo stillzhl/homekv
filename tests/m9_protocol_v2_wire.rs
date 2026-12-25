@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use homekv::cluster::{RouteRedirect, ROUTE_REDIRECT_FORMAT_VERSION};
 use homekv::data_model::{
     BytesMetaView, DataCommand, DataError, DataModelLimits, DataResponse, DataValue,
     DeleteCondition, EntryRecord, IdempotencyToken, MutationResult, ScoreBound, SeededRng,
@@ -13,7 +14,6 @@ use homekv::data_plane::{
     TopologyShardInfo, TopologySnapshot, VersionedFramePrefix, FRAME_PREFIX_LEN, MAGIC,
     MAX_SHARD_ID, VERSION, VERSION_V1, VERSION_V2,
 };
-use homekv::routing::{RouteRedirect, ROUTE_REDIRECT_FORMAT_VERSION};
 use homekv::storage::shard_for_key;
 
 fn default_v2() -> CodecLimitsV2 {
