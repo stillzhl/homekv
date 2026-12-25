@@ -4,7 +4,7 @@ Run [the commands in the parent guide](../README.md) from a committed,
 trusted HomeKV checkout. Set `AXIOM_DIR` to an Axiom clone containing the
 pinned revision if necessary. `prove REF` runs the solver and Rust extraction.
 `gate REF` also runs the checker tests, compiles the candidate in a fresh
-directory, gathers and rechecks all sixteen Rust relations, then evaluates
+directory, gathers and rechecks all seventeen Rust relations, then evaluates
 [the obligations](obligations.edn) with Axiom. Both commands use the
 **committed controller at HEAD** and the Git object named by REF.
 Uncommitted edits are outside both inputs.
@@ -59,7 +59,7 @@ the derived ordering of OpenRaft 0.9.25 with the checked features, and
 the current field types. Removing the independent index comparison leaves
 a counterexample even when the incoming leader ballot is greater.
 
-The sixteen additional Rust reports cover 277 observations. They exercise the
+The seventeen additional Rust reports cover 296 observations. They exercise the
 actual request, storage and snapshot paths and inspect source dependencies.
 The induction abstracts away message scheduling, partial transfers,
 uncommitted suffixes on restart and concurrent elections. It assumes one

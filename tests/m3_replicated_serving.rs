@@ -18,9 +18,18 @@ fn bootstrap() -> ThreeNodeBootstrap {
     ThreeNodeBootstrap::new(
         "homekv-m3-replicated-serving",
         [
-            BootstrapNode { id: 1, raft_endpoint: "127.0.0.1:19501".into() },
-            BootstrapNode { id: 2, raft_endpoint: "127.0.0.1:19502".into() },
-            BootstrapNode { id: 3, raft_endpoint: "127.0.0.1:19503".into() },
+            BootstrapNode {
+                id: 1,
+                raft_endpoint: "127.0.0.1:19501".into(),
+            },
+            BootstrapNode {
+                id: 2,
+                raft_endpoint: "127.0.0.1:19502".into(),
+            },
+            BootstrapNode {
+                id: 3,
+                raft_endpoint: "127.0.0.1:19503".into(),
+            },
         ],
     )
     .unwrap()
@@ -102,7 +111,12 @@ impl Cluster {
                     .unwrap();
             }
         }
-        nodes.get(&1).unwrap().initialize(membership()).await.unwrap();
+        nodes
+            .get(&1)
+            .unwrap()
+            .initialize(membership())
+            .await
+            .unwrap();
         Self {
             root,
             nodes,
@@ -157,10 +171,7 @@ fn request(id: u64, shard_id: u16, body: RequestBody) -> Request {
 async fn compact_contract_routes_strong_operations_through_raft_authority() {
     let cluster = Cluster::start().await;
     let leader = cluster.leader().await;
-    let follower = [1_u64, 2, 3]
-        .into_iter()
-        .find(|id| *id != leader)
-        .unwrap();
+    let follower = [1_u64, 2, 3].into_iter().find(|id| *id != leader).unwrap();
     let key = b"served-key".to_vec();
     let shard = shard_for_key(&key).as_u16();
 
@@ -288,21 +299,21 @@ async fn admitted_write_survives_transport_future_cancellation() {
             ))
             .await
     });
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    transport.abort();
-    assert!(transport.await.unwrap_err().is_cancelled());
-
     let admission_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-    loop {
-        if handler.metrics().admission_current == 1 {
-            break;
-        }
+    while handler.metrics().admission_current != 1 {
         assert!(
             tokio::time::Instant::now() < admission_deadline,
-            "detached consensus work did not retain its admission slot"
+            "write never acquired its admission slot"
         );
         tokio::task::yield_now().await;
     }
+    transport.abort();
+    assert!(transport.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        handler.metrics().admission_current,
+        1,
+        "detached consensus work did not retain its admission slot"
+    );
     let overloaded = handler
         .handle(request(
             12,
@@ -349,6 +360,16 @@ async fn admitted_write_survives_transport_future_cancellation() {
             "admitted write was revoked when the transport future was cancelled"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Apply can be visible before the detached client_write future returns
+    // its sole permit. Require both events within the same five-second bound.
+    while handler.metrics().admission_current != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "detached write did not release its admission slot"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
     let read = handler

@@ -3,7 +3,7 @@ use std::fmt;
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -225,21 +225,6 @@ impl ClientConfig {
         self.retry_policy.validate()?;
         Ok(())
     }
-
-    fn effective_client_id(&self) -> u64 {
-        match self.client_id {
-            Some(id) if id != 0 => id,
-            _ => {
-                let mut rng = SeededRng::new(self.rng_seed ^ CLIENT_ID_DERIVE_MASK);
-                loop {
-                    let candidate = rng.next_u64();
-                    if candidate != 0 {
-                        return candidate;
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -311,6 +296,12 @@ pub type BoxedTransportStream = Box<dyn AsyncTransportStream>;
 
 #[async_trait]
 pub trait ClientTransport: Send + Sync + 'static {
+    /// Allocate an independent session when no nonzero ID was configured.
+    /// Deterministic transports can override this at the simulation boundary.
+    fn allocate_client_id(&self) -> Result<u64, ClientError> {
+        TcpClientTransport::random_client_id()
+    }
+
     async fn connect(&self, endpoint: &str) -> Result<BoxedTransportStream, io::Error>;
     async fn sleep_ms(&self, duration_ms: u64);
     async fn wait_timeout_ms(&self, duration_ms: u64);
@@ -318,6 +309,22 @@ pub trait ClientTransport: Send + Sync + 'static {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TcpClientTransport;
+
+impl TcpClientTransport {
+    fn random_client_id() -> Result<u64, ClientError> {
+        use rand::{rngs::OsRng, RngCore};
+        loop {
+            let mut bytes = [0; 8];
+            OsRng.try_fill_bytes(&mut bytes).map_err(|err| {
+                ClientError::Transport(format!("could not allocate client ID: {err}"))
+            })?;
+            let id = u64::from_ne_bytes(bytes);
+            if id != 0 {
+                return Ok(id);
+            }
+        }
+    }
+}
 
 #[async_trait]
 impl ClientTransport for TcpClientTransport {
@@ -442,6 +449,7 @@ struct SimEndpointEntry {
 struct SimTransportInner {
     clock: Arc<SimClock>,
     clock_notify: Notify,
+    session_rng: Mutex<SeededRng>,
     rng: Mutex<SeededRng>,
     latency_ms: AtomicU64,
     max_jitter_ms: AtomicU64,
@@ -459,6 +467,7 @@ impl SimClientTransport {
             inner: Arc::new(SimTransportInner {
                 clock,
                 clock_notify: Notify::new(),
+                session_rng: Mutex::new(SeededRng::new(rng_seed ^ CLIENT_ID_DERIVE_MASK)),
                 rng: Mutex::new(SeededRng::new(rng_seed)),
                 latency_ms: AtomicU64::new(0),
                 max_jitter_ms: AtomicU64::new(0),
@@ -783,6 +792,21 @@ impl SimClientTransport {
 
 #[async_trait]
 impl ClientTransport for SimClientTransport {
+    fn allocate_client_id(&self) -> Result<u64, ClientError> {
+        // Independent of retry jitter and of the simulated fault schedule.
+        let mut rng = self
+            .inner
+            .session_rng
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        loop {
+            let id = rng.next_u64();
+            if id != 0 {
+                return Ok(id);
+            }
+        }
+    }
+
     async fn connect(&self, endpoint: &str) -> Result<BoxedTransportStream, io::Error> {
         let (handler, codec_limits, runtime_limits, metrics, link) = {
             let mut endpoints = self
@@ -1129,9 +1153,7 @@ impl ShardRouteCache {
                 node_map.insert(node.node_id, node.data_endpoint.clone());
             }
         }
-        for (id, ep) in &node_map {
-            self.node_endpoints.insert(*id, ep.clone());
-        }
+        self.node_endpoints = node_map;
 
         for shard in &snapshot.shards {
             if shard.shard_id >= LOGICAL_SHARD_COUNT {
@@ -1215,10 +1237,6 @@ impl ShardRouteCache {
                     .and_then(|id| self.node_endpoints.get(&id).cloned())
             });
 
-        if let (Some(leader_id), Some(ep)) = (redirect.leader_hint, hinted_endpoint.as_ref()) {
-            self.node_endpoints.insert(leader_id, ep.clone());
-        }
-
         let Some(cached) = self.routes.get_mut(&shard_id) else {
             if let Some(ep) = hinted_endpoint {
                 if ep == failed_endpoint {
@@ -1263,9 +1281,7 @@ impl ShardRouteCache {
             }
             if let Some(ep) = hinted_endpoint {
                 cached.target_endpoint = ep.clone();
-                if !cached.voter_endpoints.contains(&ep) {
-                    cached.voter_endpoints.push(ep);
-                }
+                Self::remember_voter(cached, ep);
                 self.generation = self.generation.saturating_add(1);
                 return RedirectApplyOutcome::Updated;
             }
@@ -1279,9 +1295,7 @@ impl ShardRouteCache {
                     cached.leader_hint = redirect.leader_hint;
                 }
                 cached.target_endpoint = ep.clone();
-                if !cached.voter_endpoints.contains(&ep) {
-                    cached.voter_endpoints.push(ep);
-                }
+                Self::remember_voter(cached, ep);
                 self.generation = self.generation.saturating_add(1);
                 return RedirectApplyOutcome::Updated;
             }
@@ -1323,6 +1337,16 @@ impl ShardRouteCache {
             return true;
         }
         false
+    }
+
+    fn remember_voter(entry: &mut ShardRouteEntry, endpoint: String) {
+        if !entry.voter_endpoints.contains(&endpoint) {
+            // A sequence of redirects may point at new addresses for one voter.
+            if entry.voter_endpoints.len() >= entry.voters.len() {
+                entry.voter_endpoints.remove(0);
+            }
+            entry.voter_endpoints.push(endpoint);
+        }
     }
 
     fn rotate_entry_endpoint(entry: &mut ShardRouteEntry, failed_endpoint: &str) -> bool {
@@ -1559,6 +1583,7 @@ struct OutboundFrame {
     request_id: u64,
     bytes: Vec<u8>,
     dispatched: Arc<AtomicBool>,
+    deadline_ms: u64,
 }
 
 struct ConnectionInner {
@@ -1657,7 +1682,9 @@ impl Drop for InflightWaiterGuard {
 
 struct ConnectionPool {
     conns: Mutex<BTreeMap<String, Arc<ConnectionHandle>>>,
-    connect_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    connect_locks: Mutex<BTreeMap<String, Weak<AsyncMutex<()>>>>,
+    clock: Arc<dyn Clock>,
+    max_cached_connections: usize,
     transport: Arc<dyn ClientTransport>,
     codec_limits: CodecLimitsV2,
     max_in_flight_per_conn: usize,
@@ -1668,20 +1695,36 @@ struct ConnectionPool {
 impl ConnectionPool {
     fn new(
         transport: Arc<dyn ClientTransport>,
-        codec_limits: CodecLimitsV2,
-        max_in_flight_per_conn: usize,
-        connect_timeout_ms: u64,
+        config: &ClientConfig,
         metrics: Arc<ClientMetricsInner>,
     ) -> Arc<Self> {
         Arc::new(Self {
             conns: Mutex::new(BTreeMap::new()),
             connect_locks: Mutex::new(BTreeMap::new()),
             transport,
-            codec_limits,
-            max_in_flight_per_conn,
-            connect_timeout_ms,
+            clock: config.clock.clone(),
+            max_cached_connections: config
+                .seed_endpoints
+                .len()
+                .saturating_add(config.codec_limits.max_topology_nodes),
+            codec_limits: config.codec_limits,
+            max_in_flight_per_conn: config.max_in_flight_per_conn,
+            connect_timeout_ms: config.connect_timeout_ms,
             metrics,
         })
+    }
+
+    fn retire_stale(&self, cache: &ShardRouteCache) {
+        // A pending exchange owns its handle and drains even after eviction.
+        let current: std::collections::BTreeSet<_> = cache
+            .seed_endpoints
+            .iter()
+            .chain(cache.node_endpoints.values())
+            .collect();
+        self.conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|endpoint, _| current.contains(endpoint));
     }
 
     fn evict_if_same(&self, endpoint: &str, inner: &Arc<ConnectionInner>) {
@@ -1695,16 +1738,19 @@ impl ConnectionPool {
 
     fn connect_lock_for(&self, endpoint: &str) -> Arc<AsyncMutex<()>> {
         let mut locks = self.connect_locks.lock().unwrap_or_else(|e| e.into_inner());
-        locks
-            .entry(endpoint.to_string())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .clone()
+        if let Some(lock) = locks.get(endpoint).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(endpoint.to_owned(), Arc::downgrade(&lock));
+        lock
     }
 
     async fn get_or_connect(
         self: &Arc<Self>,
         endpoint: &str,
-    ) -> Result<Arc<ConnectionHandle>, MuxError> {
+    ) -> Result<Arc<ConnectionHandle>, ClientError> {
         if let Some(existing) = self.existing_open(endpoint) {
             return Ok(existing);
         }
@@ -1721,18 +1767,30 @@ impl ConnectionPool {
             res = self.transport.connect(endpoint) => match res {
                 Ok(stream) => stream,
                 Err(err) => {
-                    return Err(MuxError::PreSend(ClientError::Transport(format!(
+                    return Err(ClientError::Transport(format!(
                         "connect to {endpoint} failed: {err}"
-                    ))));
+                    )));
                 }
             },
             _ = self.transport.wait_timeout_ms(self.connect_timeout_ms) => {
-                return Err(MuxError::PreSend(ClientError::Timeout));
+                return Err(ClientError::Timeout);
             }
         };
 
-        let handle = self.spawn_connection(endpoint.to_string(), stream);
         let mut conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        if conns.len() >= self.max_cached_connections {
+            let idle = conns
+                .iter()
+                .find(|(_, handle)| Arc::strong_count(handle) == 1)
+                .map(|(key, _)| key.clone());
+            match idle {
+                Some(key) => {
+                    conns.remove(&key);
+                }
+                None => return Err(ClientError::Transport("connection pool at capacity".into())),
+            }
+        }
+        let handle = self.spawn_connection(endpoint.to_string(), stream);
         conns.insert(endpoint.to_string(), handle.clone());
         Ok(handle)
     }
@@ -1768,11 +1826,16 @@ impl ConnectionPool {
             metrics: self.metrics.clone(),
         });
 
-        let writer_task = tokio::spawn(write_loop(writer, outbound_rx, inner.clone()));
+        let writer_task = tokio::spawn(write_loop(
+            writer,
+            outbound_rx,
+            inner.clone(),
+            self.clock.clone(),
+        ));
         let reader_task = tokio::spawn(read_loop(
             reader,
             inner.clone(),
-            self.clone(),
+            Arc::downgrade(self),
             self.codec_limits,
         ));
 
@@ -1788,95 +1851,47 @@ impl ConnectionPool {
         endpoint: &str,
         request_id: u64,
         frame_bytes: Vec<u8>,
-        timeout_ms: u64,
+        deadline_ms: u64,
     ) -> Result<ResponseV2, MuxError> {
-        let conn = self.get_or_connect(endpoint).await?;
-
-        let permit = tokio::select! {
-            biased;
-            _ = conn.inner.wait_closed() => {
-                return Err(MuxError::PreSend(ClientError::Transport(format!(
-                    "connection closed on {endpoint}"
-                ))));
-            }
-            res = conn.inner.semaphore.clone().acquire_owned() => match res {
-                Ok(permit) => permit,
-                Err(_) => {
-                    return Err(MuxError::PreSend(ClientError::Transport(format!(
-                        "connection closed on {endpoint}"
-                    ))));
-                }
-            },
-            _ = self.transport.wait_timeout_ms(timeout_ms) => {
-                return Err(MuxError::PreSend(ClientError::Timeout));
-            }
-        };
-
-        let dispatched = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut pending = conn.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if conn.inner.is_closed() {
-                return Err(MuxError::PreSend(ClientError::Transport(format!(
-                    "connection closed on {endpoint}"
-                ))));
-            }
-            pending.insert(request_id, PendingEntry { tx });
+        let remaining = deadline_ms.saturating_sub(self.clock.now_ms());
+        if remaining == 0 {
+            return Err(MuxError::PreSend(ClientError::Timeout));
         }
-
-        let _waiter_guard = InflightWaiterGuard::new(conn.inner.clone(), request_id, permit);
-
-        if conn
-            .inner
-            .outbound_tx
-            .send(OutboundFrame {
-                request_id,
-                bytes: frame_bytes,
-                dispatched: dispatched.clone(),
-            })
-            .await
-            .is_err()
-        {
-            let was_dispatched = dispatched.load(Ordering::Acquire);
-            let err = ClientError::Transport(format!("outbound queue closed on {endpoint}"));
-            return Err(if was_dispatched {
+        // One budget covers connecting, waiting for capacity, queueing and
+        // reading. Drop the waiter before inspecting the writer's claim.
+        let dispatched = Arc::new(AtomicBool::new(false));
+        let result = tokio::select! {
+            biased;
+            _ = self.transport.wait_timeout_ms(remaining) => Err(ClientError::Timeout),
+            result = async {
+                let conn = self.get_or_connect(endpoint).await?;
+                let closed = || ClientError::Transport(format!("connection closed on {endpoint}"));
+                let permit = conn.inner.semaphore.clone().acquire_owned().await.map_err(|_| closed())?;
+                let (tx, rx) = oneshot::channel();
+                {
+                    let mut pending = conn.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    if conn.inner.is_closed() {
+                        return Err(closed());
+                    }
+                    pending.insert(request_id, PendingEntry { tx });
+                }
+                let _waiter = InflightWaiterGuard::new(conn.inner.clone(), request_id, permit);
+                conn.inner.outbound_tx.send(OutboundFrame {
+                    request_id,
+                    bytes: frame_bytes,
+                    dispatched: dispatched.clone(),
+                    deadline_ms,
+                }).await.map_err(|_| closed())?;
+                rx.await.map_err(|_| closed())?
+            } => result,
+        };
+        result.map_err(|err| {
+            if dispatched.load(Ordering::Acquire) {
                 MuxError::PostSend(err)
             } else {
                 MuxError::PreSend(err)
-            });
-        }
-
-        tokio::select! {
-            biased;
-            res = rx => match res {
-                Ok(Ok(response)) => Ok(response),
-                Ok(Err(err)) => {
-                    let was_dispatched = dispatched.load(Ordering::Acquire);
-                    Err(if was_dispatched {
-                        MuxError::PostSend(err)
-                    } else {
-                        MuxError::PreSend(err)
-                    })
-                }
-                Err(_) => {
-                    let was_dispatched = dispatched.load(Ordering::Acquire);
-                    let err = ClientError::Transport(format!("response waiter dropped on {endpoint}"));
-                    Err(if was_dispatched {
-                        MuxError::PostSend(err)
-                    } else {
-                        MuxError::PreSend(err)
-                    })
-                }
-            },
-            _ = self.transport.wait_timeout_ms(timeout_ms) => {
-                let was_dispatched = dispatched.load(Ordering::Acquire);
-                Err(if was_dispatched {
-                    MuxError::PostSend(ClientError::Timeout)
-                } else {
-                    MuxError::PreSend(ClientError::Timeout)
-                })
             }
-        }
+        })
     }
 }
 
@@ -1895,32 +1910,11 @@ async fn read_exact_or_eof<R: AsyncRead + Unpin>(
     Ok(true)
 }
 
-async fn write_all_tracked<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    buf: &[u8],
-    dispatched: &AtomicBool,
-) -> io::Result<()> {
-    let mut offset = 0usize;
-    while offset < buf.len() {
-        let n = writer.write(&buf[offset..]).await?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "failed to write v2 request frame",
-            ));
-        }
-        if offset == 0 {
-            dispatched.store(true, Ordering::Release);
-        }
-        offset += n;
-    }
-    Ok(())
-}
-
 async fn write_loop<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut outbound_rx: mpsc::Receiver<OutboundFrame>,
     inner: Arc<ConnectionInner>,
+    clock: Arc<dyn Clock>,
 ) {
     loop {
         let frame = tokio::select! {
@@ -1931,14 +1925,22 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                 None => break,
             }
         };
-        let still_pending = {
-            let guard = inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-            guard.contains_key(&frame.request_id)
-        };
-        if !still_pending {
-            continue;
+        {
+            let mut pending = inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if !pending.contains_key(&frame.request_id) {
+                continue;
+            }
+            if clock.now_ms() >= frame.deadline_ms {
+                if let Some(entry) = pending.remove(&frame.request_id) {
+                    let _ = entry.tx.send(Err(ClientError::Timeout));
+                }
+                continue;
+            }
+            // Serialize with waiter cancellation. Once claimed, a partial
+            // write is possible and an untokenized retry would be unsafe.
+            frame.dispatched.store(true, Ordering::Release);
         }
-        if let Err(err) = write_all_tracked(&mut writer, &frame.bytes, &frame.dispatched).await {
+        if let Err(err) = writer.write_all(&frame.bytes).await {
             inner.mark_closed(&format!("write failed on {}: {err}", inner.endpoint));
             break;
         }
@@ -1953,7 +1955,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
 async fn read_loop<R: AsyncRead + Unpin>(
     mut reader: R,
     inner: Arc<ConnectionInner>,
-    pool: Arc<ConnectionPool>,
+    pool: Weak<ConnectionPool>,
     codec_limits: CodecLimitsV2,
 ) {
     let close_reason = loop {
@@ -2007,7 +2009,9 @@ async fn read_loop<R: AsyncRead + Unpin>(
         }
     };
 
-    pool.evict_if_same(&inner.endpoint, &inner);
+    if let Some(pool) = pool.upgrade() {
+        pool.evict_if_same(&inner.endpoint, &inner);
+    }
     inner.mark_closed(&close_reason);
 }
 
@@ -2038,16 +2042,13 @@ impl HomeKvClient {
         transport: Arc<dyn ClientTransport>,
     ) -> Result<Self, ClientError> {
         config.validate()?;
-        let client_id = config.effective_client_id();
+        let client_id = match config.client_id {
+            Some(id) if id != 0 => id,
+            _ => transport.allocate_client_id()?,
+        };
         let session = IdempotencySession::new(client_id, config.initial_seq_no);
         let metrics = Arc::new(ClientMetricsInner::default());
-        let pool = ConnectionPool::new(
-            transport.clone(),
-            config.codec_limits,
-            config.max_in_flight_per_conn,
-            config.connect_timeout_ms,
-            metrics.clone(),
-        );
+        let pool = ConnectionPool::new(transport.clone(), &config, metrics.clone());
         let route_cache = RwLock::new(ShardRouteCache::new(config.seed_endpoints.clone()));
         let rng = Mutex::new(SeededRng::new(config.rng_seed));
         Ok(Self {
@@ -2103,12 +2104,36 @@ impl HomeKvClient {
         self.inner.metrics.snapshot()
     }
 
+    async fn lock_refresh_until(
+        &self,
+        deadline_ms: u64,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, ClientError> {
+        let remaining = deadline_ms.saturating_sub(self.inner.config.clock.now_ms());
+        if remaining == 0 {
+            return Err(ClientError::Timeout);
+        }
+        tokio::select! {
+            biased;
+            _ = self.inner.transport.wait_timeout_ms(remaining) => Err(ClientError::Timeout),
+            guard = self.inner.refresh_gate.lock() => Ok(guard),
+        }
+    }
+
     pub async fn refresh_topology(
         &self,
         min_epoch: Option<PlacementEpoch>,
     ) -> Result<TopologySnapshot, ClientError> {
-        let _gate = self.inner.refresh_gate.lock().await;
-        match self.query_topology_once(min_epoch, None, false).await {
+        let deadline_ms = self
+            .inner
+            .config
+            .clock
+            .now_ms()
+            .saturating_add(self.inner.config.retry_policy.request_timeout_ms);
+        let _gate = self.lock_refresh_until(deadline_ms).await?;
+        match self
+            .query_topology_once(min_epoch, None, false, deadline_ms)
+            .await
+        {
             Ok(Some(snapshot)) => Ok(snapshot),
             Ok(None) => Err(ClientError::Protocol(Status::ClosedOrUnavailable)),
             Err(MuxError::PreSend(err) | MuxError::PostSend(err)) => Err(err),
@@ -2128,6 +2153,14 @@ impl HomeKvClient {
             .metrics
             .requests_total
             .fetch_add(1, Ordering::Relaxed);
+
+        let policy = self.inner.config.retry_policy;
+        let deadline_ms = self
+            .inner
+            .config
+            .clock
+            .now_ms()
+            .saturating_add(policy.request_timeout_ms);
 
         let shard_id = shard_for_key(op.key()).as_u16();
         let will_mint_token = explicit_token.is_none() && self.should_mint_token(&op);
@@ -2162,14 +2195,6 @@ impl HomeKvClient {
             None
         };
 
-        let policy = self.inner.config.retry_policy;
-        let deadline_ms = self
-            .inner
-            .config
-            .clock
-            .now_ms()
-            .saturating_add(policy.request_timeout_ms);
-
         for attempt in 1..=policy.max_attempts {
             let now_ms = self.inner.config.clock.now_ms();
             if now_ms >= deadline_ms {
@@ -2179,21 +2204,29 @@ impl HomeKvClient {
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(ClientError::Timeout);
             }
-            let remaining_ms = deadline_ms - now_ms;
-            let attempt_timeout_ms = policy.per_attempt_timeout_ms.min(remaining_ms).max(1);
+            // Route discovery, connection setup and data I/O share this deadline.
+            let attempt_deadline =
+                deadline_ms.min(now_ms.saturating_add(policy.per_attempt_timeout_ms));
 
-            let target_endpoint = match self.ensure_target_endpoint(shard_id).await {
+            let target_endpoint = match self
+                .ensure_target_endpoint(shard_id, attempt_deadline)
+                .await
+            {
                 Ok(ep) => ep,
                 Err(err) => {
+                    if self.inner.config.clock.now_ms() >= deadline_ms {
+                        self.inner
+                            .metrics
+                            .requests_failed
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Err(ClientError::Timeout);
+                    }
                     let retry_kind = RetryKind::Transport;
                     if attempt == policy.max_attempts {
                         self.inner
                             .metrics
                             .requests_failed
                             .fetch_add(1, Ordering::Relaxed);
-                        if self.inner.config.clock.now_ms() >= deadline_ms {
-                            return Err(ClientError::Timeout);
-                        }
                         return Err(ClientError::RetriesExhausted {
                             attempts: attempt,
                             last_error: Box::new(err),
@@ -2239,7 +2272,7 @@ impl HomeKvClient {
             let outcome = self
                 .inner
                 .pool
-                .send_frame(&target_endpoint, request_id, wire_frame, attempt_timeout_ms)
+                .send_frame(&target_endpoint, request_id, wire_frame, attempt_deadline)
                 .await;
 
             let (retry_kind, last_error, immediate_retry) = match outcome {
@@ -2300,6 +2333,7 @@ impl HomeKvClient {
                                 &target_endpoint,
                                 resp.payload,
                                 gen_before,
+                                attempt_deadline,
                             )
                             .await;
                         (
@@ -2319,6 +2353,7 @@ impl HomeKvClient {
                             &target_endpoint,
                             gen_before,
                             true,
+                            attempt_deadline,
                         )
                         .await;
                         (
@@ -2339,6 +2374,7 @@ impl HomeKvClient {
                         &target_endpoint,
                         gen_before,
                         false,
+                        attempt_deadline,
                     )
                     .await;
                     (RetryKind::Transport, err, false)
@@ -2358,13 +2394,14 @@ impl HomeKvClient {
                         &target_endpoint,
                         gen_before,
                         false,
+                        attempt_deadline,
                     )
                     .await;
                     (RetryKind::Transport, err, false)
                 }
             };
 
-            if attempt == policy.max_attempts {
+            if attempt == policy.max_attempts || self.inner.config.clock.now_ms() >= deadline_ms {
                 self.inner
                     .metrics
                     .requests_failed
@@ -2448,7 +2485,11 @@ impl HomeKvClient {
         Ok(())
     }
 
-    async fn ensure_target_endpoint(&self, shard_id: u16) -> Result<String, ClientError> {
+    async fn ensure_target_endpoint(
+        &self,
+        shard_id: u16,
+        deadline_ms: u64,
+    ) -> Result<String, ClientError> {
         if let Some(ep) = self
             .inner
             .route_cache
@@ -2459,7 +2500,7 @@ impl HomeKvClient {
             return Ok(ep);
         }
 
-        let _gate = self.inner.refresh_gate.lock().await;
+        let _gate = self.lock_refresh_until(deadline_ms).await?;
         if let Some(ep) = self
             .inner
             .route_cache
@@ -2470,7 +2511,10 @@ impl HomeKvClient {
             return Ok(ep);
         }
 
-        match self.query_topology_once(None, None, true).await {
+        match self
+            .query_topology_once(None, None, true, deadline_ms)
+            .await
+        {
             Ok(_) => self
                 .inner
                 .route_cache
@@ -2488,6 +2532,7 @@ impl HomeKvClient {
         failed_endpoint: &str,
         payload: ResponsePayloadV2,
         gen_before: u64,
+        deadline_ms: u64,
     ) -> bool {
         let outcome = match payload {
             ResponsePayloadV2::Redirect(redirect) => self
@@ -2522,8 +2567,13 @@ impl HomeKvClient {
                 new_target.is_some_and(|ep| ep != failed_endpoint)
             }
             RedirectApplyOutcome::IgnoredStale | RedirectApplyOutcome::NeedsTopologyRefresh => {
-                self.coalesced_refresh_after_failure(shard_id, failed_endpoint, gen_before)
-                    .await;
+                self.coalesced_refresh_after_failure(
+                    shard_id,
+                    failed_endpoint,
+                    gen_before,
+                    deadline_ms,
+                )
+                .await;
                 let new_target = self
                     .inner
                     .route_cache
@@ -2541,6 +2591,7 @@ impl HomeKvClient {
         failed_endpoint: &str,
         gen_before: u64,
         allow_fallback_refresh: bool,
+        deadline_ms: u64,
     ) {
         let rotated = self
             .inner
@@ -2555,8 +2606,13 @@ impl HomeKvClient {
             .unwrap_or_else(|e| e.into_inner())
             .is_fallback_active();
         if !rotated || (allow_fallback_refresh && !fallback_active) {
-            self.coalesced_refresh_after_failure(shard_id, failed_endpoint, gen_before)
-                .await;
+            self.coalesced_refresh_after_failure(
+                shard_id,
+                failed_endpoint,
+                gen_before,
+                deadline_ms,
+            )
+            .await;
         }
     }
 
@@ -2565,8 +2621,11 @@ impl HomeKvClient {
         shard_id: u16,
         failed_endpoint: &str,
         gen_before: u64,
+        deadline_ms: u64,
     ) {
-        let _gate = self.inner.refresh_gate.lock().await;
+        let Ok(_gate) = self.lock_refresh_until(deadline_ms).await else {
+            return;
+        };
         let current_gen = self
             .inner
             .route_cache
@@ -2586,7 +2645,7 @@ impl HomeKvClient {
             }
         }
         let _ = self
-            .query_topology_once(None, Some(failed_endpoint), true)
+            .query_topology_once(None, Some(failed_endpoint), true, deadline_ms)
             .await;
     }
 
@@ -2595,6 +2654,7 @@ impl HomeKvClient {
         min_epoch: Option<PlacementEpoch>,
         avoid_endpoint: Option<&str>,
         allow_local_fallback: bool,
+        deadline_ms: u64,
     ) -> Result<Option<TopologySnapshot>, MuxError> {
         let candidates = {
             let cache = self
@@ -2611,6 +2671,10 @@ impl HomeKvClient {
         let mut last_err: Option<MuxError> = None;
 
         for endpoint in candidates {
+            let now_ms = self.inner.config.clock.now_ms();
+            if now_ms >= deadline_ms {
+                return Err(MuxError::PreSend(ClientError::Timeout));
+            }
             let request_id = self.allocate_request_id();
             let req = RequestV2 {
                 request_id,
@@ -2623,11 +2687,12 @@ impl HomeKvClient {
                 Err(err) => return Err(MuxError::PreSend(ClientError::Codec(err))),
             };
 
-            let timeout_ms = self.inner.config.retry_policy.per_attempt_timeout_ms;
+            let query_deadline = deadline_ms
+                .min(now_ms.saturating_add(self.inner.config.retry_policy.per_attempt_timeout_ms));
             let res = self
                 .inner
                 .pool
-                .send_frame(&endpoint, request_id, wire_frame, timeout_ms)
+                .send_frame(&endpoint, request_id, wire_frame, query_deadline)
                 .await;
 
             if !matches!(res, Err(MuxError::PreSend(_))) {
@@ -2647,6 +2712,7 @@ impl HomeKvClient {
                                 .write()
                                 .unwrap_or_else(|e| e.into_inner());
                             cache.apply_topology(snapshot.clone());
+                            self.inner.pool.retire_stale(&cache);
                             return Ok(Some(snapshot));
                         }
                         other => {

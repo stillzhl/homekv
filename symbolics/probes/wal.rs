@@ -45,7 +45,20 @@ mod observations {
             _ => unreachable!(),
         }
         let suffix = entries(1 + width).split_off(1);
-        let accepted = store.blocking_append(suffix).await.is_ok();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let batcher = store.batcher.clone();
+        let accepted = store
+            .submit_append_async(
+                suffix,
+                Some(Box::new(move |result| {
+                    let tail = batcher.queue.lock().unwrap().pipeline_last_index;
+                    tx.send(result.is_err() && tail.is_some_and(|index| index > 1))
+                        .unwrap();
+                })),
+            )
+            .await
+            .is_ok();
+        let failed_tail_visible = rx.await.unwrap();
         let live = encode(&store.try_get_log_entries(..).await.unwrap());
         drop(store);
 
@@ -55,7 +68,8 @@ mod observations {
         fs::remove_dir_all(dir).unwrap();
         format!(
             "{{:fault {fault:?} :width {width} :prior {prior:?} :proposed {proposed:?}
-                  :accepted {accepted} :before {before:?} :live {live:?} :reopened {reopened:?}}}"
+                  :accepted {accepted} :failed-tail-visible {failed_tail_visible}
+                  :before {before:?} :live {live:?} :reopened {reopened:?}}}"
         )
     }
 

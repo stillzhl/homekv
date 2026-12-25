@@ -103,9 +103,15 @@ pub enum SharedPeerTransportError {
     InvalidByteCapacity,
     InvalidRequestId,
     InvalidPayloadBytes,
-    UnknownPeer { peer_id: RaftNodeId },
-    UnknownGroup { shard_id: u16 },
-    InvalidGroupId { group_id: GroupId },
+    UnknownPeer {
+        peer_id: RaftNodeId,
+    },
+    UnknownGroup {
+        shard_id: u16,
+    },
+    InvalidGroupId {
+        group_id: GroupId,
+    },
     Saturated {
         peer_id: RaftNodeId,
         group_id: GroupId,
@@ -350,7 +356,8 @@ impl SharedPeerTransport {
             envelope.payload_bytes,
             snapshot_bytes,
         );
-        let connection_slot = (envelope.request_id as usize) % self.inner.config.connection_pool_width;
+        let connection_slot =
+            (envelope.request_id as usize) % self.inner.config.connection_pool_width;
         Ok(TransportPermit {
             inner: Arc::clone(&self.inner),
             peer_id,
@@ -453,8 +460,16 @@ impl Drop for TransportPermit {
 
 fn reject(state: &mut TransportState, peer_id: RaftNodeId, group_id: GroupId) {
     state.admission.rejections = state.admission.rejections.saturating_add(1);
-    state.peers.get_mut(&peer_id).expect("configured peer").rejections += 1;
-    state.groups.get_mut(&group_id).expect("known group").rejections += 1;
+    state
+        .peers
+        .get_mut(&peer_id)
+        .expect("configured peer")
+        .rejections += 1;
+    state
+        .groups
+        .get_mut(&group_id)
+        .expect("known group")
+        .rejections += 1;
 }
 
 fn admit(
@@ -523,9 +538,7 @@ fn update_released(
     match outcome {
         PermitOutcome::Succeeded => metrics.successes = metrics.successes.saturating_add(1),
         PermitOutcome::Failed => metrics.failures = metrics.failures.saturating_add(1),
-        PermitOutcome::Cancelled => {
-            metrics.cancellations = metrics.cancellations.saturating_add(1)
-        }
+        PermitOutcome::Cancelled => metrics.cancellations = metrics.cancellations.saturating_add(1),
     }
 }
 
@@ -546,7 +559,9 @@ fn snapshot_metrics(metrics: &MutableAdmissionMetrics) -> AdmissionMetrics {
 }
 
 fn lock_state<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn map_group_error(error: GroupRegistryError) -> SharedPeerTransportError {

@@ -5,9 +5,9 @@ use std::fs;
 use std::future::Future;
 use std::io::Read;
 
-use tokio::io::AsyncWriteExt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncWriteExt;
 
 use homekv::raft::{HomeKvStateMachine, RaftCommand, RaftNode, StateMachineView};
 use homekv::raft_network::HomeKvRaftNetworkFactory;
@@ -21,9 +21,18 @@ fn bootstrap() -> ThreeNodeBootstrap {
     ThreeNodeBootstrap::new(
         "homekv-m3-snapshot-catchup",
         [
-            BootstrapNode { id: 1, raft_endpoint: "127.0.0.1:19601".into() },
-            BootstrapNode { id: 2, raft_endpoint: "127.0.0.1:19602".into() },
-            BootstrapNode { id: 3, raft_endpoint: "127.0.0.1:19603".into() },
+            BootstrapNode {
+                id: 1,
+                raft_endpoint: "127.0.0.1:19601".into(),
+            },
+            BootstrapNode {
+                id: 2,
+                raft_endpoint: "127.0.0.1:19602".into(),
+            },
+            BootstrapNode {
+                id: 3,
+                raft_endpoint: "127.0.0.1:19603".into(),
+            },
         ],
     )
     .unwrap()
@@ -61,10 +70,8 @@ fn unique_test_dir(name: &str) -> std::path::PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "homekv-m3-{name}-{}-{nonce}",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("homekv-m3-{name}-{}-{nonce}", std::process::id()));
     fs::create_dir_all(&path).unwrap();
     path
 }
@@ -103,12 +110,9 @@ async fn lagging_follower_requires_snapshot_then_replays_subsequent_log() {
     let mut state_machines = BTreeMap::new();
 
     for id in 1..=3 {
-        let factory =
-            HomeKvRaftNetworkFactory::new(id, bootstrap(), 16, links.clone()).unwrap();
-        let store =
-            HomeKvRaftLogStore::open(root.join(format!("node-{id}.raft"))).unwrap();
-        let sm =
-            HomeKvStateMachine::open(root.join(format!("node-{id}.snapshot"))).unwrap();
+        let factory = HomeKvRaftNetworkFactory::new(id, bootstrap(), 16, links.clone()).unwrap();
+        let store = HomeKvRaftLogStore::open(root.join(format!("node-{id}.raft"))).unwrap();
+        let sm = HomeKvStateMachine::open(root.join(format!("node-{id}.snapshot"))).unwrap();
         let raft = bounded(
             "node startup",
             Raft::new(
@@ -128,7 +132,9 @@ async fn lagging_follower_requires_snapshot_then_replays_subsequent_log() {
     }
     for factory in factories.values() {
         for (id, raft) in &nodes {
-            factory.register_handler(*id, Arc::new(raft.clone())).unwrap();
+            factory
+                .register_handler(*id, Arc::new(raft.clone()))
+                .unwrap();
         }
     }
 
@@ -151,7 +157,10 @@ async fn lagging_follower_requires_snapshot_then_replays_subsequent_log() {
     }
 
     let lagging = 3;
-    assert_ne!(leader, lagging, "the non-campaigning replica must remain a follower");
+    assert_ne!(
+        leader, lagging,
+        "the non-campaigning replica must remain a follower"
+    );
     for peer in 1..=3 {
         if peer != lagging {
             links.partition_bidirectional(lagging, peer);
@@ -294,7 +303,10 @@ async fn abandoned_or_corrupt_snapshot_receive_preserves_durable_state() {
     drop(partial);
     assert_eq!(target.view().await, before);
     drop(target);
-    assert_eq!(HomeKvStateMachine::open(&target_path).unwrap().view().await, before);
+    assert_eq!(
+        HomeKvStateMachine::open(&target_path).unwrap().view().await,
+        before
+    );
 
     let mut source = HomeKvStateMachine::default();
     source
@@ -320,26 +332,30 @@ async fn abandoned_or_corrupt_snapshot_receive_preserves_durable_state() {
     bytes[last] ^= 0xff;
 
     let mut reopened = HomeKvStateMachine::open(&target_path).unwrap();
-    assert!(
-        reopened
-            .install_snapshot(&meta, Box::new(homekv::raft::HomeKvSnapshotData::from(bytes)))
-            .await
-            .is_err()
-    );
+    assert!(reopened
+        .install_snapshot(
+            &meta,
+            Box::new(homekv::raft::HomeKvSnapshotData::from(bytes))
+        )
+        .await
+        .is_err());
     assert_eq!(reopened.view().await, before);
     drop(reopened);
-    assert_eq!(HomeKvStateMachine::open(&target_path).unwrap().view().await, before);
+    assert_eq!(
+        HomeKvStateMachine::open(&target_path).unwrap().view().await,
+        before
+    );
 
     fs::remove_dir_all(root).unwrap();
 }
-
 
 #[tokio::test]
 async fn snapshot_reception_enforces_configured_memory_bound() {
     let root = unique_test_dir("snapshot-receive-bound");
     fs::create_dir_all(&root).unwrap();
     let target_path = root.join("target.snapshot");
-    let mut target = HomeKvStateMachine::open_with_snapshot_receive_limit(&target_path, 32).unwrap();
+    let mut target =
+        HomeKvStateMachine::open_with_snapshot_receive_limit(&target_path, 32).unwrap();
     let before = target.view().await;
 
     let mut receiving = target.begin_receiving_snapshot().await.unwrap();
@@ -357,6 +373,9 @@ async fn snapshot_reception_enforces_configured_memory_bound() {
     assert_eq!(target.view().await, before);
     assert!(!target_path.exists());
     drop(target);
-    assert_eq!(HomeKvStateMachine::open(&target_path).unwrap().view().await, before);
+    assert_eq!(
+        HomeKvStateMachine::open(&target_path).unwrap().view().await,
+        before
+    );
     fs::remove_dir_all(root).unwrap();
 }

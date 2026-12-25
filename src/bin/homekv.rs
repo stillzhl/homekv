@@ -54,10 +54,7 @@ impl HomeKvServer {
         }
     }
 
-    pub fn with_store_and_honey_bees(
-        store: ShardStore,
-        honey_bees: Arc<Mutex<HoneyBees>>,
-    ) -> Self {
+    pub fn with_store_and_honey_bees(store: ShardStore, honey_bees: Arc<Mutex<HoneyBees>>) -> Self {
         HomeKvServer {
             store,
             status: StoreStatus::new(),

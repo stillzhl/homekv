@@ -313,8 +313,11 @@
 
 (deftest wal-failure-atomicity
   (let* ((t-spec (hkv-models:data (join-path hkv-models:*here* (axv:make-ax-str "models/wal.edn"))))
-         (t-rows (clj-vec (mapcan (lambda (fault) (mapcan (lambda (width) (let* ((ok (clj-= (axv:make-ax-str "none") fault)) (after (if (clj-truthy ok) (axv:make-ax-str "ab") (axv:make-ax-str "a")))) (list (axv:ax-map-of (axv:kw "fault") fault (axv:kw "width") width (axv:kw "prior") (axv:make-ax-str "a") (axv:kw "before") (axv:make-ax-str "a") (axv:kw "proposed") (axv:make-ax-str "ab") (axv:kw "accepted") ok (axv:kw "live") after (axv:kw "reopened") after)))) (to-cl-list (axv:ax-vec-of (axv:make-ax-int 1) (axv:make-ax-int 3))))) (to-cl-list (axv:ax-vec-of (axv:make-ax-str "none") (axv:make-ax-str "write") (axv:make-ax-str "sync") (axv:make-ax-str "metadata")))))))
+         (t-rows (clj-vec (mapcan (lambda (fault) (mapcan (lambda (width) (let* ((ok (clj-= (axv:make-ax-str "none") fault)) (after (if (clj-truthy ok) (axv:make-ax-str "ab") (axv:make-ax-str "a")))) (list (axv:ax-map-of (axv:kw "fault") fault (axv:kw "width") width (axv:kw "prior") (axv:make-ax-str "a") (axv:kw "before") (axv:make-ax-str "a") (axv:kw "proposed") (axv:make-ax-str "ab") (axv:kw "accepted") ok (axv:kw "live") after (axv:kw "reopened") after (axv:kw "failed-tail-visible") axv:+false+)))) (to-cl-list (axv:ax-vec-of (axv:make-ax-int 1) (axv:make-ax-int 3))))) (to-cl-list (axv:ax-vec-of (axv:make-ax-str "none") (axv:make-ax-str "write") (axv:make-ax-str "sync") (axv:make-ax-str "metadata")))))))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (hkv-rel:check t-spec t-rows))))
+    (is (clj-= (axv:make-ax-str "REQ-M5-WAL-005/retry-after-rollback")
+               (violated (axv:make-ax-str "wal")
+                         (clj-assoc (clj-first t-rows) (axv:kw "failed-tail-visible") axv:+true+))))
     (is (clj-= (axv:make-ax-str "control/persisted-prefix") (violated (axv:make-ax-str "wal") (clj-assoc (clj-first t-rows) (axv:kw "before") (axv:make-ax-str "")))))
     (is (clj-= (axv:make-ax-str "REQ-M5-WAL-004/complete-append") (violated (axv:make-ax-str "wal") (clj-assoc (clj-first t-rows) (axv:kw "reopened") (axv:make-ax-str "a")))))
     (dolist (t-row (to-cl-list (clj-remove (axv:kw "accepted") t-rows))) (progn (is (clj-= (axv:make-ax-str "REQ-M3-DUR-002/append-outcome") (violated (axv:make-ax-str "wal") (clj-assoc t-row (axv:kw "accepted") axv:+true+)))) (dolist (field (to-cl-list (axv:ax-vec-of (axv:kw "live") (axv:kw "reopened")))) (progn (is (clj-= (axv:make-ax-str "REQ-M5-WAL-005/no-unacknowledged-suffix") (violated (axv:make-ax-str "wal") (clj-assoc t-row field (axv:make-ax-str "ab")))))))))))
@@ -665,7 +668,7 @@
          (local-metrics (funcall t-find-row (axv:make-ax-str "local-adapter") (axv:make-ax-str "fixed-metrics-series")))
          (place-metrics (funcall t-find-row (axv:make-ax-str "placement-multi-group") (axv:make-ax-str "fixed-metrics-series"))))
     (is (clj-= (axv:make-ax-int 12) (clj-count t-rows)))
-    (is (clj-= (axv:make-ax-int 16) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:make-ax-int 17) (clj-count hkv-models:*models*)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (hkv-rel:check t-spec t-rows))))
     (is (clj-= (axv:make-ax-str "REQ-P2-WIRE-001/v1-v2-stream-multiplexing") (violated (axv:make-ax-str "protocol_v2_ingress") (clj-assoc local-mux (axv:kw "v1-ok") axv:+false+))))
     (is (clj-= (axv:make-ax-str "REQ-P2-WIRE-001/v1-v2-stream-multiplexing") (violated (axv:make-ax-str "protocol_v2_ingress") (clj-assoc place-mux (axv:kw "v2-ok") axv:+false+))))
@@ -725,7 +728,7 @@
          (sim-dst (funcall t-find-row (axv:make-ax-str "sim-transport") (axv:make-ax-str "dst-purity-and-fixed-metrics")))
          (tcp-dst (funcall t-find-row (axv:make-ax-str "tcp-loopback") (axv:make-ax-str "dst-purity-and-fixed-metrics"))))
     (is (clj-= (axv:make-ax-int 12) (clj-count t-rows)))
-    (is (clj-= (axv:make-ax-int 16) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:make-ax-int 17) (clj-count hkv-models:*models*)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (hkv-rel:check t-spec t-rows))))
     (is (clj-= (axv:make-ax-str "REQ-P2-SDK-003/pipelined-cancel-safety") (violated (axv:make-ax-str "client_sdk") (clj-assoc sim-pipe (axv:kw "in-flight-at-rest") (axv:make-ax-int 1)))))
     (is (clj-= (axv:make-ax-str "REQ-P2-SDK-003/pipelined-cancel-safety") (violated (axv:make-ax-str "client_sdk") (clj-assoc tcp-route (axv:kw "in-flight-at-rest") (axv:make-ax-int 1)))))
@@ -775,3 +778,22 @@
     (is (clj-= (axv:make-ax-str "control/client-sdk-matrix-completeness") (violated (axv:make-ax-str "client_sdk") (clj-assoc sim-pipe (axv:kw "ambiguous-fail-closed") axv:+true+))))
     (is (clj-= (axv:make-ax-str "control/client-sdk-matrix-completeness") (violated (axv:make-ax-str "client_sdk") (clj-assoc sim-pipe (axv:kw "wrong-type-fast-fail") axv:+true+))))
     (is (clj-= (axv:make-ax-str "control/client-sdk-matrix-completeness") (violated (axv:make-ax-str "client_sdk") (clj-assoc sim-pipe (axv:kw "purity-audit-ok") axv:+true+))))))
+
+(deftest client-e2e-reference
+  ;; Independent expected trace. Mutate each measurement in isolation to
+  ;; catch vacuous implications, including missing replay and lost writes.
+  (let* ((spec (hkv-models::model "client_e2e"))
+         (keys (axv:ax-vec-items (axv:ax-map-get-kw
+                                 (axv:ax-map-get-kw spec "domains") "measurement")))
+         (values '(1 2 2 1 1 1 1 1 1 1 1 1 2 2 0 1 2 32)))
+    (labels ((result (rows)
+               (axv:ax-map-get-kw (hkv-rel:check spec (axv:seq->ax-vec rows)) "result"))
+             (row (key value)
+               (axv:ax-map-of "measurement" key "value" (axv:make-ax-int value))))
+      (let ((rows (map 'list #'row keys values)))
+        (is (= (length keys) (length values)))
+        (is (axv:kw-is (result rows) nil "allow"))
+        (is (axv:kw-is (result (rest rows)) nil "defer"))
+        (loop for key across keys
+              for bad in '(0 1 1 0 0 0 2 2 2 0 0 2 1 1 1 0 33 31)
+              do (is (axv:kw-is (result (list (row key bad))) nil "deny")))))))

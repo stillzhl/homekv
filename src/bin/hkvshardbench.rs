@@ -9,7 +9,10 @@ use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Parser)]
-#[command(name = "hkvshardbench", about = "HomeKV M1 shard-engine benchmark harness")]
+#[command(
+    name = "hkvshardbench",
+    about = "HomeKV M1 shard-engine benchmark harness"
+)]
 struct Args {
     #[arg(long)]
     config: PathBuf,
@@ -147,7 +150,10 @@ fn default_queue_capacity() -> usize {
 
 fn validate_config(config: &BenchConfig) -> Result<()> {
     if config.schema_version != 1 {
-        bail!("unsupported config schema_version {}", config.schema_version);
+        bail!(
+            "unsupported config schema_version {}",
+            config.schema_version
+        );
     }
     if config.mode != "smoke" && config.mode != "baseline" {
         bail!("mode must be 'smoke' or 'baseline'");
@@ -261,7 +267,10 @@ async fn run_case(
         format!("bounded shard queue capacity={}", config.queue_capacity),
     ];
     if workload == "delete" {
-        notes.push("DELETE targets a guaranteed-missing key so dataset cardinality remains stable".to_string());
+        notes.push(
+            "DELETE targets a guaranteed-missing key so dataset cardinality remains stable"
+                .to_string(),
+        );
     }
 
     Ok(BenchResult {
@@ -343,9 +352,8 @@ fn deterministic_bytes(seed: u64, ordinal: u64, len: usize) -> Vec<u8> {
     let mut result = Vec::with_capacity(len);
     let mut block = 0_u64;
     while result.len() < len {
-        let mixed = splitmix64(
-            seed ^ ordinal.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ block.rotate_left(29),
-        );
+        let mixed =
+            splitmix64(seed ^ ordinal.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ block.rotate_left(29));
         result.extend_from_slice(format!("{mixed:016x}").as_bytes());
         block = block.wrapping_add(1);
     }
@@ -395,13 +403,16 @@ fn collect_environment() -> EnvironmentMetadata {
         homekv_git_sha: command_output("git", &["rev-parse", "HEAD"])
             .or_else(|| std::env::var("GITHUB_SHA").ok())
             .unwrap_or_else(|| "unknown".to_string()),
-        rustc_version: command_output("rustc", &["--version"]).unwrap_or_else(|| "unknown".to_string()),
+        rustc_version: command_output("rustc", &["--version"])
+            .unwrap_or_else(|| "unknown".to_string()),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         kernel: command_output("uname", &["-r"]).unwrap_or_else(|| "unknown".to_string()),
         cpu_model: linux_field(Path::new("/proc/cpuinfo"), "model name")
             .unwrap_or_else(|| "unknown".to_string()),
-        logical_cpus: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+        logical_cpus: std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
         memory_bytes: linux_kib_field(Path::new("/proc/meminfo"), "MemTotal"),
         process_rss_bytes: process_rss_bytes(),
     }
@@ -439,8 +450,14 @@ mod tests {
 
     #[test]
     fn deterministic_generator_matches_m0_contract() {
-        assert_eq!(deterministic_bytes(42, 7, 16), deterministic_bytes(42, 7, 16));
-        assert_ne!(deterministic_bytes(42, 7, 16), deterministic_bytes(42, 8, 16));
+        assert_eq!(
+            deterministic_bytes(42, 7, 16),
+            deterministic_bytes(42, 7, 16)
+        );
+        assert_ne!(
+            deterministic_bytes(42, 7, 16),
+            deterministic_bytes(42, 8, 16)
+        );
         assert!(!deterministic_bytes(42, 1, 16).contains(&b'z'));
     }
 

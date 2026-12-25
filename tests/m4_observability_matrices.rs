@@ -46,6 +46,7 @@ use homekv::rebalance::{
     build_topology_view, CatalogHealth, CatalogHealthGate, FnProbe, GroupRaftView, TopologyView,
 };
 use homekv::routing::{CommittedRouteResolver, RedirectCause, RouteDecision};
+use openraft::error::{ClientWriteError, RaftError};
 use tokio::sync::RwLock;
 
 const SHARDS: [u16; 4] = [3, 11, 29, 44];
@@ -901,21 +902,30 @@ async fn shard_metrics_pagination_bounds_cardinality() {
 
     // Commit many keys: per-replica series must not grow with the key
     // count (no per-key labels anywhere).
-    let leader = wait_for(
-        || async { node.group_leader(0) },
-        Duration::from_secs(15),
-        "data-group leader",
-    )
-    .await;
+    // The leader may change while the other seven groups bootstrap.
+    // Require an acknowledgement for every key before taking the snapshot.
     for i in 0..50u32 {
-        node.group_raft(0, leader)
-            .expect("leader raft")
-            .client_write(RaftCommand::Set {
-                key: format!("page-key-{i}").into_bytes(),
-                value: vec![0u8; 16],
-            })
-            .await
-            .expect("write commits");
+        wait_for(
+            || async {
+                let leader = node.group_leader(0)?;
+                let result = node
+                    .group_raft(0, leader)
+                    .expect("leader raft")
+                    .client_write(RaftCommand::Set {
+                        key: format!("page-key-{i}").into_bytes(),
+                        value: vec![0u8; 16],
+                    })
+                    .await;
+                match result {
+                    Ok(_) => Some(()),
+                    Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => None,
+                    Err(err) => panic!("write {i} failed: {err}"),
+                }
+            },
+            Duration::from_secs(15),
+            "committed data-group write",
+        )
+        .await;
     }
 
     let snap = node.metrics_snapshot().await.expect("snapshot");

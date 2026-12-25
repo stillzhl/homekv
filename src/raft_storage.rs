@@ -1906,6 +1906,14 @@ impl HomeKvRaftLogStore {
 
         // Release `StoreInner` lock before recording metrics and firing callbacks.
         let outcome = persist_result.as_ref().map(|_| ()).map_err(clone_io_error);
+        // A retry submitted from an error callback must start at the durable
+        // tail. Keep the dependency chain of any already queued successors.
+        if outcome.is_err() {
+            let mut q = self.batcher.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if q.pending.is_empty() {
+                q.pipeline_last_index = None;
+            }
+        }
         self.metrics.record_group_commit_batch(
             append_count,
             total_entries,

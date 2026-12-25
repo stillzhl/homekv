@@ -81,8 +81,7 @@ impl PeerRpcMetrics {
     }
 
     fn rejected(&self) {
-        self.backpressure_rejections
-            .fetch_add(1, Ordering::Relaxed);
+        self.backpressure_rejections.fetch_add(1, Ordering::Relaxed);
         self.failed();
     }
 
@@ -197,10 +196,7 @@ pub trait RaftRpcHandler: Send + Sync + 'static {
     async fn install_snapshot(
         &self,
         req: InstallSnapshotRequest<HomeKvRaftConfig>,
-    ) -> Result<
-        InstallSnapshotResponse<RaftNodeId>,
-        RaftError<RaftNodeId, InstallSnapshotError>,
-    >;
+    ) -> Result<InstallSnapshotResponse<RaftNodeId>, RaftError<RaftNodeId, InstallSnapshotError>>;
 }
 
 #[async_trait]
@@ -222,10 +218,8 @@ impl RaftRpcHandler for Raft<HomeKvRaftConfig> {
     async fn install_snapshot(
         &self,
         req: InstallSnapshotRequest<HomeKvRaftConfig>,
-    ) -> Result<
-        InstallSnapshotResponse<RaftNodeId>,
-        RaftError<RaftNodeId, InstallSnapshotError>,
-    > {
+    ) -> Result<InstallSnapshotResponse<RaftNodeId>, RaftError<RaftNodeId, InstallSnapshotError>>
+    {
         #[allow(deprecated)]
         Raft::install_snapshot(self, req).await
     }
@@ -328,22 +322,23 @@ pub struct HomeKvRaftNetworkConnection {
 }
 
 impl HomeKvRaftNetworkConnection {
-    fn unreachable<E: Error + 'static>(message: impl Into<String>) -> RPCError<RaftNodeId, RaftNode, E> {
+    fn unreachable<E: Error + 'static>(
+        message: impl Into<String>,
+    ) -> RPCError<RaftNodeId, RaftNode, E> {
         let err = io::Error::new(io::ErrorKind::ConnectionRefused, message.into());
         RPCError::Unreachable(Unreachable::new(&err))
     }
 
-    fn network<E: Error + 'static>(message: impl Into<String>) -> RPCError<RaftNodeId, RaftNode, E> {
+    fn network<E: Error + 'static>(
+        message: impl Into<String>,
+    ) -> RPCError<RaftNodeId, RaftNode, E> {
         let err = io::Error::new(io::ErrorKind::WouldBlock, message.into());
         RPCError::Network(NetworkError::new(&err))
     }
 
     async fn before_rpc<E: Error + 'static>(
         &self,
-    ) -> Result<
-        (RpcAttempt, Arc<dyn RaftRpcHandler>),
-        RPCError<RaftNodeId, RaftNode, E>,
-    > {
+    ) -> Result<(RpcAttempt, Arc<dyn RaftRpcHandler>), RPCError<RaftNodeId, RaftNode, E>> {
         let peer = self
             .metrics
             .peer(self.target)
@@ -396,7 +391,9 @@ impl HomeKvRaftNetworkConnection {
             .expect("raft handler registry lock poisoned")
             .get(&self.target)
             .cloned()
-            .ok_or_else(|| Self::unreachable(format!("Raft target {} is not registered", self.target)))?;
+            .ok_or_else(|| {
+                Self::unreachable(format!("Raft target {} is not registered", self.target))
+            })?;
         Ok((attempt, handler))
     }
 }
@@ -482,7 +479,8 @@ impl RaftNetwork<HomeKvRaftConfig> for HomeKvRaftNetworkConnection {
         &mut self,
         req: InstallSnapshotRequest<HomeKvRaftConfig>,
         _option: RPCOption,
-    ) -> RpcResult<InstallSnapshotResponse<RaftNodeId>, RaftError<RaftNodeId, InstallSnapshotError>> {
+    ) -> RpcResult<InstallSnapshotResponse<RaftNodeId>, RaftError<RaftNodeId, InstallSnapshotError>>
+    {
         let (attempt, handler) = self.before_rpc().await?;
         // The snapshot chunk bytes are the real payload; vote/meta framing
         // is fixed overhead and is not counted.
@@ -514,9 +512,18 @@ mod tests {
         ThreeNodeBootstrap::new(
             "homekv-m3-network-test",
             [
-                BootstrapNode { id: 1, raft_endpoint: "127.0.0.1:19101".into() },
-                BootstrapNode { id: 2, raft_endpoint: "127.0.0.1:19102".into() },
-                BootstrapNode { id: 3, raft_endpoint: "127.0.0.1:19103".into() },
+                BootstrapNode {
+                    id: 1,
+                    raft_endpoint: "127.0.0.1:19101".into(),
+                },
+                BootstrapNode {
+                    id: 2,
+                    raft_endpoint: "127.0.0.1:19102".into(),
+                },
+                BootstrapNode {
+                    id: 3,
+                    raft_endpoint: "127.0.0.1:19103".into(),
+                },
             ],
         )
         .unwrap()
@@ -535,7 +542,9 @@ mod tests {
         fn log_id(index: u64) -> LogId<RaftNodeId> {
             LogId::new(CommittedLeaderId::new(1, 1), index)
         }
-        fn request(entries: Vec<Entry<HomeKvRaftConfig>>) -> AppendEntriesRequest<HomeKvRaftConfig> {
+        fn request(
+            entries: Vec<Entry<HomeKvRaftConfig>>,
+        ) -> AppendEntriesRequest<HomeKvRaftConfig> {
             AppendEntriesRequest {
                 vote: Vote::new(1, 1),
                 prev_log_id: None,
@@ -589,8 +598,7 @@ mod tests {
     async fn slow_and_unreachable_peer_saturation_is_bounded_and_observable() {
         let links = TestLinkController::default();
         links.set_rule(1, 2, LinkRule::Delay(Duration::from_secs(30)));
-        let mut factory =
-            HomeKvRaftNetworkFactory::new(1, bootstrap(), 1, links.clone()).unwrap();
+        let mut factory = HomeKvRaftNetworkFactory::new(1, bootstrap(), 1, links.clone()).unwrap();
         let target = RaftNode {
             addr: "127.0.0.1:19102".into(),
         };

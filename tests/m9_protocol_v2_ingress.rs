@@ -2271,6 +2271,23 @@ async fn placement_node_v2_tcp_non_voter_redirects_and_updates_redirect_metrics(
     let rmetrics = harness.node.route_redirect_metrics().snapshot();
     assert_eq!(rmetrics[&RedirectCause::NotCommittedVoter], 2);
 
+    let totals = wait_for(
+        || async {
+            let totals = harness.servers[&standby].totals();
+            (totals.in_flight_requests == 0 && totals.active_connections == 0).then_some(totals)
+        },
+        Duration::from_secs(5),
+        "listener to drain",
+    )
+    .await;
+    assert_eq!(totals.requests_total, 2);
+    assert_eq!(totals.v1_frames_total, 0);
+    assert_eq!(totals.v2_frames_total, 2);
+    assert_eq!(totals.redirects_sent_total, 2);
+    assert_eq!(totals.not_leader_redirects_total, 0);
+    assert_eq!(totals.domain_errors_total, 0);
+    assert_eq!(totals.topology_queries_total, 0);
+
     harness.stop().await;
 }
 
@@ -2353,6 +2370,23 @@ async fn placement_node_v2_tcp_committed_follower_redirects_to_actual_raft_leade
             .not_leader_redirects,
         1
     );
+
+    let totals = wait_for(
+        || async {
+            let totals = harness.servers[&follower_voter].totals();
+            (totals.in_flight_requests == 0 && totals.active_connections == 0).then_some(totals)
+        },
+        Duration::from_secs(5),
+        "listener to drain",
+    )
+    .await;
+    assert_eq!(totals.requests_total, 1);
+    assert_eq!(totals.v1_frames_total, 0);
+    assert_eq!(totals.v2_frames_total, 1);
+    assert_eq!(totals.redirects_sent_total, 1);
+    assert_eq!(totals.not_leader_redirects_total, 1);
+    assert_eq!(totals.domain_errors_total, 0);
+    assert_eq!(totals.topology_queries_total, 0);
 
     harness.stop().await;
 }

@@ -1,8 +1,8 @@
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use homekv::data_plane::{
-    decode_prefix, decode_response, encode_request, CodecLimits, FrameKind, Request as CompactRequest,
-    RequestBody, Status as CompactStatus, FRAME_PREFIX_LEN,
+    decode_prefix, decode_response, encode_request, CodecLimits, FrameKind,
+    Request as CompactRequest, RequestBody, Status as CompactStatus, FRAME_PREFIX_LEN,
 };
 use homekv::storage::shard_for_key;
 use serde_derive::{Deserialize, Serialize};
@@ -23,7 +23,10 @@ mod homekv_service {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "hkvm2bench", about = "HomeKV M2 compact-vs-gRPC local benchmark")]
+#[command(
+    name = "hkvm2bench",
+    about = "HomeKV M2 compact-vs-gRPC local benchmark"
+)]
 struct Args {
     #[arg(long)]
     config: PathBuf,
@@ -317,11 +320,16 @@ async fn run_grpc_operations(
     Ok((samples, failures))
 }
 
-async fn execute_grpc(client: &mut HomeKvServiceClient<Channel>, plan: OperationPlan) -> Result<()> {
+async fn execute_grpc(
+    client: &mut HomeKvServiceClient<Channel>,
+    plan: OperationPlan,
+) -> Result<()> {
     match plan.kind {
         OpKind::Get => {
             let response = client
-                .get(GetRequest { keys: vec![plan.key] })
+                .get(GetRequest {
+                    keys: vec![plan.key],
+                })
                 .await?
                 .into_inner();
             if response.records.len() != 1 || response.records[0].value.is_none() {
@@ -344,7 +352,9 @@ async fn execute_grpc(client: &mut HomeKvServiceClient<Channel>, plan: Operation
         }
         OpKind::Delete => {
             let response = client
-                .del(DelRequest { keys: vec![plan.key] })
+                .del(DelRequest {
+                    keys: vec![plan.key],
+                })
                 .await?
                 .into_inner();
             if !response.succ {
@@ -479,12 +489,18 @@ async fn run_compact_operations(
     Ok((samples, failures))
 }
 
-async fn read_compact_response(stream: &mut TcpStream, limits: CodecLimits) -> Result<homekv::data_plane::Response> {
+async fn read_compact_response(
+    stream: &mut TcpStream,
+    limits: CodecLimits,
+) -> Result<homekv::data_plane::Response> {
     let mut prefix_bytes = [0u8; FRAME_PREFIX_LEN];
     stream.read_exact(&mut prefix_bytes).await?;
     let prefix = decode_prefix(&prefix_bytes, limits)?;
     if prefix.kind != FrameKind::Response {
-        bail!("compact server returned unexpected frame kind {:?}", prefix.kind);
+        bail!(
+            "compact server returned unexpected frame kind {:?}",
+            prefix.kind
+        );
     }
     let mut frame = Vec::with_capacity(FRAME_PREFIX_LEN + prefix.payload_len as usize);
     frame.extend_from_slice(&prefix_bytes);
@@ -607,13 +623,16 @@ fn percentile(samples: &[u64], pct: f64) -> u64 {
 
 fn collect_environment() -> EnvironmentMetadata {
     EnvironmentMetadata {
-        homekv_git_sha: command_output("git", &["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".into()),
+        homekv_git_sha: command_output("git", &["rev-parse", "HEAD"])
+            .unwrap_or_else(|| "unknown".into()),
         rustc_version: command_output("rustc", &["--version"]).unwrap_or_else(|| "unknown".into()),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         kernel: command_output("uname", &["-sr"]).unwrap_or_else(|| "unknown".into()),
         cpu_model: cpu_model(),
-        logical_cpus: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+        logical_cpus: std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
     }
 }
 

@@ -22,8 +22,8 @@
 //! and never treats the catalog's advisory desired leader as authority.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use serde_derive::{Deserialize, Serialize};
 use tokio::sync::RwLock;
@@ -207,7 +207,11 @@ impl CommittedRouteResolver {
         decision
     }
 
-    fn decide(node_id: RaftNodeId, state: Option<&CatalogState>, shard_id: u16) -> RouteDecision {
+    pub(crate) fn decide(
+        node_id: RaftNodeId,
+        state: Option<&CatalogState>,
+        shard_id: u16,
+    ) -> RouteDecision {
         let state = match state {
             Some(state) => state,
             None => return RouteDecision::Unavailable,

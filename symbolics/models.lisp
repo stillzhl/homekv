@@ -1,5 +1,5 @@
-;;;; Load trusted checker code beside this driver. Models and observations
-;;;; are always data, parsed with Axiom's strict bounded EDN reader.
+;;;; Load trusted checker code beside this driver. Only trusted AXL models
+;;;; execute. Observations are always parsed as strict bounded EDN.
 
 (defpackage #:homekv.symbolics.models
   (:nicknames #:hkv-models)
@@ -17,12 +17,12 @@
   '("architecture" "structure" "requests" "snapshot" "snapshot_lifecycle"
     "wal" "corruption" "recovery_ops" "data_model" "shard_engine"
     "replicated_data" "deterministic_ttl" "idempotency_and_metrics"
-    "protocol_v2_wire" "protocol_v2_ingress" "client_sdk"))
+    "protocol_v2_wire" "protocol_v2_ingress" "client_sdk" "client_e2e"))
 
 (defun model-path (name)
   (merge-pathnames (make-pathname :directory '(:relative "models")
                                   :name name
-                                  :type "edn")
+                                  :type (if (string= name "client_e2e") "axl" "edn"))
                    *here*))
 
 (defun observation-path (dir name)
@@ -35,17 +35,25 @@
       (axv:invalid! "Observation exceeds EDN limit" nil))
     (axr:read-strict-data (axr:decode-strict-utf8! octets))))
 
+;; Only trusted controller modules may run in the bounded AXL VM.
+;; Candidate observations always go through the strict data reader.
+(defun model (name)
+  (let ((path (model-path name)))
+    (if (string= (pathname-type path) "axl")
+        (axl:eval-module-to-data (uiop:read-file-string path :external-format :utf-8))
+        (data path))))
+
 (defun check-all (dir)
   (axv:seq->ax-vec
    (mapcar (lambda (name)
-             (hkv-rel:check (data (model-path name))
+             (hkv-rel:check (model name)
                             (data (observation-path dir name))))
            *models*)))
 
 (defun ids ()
   (axv:seq->ax-vec
    (mapcar (lambda (name)
-             (axv:ax-map-get-kw (data (model-path name)) "id"))
+             (axv:ax-map-get-kw (model name) "id"))
            *models*)))
 
 (defun decide (reports)

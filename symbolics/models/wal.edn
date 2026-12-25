@@ -3,13 +3,17 @@
 ;; the store. The strings are exact encoded log sequences, not counters.
 {:schema/version 1 :id "homekv/wal-append-reopen"
  :domains {:fault ["none" "write" "sync" "metadata"] :width [1 3]}
- :observations {:prior :text :proposed :text :accepted :bool
+ :observations {:prior :text :proposed :text :accepted :bool :failed-tail-visible :bool
                 :before :text :live :text :reopened :text}
  :invariants
  [{:id "control/persisted-prefix"
    :assert [:and [:= :before :prior] [:not [:= :prior :proposed]]]}
   {:id "REQ-M3-DUR-002/append-outcome"
    :assert [:= :accepted [:= :fault "none"]]}
+  ;; No queued successors in this fixture. A retry after the error
+  ;; callback must not inherit an uncommitted predecessor.
+  {:id "REQ-M5-WAL-005/retry-after-rollback"
+   :assert [:= :failed-tail-visible false]}
   {:id "REQ-M5-WAL-004/complete-append"
    :assert [:implies :accepted [:and [:= :live :proposed] [:= :reopened :proposed]]]}
   {:id "REQ-M5-WAL-005/no-unacknowledged-suffix"

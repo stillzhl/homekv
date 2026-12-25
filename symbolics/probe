@@ -33,6 +33,7 @@ cp "$here/probes/idempotency_and_metrics.rs" tests/nomos_idempotency_and_metrics
 cp "$here/probes/protocol_v2_wire.rs" tests/nomos_protocol_v2_wire.rs
 cp "$here/probes/protocol_v2_ingress.rs" tests/nomos_protocol_v2_ingress.rs
 cp "$here/probes/client_sdk.rs" tests/nomos_client_sdk.rs
+cat "$here/probes/client_e2e.rs" >> tests/nomos_client_sdk.rs
 cargo run --quiet --locked --manifest-path "$here/probes/structure/Cargo.toml" -- "$PWD/src" "$out/architecture.edn" >"$out/structure.edn"
 cargo test --locked --test nomos_probe --test nomos_wal --test nomos_snapshot_lifecycle --test nomos_corruption --test nomos_recovery_ops --test nomos_data_model --test nomos_shard_engine --test nomos_replicated_data --test nomos_deterministic_ttl --test nomos_idempotency_and_metrics --test nomos_protocol_v2_wire --test nomos_protocol_v2_ingress --test nomos_client_sdk nomos_ -- --test-threads=1 >"$out/probes.log" 2>&1 || {
   tail -40 "$out/probes.log" >&2

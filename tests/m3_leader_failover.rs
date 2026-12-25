@@ -161,16 +161,17 @@ async fn healthy_quorum_elects_new_leader_and_preserves_acknowledged_state() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let healthy_observed = observers
-            .iter()
-            .filter(|(id, _)| **id != old_leader)
-            .all(|(id, observer)| {
-                let current = observer.leadership_metrics();
-                let initial = initial_leadership[id];
-                current.term_advances > initial.term_advances
-                    && current.leader_selections > initial.leader_selections
-                    && current.leader_identity_changes > initial.leader_identity_changes
-            });
+        let healthy_observed =
+            observers
+                .iter()
+                .filter(|(id, _)| **id != old_leader)
+                .all(|(id, observer)| {
+                    let current = observer.leadership_metrics();
+                    let initial = initial_leadership[id];
+                    current.term_advances > initial.term_advances
+                        && current.leader_selections > initial.leader_selections
+                        && current.leader_identity_changes > initial.leader_identity_changes
+                });
         let new_leader_acquired = observers[&new_leader]
             .leadership_metrics()
             .local_leadership_acquisitions

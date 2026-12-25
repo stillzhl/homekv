@@ -48,7 +48,9 @@ pub enum SharedGroupRuntimeError {
     InvalidWorkerCount,
     InvalidGlobalQueueCapacity,
     InvalidPerGroupQueueCapacity,
-    UnknownGroup { shard_id: u16 },
+    UnknownGroup {
+        shard_id: u16,
+    },
     Closed,
     QueueSaturated {
         group_id: GroupId,
@@ -65,14 +67,20 @@ impl fmt::Display for SharedGroupRuntimeError {
                 write!(f, "shared runtime global queue capacity must be non-zero")
             }
             Self::InvalidPerGroupQueueCapacity => {
-                write!(f, "shared runtime per-group queue capacity must be non-zero")
+                write!(
+                    f,
+                    "shared runtime per-group queue capacity must be non-zero"
+                )
             }
             Self::UnknownGroup { shard_id } => {
                 write!(f, "data group for logical shard {shard_id} does not exist")
             }
             Self::Closed => write!(f, "shared group runtime is closed"),
             Self::QueueSaturated { group_id, scope } => {
-                write!(f, "shared runtime {scope:?} queue is full for group {group_id}")
+                write!(
+                    f,
+                    "shared runtime {scope:?} queue is full for group {group_id}"
+                )
             }
             Self::ReceiptClosed => write!(f, "shared runtime task receipt closed unexpectedly"),
         }
@@ -325,7 +333,9 @@ fn pop_next_job(state: &mut RuntimeState) -> Option<(GroupId, GroupJob)> {
         .queues
         .get_mut(&group_id)
         .expect("active group must have a queue");
-    let job = queue.pop_front().expect("active group queue must be non-empty");
+    let job = queue
+        .pop_front()
+        .expect("active group queue must be non-empty");
     let remaining = queue.len();
     if remaining > 0 {
         state.active_groups.push_back(group_id);
@@ -340,7 +350,9 @@ fn pop_next_job(state: &mut RuntimeState) -> Option<(GroupId, GroupJob)> {
 }
 
 fn lock_state(mutex: &Mutex<RuntimeState>) -> MutexGuard<'_, RuntimeState> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn map_group_error(error: GroupRegistryError) -> SharedGroupRuntimeError {
@@ -394,12 +406,8 @@ mod tests {
 
     #[tokio::test]
     async fn worker_count_is_constant_across_all_data_groups() {
-        let runtime = SharedGroupRuntime::new(config(
-            2,
-            usize::from(LOGICAL_SHARD_COUNT),
-            1,
-        ))
-        .unwrap();
+        let runtime =
+            SharedGroupRuntime::new(config(2, usize::from(LOGICAL_SHARD_COUNT), 1)).unwrap();
         let mut receipts = Vec::new();
         for shard_id in 0..LOGICAL_SHARD_COUNT {
             receipts.push(

@@ -140,18 +140,10 @@ impl Cluster {
         let mut nodes = BTreeMap::new();
         let mut state_machines = BTreeMap::new();
         for id in 1..=3 {
-            let factory =
-                HomeKvRaftNetworkFactory::new(id, bootstrap.clone(), 64, links.clone())?;
+            let factory = HomeKvRaftNetworkFactory::new(id, bootstrap.clone(), 64, links.clone())?;
             let store = HomeKvRaftLogStore::open(root.join(format!("node-{id}.raft")))?;
             let sm = HomeKvStateMachine::default();
-            let raft = Raft::new(
-                id,
-                config.clone(),
-                factory.clone(),
-                store,
-                sm.clone(),
-            )
-            .await?;
+            let raft = Raft::new(id, config.clone(), factory.clone(), store, sm.clone()).await?;
             factories.insert(id, factory);
             nodes.insert(id, raft);
             state_machines.insert(id, sm);
@@ -179,9 +171,7 @@ impl Cluster {
                 .collect();
             let leaders: Vec<_> = snapshots
                 .iter()
-                .filter_map(|(id, metrics)| {
-                    (metrics.state == ServerState::Leader).then_some(*id)
-                })
+                .filter_map(|(id, metrics)| (metrics.state == ServerState::Leader).then_some(*id))
                 .collect();
             let known: BTreeSet<_> = snapshots
                 .iter()
@@ -195,9 +185,9 @@ impl Cluster {
                     .iter()
                     .map(|(id, raft)| (*id, raft.metrics().borrow().clone()))
                     .collect();
-                let still_leader = settled.iter().any(|(id, metrics)| {
-                    *id == candidate && metrics.state == ServerState::Leader
-                });
+                let still_leader = settled
+                    .iter()
+                    .any(|(id, metrics)| *id == candidate && metrics.state == ServerState::Leader);
                 let settled_known: BTreeSet<_> = settled
                     .iter()
                     .filter_map(|(_, metrics)| metrics.current_leader)
@@ -249,9 +239,8 @@ async fn main() -> Result<()> {
     let mut results = Vec::new();
     for concurrency in &config.concurrencies {
         for workload in &config.workloads {
-            results.push(
-                run_cell(&config, workload, *concurrency, raft.clone(), sm.clone()).await?,
-            );
+            results
+                .push(run_cell(&config, workload, *concurrency, raft.clone(), sm.clone()).await?);
         }
     }
     cluster.shutdown().await?;
@@ -468,11 +457,7 @@ async fn perform_owned(
         "set" => {
             raft.client_write(RaftCommand::Set {
                 key,
-                value: bytes(
-                    0x56,
-                    index ^ config.seed as usize,
-                    config.value_size,
-                ),
+                value: bytes(0x56, index ^ config.seed as usize, config.value_size),
             })
             .await?;
         }
@@ -489,11 +474,7 @@ async fn perform_owned(
         "read80_write20" if index % 5 == 0 => {
             raft.client_write(RaftCommand::Set {
                 key,
-                value: bytes(
-                    0x4d,
-                    index ^ config.seed as usize,
-                    config.value_size,
-                ),
+                value: bytes(0x4d, index ^ config.seed as usize, config.value_size),
             })
             .await?;
         }
