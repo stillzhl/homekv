@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
+use crate::cluster::{RouteRedirect, ROUTE_REDIRECT_FORMAT_VERSION};
 use crate::data_model::{
     BytesMetaView, DataCommand, DataError, DataModelLimits, DataResponse, DataValue,
     DeleteCondition, EntryRecord, IdempotencyToken, MutationResult, ScoreBound, SetCondition,
     ShardData, SortedSet, TotalF64, TtlSpec, ValueType, ZAddOptions,
 };
-use crate::routing::{RouteRedirect, ROUTE_REDIRECT_FORMAT_VERSION};
 
 pub const MAGIC: u16 = 0x484b;
 pub const VERSION: u8 = 1;

@@ -4,6 +4,17 @@ version = "0.3.0"
 edition = "2021"
 authors = ["hailizhang <zhanghighly@gmail.com>"]
 
+[features]
+default = ["cluster-raft", "cluster-actor", "gossip"]
+# Pure single-node engine + wire protocols + client SDK (no distributed runtime).
+single-node = []
+# Traditional Raft consistency-core distributed mode (OpenRaft Multi-Raft + Placement).
+cluster-raft = ["dep:openraft"]
+# Actor-model distributed mode powered by tellus-rs (supervision, Host sharding, QUIC cluster).
+cluster-actor = ["dep:tellus"]
+# Legacy advisory UDP gossip & consistent-hash utilities.
+gossip = ["dep:cool-id-generator"]
+
 [dependencies]
 tonic = "0.12.1"
 prost = "0.13.1"
@@ -16,7 +27,7 @@ simplelog = "0.12.2"
 config = "0.14.0"
 clap = { version = "4.5.13", features = ["derive"] }
 atomic-counter = "1.0.1"
-tokio = { version = "1.39.2", features = [
+tokio = { version = "1.41.1", features = [
     "net",
     "io-util",
     "sync",
@@ -30,9 +41,17 @@ async-trait = "0.1"
 anyhow = "1.0.86"
 rand = { version = "0.8", features = ["small_rng"] }
 md-5 = "0.10.6"
-cool-id-generator = "1.0.1"
+cool-id-generator = { version = "1.0.1", optional = true }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-openraft = { version = "=0.9.25", features = ["serde", "storage-v2"] }
+openraft = { version = "=0.9.25", features = ["serde", "storage-v2"], optional = true }
+tellus = { version = "0.6.0", default-features = false, features = [
+    "cluster",
+    "cluster-dev",
+    "persistence-in-memory",
+    "persistence-tests",
+    "serde",
+    "test-util",
+], optional = true }
 
 [build-dependencies]
 tonic-build = "0.12.1"
@@ -56,10 +75,157 @@ path = "src/bin/hkvmem.rs"
 [[bin]]
 name = "hkvm3bench"
 path = "src/bin/hkvm3bench.rs"
+required-features = ["cluster-raft"]
+
+[[bin]]
+name = "hkvm4bench"
+path = "src/bin/hkvm4bench.rs"
+required-features = ["cluster-raft"]
 
 [[bin]]
 name = "hkvwal"
 path = "src/bin/hkvwal.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m3_leader_failover"
+path = "tests/m3_leader_failover.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m3_linearizable_history"
+path = "tests/m3_linearizable_history.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m3_observability"
+path = "tests/m3_observability.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m3_replicated_serving"
+path = "tests/m3_replicated_serving.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m3_restart_recovery"
+path = "tests/m3_restart_recovery.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m3_snapshot_catchup"
+path = "tests/m3_snapshot_catchup.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m3_three_node_election"
+path = "tests/m3_three_node_election.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m3_three_node_replicated_crud"
+path = "tests/m3_three_node_replicated_crud.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m4_catalog_group"
+path = "tests/m4_catalog_group.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m4_data_group_corruption"
+path = "tests/m4_data_group_corruption.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m4_failure_matrix"
+path = "tests/m4_failure_matrix.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m4_group_runtime_matrix"
+path = "tests/m4_group_runtime_matrix.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m4_mapping_catalog_matrix"
+path = "tests/m4_mapping_catalog_matrix.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m4_movement_matrix"
+path = "tests/m4_movement_matrix.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m4_observability_matrices"
+path = "tests/m4_observability_matrices.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m4_placement_node"
+path = "tests/m4_placement_node.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m4_routing_histories"
+path = "tests/m4_routing_histories.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m5_corruption"
+path = "tests/m5_corruption.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m5_recovery_and_wal_tool"
+path = "tests/m5_recovery_and_wal_tool.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m5_snapshot_admission"
+path = "tests/m5_snapshot_admission.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m5_snapshot_hardening"
+path = "tests/m5_snapshot_hardening.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m8_data_model_replicated"
+path = "tests/m8_data_model_replicated.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m8_deterministic_ttl"
+path = "tests/m8_deterministic_ttl.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m8_idempotency_and_metrics"
+path = "tests/m8_idempotency_and_metrics.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m9_client_core"
+path = "tests/m9_client_core.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m9_client_e2e"
+path = "tests/m9_client_e2e.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "m9_protocol_v2_ingress"
+path = "tests/m9_protocol_v2_ingress.rs"
+required-features = ["cluster-raft"]
+
+[[test]]
+name = "actor_cluster"
+path = "tests/actor_cluster.rs"
+required-features = ["cluster-actor"]
 
 # Faster local iteration: keep line tables for useful backtraces, but skip
 # full debuginfo (variable inspection) in dev/test builds. This speeds up

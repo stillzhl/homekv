@@ -10,7 +10,7 @@ own Nomos obligation. Production builds have no Lisp runtime dependency.
 
 [The formal gate](formal/README.md) runs induction for a fixed three-voter
 shard, proves equivalence of the extracted Rust snapshot rejection guards
-to the admission specification, executes the seventeen Rust models and requires
+to the admission specification, executes the eighteen Rust models and requires
 Nomos to allow the tested tree. See the linked guide for assumptions,
 counterexamples and the separate GitHub ruleset.
 
@@ -47,7 +47,7 @@ digests, Nomos dependency and evidence evaluation, process supervisor and
 patch admission. The finite predicate language in [relation.lisp](relation.lisp)
 is a HomeKV extension. No changes to Axiom are required.
 
-`check` runs all seventeen models on a commit. It prints the path to a fresh
+`check` runs all eighteen models on a commit. It prints the path to a fresh
 evidence directory, then the decision. Exit 0 means complete and allowed,
 2 means a counterexample, and 3 means insufficient coverage. Invalid data,
 setup failures and failed commands also return nonzero. Inspect
@@ -104,6 +104,9 @@ necessary conditions. The source requirements remain in
 | [Protocol v2 ingress contracts](models/protocol_v2_ingress.edn) | 12 ingress × scenario cases | Cross `local-adapter` (`ShardRequestHandler`) and `placement-multi-group` (`PlacementNode::data_plane_handler` wrapping `ReplicatedShardRequestHandler`) across v1-v2-mux, wrong-shard-first, not-owner-or-leader-redirect, ttl-barrier-and-dedup, topology-pending-isolation and fixed-metrics-series over `serve_stream_v2` / `serve_stream_v2_with_metrics`. Verify dual-version v1/v2 stream multiplexing, pre-routing `WrongShard` rejection before catalog/storage access, `NotCommittedVoter` & `NotLeader` `RouteRedirect` leader hints, replicated read-time `ExpireBatch` barrier (zero zombie resurrection) + `IdempotencyToken` deduplication, `TopologyQuery` isolation of `pending_movement` targets, and fixed 24-series `DataPlaneV2MetricsSnapshot` cardinality. |
 | [Client SDK contracts](models/client_sdk.edn) | 12 transport × scenario cases | Cross `sim-transport` (`SimClientTransport`) and `tcp-loopback` (`TcpClientTransport` with a real `127.0.0.1` TCP drop-after-forward proxy) across pipelined-cancel-safety, monotonic-route-convergence, default-dedup-retry-once, untokenized-ambiguous-fail-closed, domain-error-fast-fail and dst-purity-and-fixed-metrics over `HomeKvClient` + `PlacementNode` / `PlacementNodeDataPlaneHandler`. Verify concurrent out-of-order pipelining and mid-flight future cancellation without framing corruption, coalesced cold-start `TopologyQuery` & monotonic `RouteRedirect` convergence without epoch regression, default `IdempotencySession` token reuse & at-most-once retry under post-commit disconnect, fail-closed `AmbiguousOutcome` under `IdempotencyMode::Disabled`, fast-fail `DataError::WrongType` & `Status::WrongShard`, AST/source DST purity of `src/client.rs`, same-seed DST `ShardData::state_digest()` & metrics parity, and fixed 17-series `HomeKvClientMetricsSnapshot` cardinality. |
 | [Client end-to-end contracts](models/client_e2e.axl) | 18 measurements | AXL evaluates a counter and its token history, then emits the required relation. [The probe](probes/client_e2e.rs) observes independent default sessions, a lost reply across RF=3 failover, replay across live placement movement, an expired cold route and 32 endpoint changes. Only trusted controller code runs as AXL. Candidate output remains strict EDN. |
+| [Actor cluster and persistence contracts](models/actor_cluster.edn) | 10 backend × scenario cases | Cross `memory` (`InMemoryStore`) and `disk-fsync` (`ActorWalStore`) across bodega-0rtt-and-dirty-hold, fenced-failover-and-same-node-reboot, snapshot-tail-and-dedup-recovery, corruption-and-torn-tail-matrix and passivation-guard-and-fixed-metrics over `ActorClusterNode`, `ShardReplicaActor` (`EventSourced`), and `tellus::persistence_tests`. Verify Bodega 0-RTT local backup reads & dirty-slot hold, epoch-fenced failover & same-`node_id` quiet-guard enforcement, official `tellus` persistence contracts, snapshot + WAL-tail + shard-wide `DedupTable` reboot recovery, R3 newest-only torn-tail truncation vs fail-closed sealed/meta/snapshot/WAL/id corruption, passivation guard safety, and fixed 24-series `ActorClusterMetricsSnapshot` cardinality. |
+
+Declarative `.axl` design-first meta-harness models for the `cluster-actor` persistence contract live under [`axl/`](axl/) (`actor_persistence_defer.axl`, `actor_persistence_deny.axl`, `actor_persistence_allow.axl`).
 
 ### One rule in use
 
@@ -192,7 +195,7 @@ Use a base that is an ancestor of the candidate. The pilot permits exactly
 `src/raft.rs` and `tests/m5_snapshot_admission.rs`. The one-shot process
 worker replays those committed blobs in a disposable copy of the base.
 Axiom checks the proposal, content digests and actual patch. The trusted
-recipe pins the regression corpus, runs formatting, the seventeen models,
+recipe pins the regression corpus, runs formatting, the eighteen models,
 focused tests, the complete locked Rust suite and Clippy. The controller
 recomputes the relations from raw evidence before calling Nomos. The
 directory also contains `report.edn`, `scenario.edn` and verification logs.
