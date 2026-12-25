@@ -1,0 +1,394 @@
+//! Integration tests for Spec 0011 deterministic VOPR failure simulation.
+
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+use homekv::cluster::actor::consensus::{
+    ceil_duration_ms, compute_grantee_valid_until, compute_grantor_guard_until,
+    compute_sublease_grant_ms, DEFAULT_CLOCK_DRIFT_GUARD, DEFAULT_LEASE_DURATION,
+};
+use homekv::cluster::actor::persistence::ShardWalEvent;
+use homekv::cluster::actor::sim::{
+    ceil_ns_to_ms, check_key_linearizable, emit_axiom_jsonl_facts, local_grantee_valid_until_ns,
+    local_grantor_guard_until_ns, local_sublease_grant_ms, run_campaign,
+    run_presend_fsync_regression, run_simulation, validate_lease_skew_sample, verify_all_mutations,
+    LeaseSkewSample, LinkPolicy, SimClientOp, SimClockCluster, SimCommandKind, SimConfig,
+    SimDiskCluster, SimNetwork, SimPrng, StorageFaultClass, VoprBugMutation, VoprProfile,
+    VoprTopology, DEFAULT_DRIFT_MS, DEFAULT_LEASE_MS, MAX_RATE_PPM, MIN_RATE_PPM,
+};
+use homekv::cluster::actor::Ballot;
+use homekv::data_model::{DataResponse, MutationResult};
+
+#[test]
+fn prng_and_clock_skew_match_consensus_helpers_and_worst_case_bounds() {
+    let mut a = SimPrng::from_seed(42);
+    let mut b = SimPrng::from_seed(42);
+    for _ in 0..64 {
+        assert_eq!(a.next_u64(), b.next_u64());
+    }
+
+    // Cross-check integer ns helpers against consensus.rs Instant helpers.
+    let base = Instant::now();
+    let local_ns = 50_000_000_000_u64;
+    let now_inst = base + Duration::from_nanos(local_ns);
+    assert_eq!(
+        local_grantor_guard_until_ns(local_ns, DEFAULT_LEASE_MS, DEFAULT_DRIFT_MS),
+        local_ns
+            + compute_grantor_guard_until(
+                now_inst,
+                DEFAULT_LEASE_DURATION,
+                DEFAULT_CLOCK_DRIFT_GUARD
+            )
+            .duration_since(now_inst)
+            .as_nanos() as u64
+    );
+    assert_eq!(
+        local_grantee_valid_until_ns(local_ns, 100),
+        local_ns
+            + compute_grantee_valid_until(now_inst, 100)
+                .duration_since(now_inst)
+                .as_nanos() as u64
+    );
+    for elapsed_ms in [0u64, 1, 50, 89, 90, 91, 119, 120] {
+        let p_until_ns = local_ns + DEFAULT_LEASE_MS * 1_000_000;
+        let check_ns = local_ns + elapsed_ms * 1_000_000;
+        let p_until = base + Duration::from_nanos(p_until_ns);
+        let check = base + Duration::from_nanos(check_ns);
+        assert_eq!(
+            local_sublease_grant_ms(check_ns, p_until_ns, DEFAULT_DRIFT_MS),
+            compute_sublease_grant_ms(check, p_until, DEFAULT_CLOCK_DRIFT_GUARD)
+        );
+    }
+    assert_eq!(
+        ceil_ns_to_ms(135_000_001),
+        ceil_duration_ms(Duration::from_nanos(135_000_001))
+    );
+
+    // Verify opposing worst-case 0.95x vs 1.05x skew chain & S2 t_b_send < t_p_send.
+    let valid_worst = LeaseSkewSample {
+        id: "worst-sub".into(),
+        capture_mode: "single-instant".into(),
+        t_send_capture: "before-wire-send".into(),
+        t_p_send_us: 600,
+        t_b_send_us: 500, // S2: intentionally before t_p_send
+        t_p_grant_us: 1_500,
+        t_p_reply_send_us: 2_000,
+        t_b_recv_us: 2_500,
+        t_a_recv_us: 600,
+        primary_rem_ms: 118,
+        granted_sublease_ms: 100,
+        roster_guard_ms: 115,
+        majority_guard_ms: 135,
+        voter_node_id: 2,
+        r_b_ppm: MIN_RATE_PPM,
+        r_p_ppm: MAX_RATE_PPM,
+        r_a_ppm: MAX_RATE_PPM,
+    };
+    validate_lease_skew_sample(&valid_worst, DEFAULT_LEASE_MS, DEFAULT_DRIFT_MS)
+        .expect("worst-case valid sample must pass");
+
+    // Verify S4 violation (t_p_send > t_a_recv) is rejected.
+    let mut bad_s4 = valid_worst.clone();
+    bad_s4.t_a_recv_us = 599;
+    assert!(validate_lease_skew_sample(&bad_s4, DEFAULT_LEASE_MS, DEFAULT_DRIFT_MS).is_err());
+
+    // Verify clock conversions round conservatively without overflow.
+    let clk = SimClockCluster::from_explicit(&[
+        (1, MIN_RATE_PPM, 10_000_000_000),
+        (2, MAX_RATE_PPM, 20_000_000_000),
+    ]);
+    let slow = clk.node(1);
+    let fast = clk.node(2);
+    assert!(
+        slow.local_dur_to_global_ceil_ns(120_000_000)
+            < fast.local_dur_to_global_floor_ns(135_000_000)
+    );
+    assert!(
+        fast.local_dur_to_global_ceil_ns(135_000_000)
+            >= slow.local_dur_to_global_ceil_ns(120_000_000)
+    );
+}
+
+#[test]
+fn asymmetric_gray_partition_isolates_one_way_and_heals_cleanly() {
+    let mut prng = SimPrng::from_seed(99);
+    let nodes = [1u64, 2, 3];
+    let mut net = SimNetwork::new(&nodes, LinkPolicy::healthy(1_000_000, 1_000_000));
+
+    net.partition_one_way(2, 1); // 2 -> 1 dropped, 1 -> 2 still flows!
+    assert!(net.is_partitioned(2, 1));
+    assert!(!net.is_partitioned(1, 2));
+    assert!(net.send(0, 1, 2, "ping", &mut prng).is_some());
+    assert!(net.send(0, 2, 1, "pong", &mut prng).is_none());
+    assert_eq!(net.stats().asymmetric_partitions_injected, 1);
+    assert_eq!(net.stats().packets_dropped, 1);
+
+    let mut core = BTreeSet::new();
+    core.insert(1);
+    core.insert(2);
+    net.heal_between(&core);
+    assert!(net
+        .send(1_000_000, 2, 1, "pong-healed", &mut prng)
+        .is_some());
+    // Unhealed node 3 stays reachable only per default; isolate_outside isolates it.
+    net.isolate_outside(&core);
+    assert!(net.is_partitioned(1, 3));
+    assert!(net.is_partitioned(3, 1));
+    assert!(!net.is_partitioned(1, 2));
+    assert!(!net.is_partitioned(2, 1));
+}
+
+#[test]
+fn storage_injector_exercises_all_9_fault_classes_on_real_actor_wal_store() {
+    use homekv::cluster::actor::shard_actor::ShardDurableState;
+
+    for (idx, class) in StorageFaultClass::ALL.iter().copied().enumerate() {
+        let mut prng = SimPrng::from_seed(700 + idx as u64);
+        let mut disk = SimDiskCluster::new(700 + idx as u64, 3, &[1, 2, 3], 0, false)
+            .expect("open disk cluster");
+
+        // Append enough events to roll segments (256B) and trigger snapshot (every 4 events) + compaction.
+        let mut st = ShardDurableState::new();
+        for seq in 1..=10u64 {
+            let ev = ShardWalEvent::FencePromised {
+                epoch: 1,
+                fence: Ballot {
+                    round: seq,
+                    node_id: 1,
+                },
+                as_of_ts_ms: 1_000 + seq,
+            };
+            st = disk
+                .apply_and_persist_event(1, &st, ev)
+                .expect("persist event");
+        }
+        assert!(
+            disk.wal_segment_count(1) >= 2,
+            "expected rolled WAL segments for {class:?}"
+        );
+        assert!(
+            disk.has_snapshot_file(1),
+            "expected snapshot.dat for {class:?}"
+        );
+        assert!(disk.has_meta_file(1), "expected meta.bin for {class:?}");
+        assert!(disk.has_id_file(1), "expected id.bin for {class:?}");
+
+        match class {
+            StorageFaultClass::TransientIoError => {
+                let before_digest = st.state_digest();
+                disk.arm_transient_io_error(1);
+                let bad_ev = ShardWalEvent::FencePromised {
+                    epoch: 1,
+                    fence: Ballot {
+                        round: 99,
+                        node_id: 1,
+                    },
+                    as_of_ts_ms: 2_000,
+                };
+                assert!(disk.apply_and_persist_event(1, &st, bad_ev).is_err());
+                disk.crash_and_close(1);
+                let (rec, _, _) = disk
+                    .reopen_and_recover(1, None, false)
+                    .expect("recover cleanly after transient IO error");
+                assert_eq!(rec.state_digest(), before_digest);
+                assert_eq!(disk.stats().transient_io_errors, 1);
+            }
+            StorageFaultClass::ActiveWalTornTail => {
+                let before_digest = st.state_digest();
+                disk.crash_and_close(1);
+                assert!(disk.inject_active_torn_tail(1, &mut prng).unwrap());
+                let (rec, wal_stats, bypassed) = disk
+                    .reopen_and_recover(1, Some(class), false)
+                    .expect("torn tail must recover");
+                assert!(!bypassed);
+                assert!(wal_stats.torn_tails_truncated >= 1);
+                assert_eq!(rec.state_digest(), before_digest);
+            }
+            perm => {
+                disk.crash_and_close(1);
+                assert!(
+                    disk.inject_permanent_corruption(1, perm, false).unwrap(),
+                    "failed to inject {perm:?}"
+                );
+                let res = disk.reopen_and_recover(1, Some(perm), false);
+                assert!(res.is_err(), "{perm:?} must fail closed");
+                assert!(disk.is_quarantined(1), "{perm:?} must quarantine node");
+                assert_eq!(disk.corrupt_nodes().len(), 1);
+                // Minority cap for RF=3 is 1, so second permanent corruption must be refused.
+                disk.crash_and_close(2);
+                assert!(!disk.inject_permanent_corruption(2, perm, false).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn wgl_oracle_accepts_valid_concurrent_history_and_rejects_stale_read() {
+    let key = b"k".to_vec();
+    let write_ok = SimClientOp {
+        op_id: 1,
+        client_id: 1,
+        key: key.clone(),
+        command: SimCommandKind::SetAlways {
+            value: b"v1".to_vec(),
+        },
+        token: None,
+        invoke_ns: 100,
+        complete_ns: Some(200),
+        effective_ts_ms: 1_000,
+        result: Some(Ok(DataResponse::Mutation(MutationResult {
+            applied: true,
+            version: 1,
+            prev_value: None,
+        }))),
+        served_by_backup: false,
+        is_retry: false,
+        post_heal: false,
+    };
+    let read_fresh = SimClientOp {
+        op_id: 2,
+        client_id: 2,
+        key: key.clone(),
+        command: SimCommandKind::Get,
+        token: None,
+        invoke_ns: 210,
+        complete_ns: Some(250),
+        effective_ts_ms: 1_001,
+        result: Some(Ok(DataResponse::OptBytes(Some(b"v1".to_vec())))),
+        served_by_backup: true,
+        is_retry: false,
+        post_heal: false,
+    };
+    assert!(check_key_linearizable(&key, &[&write_ok, &read_fresh]).is_ok());
+
+    let mut read_stale = read_fresh.clone();
+    read_stale.result = Some(Ok(DataResponse::OptBytes(None)));
+    assert!(check_key_linearizable(&key, &[&write_ok, &read_stale]).is_err());
+}
+
+#[test]
+fn replay_determinism_holds_across_all_3_profiles_and_2_topologies() {
+    for (p_idx, &profile) in VoprProfile::ALL.iter().enumerate() {
+        for (t_idx, &topology) in VoprTopology::ALL.iter().enumerate() {
+            let seed = 100 + (p_idx as u64) * 10 + (t_idx as u64);
+            let r1 = run_simulation(SimConfig::new(seed, profile, topology)).expect("run 1");
+            let r2 = run_simulation(SimConfig::new(seed, profile, topology)).expect("run 2");
+            assert!(
+                r1.passed(),
+                "run 1 failed for {profile:?}/{topology:?}: {:?}",
+                r1.violations
+            );
+            assert!(r1.replay_digest.starts_with("xxh3:"));
+            assert_eq!(
+                r1.replay_digest, r2.replay_digest,
+                "digest mismatch for {profile:?}/{topology:?}"
+            );
+            assert_eq!(
+                r1.ticks, r2.ticks,
+                "tick mismatch for {profile:?}/{topology:?}"
+            );
+            assert!(r1.ticks > 0);
+        }
+    }
+}
+
+#[test]
+fn campaign_144_seeds_passes_with_non_vacuous_faults_and_25k_states() {
+    let reports = run_campaign(24, 1_000, false).expect("144-seed campaign");
+    assert_eq!(reports.len(), 144);
+
+    let mut total_states = 0u64;
+    let mut rd_drops = 0u64;
+    let mut rd_asym = 0u64;
+    let mut rd_torn = 0u64;
+    let mut rd_corrupt = 0u64;
+    let mut rd_reboots = 0u64;
+    let mut ra_drops = 0u64;
+    let mut ra_asym = 0u64;
+    let mut ra_torn = 0u64;
+    let mut ra_corrupt = 0u64;
+    let mut ra_reboots = 0u64;
+
+    for r in &reports {
+        assert!(
+            r.passed(),
+            "seed={} profile={} topo={} failed: violations={:?} liveness={:?}",
+            r.seed,
+            r.profile,
+            r.topology,
+            r.violations,
+            r.liveness
+        );
+        assert_eq!(r.corrupt_votes_cast, 0);
+        assert_eq!(r.lost_acked_writes, 0);
+        assert_eq!(r.liveness.core_divergent_replicas, 0);
+        assert!(r.liveness.post_heal_writes >= 1);
+        assert!(r.liveness.post_heal_0rtt_reads >= 1);
+        assert!(r.liveness.heal_elapsed_ms <= 1_000);
+        total_states += r.states_explored;
+
+        if r.profile == "red-desert" {
+            rd_drops += r.packets_dropped;
+            rd_asym += r.asymmetric_partitions;
+            rd_torn += r.torn_tails_truncated;
+            rd_corrupt += r.permanent_corruptions;
+            rd_reboots += r.reboots;
+        } else if r.profile == "radioactive" {
+            ra_drops += r.packets_dropped;
+            ra_asym += r.asymmetric_partitions;
+            ra_torn += r.torn_tails_truncated;
+            ra_corrupt += r.permanent_corruptions;
+            ra_reboots += r.reboots;
+        }
+    }
+
+    assert!(
+        total_states >= 25_000,
+        "expected >= 25_000 unique states explored, got {total_states}"
+    );
+    assert!(rd_drops > 0 && rd_asym > 0 && rd_torn > 0 && rd_corrupt > 0 && rd_reboots > 0);
+    assert!(ra_drops > 0 && ra_asym > 0 && ra_torn > 0 && ra_corrupt > 0 && ra_reboots > 0);
+
+    // Ensure JSONL emission succeeds cleanly for Axiom ingest format.
+    let tmp_facts =
+        std::env::temp_dir().join(format!("hkvsim-facts-test-{}.jsonl", std::process::id()));
+    let lines = emit_axiom_jsonl_facts(&reports[..6], &[], &tmp_facts).expect("emit jsonl facts");
+    assert!(lines >= 12);
+    let _ = std::fs::remove_file(&tmp_facts);
+}
+
+#[test]
+fn presend_fsync_delay_s4_regression_renews_and_serves_0rtt_backup_reads() {
+    let report = run_presend_fsync_regression(5_555).expect("fsync regression");
+    assert!(
+        report.passed(),
+        "S4 regression failed: {:?}",
+        report.violations
+    );
+    assert!(report.presend_fsync_delays >= 1);
+    assert!(
+        report.lease_renewals >= 1,
+        "expected proactive lease renewal under fsync delay"
+    );
+    assert!(
+        report.backup_0rtt_reads >= 1,
+        "expected 0-RTT backup reads despite 80ms fsync delay"
+    );
+    assert!(!report.lease_samples.is_empty());
+    for s in &report.lease_samples {
+        assert!(s.t_p_send_us <= s.t_a_recv_us);
+    }
+}
+
+#[test]
+fn all_6_bug_mutations_are_deterministically_caught_within_32_seeds() {
+    let results = verify_all_mutations(32).expect("mutation verification");
+    assert_eq!(results.len(), VoprBugMutation::ALL.len());
+    for res in &results {
+        assert!(
+            res.caught && res.seeds_to_catch >= 1 && res.seeds_to_catch <= 32,
+            "mutation {} NOT caught cleanly: {res:?}",
+            res.mutation_name
+        );
+    }
+}

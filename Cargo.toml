@@ -87,6 +87,11 @@ name = "hkvwal"
 path = "src/bin/hkvwal.rs"
 required-features = ["cluster-raft"]
 
+[[bin]]
+name = "hkvsim"
+path = "src/bin/hkvsim.rs"
+required-features = ["cluster-actor"]
+
 [[test]]
 name = "m3_leader_failover"
 path = "tests/m3_leader_failover.rs"
@@ -225,6 +230,11 @@ required-features = ["cluster-raft"]
 [[test]]
 name = "actor_cluster"
 path = "tests/actor_cluster.rs"
+required-features = ["cluster-actor"]
+
+[[test]]
+name = "vopr_simulation"
+path = "tests/vopr_simulation.rs"
 required-features = ["cluster-actor"]
 
 # Faster local iteration: keep line tables for useful backtraces, but skip

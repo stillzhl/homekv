@@ -12,7 +12,7 @@ relation its own Axiom obligation. Production builds have no Lisp runtime depend
 (`replication.axl`, `admission.axl`, and `actor_leases.axl`) through Axiom's
 `axsmt`/`axadz3` engine and pinned Z3 `4.13.3`, proves equivalence of the
 extracted Rust snapshot rejection guards to the admission specification,
-executes the eighteen Rust models, and requires Axiom to allow the tested tree.
+executes the nineteen Rust models, and requires Axiom to allow the tested tree.
 See the linked guide for assumptions, counterexamples and the separate GitHub
 ruleset.
 
@@ -40,13 +40,13 @@ bash symbolics/run check main
 ```
 
 Set `AXIOM_DIR` to use a different local Axiom clone. The launcher exports
-Axiom commit `7ed8dcb6741b4d2d131e9a37cee5467e81fc21ae`, regardless of
+Axiom commit `b02cdeed6ab976862dba1df75456d29762a40030`, regardless of
 which version is checked out. It uses Axiom's bounded EDN reader, canonical
 digests, dependency and evidence evaluation, process supervisor, patch
 admission, finite relation checker (`axrel`), SMT compiler (`axsmt`), and
 bounded Z3 adapter (`axadz3`).
 
-`check` runs all eighteen models on a commit. It prints the path to a fresh
+`check` runs all nineteen models on a commit. It prints the path to a fresh
 evidence directory, then the decision. Exit 0 means complete and allowed,
 2 means a counterexample, and 3 means insufficient coverage. Invalid data,
 setup failures and failed commands also return nonzero. Inspect
@@ -104,8 +104,9 @@ necessary conditions. The source requirements remain in
 | [Client SDK contracts](models/client_sdk.edn) | 12 transport × scenario cases | Cross `sim-transport` (`SimClientTransport`) and `tcp-loopback` (`TcpClientTransport` with a real `127.0.0.1` TCP drop-after-forward proxy) across pipelined-cancel-safety, monotonic-route-convergence, default-dedup-retry-once, untokenized-ambiguous-fail-closed, domain-error-fast-fail and dst-purity-and-fixed-metrics over `HomeKvClient` + `PlacementNode` / `PlacementNodeDataPlaneHandler`. Verify concurrent out-of-order pipelining and mid-flight future cancellation without framing corruption, coalesced cold-start `TopologyQuery` & monotonic `RouteRedirect` convergence without epoch regression, default `IdempotencySession` token reuse & at-most-once retry under post-commit disconnect, fail-closed `AmbiguousOutcome` under `IdempotencyMode::Disabled`, fast-fail `DataError::WrongType` & `Status::WrongShard`, AST/source DST purity of `src/client.rs`, same-seed DST `ShardData::state_digest()` & metrics parity, and fixed 17-series `HomeKvClientMetricsSnapshot` cardinality. |
 | [Client end-to-end contracts](models/client_e2e.axl) | 18 measurements | AXL evaluates a counter and its token history, then emits the required relation. [The probe](probes/client_e2e.rs) observes independent default sessions, a lost reply across RF=3 failover, replay across live placement movement, an expired cold route and 32 endpoint changes. Only trusted controller code runs as AXL. Candidate output remains strict EDN. |
 | [Actor cluster and persistence contracts](models/actor_cluster.edn) | 10 backend × scenario cases | Cross `memory` (`InMemoryStore`) and `disk-fsync` (`ActorWalStore`) across bodega-0rtt-and-dirty-hold, fenced-failover-and-same-node-reboot, snapshot-tail-and-dedup-recovery, corruption-and-torn-tail-matrix and passivation-guard-and-fixed-metrics over `ActorClusterNode`, `ShardReplicaActor` (`EventSourced`), and `tellus::persistence_tests`. Verify Bodega 0-RTT local backup reads & dirty-slot hold, epoch-fenced failover & same-`node_id` quiet-guard enforcement, official `tellus` persistence contracts, snapshot + WAL-tail + shard-wide `DedupTable` reboot recovery, R3 newest-only torn-tail truncation vs fail-closed sealed/meta/snapshot/WAL/id corruption, passivation guard safety, and fixed 24-series `ActorClusterMetricsSnapshot` cardinality. |
+| [VOPR failure-simulation contracts](models/vopr_simulation.axl) | 6 profile × topology cells (`144` runs) | Cross `city-breeze`, `red-desert`, and `radioactive` across `rf3-multi-az` and `rf5-multi-region` (`24` seeds/cell, `>= 2000` states/cell) via `hkvsim` / `homekv::cluster::actor::sim` ([probe](probes/vopr_simulation.rs)). Verify bit-for-bit seed replay determinism, WGL real-time linearizability & exact-once dedup, fail-closed minority storage quarantine & active torn-tail truncation, non-vacuous fault counts, Phase 2 majority core-quorum liveness healing, all 6 `VoprBugMutation` negative controls, and the `send_now` `disk-fsync` regression (`S4`). |
 
-Declarative `.axl` design-first meta-harness models for the `cluster-actor` persistence contract live under [`axl/`](axl/) (`actor_persistence_defer.axl`, `actor_persistence_deny.axl`, `actor_persistence_allow.axl`).
+Declarative `.axl` design-first meta-harness models live under [`axl/`](axl/) (`actor_persistence_{defer,deny,allow}.axl`, `formal_migration_{defer,deny,allow}.axl`, `vopr_simulation_{defer,deny,allow}.axl`).
 
 ### One rule in use
 
@@ -194,7 +195,7 @@ Use a base that is an ancestor of the candidate. The pilot permits exactly
 `src/raft.rs` and `tests/m5_snapshot_admission.rs`. The one-shot process
 worker replays those committed blobs in a disposable copy of the base.
 Axiom checks the proposal, content digests and actual patch. The trusted
-recipe pins the regression corpus, runs formatting, the eighteen models,
+recipe pins the regression corpus, runs formatting, the nineteen models,
 focused tests, the complete locked Rust suite and Clippy. The controller
 recomputes the relations from raw evidence before calling Axiom. The
 directory also contains `report.edn`, `scenario.edn` and verification logs.

@@ -462,6 +462,34 @@ impl ShardDurableState {
         self.committed_seq
     }
 
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub(crate) fn origin_seq(&self) -> u64 {
+        self.origin_seq
+    }
+
+    pub(crate) fn next_slot_seq(&self) -> u64 {
+        self.next_slot_seq
+    }
+
+    pub(crate) fn max_stamp(&self) -> ReplicaStamp {
+        self.max_stamp
+    }
+
+    pub(crate) fn key_stamps(&self) -> &BTreeMap<Vec<u8>, ReplicaStamp> {
+        &self.key_stamps
+    }
+
+    pub(crate) fn lin_keys(&self) -> &BTreeMap<Vec<u8>, LinearizableKeyState> {
+        &self.lin_keys
+    }
+
+    pub(crate) fn persisted_event_count(&self) -> u64 {
+        self.persisted_event_count
+    }
+
     /// Canonical deterministic XXH3-64 digest over durable replica state
     /// (excluding `persisted_event_count` so snapshot+tail parity matches full replay).
     pub fn state_digest(&self) -> u64 {
@@ -486,7 +514,7 @@ impl ShardDurableState {
         xxh3_64(&payload)
     }
 
-    fn build_snapshot(&self) -> ShardReplicaSnapshot {
+    pub(crate) fn build_snapshot(&self) -> ShardReplicaSnapshot {
         let mut entries = Vec::with_capacity(self.key_stamps.len());
         for (key, &stamp) in &self.key_stamps {
             let record = self.data.entries.get(key).cloned();
@@ -508,7 +536,7 @@ impl ShardDurableState {
         }
     }
 
-    fn to_durable_snapshot(&self) -> ShardDurableSnapshot {
+    pub(crate) fn to_durable_snapshot(&self) -> ShardDurableSnapshot {
         ShardDurableSnapshot {
             epoch: self.epoch,
             origin_seq: self.origin_seq,
@@ -521,7 +549,9 @@ impl ShardDurableState {
         }
     }
 
-    fn from_durable_snapshot(snap: ShardDurableSnapshot) -> Result<Self, ShardActorFault> {
+    pub(crate) fn from_durable_snapshot(
+        snap: ShardDurableSnapshot,
+    ) -> Result<Self, ShardActorFault> {
         let replica_snap: ShardReplicaSnapshot =
             bincode::deserialize(&snap.replica_snapshot_bincode)
                 .map_err(|e| ShardActorFault(format!("decode ShardDurableSnapshot: {e}")))?;
@@ -620,7 +650,7 @@ impl ShardDurableState {
         true
     }
 
-    fn install_snapshot_data(&mut self, snapshot: ShardReplicaSnapshot) {
+    pub(crate) fn install_snapshot_data(&mut self, snapshot: ShardReplicaSnapshot) {
         self.data.logical_clock_ms = self.data.logical_clock_ms.max(snapshot.logical_clock_ms);
         self.max_stamp = self.max_stamp.max(snapshot.max_stamp);
         if snapshot.fence_ballot > self.promised_fence {
@@ -647,7 +677,7 @@ impl ShardDurableState {
         }
     }
 
-    fn base_key_state(&self, key: &[u8]) -> CommittedKeyState {
+    pub(crate) fn base_key_state(&self, key: &[u8]) -> CommittedKeyState {
         if let Some(lk) = self.lin_keys.get(key) {
             return lk.committed_state.clone();
         }
@@ -660,14 +690,14 @@ impl ShardDurableState {
         }
     }
 
-    fn has_any_data(&self) -> bool {
+    pub(crate) fn has_any_data(&self) -> bool {
         !self.key_stamps.is_empty()
             || !self.data.entries.is_empty()
             || !self.lin_keys.is_empty()
             || !self.data.dedup.active.is_empty()
     }
 
-    fn apply_event(mut self, event: ShardWalEvent) -> Self {
+    pub(crate) fn apply_event(mut self, event: ShardWalEvent) -> Self {
         match event {
             ShardWalEvent::FencePromised {
                 epoch,
@@ -1170,6 +1200,7 @@ impl ShardReplicaActor {
         let reply = context.reply_to(move |reply: PrimaryReadLeaseReplyWire| {
             Hosted::Message(ShardReplicaCommand::PrimaryReadLeaseResponded { rpc_seq, reply })
         });
+        let req_sent_at = Instant::now();
         primary_peer
             .node_ref
             .tell(ClusterWireMessage::PrimaryReadAndLease {
@@ -1185,7 +1216,7 @@ impl ShardReplicaActor {
         rt.pending_backup_read_rpcs.insert(
             rpc_seq,
             PendingBackupReadRpc {
-                req_sent_at: Instant::now(),
+                req_sent_at,
                 deadline,
                 reply_to,
             },
@@ -1247,10 +1278,13 @@ impl ShardReplicaActor {
         };
         Ok(
             Effect::persist(event).then(move |new_state: &ShardDurableState| {
+                // Capture immediately before outbound wire sends (preserving t_p_send <= t_a_recv)
+                // so local fsync latency does not burn the lease before fence RPCs leave the node.
+                let send_now = Instant::now();
                 {
                     let mut rt = runtime.lock().expect("shard runtime lock poisoned");
                     rt.fence_guard_until = Some(compute_grantor_guard_until(
-                        now,
+                        send_now,
                         DEFAULT_LEASE_DURATION,
                         DEFAULT_CLOCK_DRIFT_GUARD,
                     ));
@@ -1260,7 +1294,7 @@ impl ShardReplicaActor {
                         rpc_seq,
                         fence,
                         epoch,
-                        t_send: now,
+                        t_send: send_now,
                         needed_total: majority_quorum(rf),
                         replies,
                         max_guard_wait_ms: self_guard_wait_ms,
@@ -1296,7 +1330,6 @@ impl ShardReplicaActor {
         rf: usize,
         deadline: Instant,
     ) -> Result<Effect<Self>, ShardActorFault> {
-        let now = Instant::now();
         let ts_ms = rt
             .hlc
             .stamp(self.clock.as_ref(), state.data.logical_clock_ms);
@@ -1321,10 +1354,13 @@ impl ShardReplicaActor {
         };
         Ok(
             Effect::persist(event).then(move |_new_state: &ShardDurableState| {
+                // Capture immediately before outbound wire sends (preserving t_p_send <= t_a_recv)
+                // so local fsync latency does not burn the lease before renew RPCs leave the node.
+                let send_now = Instant::now();
                 {
                     let mut rt = runtime.lock().expect("shard runtime lock poisoned");
                     rt.fence_guard_until = Some(compute_grantor_guard_until(
-                        now,
+                        send_now,
                         DEFAULT_LEASE_DURATION,
                         DEFAULT_CLOCK_DRIFT_GUARD,
                     ));
@@ -1333,7 +1369,7 @@ impl ShardReplicaActor {
                     rt.lease_renew = Some(LeaseRenewState {
                         rpc_seq,
                         fence,
-                        t_send: now,
+                        t_send: send_now,
                         needed_total: majority_quorum(rf),
                         ok_nodes,
                         deadline,
@@ -1497,7 +1533,9 @@ impl ShardReplicaActor {
                     deadline,
                     reply_to,
                 } => {
-                    if rt.primary_lease_until.is_none_or(|u| Instant::now() >= u) {
+                    if rt.primary_lease_until.is_none_or(|u| Instant::now() >= u)
+                        || (want_roster_lease && rt.lease_renew.is_some())
+                    {
                         deferred.push_back(PendingPrimaryAction::RemoteReadLease {
                             epoch,
                             from_node_id,
@@ -1618,9 +1656,9 @@ impl ShardReplicaActor {
             op,
         );
         let state_bincode = proposed_state.encode_bincode();
-        let now = Instant::now();
 
         if needed_majority == 1 {
+            let now = Instant::now();
             let mut events = Vec::with_capacity(2);
             if state.promised_fence < fence {
                 events.push(ShardWalEvent::FencePromised {
@@ -1689,10 +1727,13 @@ impl ShardReplicaActor {
         };
         Ok(
             Effect::persist(event).then(move |_new_state: &ShardDurableState| {
+                // Capture immediately before outbound wire sends (preserving t_p_send <= t_a_recv)
+                // so local fsync latency does not burn the lease before accept RPCs leave the node.
+                let send_now = Instant::now();
                 {
                     let mut rt = runtime.lock().expect("shard runtime lock poisoned");
                     rt.fence_guard_until = Some(compute_grantor_guard_until(
-                        now,
+                        send_now,
                         DEFAULT_LEASE_DURATION,
                         DEFAULT_CLOCK_DRIFT_GUARD,
                     ));
@@ -1710,7 +1751,7 @@ impl ShardReplicaActor {
                             fence,
                             seq,
                             key: key.clone(),
-                            t_send: now,
+                            t_send: send_now,
                             needed_majority,
                             acked_nodes,
                             lease_requesters: BTreeSet::new(),
@@ -3439,7 +3480,14 @@ impl EventSourced for ShardReplicaActor {
                     };
                     return Ok(self.maybe_finish_with_passivation(context, &mut rt, eff));
                 }
-                if rt.primary_lease_until.is_none_or(|u| Instant::now() >= u) {
+                let check_now = Instant::now();
+                let lease_expired = rt.primary_lease_until.is_none_or(|u| check_now >= u);
+                let cannot_grant_sublease = want_roster_lease
+                    && rt.inflight_slots.is_empty()
+                    && rt.primary_lease_until.is_some_and(|u| {
+                        compute_sublease_grant_ms(check_now, u, DEFAULT_CLOCK_DRIFT_GUARD).is_none()
+                    });
+                if lease_expired || cannot_grant_sublease {
                     let fence = rt.primary_fence.expect("checked fenced");
                     rt.pending_primary_actions
                         .push_back(PendingPrimaryAction::RemoteReadLease {

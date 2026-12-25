@@ -23,6 +23,7 @@ pub mod persistence;
 pub mod replication;
 pub mod shard_actor;
 pub mod sharding;
+pub mod sim;
 pub mod transport;
 
 pub use consensus::{

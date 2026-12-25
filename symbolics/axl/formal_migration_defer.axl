@@ -3,7 +3,7 @@
 ;;; and blocks admission until all 5 required observation domains are supplied.
 
 (defmacro defhomekv-formal-migration-harness [project-id events]
-  (let [axiom-pin "25a1259a8d92abc0538efb124935bc217164795f"
+  (let [axiom-pin "b02cdeed6ab976862dba1df75456d29762a40030"
         z3-pin "4.13.3"
         frame-sha "sha256:a2863fed060cba7a40238740ebba704275778439e619ddb907b0c49e33dbb2ba"
         frame-guards 4

@@ -1,0 +1,82 @@
+;;; Spec 0011 — Bounded 3x2 profile x topology VOPR failure-simulation contracts.
+;;; Evaluated inside Axiom's trusted AXL VM via `axrel:check`; candidate probe
+;;; observations emitted by `symbolics/probes/vopr_simulation.rs` are always
+;;; parsed as strict bounded EDN.
+
+(def min-seeds-per-cell 24)
+(def min-states-per-cell 2000)
+(def expected-mutations 6)
+
+(def profiles ["city-breeze" "red-desert" "radioactive"])
+(def topologies ["rf3-multi-az" "rf5-multi-region"])
+
+(def invariants
+  [{:id "REQ-SIM-001/deterministic-replay"
+    :assert [:and
+             [:<= min-seeds-per-cell :seeds-run]
+             [:<= min-states-per-cell :states-explored]
+             [:= :replay-digest-matched true]]}
+   {:id "REQ-SIM-007/linearizability-and-dedup"
+    :assert [:and
+             [:= :linearizable-ok true]
+             [:= :stale-read-observed false]
+             [:= :split-brain-observed false]
+             [:= :double-applied false]]}
+   {:id "REQ-SIM-004/storage-fail-closed"
+    :assert [:and
+             [:= :corrupt-vote-cast false]
+             [:= :silent-data-loss false]
+             [:implies [:= :profile "radioactive"]
+              [:and [:<= 1 :torn-tails-truncated]
+                    [:<= 1 :storage-corruptions-quarantined]]]]}
+   {:id "REQ-SIM-005/non-vacuous-fault-profiles"
+    :assert [:and
+             [:implies [:= :profile "red-desert"]
+              [:and [:<= 1 :packets-dropped]
+                    [:<= 1 :asymmetric-partitions]
+                    [:<= 1 :reboots-completed]]]
+             [:implies [:= :profile "radioactive"]
+              [:and [:<= 1 :packets-dropped]
+                    [:<= 1 :asymmetric-partitions]
+                    [:<= 1 :reboots-completed]
+                    [:<= 1 :torn-tails-truncated]
+                    [:<= 1 :storage-corruptions-quarantined]]]]}
+   {:id "REQ-SIM-006/core-quorum-liveness"
+    :assert [:and
+             [:= :core-liveness-converged true]
+             [:<= 1 :post-heal-writes]
+             [:<= 1 :post-heal-0rtt-reads]]}
+   {:id "REQ-SIM-007/mutation-and-regression-controls"
+    :assert [:and
+             [:= :mutations-total expected-mutations]
+             [:= :mutations-caught expected-mutations]
+             [:= :send-now-regression-ok true]]}
+   {:id "control/vopr-matrix-completeness"
+    :assert [:implies [:= :profile "city-breeze"]
+             [:= :storage-corruptions-quarantined 0]]}])
+
+{:schema/version 1
+ :id "homekv/vopr-simulation-contracts"
+ :domains {:profile profiles
+           :topology topologies}
+ :observations {:seeds-run :nat
+                :states-explored :nat
+                :replay-digest-matched :bool
+                :linearizable-ok :bool
+                :stale-read-observed :bool
+                :split-brain-observed :bool
+                :double-applied :bool
+                :corrupt-vote-cast :bool
+                :silent-data-loss :bool
+                :packets-dropped :nat
+                :asymmetric-partitions :nat
+                :torn-tails-truncated :nat
+                :storage-corruptions-quarantined :nat
+                :reboots-completed :nat
+                :core-liveness-converged :bool
+                :post-heal-writes :nat
+                :post-heal-0rtt-reads :nat
+                :mutations-caught :nat
+                :mutations-total :nat
+                :send-now-regression-ok :bool}
+ :invariants invariants}

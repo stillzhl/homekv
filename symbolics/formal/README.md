@@ -87,7 +87,7 @@ cross-shard transactions.
 ## Evidence and enforcement
 
 A proof failure, solver timeout, solver version mismatch, unsupported syntax,
-drift in a pinned requirements file, incomplete observations or an Axiom result
+drift in a pinned requirements file (legacy base controllers only), incomplete observations or an Axiom result
 other than allow fails the job. Inspect `proofs.edn`, `formal-report.edn`,
 `relations.edn`, `scenario.edn` and `decision.edn` in the printed evidence
 directory. The Axiom scenario checks a single tree. Its base and head are
