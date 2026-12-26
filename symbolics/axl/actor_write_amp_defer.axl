@@ -1,0 +1,759 @@
+;;; HomeKV Spec 0018 (Eliminate cluster-actor Consensus/WAL Write & Space Amplification + Shared Node-Level WAL)
+;;; Stage 1: Bootstrap meta-harness expecting :defer (exit 3).
+;;; Supplies zero :observation-recorded events and one quarantined :claim-asserted
+;;; self-claim. All 5 :required-observations remain missing, so evaluate exits 3
+;;; (:defer) and `axiom next` reports T1-ephemeral-memory-store ready.
+
+(defmacro defactor-write-amp-harness [pid events]
+  (let [mk-dup-rule (fn [prefix pred to-pred arity idx]
+                      (let [make-row (fn [v]
+                                       (into [pred :?id]
+                                             (vec (for [i (range 1 arity)]
+                                                    (if (= i idx) v :?_)))))]
+                        {:id (keyword (str prefix "-dup-c" idx))
+                         :head [to-pred :duplicate-conflicting-id :?id]
+                         :body [(make-row :?a)
+                                (make-row :?b)
+                                [:not= :?a :?b]]}))
+        dup-es (vec (for [i (range 1 11)]
+                      (mk-dup-rule "es" :ephemeral-store-check
+                                   :ephemeral-store-unbounded-event-retention 11 i)))
+        dup-sr (vec (for [i (range 1 13)]
+                      (mk-dup-rule "sr" :slot-ref-check
+                                   :duplicate-commit-value-serialization 13 i)))
+        dup-ml (vec (for [i (range 1 13)]
+                      (mk-dup-rule "ml" :memory-layout-check
+                                   :redundant-replica-memory-clones 13 i)))
+        dup-sw (vec (for [i (range 1 14)]
+                      (mk-dup-rule "sw" :shared-wal-check
+                                   :shared-wal-corruption-or-torn-tail-violation 14 i)))
+        dup-cb (vec (for [i (range 1 15)]
+                      (mk-dup-rule "cb" :compat-boundary-check
+                                   :broken-per-stream-backward-compat 15 i)))
+        all-dups (into (into (into (into dup-es dup-sr) dup-ml) dup-sw) dup-cb)
+        base-rules
+        (quote [
+          ;; --- 1. Derived expected catalogs (gated on observation domain headers for K3 non-vacuity) ---
+          {:id :req-es-drain
+           :head [:expected-es-item "es-snap-drain" :snap-drains-prefix]
+           :body [[:wa/ephemeral-store :?_]]}
+          {:id :req-es-reject
+           :head [:expected-es-item "es-reject-ahead" :reject-snap-ahead]
+           :body [[:wa/ephemeral-store :?_]]}
+          {:id :req-es-shrink
+           :head [:expected-es-item "es-shrink-cap" :shrink-excess-cap]
+           :body [[:wa/ephemeral-store :?_]]}
+          {:id :req-es-contract
+           :head [:expected-es-item "es-tellus-contract" :tellus-contract]
+           :body [[:wa/ephemeral-store :?_]]}
+          {:id :req-es-id
+           :head [:expected-es-item-id :?eid]
+           :body [[:expected-es-item :?eid :?_]]}
+
+          {:id :req-sr-single
+           :head [:expected-sr-item "sr-single-voter" :single-voter-full]
+           :body [[:wa/slot-ref-commit :?_]]}
+          {:id :req-sr-local
+           :head [:expected-sr-item "sr-primary-local" :primary-local-ref]
+           :body [[:wa/slot-ref-commit :?_]]}
+          {:id :req-sr-acked
+           :head [:expected-sr-item "sr-acked-sibling" :acked-sibling-ref]
+           :body [[:wa/slot-ref-commit :?_]]}
+          {:id :req-sr-lagging
+           :head [:expected-sr-item "sr-lagging-sibling" :lagging-sibling-full]
+           :body [[:wa/slot-ref-commit :?_]]}
+          {:id :req-sr-promote
+           :head [:expected-sr-item "sr-backup-promote" :backup-promote-empty]
+           :body [[:wa/slot-ref-commit :?_]]}
+          {:id :req-sr-noop
+           :head [:expected-sr-item "sr-backup-noop" :backup-noop-empty]
+           :body [[:wa/slot-ref-commit :?_]]}
+          {:id :req-sr-unknown
+           :head [:expected-sr-item "sr-backup-unknown" :backup-unknown-empty]
+           :body [[:wa/slot-ref-commit :?_]]}
+          {:id :req-sr-id
+           :head [:expected-sr-item-id :?eid]
+           :body [[:expected-sr-item :?eid :?_]]}
+
+          {:id :req-ml-resting
+           :head [:expected-ml-item "ml-resting-lin" :resting-lin-key]
+           :body [[:wa/memory-layout :?_]]}
+          {:id :req-ml-fx
+           :head [:expected-ml-item "ml-fxhashmap" :fxhashmap-metadata]
+           :body [[:wa/memory-layout :?_]]}
+          {:id :req-ml-fv
+           :head [:expected-ml-item "ml-fast-view" :fast-view-unified]
+           :body [[:wa/memory-layout :?_]]}
+          {:id :req-ml-clone
+           :head [:expected-ml-item "ml-clone-passivate" :clone-and-passivation]
+           :body [[:wa/memory-layout :?_]]}
+          {:id :req-ml-id
+           :head [:expected-ml-item-id :?eid]
+           :body [[:expected-ml-item :?eid :?_]]}
+
+          {:id :req-sw-batch
+           :head [:expected-sw-item "sw-append-batch" :shared-append-batch]
+           :body [[:wa/shared-wal :?_]]}
+          {:id :req-sw-active-torn
+           :head [:expected-sw-item "sw-active-torn" :active-torn-tail]
+           :body [[:wa/shared-wal :?_]]}
+          {:id :req-sw-sealed-torn
+           :head [:expected-sw-item "sw-sealed-torn" :sealed-torn-tail]
+           :body [[:wa/shared-wal :?_]]}
+          {:id :req-sw-bad-magic
+           :head [:expected-sw-item "sw-bad-magic" :bad-magic-frame]
+           :body [[:wa/shared-wal :?_]]}
+          {:id :req-sw-oversize
+           :head [:expected-sw-item "sw-oversize" :oversize-frame]
+           :body [[:wa/shared-wal :?_]]}
+          {:id :req-sw-bad-cksum
+           :head [:expected-sw-item "sw-bad-checksum" :bad-checksum-frame]
+           :body [[:wa/shared-wal :?_]]}
+          {:id :req-sw-seq-gap
+           :head [:expected-sw-item "sw-seq-gap" :seq-gap-or-regress]
+           :body [[:wa/shared-wal :?_]]}
+          {:id :req-sw-snap-ahead
+           :head [:expected-sw-item "sw-snap-ahead" :snap-ahead-of-head]
+           :body [[:wa/shared-wal :?_]]}
+          {:id :req-sw-gc
+           :head [:expected-sw-item "sw-sealed-gc" :sealed-segment-gc]
+           :body [[:wa/shared-wal :?_]]}
+          {:id :req-sw-inspect
+           :head [:expected-sw-item "sw-hkvwal-readonly" :hkvwal-readonly]
+           :body [[:wa/shared-wal :?_]]}
+          {:id :req-sw-dup-id
+           :head [:expected-sw-item "sw-duplicate-id" :duplicate-id]
+           :body [[:wa/shared-wal :?_]]}
+          {:id :req-sw-conflict-reg
+           :head [:expected-sw-item "sw-conflicting-reg" :conflicting-registration]
+           :body [[:wa/shared-wal :?_]]}
+          {:id :req-sw-symlink
+           :head [:expected-sw-item "sw-symlink-entry" :symlink-entry]
+           :body [[:wa/shared-wal :?_]]}
+          {:id :req-sw-upper
+           :head [:expected-sw-item "sw-uppercase-file" :uppercase-filename]
+           :body [[:wa/shared-wal :?_]]}
+          {:id :req-sw-unexpected
+           :head [:expected-sw-item "sw-unexpected-file" :unexpected-file]
+           :body [[:wa/shared-wal :?_]]}
+          {:id :req-sw-utf8
+           :head [:expected-sw-item "sw-invalid-utf8" :invalid-utf8]
+           :body [[:wa/shared-wal :?_]]}
+          {:id :req-sw-mixed
+           :head [:expected-sw-item "sw-mixed-root" :mixed-root]
+           :body [[:wa/shared-wal :?_]]}
+          {:id :req-sw-gap
+           :head [:expected-sw-item "sw-segment-gap" :segment-gap]
+           :body [[:wa/shared-wal :?_]]}
+          {:id :req-sw-id
+           :head [:expected-sw-item-id :?eid]
+           :body [[:expected-sw-item :?eid :?_]]}
+
+          {:id :req-cb-default
+           :head [:expected-cb-item "cb-wal-default" :wal-default-per-stream]
+           :body [[:wa/compat-and-boundary :?_]]}
+          {:id :req-cb-autodetect
+           :head [:expected-cb-item "cb-wal-autodetect" :wal-open-autodetect]
+           :body [[:wa/compat-and-boundary :?_]]}
+          {:id :req-cb-cli
+           :head [:expected-cb-item "cb-cli-wal-mode" :cli-wal-mode-validation]
+           :body [[:wa/compat-and-boundary :?_]]}
+          {:id :req-cb-schema
+           :head [:expected-cb-item "cb-schema-v1" :schema-v1-compat]
+           :body [[:wa/compat-and-boundary :?_]]}
+          {:id :req-cb-boundary
+           :head [:expected-cb-item "cb-repo-boundary" :repo-boundary-and-metrics]
+           :body [[:wa/compat-and-boundary :?_]]}
+          {:id :req-cb-id
+           :head [:expected-cb-item-id :?eid]
+           :body [[:expected-cb-item :?eid :?_]]}
+
+          ;; --- 2. Subject sets derived from observed facts ---
+          {:id :subj-es
+           :head [:es-subject :?id]
+           :body [[:ephemeral-store-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :subj-sr
+           :head [:sr-subject :?id]
+           :body [[:slot-ref-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :subj-ml
+           :head [:ml-subject :?id]
+           :body [[:memory-layout-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :subj-sw
+           :head [:sw-subject :?id]
+           :body [[:shared-wal-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :subj-cb
+           :head [:cb-subject :?id]
+           :body [[:compat-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+
+          ;; --- 3. Positive item-ok rules (stratum 1, no negation) ---
+          {:id :ok-es-drain
+           :head [:es-item-ok :snap-drains-prefix]
+           :body [[:ephemeral-store-check :?_ :snap-drains-prefix true :?ns :?ss true 0 :?len :?cap true true]
+                  [:<= :?ss :?ns]
+                  [:is :?eff [:max :?len 16]]
+                  [:is :?max-cap [:* 2 :?eff]]
+                  [:<= :?cap :?max-cap]]}
+          {:id :ok-es-reject
+           :head [:es-item-ok :reject-snap-ahead]
+           :body [[:ephemeral-store-check :?_ :reject-snap-ahead true :?ns :?ss false 0 :?len :?cap true true]
+                  [:> :?ss :?ns]
+                  [:is :?eff [:max :?len 16]]
+                  [:is :?max-cap [:* 2 :?eff]]
+                  [:<= :?cap :?max-cap]]}
+          {:id :ok-es-shrink
+           :head [:es-item-ok :shrink-excess-cap]
+           :body [[:ephemeral-store-check :?_ :shrink-excess-cap true :?ns :?ss true 0 :?len :?cap true true]
+                  [:<= :?ss :?ns]
+                  [:is :?eff [:max :?len 16]]
+                  [:is :?max-cap [:* 2 :?eff]]
+                  [:<= :?cap :?max-cap]]}
+          {:id :ok-es-contract
+           :head [:es-item-ok :tellus-contract]
+           :body [[:ephemeral-store-check :?_ :tellus-contract true :?ns :?ss true 0 :?len :?cap true true]
+                  [:<= :?ss :?ns]
+                  [:is :?eff [:max :?len 16]]
+                  [:is :?max-cap [:* 2 :?eff]]
+                  [:<= :?cap :?max-cap]]}
+
+          {:id :ok-sr-single
+           :head [:sr-item-ok :single-voter-full]
+           :body [[:slot-ref-check :?_ :single-voter-full 1 false :single-voter :?slen false true true false false 0 true]
+                  [:> :?slen 0]]}
+          {:id :ok-sr-local
+           :head [:sr-item-ok :primary-local-ref]
+           :body [[:slot-ref-check :?_ :primary-local-ref 1 true :local-wal 0 false true true true false 0 true]]}
+          {:id :ok-sr-acked
+           :head [:sr-item-ok :acked-sibling-ref]
+           :body [[:slot-ref-check :?_ :acked-sibling-ref 1 true :acked-sibling 0 false true true true false 0 true]]}
+          {:id :ok-sr-lagging
+           :head [:sr-item-ok :lagging-sibling-full]
+           :body [[:slot-ref-check :?_ :lagging-sibling-full 1 false :lagging-sibling :?slen false true true false false 0 true]
+                  [:> :?slen 0]]}
+          {:id :ok-sr-promote
+           :head [:sr-item-ok :backup-promote-empty]
+           :body [[:slot-ref-check :?_ :backup-promote-empty 1 true :backup-receipt 0 false true true true false :?lease true]
+                  [:>= :?lease 0]]}
+          {:id :ok-sr-noop
+           :head [:sr-item-ok :backup-noop-empty]
+           :body [[:slot-ref-check :?_ :backup-noop-empty 1 true :backup-receipt 0 false true true false true :?lease true]
+                  [:> :?lease 0]]}
+          {:id :ok-sr-unknown
+           :head [:sr-item-ok :backup-unknown-empty]
+           :body [[:slot-ref-check :?_ :backup-unknown-empty 1 true :backup-receipt 0 false true true false false 0 true]]}
+
+          {:id :ok-ml-item
+           :head [:ml-item-ok :?kind]
+           :body [[:memory-layout-check :?_ :?kind false false :fx-hash-box-slice :fx-hash-box-slice true true true true true 0 true]
+                  [:in :?kind #{:resting-lin-key :fxhashmap-metadata :fast-view-unified :clone-and-passivation}]]}
+
+          {:id :ok-sw-batch
+           :head [:sw-item-ok :shared-append-batch]
+           :body [[:shared-wal-check :?_ :shared-append-batch "HKVASW01" 20 :?b true true true 0 1 true :ok-durable false true]
+                  [:> :?b 0]
+                  [:<= :?b 268435456]]}
+          {:id :ok-sw-active-torn
+           :head [:sw-item-ok :active-torn-tail]
+           :body [[:shared-wal-check :?_ :active-torn-tail "HKVASW01" 20 :?b true true true 0 1 true :truncate-and-fsync false true]
+                  [:> :?b 0]
+                  [:<= :?b 268435456]]}
+          {:id :ok-sw-sealed-torn
+           :head [:sw-item-ok :sealed-torn-tail]
+           :body [[:shared-wal-check :?_ :sealed-torn-tail "HKVASW01" 20 :?b true true true 0 0 true :fail-closed-reject false true]
+                  [:> :?b 0]
+                  [:<= :?b 268435456]]}
+          {:id :ok-sw-bad-magic
+           :head [:sw-item-ok :bad-magic-frame]
+           :body [[:shared-wal-check :?_ :bad-magic-frame "BADMAGIC" 20 :?b false true true 0 0 true :fail-closed-reject false true]
+                  [:> :?b 0]
+                  [:<= :?b 268435456]]}
+          {:id :ok-sw-oversize
+           :head [:sw-item-ok :oversize-frame]
+           :body [[:shared-wal-check :?_ :oversize-frame "HKVASW01" 20 :?b false true true 0 0 true :fail-closed-reject false true]
+                  [:> :?b 268435456]]}
+          {:id :ok-sw-bad-cksum
+           :head [:sw-item-ok :bad-checksum-frame]
+           :body [[:shared-wal-check :?_ :bad-checksum-frame "HKVASW01" 20 :?b false true true 0 0 true :fail-closed-reject false true]
+                  [:> :?b 0]
+                  [:<= :?b 268435456]]}
+          {:id :ok-sw-seq-gap
+           :head [:sw-item-ok :seq-gap-or-regress]
+           :body [[:shared-wal-check :?_ :seq-gap-or-regress "HKVASW01" 20 :?b true false true 0 0 true :fail-closed-reject false true]
+                  [:> :?b 0]
+                  [:<= :?b 268435456]]}
+          {:id :ok-sw-snap-ahead
+           :head [:sw-item-ok :snap-ahead-of-head]
+           :body [[:shared-wal-check :?_ :snap-ahead-of-head "HKVASW01" 20 :?b true true false 0 0 true :fail-closed-reject false true]
+                  [:> :?b 0]
+                  [:<= :?b 268435456]]}
+          {:id :ok-sw-gc
+           :head [:sw-item-ok :sealed-segment-gc]
+           :body [[:shared-wal-check :?_ :sealed-segment-gc "HKVASW01" 20 :?b true true true 0 0 true :gc-sealed-safe false true]
+                  [:> :?b 0]
+                  [:<= :?b 268435456]]}
+          {:id :ok-sw-inspect
+           :head [:sw-item-ok :hkvwal-readonly]
+           :body [[:shared-wal-check :?_ :hkvwal-readonly "HKVASW01" 20 :?b true true true 0 0 true :readonly-ok false true]
+                  [:> :?b 0]
+                  [:<= :?b 268435456]]}
+          {:id :ok-sw-hygiene
+           :head [:sw-item-ok :?kind]
+           :body [[:shared-wal-check :?_ :?kind "HKVASW01" 20 :?b true true true 0 0 true :fail-closed-reject false false]
+                  [:in :?kind #{:duplicate-id :conflicting-registration :symlink-entry
+                                :uppercase-filename :unexpected-file :invalid-utf8
+                                :mixed-root :segment-gap}]
+                  [:> :?b 0]
+                  [:<= :?b 268435456]]}
+
+          {:id :ok-cb-item
+           :head [:cb-item-ok :?kind]
+           :body [[:compat-boundary-check :?_ :?kind :per-stream true true 1 330 0 0 4 6 25 72 true 6]
+                  [:in :?kind #{:wal-default-per-stream :wal-open-autodetect
+                                :cli-wal-mode-validation :schema-v1-compat
+                                :repo-boundary-and-metrics}]]}
+
+          ;; --- 4. Violation Predicate 1: ephemeral-store-unbounded-event-retention ---
+          {:id :es-v-kind
+           :head [:ephemeral-store-unbounded-event-retention :unknown-kind :?id]
+           :body [[:ephemeral-store-check :?id :?k :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?k #{:snap-drains-prefix :reject-snap-ahead :shrink-excess-cap :tellus-contract}]]]}
+          {:id :es-v-drain
+           :head [:ephemeral-store-unbounded-event-retention :unbounded-retained-events :?id]
+           :body [[:ephemeral-store-check :?id :?_ :?_ :?_ :?_ true :?ret :?_ :?_ :?_ :?_]
+                  [:> :?ret 0]]}
+          {:id :es-v-snap-ahead
+           :head [:ephemeral-store-unbounded-event-retention :accepted-snapshot-ahead-of-stream :?id]
+           :body [[:ephemeral-store-check :?id :?_ true :?ns :?ss true :?_ :?_ :?_ :?_ :?_]
+                  [:> :?ss :?ns]]}
+          {:id :es-v-reject-valid
+           :head [:ephemeral-store-unbounded-event-retention :rejected-valid-snapshot :?id]
+           :body [[:ephemeral-store-check :?id :?_ true :?ns :?ss false :?_ :?_ :?_ :?_ :?_]
+                  [:<= :?ss :?ns]]}
+          {:id :es-v-cap
+           :head [:ephemeral-store-unbounded-event-retention :excess-deque-capacity-not-shrunk :?id]
+           :body [[:ephemeral-store-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?len :?cap :?_ :?_]
+                  [:is :?eff [:max :?len 16]]
+                  [:is :?max-cap [:* 2 :?eff]]
+                  [:> :?cap :?max-cap]]}
+          {:id :es-v-shrink-flag
+           :head [:ephemeral-store-unbounded-event-retention :shrink-invariant-failed :?id]
+           :body [[:ephemeral-store-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_]]}
+          {:id :es-v-contract
+           :head [:ephemeral-store-unbounded-event-retention :tellus-contract-failed :?id]
+           :body [[:ephemeral-store-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false]]}
+          {:id :es-v-missing
+           :head [:ephemeral-store-unbounded-event-retention :missing-item :?eid]
+           :body [[:expected-es-item :?eid :?it]
+                  [:not [:es-item-ok :?it]]]}
+
+          ;; --- 5. Violation Predicate 2: duplicate-commit-value-serialization ---
+          {:id :sr-v-kind
+           :head [:duplicate-commit-value-serialization :unknown-kind :?id]
+           :body [[:slot-ref-check :?id :?k :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?k #{:single-voter-full :primary-local-ref :acked-sibling-ref
+                                   :lagging-sibling-full :backup-promote-empty
+                                   :backup-noop-empty :backup-unknown-empty}]]]}
+          {:id :sr-v-schema
+           :head [:duplicate-commit-value-serialization :schema-version-not-v1 :?id]
+           :body [[:slot-ref-check :?id :?_ :?sv :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not= :?sv 1]]}
+          {:id :sr-v-dup-local
+           :head [:duplicate-commit-value-serialization :non-empty-local-wal-commit-after-accept :?id]
+           :body [[:slot-ref-check :?id :?_ :?_ true :local-wal :?slen :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:> :?slen 0]]}
+          {:id :sr-v-dup-acked
+           :head [:duplicate-commit-value-serialization :non-empty-acked-sibling-commit-after-accept :?id]
+           :body [[:slot-ref-check :?id :?_ :?_ true :acked-sibling :?slen :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:> :?slen 0]]}
+          {:id :sr-v-empty-lagging
+           :head [:duplicate-commit-value-serialization :empty-commit-sent-to-lagging-sibling :?id]
+           :body [[:slot-ref-check :?id :?_ :?_ false :lagging-sibling 0 :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :sr-v-empty-single
+           :head [:duplicate-commit-value-serialization :empty-commit-without-prior-accept :?id]
+           :body [[:slot-ref-check :?id :?_ :?_ false :single-voter 0 :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :sr-v-tombstone
+           :head [:duplicate-commit-value-serialization :empty-bincode-decoded-as-default-tombstone :?id]
+           :body [[:slot-ref-check :?id :?_ :?_ :?_ :?_ :?_ true :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :sr-v-unknown-hint
+           :head [:duplicate-commit-value-serialization :unknown-empty-hint-not-ignored :?id]
+           :body [[:slot-ref-check :?id :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?_]]}
+          {:id :sr-v-noop-lease
+           :head [:duplicate-commit-value-serialization :noop-empty-commit-dropped-lease-extension :?id]
+           :body [[:slot-ref-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_]]}
+          {:id :sr-v-coord-branch
+           :head [:duplicate-commit-value-serialization :coordinator-decoded-empty-commit :?id]
+           :body [[:slot-ref-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false]]}
+          {:id :sr-v-promote-precond
+           :head [:duplicate-commit-value-serialization :backup-promote-missing-accepted-match :?id]
+           :body [[:slot-ref-check :?id :backup-promote-empty :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_]]}
+          {:id :sr-v-noop-precond
+           :head [:duplicate-commit-value-serialization :backup-noop-missing-committed-ge-slot :?id]
+           :body [[:slot-ref-check :?id :backup-noop-empty :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_]]}
+          {:id :sr-v-unknown-precond-am
+           :head [:duplicate-commit-value-serialization :backup-unknown-had-accepted-match :?id]
+           :body [[:slot-ref-check :?id :backup-unknown-empty :?_ :?_ :?_ :?_ :?_ :?_ :?_ true :?_ :?_ :?_]]}
+          {:id :sr-v-unknown-precond-cg
+           :head [:duplicate-commit-value-serialization :backup-unknown-had-committed-ge-slot :?id]
+           :body [[:slot-ref-check :?id :backup-unknown-empty :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ true :?_ :?_]]}
+          {:id :sr-v-missing
+           :head [:duplicate-commit-value-serialization :missing-item :?eid]
+           :body [[:expected-sr-item :?eid :?it]
+                  [:not [:sr-item-ok :?it]]]}
+
+          ;; --- 6. Violation Predicate 3: redundant-replica-memory-clones ---
+          {:id :ml-v-kind
+           :head [:redundant-replica-memory-clones :unknown-kind :?id]
+           :body [[:memory-layout-check :?id :?k :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?k #{:resting-lin-key :fxhashmap-metadata :fast-view-unified :clone-and-passivation}]]]}
+          {:id :ml-v-pending
+           :head [:redundant-replica-memory-clones :resting-key-retains-pending-accepted :?id]
+           :body [[:memory-layout-check :?id :?_ true :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :ml-v-dup-state
+           :head [:redundant-replica-memory-clones :resting-key-duplicates-committed-state :?id]
+           :body [[:memory-layout-check :?id :?_ :?_ true :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :ml-v-key-map
+           :head [:redundant-replica-memory-clones :key-stamps-not-fxhashmap-box-slice :?id]
+           :body [[:memory-layout-check :?id :?_ :?_ :?_ :?km :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not= :?km :fx-hash-box-slice]]}
+          {:id :ml-v-lin-map
+           :head [:redundant-replica-memory-clones :lin-keys-not-fxhashmap-box-slice :?id]
+           :body [[:memory-layout-check :?id :?_ :?_ :?_ :?_ :?lm :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not= :?lm :fx-hash-box-slice]]}
+          {:id :ml-v-digest
+           :head [:redundant-replica-memory-clones :state-digest-parity-mismatch :?id]
+           :body [[:memory-layout-check :?id :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :ml-v-snap
+           :head [:redundant-replica-memory-clones :snapshot-parity-mismatch :?id]
+           :body [[:memory-layout-check :?id :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?_]]}
+          {:id :ml-v-second-clone
+           :head [:redundant-replica-memory-clones :fast-view-allocates-second-shard-data-clone :?id]
+           :body [[:memory-layout-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_]]}
+          {:id :ml-v-clone-alias
+           :head [:redundant-replica-memory-clones :durable-state-clone-not-value-isolated :?id]
+           :body [[:memory-layout-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_]]}
+          {:id :ml-v-clear-leak
+           :head [:redundant-replica-memory-clones :fast-view-not-detached-on-clear :?id]
+           :body [[:memory-layout-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_]]}
+          {:id :ml-v-data-model
+           :head [:redundant-replica-memory-clones :protected-data-model-modified :?id]
+           :body [[:memory-layout-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?diff :?_]
+                  [:> :?diff 0]]}
+          {:id :ml-v-seqlock
+           :head [:redundant-replica-memory-clones :seqlock-or-bodega-invariant-violated :?id]
+           :body [[:memory-layout-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false]]}
+          {:id :ml-v-missing
+           :head [:redundant-replica-memory-clones :missing-item :?eid]
+           :body [[:expected-ml-item :?eid :?it]
+                  [:not [:ml-item-ok :?it]]]}
+
+          ;; --- 7. Violation Predicate 4: shared-wal-corruption-or-torn-tail-violation ---
+          {:id :sw-v-kind
+           :head [:shared-wal-corruption-or-torn-tail-violation :unknown-kind :?id]
+           :body [[:shared-wal-check :?id :?k :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?k #{:shared-append-batch :active-torn-tail :sealed-torn-tail
+                                   :bad-magic-frame :oversize-frame :bad-checksum-frame
+                                   :seq-gap-or-regress :snap-ahead-of-head
+                                   :sealed-segment-gc :hkvwal-readonly
+                                   :duplicate-id :conflicting-registration :symlink-entry
+                                   :uppercase-filename :unexpected-file :invalid-utf8
+                                   :mixed-root :segment-gap}]]]}
+          {:id :sw-v-hdr
+           :head [:shared-wal-corruption-or-torn-tail-violation :invalid-header-length :?id]
+           :body [[:shared-wal-check :?id :?_ :?_ :?hb :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not= :?hb 20]]}
+          {:id :sw-v-zero-body
+           :head [:shared-wal-corruption-or-torn-tail-violation :zero-length-frame-body :?id]
+           :body [[:shared-wal-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:<= :?b 0]]}
+          {:id :sw-v-magic-accepted
+           :head [:shared-wal-corruption-or-torn-tail-violation :bad-magic-not-rejected :?id]
+           :body [[:shared-wal-check :?id :?_ :?m :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?act :?_ :?_]
+                  [:not= :?m "HKVASW01"]
+                  [:not= :?act :fail-closed-reject]]}
+          {:id :sw-v-oversize-accepted
+           :head [:shared-wal-corruption-or-torn-tail-violation :oversize-frame-not-rejected :?id]
+           :body [[:shared-wal-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?act :?_ :?_]
+                  [:> :?b 268435456]
+                  [:not= :?act :fail-closed-reject]]}
+          {:id :sw-v-cksum-accepted
+           :head [:shared-wal-corruption-or-torn-tail-violation :checksum-mismatch-not-rejected :?id]
+           :body [[:shared-wal-check :?id :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?_ :?act :?_ :?_]
+                  [:not= :?act :fail-closed-reject]]}
+          {:id :sw-v-seq-accepted
+           :head [:shared-wal-corruption-or-torn-tail-violation :stream-seq-gap-or-regress-not-rejected :?id]
+           :body [[:shared-wal-check :?id :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?act :?_ :?_]
+                  [:not= :?act :fail-closed-reject]]}
+          {:id :sw-v-snap-accepted
+           :head [:shared-wal-corruption-or-torn-tail-violation :snapshot-ahead-of-head-not-rejected :?id]
+           :body [[:shared-wal-check :?id :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?act :?_ :?_]
+                  [:not= :?act :fail-closed-reject]]}
+          {:id :sw-v-hygiene-accepted
+           :head [:shared-wal-corruption-or-torn-tail-violation :dir-or-registry-hygiene-not-rejected :?id]
+           :body [[:shared-wal-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?act :?_ false]
+                  [:not= :?act :fail-closed-reject]]}
+          {:id :sw-v-sealed-torn
+           :head [:shared-wal-corruption-or-torn-tail-violation :sealed-segment-torn-tail-truncated :?id]
+           :body [[:shared-wal-check :?id :sealed-torn-tail :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?act :?_ :?_]
+                  [:not= :?act :fail-closed-reject]]}
+          {:id :sw-v-active-torn
+           :head [:shared-wal-corruption-or-torn-tail-violation :active-torn-tail-bad-action :?id]
+           :body [[:shared-wal-check :?id :active-torn-tail :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?act :?_ :?_]
+                  [:not= :?act :truncate-and-fsync]]}
+          {:id :sw-v-active-torn-nosync
+           :head [:shared-wal-corruption-or-torn-tail-violation :active-torn-tail-not-fsynced :?id]
+           :body [[:shared-wal-check :?id :active-torn-tail :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?sc :?_ :truncate-and-fsync :?_ :?_]
+                  [:< :?sc 1]]}
+          {:id :sw-v-batch-nosync
+           :head [:shared-wal-corruption-or-torn-tail-violation :append-batch-not-fsynced :?id]
+           :body [[:shared-wal-check :?id :shared-append-batch :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?sc :?_ :?_ :?_ :?_]
+                  [:< :?sc 1]]}
+          {:id :sw-v-meta-storm
+           :head [:shared-wal-corruption-or-torn-tail-violation :per-shard-meta-bin-rename-storm :?id]
+           :body [[:shared-wal-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?mr :?_ :?_ :?_ :?_ :?_]
+                  [:> :?mr 0]]}
+          {:id :sw-v-multi-sync
+           :head [:shared-wal-corruption-or-torn-tail-violation :multiple-fsyncs-per-group-commit-batch :?id]
+           :body [[:shared-wal-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?sc :?_ :?_ :?_ :?_]
+                  [:> :?sc 1]]}
+          {:id :sw-v-gc
+           :head [:shared-wal-corruption-or-torn-tail-violation :unsafe-shared-segment-gc :?id]
+           :body [[:shared-wal-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_]]}
+          {:id :sw-v-inspect-mut
+           :head [:shared-wal-corruption-or-torn-tail-violation :hkvwal-inspector-mutated-disk :?id]
+           :body [[:shared-wal-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ true :?_]]}
+          {:id :sw-v-missing
+           :head [:shared-wal-corruption-or-torn-tail-violation :missing-item :?eid]
+           :body [[:expected-sw-item :?eid :?it]
+                  [:not [:sw-item-ok :?it]]]}
+
+          ;; --- 8. Violation Predicate 5: broken-per-stream-backward-compat ---
+          {:id :cb-v-kind
+           :head [:broken-per-stream-backward-compat :unknown-kind :?id]
+           :body [[:compat-boundary-check :?id :?k :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?k #{:wal-default-per-stream :wal-open-autodetect
+                                   :cli-wal-mode-validation :schema-v1-compat
+                                   :repo-boundary-and-metrics}]]]}
+          {:id :cb-v-default
+           :head [:broken-per-stream-backward-compat :wal-config-default-not-per-stream :?id]
+           :body [[:compat-boundary-check :?id :?_ :?dl :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not= :?dl :per-stream]]}
+          {:id :cb-v-autodetect
+           :head [:broken-per-stream-backward-compat :open-failed-to-autodetect-shared-wal :?id]
+           :body [[:compat-boundary-check :?id :?_ :?_ false :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :cb-v-cli
+           :head [:broken-per-stream-backward-compat :cli-actor-wal-mode-validation-failed :?id]
+           :body [[:compat-boundary-check :?id :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :cb-v-schema
+           :head [:broken-per-stream-backward-compat :schema-version-bumped :?id]
+           :body [[:compat-boundary-check :?id :?_ :?_ :?_ :?_ :?sv :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not= :?sv 1]]}
+          {:id :cb-v-lock
+           :head [:broken-per-stream-backward-compat :cargo-lock-package-count-drifted :?id]
+           :body [[:compat-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?lp :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not= :?lp 330]]}
+          {:id :cb-v-pl
+           :head [:broken-per-stream-backward-compat :parking-lot-dependency-introduced :?id]
+           :body [[:compat-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?pl :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:> :?pl 0]]}
+          {:id :cb-v-arch
+           :head [:broken-per-stream-backward-compat :protected-architecture-module-modified :?id]
+           :body [[:compat-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?ad :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:> :?ad 0]]}
+          {:id :cb-v-pinned
+           :head [:broken-per-stream-backward-compat :pinned-requirements-blob-modified :?id]
+           :body [[:compat-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?pr :?_ :?_ :?_ :?_ :?_]
+                  [:not= :?pr 4]]}
+          {:id :cb-v-roadmap
+           :head [:broken-per-stream-backward-compat :roadmap-verified-count-drifted :?id]
+           :body [[:compat-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?rv :?_ :?_ :?_ :?_]
+                  [:not= :?rv 6]]}
+          {:id :cb-v-probes
+           :head [:broken-per-stream-backward-compat :base-controller-axiom-probes-regressed :?id]
+           :body [[:compat-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?bp :?_ :?_ :?_]
+                  [:< :?bp 25]]}
+          {:id :cb-v-z3
+           :head [:broken-per-stream-backward-compat :z3-formal-suite-regressed :?id]
+           :body [[:compat-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?z3 :?_ :?_]
+                  [:not= :?z3 72]]}
+          {:id :cb-v-metrics
+           :head [:broken-per-stream-backward-compat :metrics-cardinality-drifted :?id]
+           :body [[:compat-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_]]}
+          {:id :cb-v-vopr
+           :head [:broken-per-stream-backward-compat :vopr-mutation-count-drifted :?id]
+           :body [[:compat-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?vm]
+                  [:not= :?vm 6]]}
+          {:id :cb-v-missing
+           :head [:broken-per-stream-backward-compat :missing-item :?eid]
+           :body [[:expected-cb-item :?eid :?it]
+                  [:not [:cb-item-ok :?it]]]}
+
+          ;; --- 9. Overall Horn goal (only derivable from real observations, never :claim-asserted) ---
+          {:id :goal-wa-complete
+           :head [:actor-write-amp-verification-complete :?spec]
+           :body [[:wa/ephemeral-store :?spec]
+                  [:wa/slot-ref-commit :?spec]
+                  [:wa/memory-layout :?spec]
+                  [:wa/shared-wal :?spec]
+                  [:wa/compat-and-boundary :?spec]
+                  [:es-item-ok :snap-drains-prefix]
+                  [:es-item-ok :reject-snap-ahead]
+                  [:es-item-ok :shrink-excess-cap]
+                  [:es-item-ok :tellus-contract]
+                  [:sr-item-ok :single-voter-full]
+                  [:sr-item-ok :primary-local-ref]
+                  [:sr-item-ok :acked-sibling-ref]
+                  [:sr-item-ok :lagging-sibling-full]
+                  [:sr-item-ok :backup-promote-empty]
+                  [:sr-item-ok :backup-noop-empty]
+                  [:sr-item-ok :backup-unknown-empty]
+                  [:ml-item-ok :resting-lin-key]
+                  [:ml-item-ok :fxhashmap-metadata]
+                  [:ml-item-ok :fast-view-unified]
+                  [:ml-item-ok :clone-and-passivation]
+                  [:sw-item-ok :shared-append-batch]
+                  [:sw-item-ok :active-torn-tail]
+                  [:sw-item-ok :sealed-torn-tail]
+                  [:sw-item-ok :bad-magic-frame]
+                  [:sw-item-ok :oversize-frame]
+                  [:sw-item-ok :bad-checksum-frame]
+                  [:sw-item-ok :seq-gap-or-regress]
+                  [:sw-item-ok :snap-ahead-of-head]
+                  [:sw-item-ok :sealed-segment-gc]
+                  [:sw-item-ok :hkvwal-readonly]
+                  [:sw-item-ok :duplicate-id]
+                  [:sw-item-ok :conflicting-registration]
+                  [:sw-item-ok :symlink-entry]
+                  [:sw-item-ok :uppercase-filename]
+                  [:sw-item-ok :unexpected-file]
+                  [:sw-item-ok :invalid-utf8]
+                  [:sw-item-ok :mixed-root]
+                  [:sw-item-ok :segment-gap]
+                  [:cb-item-ok :wal-default-per-stream]
+                  [:cb-item-ok :wal-open-autodetect]
+                  [:cb-item-ok :cli-wal-mode-validation]
+                  [:cb-item-ok :schema-v1-compat]
+                  [:cb-item-ok :repo-boundary-and-metrics]]}])
+        all-rules (into base-rules all-dups)
+        all-invs
+        (quote [
+          {:id :ephemeral-store-bounded
+           :severity :deny
+           :expr [:and
+             [:forall [:?id :es-subject]
+               [:not [:ephemeral-store-unbounded-event-retention :?_ :?id]]]
+             [:forall [:?eid :expected-es-item-id]
+               [:not [:ephemeral-store-unbounded-event-retention :missing-item :?eid]]]]}
+          {:id :slot-ref-commit-minimal-and-safe
+           :severity :deny
+           :expr [:and
+             [:forall [:?id :sr-subject]
+               [:not [:duplicate-commit-value-serialization :?_ :?id]]]
+             [:forall [:?eid :expected-sr-item-id]
+               [:not [:duplicate-commit-value-serialization :missing-item :?eid]]]]}
+          {:id :replica-memory-single-copy-slim
+           :severity :deny
+           :expr [:and
+             [:forall [:?id :ml-subject]
+               [:not [:redundant-replica-memory-clones :?_ :?id]]]
+             [:forall [:?eid :expected-ml-item-id]
+               [:not [:redundant-replica-memory-clones :missing-item :?eid]]]]}
+          {:id :shared-wal-r3-sound
+           :severity :deny
+           :expr [:and
+             [:forall [:?id :sw-subject]
+               [:not [:shared-wal-corruption-or-torn-tail-violation :?_ :?id]]]
+             [:forall [:?eid :expected-sw-item-id]
+               [:not [:shared-wal-corruption-or-torn-tail-violation :missing-item :?eid]]]]}
+          {:id :per-stream-and-boundary-compat
+           :severity :deny
+           :expr [:and
+             [:forall [:?id :cb-subject]
+               [:not [:broken-per-stream-backward-compat :?_ :?id]]]
+             [:forall [:?eid :expected-cb-item-id]
+               [:not [:broken-per-stream-backward-compat :missing-item :?eid]]]]}])]
+    `(defharness ~pid
+       ;; Models the post-approval :accepted target contract for Spec 0018;
+       ;; Spec 0018 docs remain Status: Draft until Claude Opus 5.5 approves.
+       :specs [(defspec "spec-0018-actor-write-amp-and-shared-wal" "r1" :accepted)]
+       :required-observations #{:wa/ephemeral-store
+                                :wa/slot-ref-commit
+                                :wa/memory-layout
+                                :wa/shared-wal
+                                :wa/compat-and-boundary}
+       :obligations
+       (into [(defobligation "ob-write-amp-suite" :test-suite
+                :suite "homekv-actor-write-amp"
+                :profile "cluster-actor")
+              (defobligation "ob-ephemeral-store-bounded" :trace-invariant
+                :invariant :ephemeral-store-bounded)
+              (defobligation "ob-slot-ref-commit-minimal-and-safe" :trace-invariant
+                :invariant :slot-ref-commit-minimal-and-safe)
+              (defobligation "ob-replica-memory-single-copy-slim" :trace-invariant
+                :invariant :replica-memory-single-copy-slim)
+              (defobligation "ob-shared-wal-r3-sound" :trace-invariant
+                :invariant :shared-wal-r3-sound)
+              (defobligation "ob-per-stream-and-boundary-compat" :trace-invariant
+                :invariant :per-stream-and-boundary-compat)
+              (defobligation "ob-actor-write-amp-verification-complete" :horn-goal
+                :goal [:actor-write-amp-verification-complete "spec-0018"])]
+             (deffault-matrix "fm-wa"
+               {:faults [:torn-tail-active-vs-sealed
+                         :corrupt-checksum-or-seq-gap]
+                :topologies [:shared-wal-rf3
+                             :per-stream-compat]
+                :durations [5000]
+                :suite "homekv-actor-write-amp"
+                :profile "write-amp-and-shared-wal-matrix"}))
+       :rules (quote ~all-rules)
+       :invariants (quote ~all-invs)
+       :tasks
+       (quote [{:id "T1-ephemeral-memory-store"
+                :spec "spec-0018-actor-write-amp-and-shared-wal"
+                :depends-on #{}
+                :scope #{"src/cluster/actor/persistence.rs"
+                         "src/cluster/actor/node.rs"}
+                :obligations #{"ob-ephemeral-store-bounded"}}
+               {:id "T2-slot-ref-commit-and-slim-state"
+                :spec "spec-0018-actor-write-amp-and-shared-wal"
+                :depends-on #{"T1-ephemeral-memory-store"}
+                :scope #{"src/cluster/actor/consensus.rs"
+                         "src/cluster/actor/shard_actor.rs"
+                         "src/cluster/actor/coordinator_actor.rs"
+                         "src/cluster/actor/messages.rs"
+                         "src/cluster/sim/actor_cluster.rs"}
+                :obligations #{"ob-slot-ref-commit-minimal-and-safe"}}
+               {:id "T3-unified-shard-fast-view-backing"
+                :spec "spec-0018-actor-write-amp-and-shared-wal"
+                :depends-on #{"T2-slot-ref-commit-and-slim-state"}
+                :scope #{"src/cluster/actor/shard_actor.rs"
+                         "src/cluster/actor/node.rs"
+                         "src/cluster/sim/actor_cluster.rs"}
+                :obligations #{"ob-replica-memory-single-copy-slim"}}
+               {:id "T4-shared-node-wal-and-hkvwal-cli"
+                :spec "spec-0018-actor-write-amp-and-shared-wal"
+                :depends-on #{"T1-ephemeral-memory-store"}
+                :scope #{"src/cluster/actor/persistence.rs"
+                         "src/cluster/actor/wal_inspect.rs"
+                         "src/bin/hkvwal.rs"
+                         "src/bin/homekv.rs"}
+                :obligations #{"ob-shared-wal-r3-sound"
+                               "fm-wa-0"
+                               "fm-wa-1"
+                               "fm-wa-2"
+                               "fm-wa-3"}}
+               {:id "T5-verification-and-axiom-gate"
+                :spec "spec-0018-actor-write-amp-and-shared-wal"
+                :depends-on #{"T3-unified-shard-fast-view-backing"
+                              "T4-shared-node-wal-and-hkvwal-cli"}
+                :scope #{"tests/"
+                         "symbolics/axl/"
+                         "specs/0018-actor-write-amp-and-shared-wal/"}
+                :obligations #{"ob-write-amp-suite"
+                               "ob-per-stream-and-boundary-compat"
+                               "ob-actor-write-amp-verification-complete"}}])
+       :events ~events)))
+
+(defactor-write-amp-harness "homekv-actor-write-amp-defer"
+  [{:id "ev-claim-untrusted"
+    :type :claim-asserted
+    :payload {:actor "coding-agent"
+              :statement [:actor-write-amp-verification-complete "spec-0018"]}}])

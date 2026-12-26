@@ -18,12 +18,12 @@
     "protocol_v2_wire" "protocol_v2_ingress" "client_sdk" "client_e2e"
     "actor_cluster" "vopr_simulation" "release_readiness"
     "cluster_v1_consensus" "transport_security" "gateway_and_admin_ops"
-    "v1_release_certification" "tunable_consistency"))
+    "v1_release_certification" "tunable_consistency" "actor_write_amp"))
 
 (defun model-path (name)
   (merge-pathnames (make-pathname :directory '(:relative "models")
                                   :name name
-                                  :type (if (member name '("client_e2e" "vopr_simulation" "release_readiness" "cluster_v1_consensus" "transport_security" "gateway_and_admin_ops" "v1_release_certification" "tunable_consistency")
+                                  :type (if (member name '("client_e2e" "vopr_simulation" "release_readiness" "cluster_v1_consensus" "transport_security" "gateway_and_admin_ops" "v1_release_certification" "tunable_consistency" "actor_write_amp")
                                                     :test #'string=)
                                             "axl"
                                             "edn"))

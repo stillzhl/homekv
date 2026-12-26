@@ -21,10 +21,10 @@
 //! snapshot ahead of durable WAL head, or corrupt `meta.bin`/`snapshot.dat`/`id.bin`),
 //! failing closed on corruption.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -58,6 +58,13 @@ pub(crate) const ID_FILE_NAME: &str = "id.bin";
 pub(crate) const META_FILE_NAME: &str = "meta.bin";
 pub(crate) const SNAP_FILE_NAME: &str = "snapshot.dat";
 pub(crate) const STREAMS_DIR_NAME: &str = "streams";
+pub(crate) const SHARED_WAL_DIR_NAME: &str = "shared_wal";
+pub(crate) const SHARED_WAL_MAGIC: &[u8; 8] = b"HKVASW01";
+pub(crate) const GC_FLOOR_FILE_NAME: &str = "gc_floor.bin";
+pub(crate) const GC_FLOOR_MAGIC: &[u8; 8] = b"HKVAGF01";
+pub(crate) const SHARED_BATCH_BODY_VERSION: u8 = 1;
+pub(crate) const SHARED_RECORD_REGISTER_STREAM: u8 = 1;
+pub(crate) const SHARED_RECORD_APPEND_EVENTS: u8 = 2;
 const DEFAULT_SNAPSHOT_INTERVAL: u64 = 128;
 const DEFAULT_SEGMENT_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -101,6 +108,19 @@ pub fn parse_shard_for_node(id: &PersistenceId, node_id: ClusterNodeId) -> Optio
     }
 }
 
+/// On-disk layout for [`ActorWalStore`].
+///
+/// [`ActorWalConfig::new`] defaults to [`Self::PerStream`] to preserve full
+/// backward compatibility with existing stores and probes; callers opt into
+/// [`Self::SharedLog`] via [`ActorWalConfig::with_layout`] or
+/// [`ActorWalConfig::with_shared_log`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActorWalLayout {
+    #[default]
+    PerStream,
+    SharedLog,
+}
+
 /// Disk WAL + snapshot configuration for [`ActorWalStore`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActorWalConfig {
@@ -109,6 +129,7 @@ pub struct ActorWalConfig {
     pub snapshot_every_n_events: Option<NonZeroU64>,
     pub store_timeout: Duration,
     pub segment_max_bytes: u64,
+    pub layout: ActorWalLayout,
 }
 
 impl ActorWalConfig {
@@ -119,7 +140,22 @@ impl ActorWalConfig {
             snapshot_every_n_events: NonZeroU64::new(DEFAULT_SNAPSHOT_INTERVAL),
             store_timeout: Duration::from_secs(10),
             segment_max_bytes: DEFAULT_SEGMENT_MAX_BYTES,
+            layout: ActorWalLayout::PerStream,
         }
+    }
+
+    pub fn with_layout(mut self, layout: ActorWalLayout) -> Self {
+        self.layout = layout;
+        self
+    }
+
+    pub fn with_shared_log(mut self, enabled: bool) -> Self {
+        self.layout = if enabled {
+            ActorWalLayout::SharedLog
+        } else {
+            ActorWalLayout::PerStream
+        };
+        self
     }
 
     pub fn with_fsync(mut self, fsync: bool) -> Self {
@@ -146,7 +182,7 @@ impl ActorWalConfig {
 /// Persistence backend configuration for an [`ActorClusterNode`](super::node::ActorClusterNode).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActorPersistenceConfig {
-    /// Ephemeral `tellus::InMemoryStore` (survives actor passivation/restarts within a process).
+    /// Ephemeral [`EphemeralMemoryStore`] (bounded prefix drain; survives passivation/restarts within a process).
     Memory {
         snapshot_every_n_events: Option<NonZeroU64>,
     },
@@ -246,6 +282,8 @@ struct ActorWalStats {
     snapshots_loaded: AtomicU64,
     torn_tails_truncated: AtomicU64,
     orphan_tmps_removed: AtomicU64,
+    shared_batches_written: AtomicU64,
+    shared_fsyncs: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -271,8 +309,72 @@ struct StreamEntry {
     active_file: Option<(u64, File)>,
     compacted_up_to_seq_no: u64,
     has_meta: bool,
+    has_events: bool,
     has_snapshot: bool,
     batches: Vec<WalBatchIndex>,
+}
+
+struct SharedGcFloor {
+    min_retained_segment: u64,
+    stream_floors: BTreeMap<(String, String), u64>,
+}
+
+struct SharedLogState {
+    dir: PathBuf,
+    active_segment: u64,
+    active_wal_len: u64,
+    active_file: Option<(u64, File)>,
+    next_slot_id: u32,
+    id_to_slot: HashMap<PersistenceId, u32>,
+    slot_to_id: HashMap<u32, PersistenceId>,
+    registered_in_active_seg: HashSet<u32>,
+    /// Per-segment (including active) max exclusive `end_seq` for each stream written to that segment.
+    seg_stream_ends: BTreeMap<u64, HashMap<PersistenceId, u64>>,
+    min_retained_segment: u64,
+    stream_gc_floors: HashMap<PersistenceId, u64>,
+    poisoned: Option<String>,
+}
+
+struct SharedPendingTicket {
+    id: PersistenceId,
+    next_seq_no: SeqNo,
+    events: Vec<EncodedEvent>,
+    reply: mpsc::SyncSender<Result<(), AppendError<ActorPersistenceError>>>,
+}
+
+#[derive(Default)]
+struct SharedGroupCommitState {
+    flushing: bool,
+    pending: Vec<SharedPendingTicket>,
+}
+
+#[derive(Default)]
+struct SharedGroupCommitter {
+    state: Mutex<SharedGroupCommitState>,
+}
+
+struct SharedFlushingResetGuard<'a> {
+    committer: &'a SharedGroupCommitter,
+    active: bool,
+}
+
+impl Drop for SharedFlushingResetGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut st = self
+            .committer
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.flushing = false;
+        for ticket in st.pending.drain(..) {
+            let _ = ticket.reply.send(Err(AppendError::Store(
+                ActorPersistenceError::Io("shared group-commit leader panicked".into()),
+            )));
+        }
+    }
 }
 
 struct PendingGroupCommit {
@@ -464,10 +566,13 @@ fn flush_group_commit_batch(batch: Vec<PendingGroupCommit>) {
 
 struct WalInner {
     root: PathBuf,
+    layout: ActorWalLayout,
     fsync: bool,
     segment_max_bytes: u64,
     streams: Mutex<HashMap<PersistenceId, Arc<Mutex<StreamEntry>>>>,
     group_commit: GroupCommitter,
+    shared: Option<Mutex<SharedLogState>>,
+    shared_group_commit: SharedGroupCommitter,
     stats: ActorWalStats,
 }
 
@@ -481,14 +586,92 @@ pub struct ActorWalStore {
 impl ActorWalStore {
     /// Open or recover an [`ActorWalStore`] rooted at `config.dir`.
     pub fn open(config: ActorWalConfig) -> Result<Self, ActorPersistenceError> {
+        fs::create_dir_all(&config.dir)?;
+        let shared_dir = config.dir.join(SHARED_WAL_DIR_NAME);
         let streams_root = config.dir.join(STREAMS_DIR_NAME);
+
+        let streams_root_meta = match fs::symlink_metadata(&streams_root) {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(ref m) = streams_root_meta {
+            if m.file_type().is_symlink() || !m.file_type().is_dir() {
+                return Err(ActorPersistenceError::CorruptWal(format!(
+                    "{} is a symlink or non-directory",
+                    streams_root.display()
+                )));
+            }
+        }
+
+        let shared_meta = match fs::symlink_metadata(&shared_dir) {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let has_per_stream_wals = if streams_root_meta.is_some() {
+            dir_has_per_stream_wal_files(&streams_root)?
+        } else {
+            false
+        };
+
+        let resolved_layout = match shared_meta {
+            Some(m) => {
+                if m.file_type().is_symlink() || !m.file_type().is_dir() {
+                    return Err(ActorPersistenceError::CorruptWal(format!(
+                        "{} is a symlink or non-directory",
+                        shared_dir.display()
+                    )));
+                }
+                if has_per_stream_wals {
+                    return Err(ActorPersistenceError::CorruptWal(format!(
+                        "mixed WAL root {}: contains both {SHARED_WAL_DIR_NAME}/ and per-stream wal_*.log files",
+                        config.dir.display()
+                    )));
+                }
+                ActorWalLayout::SharedLog
+            }
+            None => match config.layout {
+                ActorWalLayout::SharedLog => {
+                    if has_per_stream_wals {
+                        return Err(ActorPersistenceError::CorruptWal(format!(
+                            "refusing to open SharedLog on existing PerStream WAL root {}",
+                            config.dir.display()
+                        )));
+                    }
+                    ActorWalLayout::SharedLog
+                }
+                ActorWalLayout::PerStream => ActorWalLayout::PerStream,
+            },
+        };
+
         fs::create_dir_all(&streams_root)?;
         sync_dir_if(&config.dir, config.fsync)?;
         sync_dir_if(&streams_root, config.fsync)?;
 
         let stats = ActorWalStats::default();
-        let mut streams = HashMap::new();
+        if resolved_layout == ActorWalLayout::SharedLog {
+            fs::create_dir_all(&shared_dir)?;
+            sync_dir_if(&config.dir, config.fsync)?;
+            sync_dir_if(&shared_dir, config.fsync)?;
+            let (streams, shared_state) =
+                recover_shared_wal_root(&config.dir, &shared_dir, &streams_root, config.fsync, &stats)?;
+            return Ok(Self {
+                inner: Arc::new(WalInner {
+                    root: config.dir,
+                    layout: ActorWalLayout::SharedLog,
+                    fsync: config.fsync,
+                    segment_max_bytes: config.segment_max_bytes.max(64),
+                    streams: Mutex::new(streams),
+                    group_commit: GroupCommitter::default(),
+                    shared: Some(Mutex::new(shared_state)),
+                    shared_group_commit: SharedGroupCommitter::default(),
+                    stats,
+                }),
+            });
+        }
 
+        let mut streams = HashMap::new();
         for shard_entry in fs::read_dir(&streams_root)? {
             let shard_entry = shard_entry?;
             let shard_path = shard_entry.path();
@@ -515,13 +698,31 @@ impl ActorWalStore {
         Ok(Self {
             inner: Arc::new(WalInner {
                 root: config.dir,
+                layout: ActorWalLayout::PerStream,
                 fsync: config.fsync,
                 segment_max_bytes: config.segment_max_bytes.max(64),
                 streams: Mutex::new(streams),
                 group_commit: GroupCommitter::default(),
+                shared: None,
+                shared_group_commit: SharedGroupCommitter::default(),
                 stats,
             }),
         })
+    }
+
+    /// Resolved on-disk WAL layout (`PerStream` or `SharedLog`).
+    pub fn layout(&self) -> ActorWalLayout {
+        self.inner.layout
+    }
+
+    /// Number of contiguous shared-WAL batch frames written (`0` in `PerStream`).
+    pub fn shared_batches_written(&self) -> u64 {
+        self.inner.stats.shared_batches_written.load(Ordering::Relaxed)
+    }
+
+    /// Number of `sync_data()` calls performed by the shared WAL (`0` in `PerStream`).
+    pub fn shared_fsyncs(&self) -> u64 {
+        self.inner.stats.shared_fsyncs.load(Ordering::Relaxed)
     }
 
     /// Return all shard IDs on `node_id` that already have persisted state.
@@ -574,6 +775,9 @@ impl ActorWalStore {
         &self,
         id: &PersistenceId,
     ) -> Result<bool, ActorPersistenceError> {
+        if self.inner.layout == ActorWalLayout::SharedLog {
+            return self.compact_shared_sealed_segments();
+        }
         let Some(stream_arc) = self
             .inner
             .streams
@@ -659,6 +863,511 @@ impl ActorWalStore {
         Ok(true)
     }
 
+    fn compact_shared_sealed_segments(&self) -> Result<bool, ActorPersistenceError> {
+        let shared_mutex = self.inner.shared.as_ref().expect("shared state present");
+        let mut shared = shared_mutex.lock().expect("shared lock poisoned");
+        if let Some(err) = &shared.poisoned {
+            return Err(ActorPersistenceError::Io(format!(
+                "shared WAL poisoned: {err}"
+            )));
+        }
+        let streams_map = self.inner.streams.lock().expect("streams lock poisoned");
+
+        // Only collect a strict contiguous prefix of sealed segments `< active_segment`.
+        let mut drop_segs: Vec<u64> = Vec::new();
+        let mut candidate_floors: HashMap<PersistenceId, u64> = shared.stream_gc_floors.clone();
+        let mut next_expected_seg = shared.min_retained_segment;
+
+        for (&seg_seq, stream_ends) in &shared.seg_stream_ends {
+            if seg_seq >= shared.active_segment {
+                break;
+            }
+            if seg_seq != next_expected_seg {
+                break;
+            }
+            let mut all_covered = true;
+            for (sid, &end_seq) in stream_ends {
+                let Some(s_arc) = streams_map.get(sid) else {
+                    all_covered = false;
+                    break;
+                };
+                let entry = s_arc.lock().expect("stream lock poisoned");
+                if !entry.has_snapshot {
+                    all_covered = false;
+                    break;
+                }
+                let snap_path = entry.dir.join(SNAP_FILE_NAME);
+                let Some(snap) = read_snapshot_file(&snap_path)? else {
+                    all_covered = false;
+                    break;
+                };
+                if snap.next_seq_no.as_u64() < end_seq {
+                    all_covered = false;
+                    break;
+                }
+            }
+            if !all_covered {
+                break;
+            }
+            for (sid, &end_seq) in stream_ends {
+                let slot = candidate_floors.entry(sid.clone()).or_insert(0);
+                *slot = (*slot).max(end_seq);
+            }
+            drop_segs.push(seg_seq);
+            next_expected_seg = match seg_seq.checked_add(1) {
+                Some(n) => n,
+                None => break,
+            };
+        }
+
+        if drop_segs.is_empty() {
+            return Ok(false);
+        }
+
+        // Atomically persist updated gc_floor.bin BEFORE unlinking obsolete sealed segments.
+        let new_min_seg = next_expected_seg;
+        let floor_disk = SharedGcFloor {
+            min_retained_segment: new_min_seg,
+            stream_floors: candidate_floors
+                .iter()
+                .map(|(id, &seq)| ((id.entity_type().to_owned(), id.entity_id().to_owned()), seq))
+                .collect(),
+        };
+        write_gc_floor_atomic(&shared.dir, &floor_disk, self.inner.fsync)?;
+
+        let drop_set: HashSet<u64> = drop_segs.iter().copied().collect();
+        for seg in &drop_segs {
+            let seg_path = shared.dir.join(wal_segment_file_name(*seg));
+            match fs::remove_file(&seg_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        sync_dir_if(&shared.dir, self.inner.fsync)?;
+
+        shared.min_retained_segment = new_min_seg;
+        shared.stream_gc_floors = candidate_floors;
+        for seg in &drop_segs {
+            shared.seg_stream_ends.remove(seg);
+        }
+        for (sid, s_arc) in streams_map.iter() {
+            let mut entry = s_arc.lock().expect("stream lock poisoned");
+            entry.batches.retain(|b| !drop_set.contains(&b.segment_seq));
+            if let Some(&floor_seq) = shared.stream_gc_floors.get(sid) {
+                entry.compacted_up_to_seq_no = entry.compacted_up_to_seq_no.max(floor_seq);
+            }
+        }
+        Ok(true)
+    }
+
+    fn append_shared_group_commit(
+        &self,
+        id: PersistenceId,
+        next_seq_no: SeqNo,
+        events: Vec<EncodedEvent>,
+    ) -> Result<(), AppendError<ActorPersistenceError>> {
+        if events.is_empty() {
+            let shared_mutex = self.inner.shared.as_ref().expect("shared state present");
+            let shared = shared_mutex.lock().expect("shared lock poisoned");
+            if let Some(err) = &shared.poisoned {
+                return Err(AppendError::Store(ActorPersistenceError::Io(format!(
+                    "shared WAL poisoned: {err}"
+                ))));
+            }
+            let map = self.inner.streams.lock().expect("streams lock poisoned");
+            return match map.get(&id) {
+                Some(existing) => {
+                    let entry = existing.lock().expect("stream lock poisoned");
+                    if entry.next_seq_no == next_seq_no {
+                        Ok(())
+                    } else {
+                        self.inner
+                            .stats
+                            .wal_conflicts
+                            .fetch_add(1, Ordering::Relaxed);
+                        Err(AppendError::Conflict)
+                    }
+                }
+                None if next_seq_no == SeqNo::ZERO => Ok(()),
+                None => {
+                    self.inner
+                        .stats
+                        .wal_conflicts
+                        .fetch_add(1, Ordering::Relaxed);
+                    Err(AppendError::Conflict)
+                }
+            };
+        }
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let ticket = SharedPendingTicket {
+            id,
+            next_seq_no,
+            events,
+            reply: tx,
+        };
+        let become_leader = {
+            let mut st = self
+                .inner
+                .shared_group_commit
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.pending.push(ticket);
+            if st.flushing {
+                false
+            } else {
+                st.flushing = true;
+                true
+            }
+        };
+        if become_leader {
+            let mut reset = SharedFlushingResetGuard {
+                committer: &self.inner.shared_group_commit,
+                active: true,
+            };
+            loop {
+                let batch = {
+                    let mut st = self
+                        .inner
+                        .shared_group_commit
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if st.pending.is_empty() {
+                        st.flushing = false;
+                        reset.active = false;
+                        break;
+                    }
+                    std::mem::take(&mut st.pending)
+                };
+                self.flush_shared_batch(batch);
+            }
+        }
+        rx.recv().unwrap_or_else(|_| {
+            Err(AppendError::Store(ActorPersistenceError::Io(
+                "shared group-commit channel closed".into(),
+            )))
+        })
+    }
+
+    fn flush_shared_batch(&self, batch: Vec<SharedPendingTicket>) {
+        let shared_mutex = self.inner.shared.as_ref().expect("shared state present");
+        let mut shared = shared_mutex.lock().expect("shared lock poisoned");
+        if let Some(err) = shared.poisoned.clone() {
+            for ticket in batch {
+                let _ = ticket.reply.send(Err(AppendError::Store(
+                    ActorPersistenceError::Io(format!("shared WAL poisoned: {err}")),
+                )));
+            }
+            return;
+        }
+
+        // Track tentative per-stream next_seq_no and slot allocations inside the single leader.
+        struct AcceptedTicket {
+            ticket: SharedPendingTicket,
+            slot_id: u32,
+            new_head: SeqNo,
+            count_u32: u32,
+        }
+        let mut accepted: Vec<AcceptedTicket> = Vec::with_capacity(batch.len());
+        let mut tentative_heads: HashMap<PersistenceId, SeqNo> = HashMap::new();
+        let mut tentative_slots: HashMap<PersistenceId, u32> = HashMap::new();
+        let mut tentative_next_slot = shared.next_slot_id;
+        let mut streams_map = self.inner.streams.lock().expect("streams lock poisoned");
+
+        // Decide whether to rotate segment BEFORE collecting RegisterStream records
+        // so every stream written into the new segment has an inline RegisterStream!
+        let (target_seg, pre_write_offset, rotated) = if shared.active_wal_len > 0
+            && shared.active_wal_len >= self.inner.segment_max_bytes
+        {
+            match shared.active_segment.checked_add(1) {
+                Some(next_seg) => (next_seg, 0u64, true),
+                None => {
+                    for ticket in batch {
+                        let _ = ticket.reply.send(Err(AppendError::Store(
+                            ActorPersistenceError::Overflow("shared WAL segment overflow".into()),
+                        )));
+                    }
+                    return;
+                }
+            }
+        } else {
+            (shared.active_segment, shared.active_wal_len, false)
+        };
+
+        let mut regs_to_emit: Vec<(u32, PersistenceId)> = Vec::new();
+        let mut emitted_slots: HashSet<u32> = if rotated {
+            HashSet::new()
+        } else {
+            shared.registered_in_active_seg.clone()
+        };
+
+        for ticket in batch {
+            let current_head = if let Some(&h) = tentative_heads.get(&ticket.id) {
+                h
+            } else if let Some(s_arc) = streams_map.get(&ticket.id) {
+                s_arc.lock().expect("stream lock poisoned").next_seq_no
+            } else {
+                SeqNo::ZERO
+            };
+            if current_head != ticket.next_seq_no {
+                self.inner
+                    .stats
+                    .wal_conflicts
+                    .fetch_add(1, Ordering::Relaxed);
+                let _ = ticket.reply.send(Err(AppendError::Conflict));
+                continue;
+            }
+            let count = ticket.events.len();
+            let Ok(count_u32) = u32::try_from(count) else {
+                let _ = ticket.reply.send(Err(AppendError::Store(
+                    ActorPersistenceError::Overflow(format!(
+                        "batch event count {count} exceeds u32::MAX"
+                    )),
+                )));
+                continue;
+            };
+            let Some(new_head) = ticket.next_seq_no.advanced_by(count) else {
+                let _ = ticket.reply.send(Err(AppendError::Store(
+                    ActorPersistenceError::Overflow(format!(
+                        "sequence {} cannot advance by {count}",
+                        ticket.next_seq_no
+                    )),
+                )));
+                continue;
+            };
+            let slot_id = if let Some(&sid) = shared.id_to_slot.get(&ticket.id) {
+                sid
+            } else if let Some(&sid) = tentative_slots.get(&ticket.id) {
+                sid
+            } else {
+                let Some(next) = tentative_next_slot.checked_add(1) else {
+                    let _ = ticket.reply.send(Err(AppendError::Store(
+                        ActorPersistenceError::Overflow("shared WAL slot_id overflow".into()),
+                    )));
+                    continue;
+                };
+                let sid = tentative_next_slot;
+                tentative_next_slot = next;
+                tentative_slots.insert(ticket.id.clone(), sid);
+                sid
+            };
+            if emitted_slots.insert(slot_id) {
+                regs_to_emit.push((slot_id, ticket.id.clone()));
+            }
+            tentative_heads.insert(ticket.id.clone(), new_head);
+            accepted.push(AcceptedTicket {
+                ticket,
+                slot_id,
+                new_head,
+                count_u32,
+            });
+        }
+
+        if accepted.is_empty() {
+            return;
+        }
+
+        let append_refs: Vec<(u32, u64, &[EncodedEvent])> = accepted
+            .iter()
+            .map(|a| (a.slot_id, a.ticket.next_seq_no.as_u64(), a.ticket.events.as_slice()))
+            .collect();
+        let frame = match encode_shared_batch_frame(&regs_to_emit, &append_refs) {
+            Ok(f) => f,
+            Err(err) => {
+                let msg = err.to_string();
+                for a in accepted {
+                    let _ = a
+                        .ticket
+                        .reply
+                        .send(Err(AppendError::Store(ActorPersistenceError::Encoding(
+                            msg.clone(),
+                        ))));
+                }
+                return;
+            }
+        };
+
+        let Some(new_wal_len) = pre_write_offset.checked_add(frame.len() as u64) else {
+            for a in accepted {
+                let _ = a.ticket.reply.send(Err(AppendError::Store(
+                    ActorPersistenceError::Overflow("shared WAL segment length overflow".into()),
+                )));
+            }
+            return;
+        };
+
+        let mut created_new_seg = false;
+        let need_open = shared
+            .active_file
+            .as_ref()
+            .is_none_or(|(seg, _)| *seg != target_seg);
+        let mut active_file_opt = if need_open {
+            let seg_path = shared.dir.join(wal_segment_file_name(target_seg));
+            created_new_seg = !seg_path.exists();
+            match OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&seg_path)
+            {
+                Ok(mut f) => {
+                    if let Err(err) = f.seek(SeekFrom::Start(pre_write_offset)) {
+                        for a in accepted {
+                            let _ = a.ticket.reply.send(Err(AppendError::Store(
+                                ActorPersistenceError::Io(err.to_string()),
+                            )));
+                        }
+                        return;
+                    }
+                    Some(f)
+                }
+                Err(err) => {
+                    for a in accepted {
+                        let _ = a.ticket.reply.send(Err(AppendError::Store(
+                            ActorPersistenceError::Io(err.to_string()),
+                        )));
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let write_sync_res = (|| -> Result<(), ActorPersistenceError> {
+            let file = if let Some(ref mut f) = active_file_opt {
+                f
+            } else {
+                &mut shared.active_file.as_mut().expect("active file").1
+            };
+            file.seek(SeekFrom::Start(pre_write_offset))?;
+            file.write_all(&frame)?;
+            self.inner
+                .stats
+                .shared_batches_written
+                .fetch_add(1, Ordering::Relaxed);
+            if self.inner.fsync {
+                file.sync_data()?;
+                self.inner
+                    .stats
+                    .shared_fsyncs
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        })();
+
+        let final_res = match write_sync_res {
+            Ok(()) if created_new_seg => sync_dir_if(&shared.dir, self.inner.fsync),
+            other => other,
+        };
+
+        if let Err(err) = final_res {
+            // Roll back partial write back to pre_write_offset + sync_data(); poison fail-closed if rollback fails.
+            let rollback_res = (|| -> Result<(), std::io::Error> {
+                let file = if let Some(ref mut f) = active_file_opt {
+                    f
+                } else {
+                    &mut shared.active_file.as_mut().expect("active file").1
+                };
+                file.set_len(pre_write_offset)?;
+                file.seek(SeekFrom::Start(pre_write_offset))?;
+                if self.inner.fsync {
+                    file.sync_data()?;
+                }
+                Ok(())
+            })();
+            if let Err(rb_err) = rollback_res {
+                shared.poisoned = Some(format!(
+                    "write failed ({err}) and truncate rollback failed ({rb_err})"
+                ));
+                shared.active_file = None;
+            } else if active_file_opt.is_some() && !rotated {
+                // Keep reopened handle on same segment if rollback succeeded.
+                shared.active_file = active_file_opt.map(|f| (target_seg, f));
+            }
+            let msg = err.to_string();
+            for a in accepted {
+                let _ = a
+                    .ticket
+                    .reply
+                    .send(Err(AppendError::Store(ActorPersistenceError::Io(
+                        msg.clone(),
+                    ))));
+            }
+            return;
+        }
+
+        // Durable! Now atomically advance in-memory state.
+        if let Some(f) = active_file_opt {
+            shared.active_file = Some((target_seg, f));
+        }
+        if rotated {
+            shared.registered_in_active_seg.clear();
+        }
+        shared.active_segment = target_seg;
+        shared.active_wal_len = new_wal_len;
+        shared.next_slot_id = tentative_next_slot;
+        for (slot_id, id) in regs_to_emit {
+            shared.id_to_slot.entry(id.clone()).or_insert(slot_id);
+            shared.slot_to_id.entry(slot_id).or_insert(id);
+            shared.registered_in_active_seg.insert(slot_id);
+        }
+
+        let seg_ends = shared.seg_stream_ends.entry(target_seg).or_default();
+        for a in accepted {
+            let s_arc = if let Some(existing) = streams_map.get(&a.ticket.id) {
+                existing.clone()
+            } else {
+                let dir = match allocate_stream_dir(&self.inner.root, &a.ticket.id, self.inner.fsync)
+                {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = a.ticket.reply.send(Err(AppendError::Store(e)));
+                        continue;
+                    }
+                };
+                let arc = Arc::new(Mutex::new(StreamEntry {
+                    dir,
+                    next_seq_no: SeqNo::ZERO,
+                    active_segment: 0,
+                    active_wal_len: 0,
+                    active_file: None,
+                    compacted_up_to_seq_no: 0,
+                    has_meta: false,
+                    has_events: false,
+                    has_snapshot: false,
+                    batches: Vec::new(),
+                }));
+                streams_map.insert(a.ticket.id.clone(), arc.clone());
+                arc
+            };
+            let mut entry = s_arc.lock().expect("stream lock poisoned");
+            entry.batches.push(WalBatchIndex {
+                segment_seq: target_seg,
+                start_seq: a.ticket.next_seq_no.as_u64(),
+                count: a.count_u32,
+                file_offset: pre_write_offset,
+            });
+            entry.active_segment = target_seg;
+            entry.next_seq_no = a.new_head;
+            entry.has_events = true;
+            let end_entry = seg_ends.entry(a.ticket.id.clone()).or_insert(0);
+            *end_entry = (*end_entry).max(a.new_head.as_u64());
+            self.inner
+                .stats
+                .wal_appends
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .stats
+                .wal_events_appended
+                .fetch_add(u64::from(a.count_u32), Ordering::Relaxed);
+            let _ = a.ticket.reply.send(Ok(()));
+        }
+    }
+
     fn get_or_create_stream(
         &self,
         id: &PersistenceId,
@@ -677,6 +1386,7 @@ impl ActorWalStore {
             active_file: None,
             compacted_up_to_seq_no: 0,
             has_meta: false,
+            has_events: false,
             has_snapshot: false,
             batches: Vec::new(),
         }));
@@ -697,6 +1407,9 @@ impl EventStore for ActorWalStore {
         let store = self.clone();
         let id = id.clone();
         task::spawn_blocking(move || {
+            if store.inner.layout == ActorWalLayout::SharedLog {
+                return store.append_shared_group_commit(id, next_seq_no, events);
+            }
             let stream_arc = if events.is_empty() {
                 let map = store.inner.streams.lock().expect("streams lock poisoned");
                 match map.get(&id) {
@@ -833,6 +1546,7 @@ impl EventStore for ActorWalStore {
             entry.active_wal_len = new_wal_len;
             entry.next_seq_no = new_head;
             entry.has_meta = true;
+            entry.has_events = true;
             store
                 .inner
                 .stats
@@ -885,24 +1599,66 @@ impl EventStore for ActorWalStore {
                 return Ok(Vec::new());
             }
 
+            let shared_slot_id = if store.inner.layout == ActorWalLayout::SharedLog {
+                let shared = store
+                    .inner
+                    .shared
+                    .as_ref()
+                    .expect("shared state present")
+                    .lock()
+                    .expect("shared lock poisoned");
+                shared.id_to_slot.get(&id).copied()
+            } else {
+                None
+            };
+            let shared_dir = store.inner.root.join(SHARED_WAL_DIR_NAME);
             let mut open_seg: Option<(u64, File)> = None;
             for batch_meta in &entry.batches[first_batch_idx..] {
                 if out.len() >= limit.get() {
                     break;
                 }
-                let need_open = open_seg
-                    .as_ref()
-                    .is_none_or(|(seg, _)| *seg != batch_meta.segment_seq);
-                if need_open {
-                    let wal_path = entry
-                        .dir
-                        .join(wal_segment_file_name(batch_meta.segment_seq));
-                    let mut file = File::open(&wal_path)?;
+                let (start_seq, events) = if store.inner.layout == ActorWalLayout::SharedLog {
+                    let Some(slot_id) = shared_slot_id else {
+                        return Err(ActorPersistenceError::CorruptIdentity(format!(
+                            "missing shared slot mapping for {id}"
+                        )));
+                    };
+                    let need_open = open_seg
+                        .as_ref()
+                        .is_none_or(|(seg, _)| *seg != batch_meta.segment_seq);
+                    if need_open {
+                        let wal_path = shared_dir.join(wal_segment_file_name(batch_meta.segment_seq));
+                        let file = File::open(&wal_path)?;
+                        open_seg = Some((batch_meta.segment_seq, file));
+                    }
+                    let (_, file) = open_seg.as_mut().expect("segment file opened");
                     file.seek(SeekFrom::Start(batch_meta.file_offset))?;
-                    open_seg = Some((batch_meta.segment_seq, file));
-                }
-                let (_, file) = open_seg.as_mut().expect("segment file opened");
-                let (start_seq, events) = read_wal_batch_frame(file)?;
+                    let (_, appends) = read_shared_batch_frame(file)?;
+                    let Some((_, s_seq, evs)) = appends
+                        .into_iter()
+                        .find(|(sid, s_seq, _)| *sid == slot_id && *s_seq == batch_meta.start_seq)
+                    else {
+                        return Err(ActorPersistenceError::CorruptWal(format!(
+                            "shared WAL batch missing record for {id} (slot {slot_id}) at seq {} in seg {}",
+                            batch_meta.start_seq, batch_meta.segment_seq
+                        )));
+                    };
+                    (s_seq, evs)
+                } else {
+                    let need_open = open_seg
+                        .as_ref()
+                        .is_none_or(|(seg, _)| *seg != batch_meta.segment_seq);
+                    if need_open {
+                        let wal_path = entry
+                            .dir
+                            .join(wal_segment_file_name(batch_meta.segment_seq));
+                        let mut file = File::open(&wal_path)?;
+                        file.seek(SeekFrom::Start(batch_meta.file_offset))?;
+                        open_seg = Some((batch_meta.segment_seq, file));
+                    }
+                    let (_, file) = open_seg.as_mut().expect("segment file opened");
+                    read_wal_batch_frame(file)?
+                };
                 if start_seq != batch_meta.start_seq || events.len() != batch_meta.count as usize {
                     return Err(ActorPersistenceError::CorruptWal(format!(
                         "batch index mismatch for {id} in segment {} at seq {start_seq}",
@@ -944,7 +1700,7 @@ impl SnapshotStore for ActorWalStore {
         task::spawn_blocking(move || {
             let stream_arc = store.get_or_create_stream(&id, store.inner.fsync)?;
             let mut entry = stream_arc.lock().expect("stream lock poisoned");
-            if (entry.has_meta || !entry.batches.is_empty()) && next_seq_no > entry.next_seq_no {
+            if (entry.has_meta || entry.has_events || !entry.batches.is_empty()) && next_seq_no > entry.next_seq_no {
                 return Err(ActorPersistenceError::CorruptSnapshot(format!(
                     "refusing snapshot for {id} at seq {next_seq_no} ahead of durable WAL head {}",
                     entry.next_seq_no
@@ -1000,8 +1756,183 @@ impl SnapshotStore for ActorWalStore {
     }
 }
 
+/// Per-stream in-memory event ring + latest snapshot backing
+/// [`ActorPersistenceConfig::Memory`].
+///
+/// Unlike `tellus::InMemoryStore`, saving a snapshot drains covered events
+/// `< next_seq_no` and shrinks excess `VecDeque` capacity so long-running
+/// ephemeral nodes stay memory-bounded.
+#[derive(Clone, Default)]
+pub struct EphemeralMemoryStore {
+    streams: Arc<Mutex<HashMap<PersistenceId, EphemeralStreamState>>>,
+}
+
+#[derive(Debug)]
+struct EphemeralStreamState {
+    events: VecDeque<StoredEvent>,
+    base_seq_no: SeqNo,
+    next_seq_no: SeqNo,
+    has_events: bool,
+    latest_snapshot: Option<StoredSnapshot>,
+}
+
+impl Default for EphemeralStreamState {
+    fn default() -> Self {
+        Self {
+            events: VecDeque::new(),
+            base_seq_no: SeqNo::ZERO,
+            next_seq_no: SeqNo::ZERO,
+            has_events: false,
+            latest_snapshot: None,
+        }
+    }
+}
+
+impl EphemeralMemoryStore {
+    /// Number of retained events currently buffered for `id` (0 if absent).
+    pub fn retained_event_count(&self, id: &PersistenceId) -> usize {
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .map_or(0, |s| s.events.len())
+    }
+
+    /// Current `VecDeque` backing capacity for `id` (0 if absent).
+    pub fn retained_event_capacity(&self, id: &PersistenceId) -> usize {
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .map_or(0, |s| s.events.capacity())
+    }
+}
+
+impl EventStore for EphemeralMemoryStore {
+    type Error = ActorPersistenceError;
+
+    async fn append(
+        &self,
+        id: &PersistenceId,
+        next_seq_no: SeqNo,
+        events: Vec<EncodedEvent>,
+    ) -> Result<(), AppendError<Self::Error>> {
+        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        if events.is_empty() {
+            return match streams.get(id) {
+                Some(stream) if stream.next_seq_no == next_seq_no => Ok(()),
+                None if next_seq_no == SeqNo::ZERO => Ok(()),
+                _ => Err(AppendError::Conflict),
+            };
+        }
+        let new_next = next_seq_no.advanced_by(events.len()).ok_or_else(|| {
+            AppendError::Store(ActorPersistenceError::Overflow(format!(
+                "ephemeral stream {id:?} seq overflow at {}",
+                next_seq_no.as_u64()
+            )))
+        })?;
+        let stream = streams.entry(id.clone()).or_default();
+        if stream.next_seq_no != next_seq_no {
+            return Err(AppendError::Conflict);
+        }
+        if !stream.has_events && stream.events.is_empty() {
+            stream.base_seq_no = next_seq_no;
+        }
+        for (offset, event) in events.into_iter().enumerate() {
+            let seq_no = next_seq_no.advanced_by(offset).ok_or_else(|| {
+                AppendError::Store(ActorPersistenceError::Overflow(format!(
+                    "ephemeral stream {id:?} event seq overflow"
+                )))
+            })?;
+            stream.events.push_back(StoredEvent { seq_no, event });
+        }
+        stream.next_seq_no = new_next;
+        stream.has_events = true;
+        Ok(())
+    }
+
+    async fn read(
+        &self,
+        id: &PersistenceId,
+        from_seq_no: SeqNo,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<StoredEvent>, Self::Error> {
+        let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(stream) = streams.get(id) else {
+            return Ok(Vec::new());
+        };
+        if stream.events.is_empty() || from_seq_no >= stream.next_seq_no {
+            return Ok(Vec::new());
+        }
+        let start_idx = if from_seq_no <= stream.base_seq_no {
+            0
+        } else {
+            (from_seq_no.as_u64() - stream.base_seq_no.as_u64()) as usize
+        };
+        if start_idx >= stream.events.len() {
+            return Ok(Vec::new());
+        }
+        Ok(stream
+            .events
+            .iter()
+            .skip(start_idx)
+            .take(limit.get())
+            .cloned()
+            .collect())
+    }
+}
+
+impl SnapshotStore for EphemeralMemoryStore {
+    type Error = ActorPersistenceError;
+
+    async fn save(
+        &self,
+        id: &PersistenceId,
+        next_seq_no: SeqNo,
+        snapshot: EncodedSnapshot,
+    ) -> Result<(), Self::Error> {
+        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let stream = streams.entry(id.clone()).or_default();
+        if stream.has_events
+            && (next_seq_no < stream.base_seq_no || next_seq_no > stream.next_seq_no)
+        {
+            return Err(ActorPersistenceError::CorruptSnapshot(format!(
+                "ephemeral snapshot next_seq_no {} outside retained range [{}, {}]",
+                next_seq_no.as_u64(),
+                stream.base_seq_no.as_u64(),
+                stream.next_seq_no.as_u64()
+            )));
+        }
+        if stream.has_events && next_seq_no > stream.base_seq_no {
+            let drain_count = (next_seq_no.as_u64() - stream.base_seq_no.as_u64())
+                .min(stream.events.len() as u64) as usize;
+            stream.events.drain(..drain_count);
+            stream.base_seq_no = stream
+                .base_seq_no
+                .advanced_by(drain_count)
+                .ok_or_else(|| {
+                    ActorPersistenceError::Overflow("ephemeral base_seq_no overflow".into())
+                })?;
+            let target = stream.events.len().max(16);
+            if stream.events.capacity() > target.saturating_mul(2) {
+                stream.events.shrink_to(target);
+            }
+        }
+        stream.latest_snapshot = Some(StoredSnapshot {
+            next_seq_no,
+            snapshot,
+        });
+        Ok(())
+    }
+
+    async fn load(&self, id: &PersistenceId) -> Result<Option<StoredSnapshot>, Self::Error> {
+        let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(streams.get(id).and_then(|s| s.latest_snapshot.clone()))
+    }
+}
+
 /// Thin wrapper exporting fixed-cardinality persistence metrics into
-/// [`ActorClusterMetrics`] uniformly across both `InMemoryStore` and
+/// [`ActorClusterMetrics`] uniformly across both [`EphemeralMemoryStore`] and
 /// [`ActorWalStore`].
 #[derive(Clone)]
 pub struct MeteredStore<S> {
@@ -1384,6 +2315,7 @@ fn recover_stream_dir(
             active_file: None,
             compacted_up_to_seq_no: meta.compacted_up_to_seq_no,
             has_meta: has_meta || recovered_head > 0,
+            has_events: recovered_head > 0 || !batches.is_empty(),
             has_snapshot,
             batches,
         },
@@ -1857,6 +2789,718 @@ fn read_slice<'a>(buf: &'a [u8], cur: &mut usize, len: usize) -> Option<&'a [u8]
     Some(slice)
 }
 
+
+// ---------------------------------------------------------------------------
+// Shared node-level WAL helpers (HKVASW01 + HKVAGF01 gc_floor.bin)
+// ---------------------------------------------------------------------------
+
+fn dir_has_per_stream_wal_files(streams_root: &Path) -> Result<bool, ActorPersistenceError> {
+    let entries = match fs::read_dir(streams_root) {
+        Ok(e) => e,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    for bucket in entries {
+        let bucket = bucket?;
+        let bpath = bucket.path();
+        let bmeta = fs::symlink_metadata(&bpath)?;
+        if !bmeta.file_type().is_dir() {
+            continue;
+        }
+        for slot in fs::read_dir(&bpath)? {
+            let slot = slot?;
+            let spath = slot.path();
+            let smeta = fs::symlink_metadata(&spath)?;
+            if !smeta.file_type().is_dir() {
+                continue;
+            }
+            for item in fs::read_dir(&spath)? {
+                let item = item?;
+                if let Some(name) = item.file_name().to_str() {
+                    if name.starts_with("wal_") && name.ends_with(".log") {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn write_gc_floor_atomic(
+    shared_dir: &Path,
+    floor: &SharedGcFloor,
+    fsync: bool,
+) -> Result<(), ActorPersistenceError> {
+    let count = u32::try_from(floor.stream_floors.len())
+        .map_err(|_| ActorPersistenceError::Overflow("gc_floor stream count overflow".into()))?;
+    let mut body = Vec::with_capacity(12 + floor.stream_floors.len() * 32);
+    body.extend_from_slice(&floor.min_retained_segment.to_le_bytes());
+    body.extend_from_slice(&count.to_le_bytes());
+    for ((etype, eid), &seq) in &floor.stream_floors {
+        let tb = etype.as_bytes();
+        let eb = eid.as_bytes();
+        let tl = u32::try_from(tb.len())
+            .map_err(|_| ActorPersistenceError::Overflow("gc_floor entity_type overflow".into()))?;
+        let el = u32::try_from(eb.len())
+            .map_err(|_| ActorPersistenceError::Overflow("gc_floor entity_id overflow".into()))?;
+        body.extend_from_slice(&tl.to_le_bytes());
+        body.extend_from_slice(tb);
+        body.extend_from_slice(&el.to_le_bytes());
+        body.extend_from_slice(eb);
+        body.extend_from_slice(&seq.to_le_bytes());
+    }
+    let frame = frame_bytes(GC_FLOOR_MAGIC, &body)?;
+    let tmp = shared_dir.join(format!("{GC_FLOOR_FILE_NAME}.tmp"));
+    let dest = shared_dir.join(GC_FLOOR_FILE_NAME);
+    write_atomic_file(&tmp, &dest, &frame, fsync)
+}
+
+pub(crate) fn decode_gc_floor_bytes(bytes: &[u8]) -> Result<(u64, BTreeMap<(String, String), u64>), ActorPersistenceError> {
+    let body = verify_exact_frame(GC_FLOOR_MAGIC, bytes)
+        .map_err(|msg| ActorPersistenceError::CorruptWal(format!("gc_floor.bin: {msg}")))?;
+    let mut cur = 0usize;
+    let min_retained_segment = read_u64(body, &mut cur)
+        .ok_or_else(|| ActorPersistenceError::CorruptWal("truncated gc_floor min_seg".into()))?;
+    let count = read_u32(body, &mut cur)
+        .ok_or_else(|| ActorPersistenceError::CorruptWal("truncated gc_floor count".into()))?;
+    let mut floors = BTreeMap::new();
+    for _ in 0..count {
+        let t_len = read_u32(body, &mut cur)
+            .ok_or_else(|| ActorPersistenceError::CorruptWal("truncated gc_floor t_len".into()))?
+            as usize;
+        let t_bytes = read_slice(body, &mut cur, t_len)
+            .ok_or_else(|| ActorPersistenceError::CorruptWal("truncated gc_floor type".into()))?;
+        let e_len = read_u32(body, &mut cur)
+            .ok_or_else(|| ActorPersistenceError::CorruptWal("truncated gc_floor e_len".into()))?
+            as usize;
+        let e_bytes = read_slice(body, &mut cur, e_len)
+            .ok_or_else(|| ActorPersistenceError::CorruptWal("truncated gc_floor id".into()))?;
+        let seq = read_u64(body, &mut cur)
+            .ok_or_else(|| ActorPersistenceError::CorruptWal("truncated gc_floor seq".into()))?;
+        let etype = std::str::from_utf8(t_bytes)
+            .map_err(|e| ActorPersistenceError::CorruptWal(format!("gc_floor utf8 type: {e}")))?;
+        let eid = std::str::from_utf8(e_bytes)
+            .map_err(|e| ActorPersistenceError::CorruptWal(format!("gc_floor utf8 id: {e}")))?;
+        PersistenceId::new(etype, eid)
+            .map_err(|e| ActorPersistenceError::CorruptIdentity(format!("gc_floor id: {e}")))?;
+        if floors.insert((etype.to_owned(), eid.to_owned()), seq).is_some() {
+            return Err(ActorPersistenceError::CorruptIdentity(format!(
+                "duplicate stream {etype}/{eid} in gc_floor.bin"
+            )));
+        }
+    }
+    if cur != body.len() {
+        return Err(ActorPersistenceError::CorruptWal(
+            "trailing bytes in gc_floor.bin".into(),
+        ));
+    }
+    Ok((min_retained_segment, floors))
+}
+
+fn encode_shared_batch_frame(
+    regs: &[(u32, PersistenceId)],
+    appends: &[(u32, u64, &[EncodedEvent])],
+) -> Result<Vec<u8>, ActorPersistenceError> {
+    let total_records = regs
+        .len()
+        .checked_add(appends.len())
+        .ok_or_else(|| ActorPersistenceError::Overflow("shared batch record count overflow".into()))?;
+    let record_count = u32::try_from(total_records)
+        .map_err(|_| ActorPersistenceError::Overflow("shared batch record count > u32".into()))?;
+    if record_count == 0 {
+        return Err(ActorPersistenceError::Encoding(
+            "empty shared WAL batch frame".into(),
+        ));
+    }
+    let mut body = Vec::with_capacity(64 + appends.len() * 64);
+    body.push(SHARED_BATCH_BODY_VERSION);
+    body.extend_from_slice(&record_count.to_le_bytes());
+    for (slot_id, id) in regs {
+        let tb = id.entity_type().as_bytes();
+        let eb = id.entity_id().as_bytes();
+        let tl = u32::try_from(tb.len())
+            .map_err(|_| ActorPersistenceError::Overflow("entity_type too long".into()))?;
+        let el = u32::try_from(eb.len())
+            .map_err(|_| ActorPersistenceError::Overflow("entity_id too long".into()))?;
+        body.push(SHARED_RECORD_REGISTER_STREAM);
+        body.extend_from_slice(&slot_id.to_le_bytes());
+        body.extend_from_slice(&tl.to_le_bytes());
+        body.extend_from_slice(tb);
+        body.extend_from_slice(&el.to_le_bytes());
+        body.extend_from_slice(eb);
+    }
+    for (slot_id, start_seq, events) in appends {
+        let ev_count = u32::try_from(events.len())
+            .map_err(|_| ActorPersistenceError::Overflow("event count > u32".into()))?;
+        if ev_count == 0 {
+            return Err(ActorPersistenceError::Encoding(
+                "zero-event shared AppendEvents record".into(),
+            ));
+        }
+        body.push(SHARED_RECORD_APPEND_EVENTS);
+        body.extend_from_slice(&slot_id.to_le_bytes());
+        body.extend_from_slice(&start_seq.to_le_bytes());
+        body.extend_from_slice(&ev_count.to_le_bytes());
+        for ev in *events {
+            let m = ev.manifest.as_bytes();
+            if m.contains(&0) {
+                return Err(ActorPersistenceError::Encoding(
+                    "event manifest contains NUL byte".into(),
+                ));
+            }
+            let ml = u32::try_from(m.len())
+                .map_err(|_| ActorPersistenceError::Overflow("manifest too long".into()))?;
+            let pl = u32::try_from(ev.payload.len())
+                .map_err(|_| ActorPersistenceError::Overflow("payload too long".into()))?;
+            body.extend_from_slice(&ev.schema_version.as_u16().to_le_bytes());
+            body.extend_from_slice(&ml.to_le_bytes());
+            body.extend_from_slice(m);
+            body.extend_from_slice(&pl.to_le_bytes());
+            body.extend_from_slice(&ev.payload);
+        }
+    }
+    frame_bytes(SHARED_WAL_MAGIC, &body)
+}
+
+pub(crate) type DecodedSharedBatch = (
+    Vec<(u32, PersistenceId)>,
+    Vec<(u32, u64, Vec<EncodedEvent>)>,
+);
+
+pub(crate) fn decode_shared_batch_body(body: &[u8]) -> Result<DecodedSharedBatch, ActorPersistenceError> {
+    if body.is_empty() {
+        return Err(ActorPersistenceError::CorruptWal(
+            "zero-length shared WAL batch body".into(),
+        ));
+    }
+    let mut cur = 0usize;
+    let ver = *body
+        .get(cur)
+        .ok_or_else(|| ActorPersistenceError::CorruptWal("truncated shared batch version".into()))?;
+    cur += 1;
+    if ver != SHARED_BATCH_BODY_VERSION {
+        return Err(ActorPersistenceError::CorruptWal(format!(
+            "unsupported shared WAL batch version {ver}"
+        )));
+    }
+    let record_count = read_u32(body, &mut cur)
+        .ok_or_else(|| ActorPersistenceError::CorruptWal("truncated record_count".into()))?;
+    if record_count == 0 {
+        return Err(ActorPersistenceError::CorruptWal(
+            "zero-record shared WAL batch".into(),
+        ));
+    }
+    let mut regs = Vec::new();
+    let mut appends = Vec::new();
+    for _ in 0..record_count {
+        let tag = *body
+            .get(cur)
+            .ok_or_else(|| ActorPersistenceError::CorruptWal("truncated record tag".into()))?;
+        cur += 1;
+        match tag {
+            SHARED_RECORD_REGISTER_STREAM => {
+                let slot_id = read_u32(body, &mut cur)
+                    .ok_or_else(|| ActorPersistenceError::CorruptWal("truncated reg slot_id".into()))?;
+                let tl = read_u32(body, &mut cur)
+                    .ok_or_else(|| ActorPersistenceError::CorruptWal("truncated reg type_len".into()))?
+                    as usize;
+                let tb = read_slice(body, &mut cur, tl)
+                    .ok_or_else(|| ActorPersistenceError::CorruptWal("truncated reg entity_type".into()))?;
+                let el = read_u32(body, &mut cur)
+                    .ok_or_else(|| ActorPersistenceError::CorruptWal("truncated reg id_len".into()))?
+                    as usize;
+                let eb = read_slice(body, &mut cur, el)
+                    .ok_or_else(|| ActorPersistenceError::CorruptWal("truncated reg entity_id".into()))?;
+                let etype = std::str::from_utf8(tb).map_err(|e| {
+                    ActorPersistenceError::CorruptIdentity(format!("invalid utf8 type: {e}"))
+                })?;
+                let eid = std::str::from_utf8(eb).map_err(|e| {
+                    ActorPersistenceError::CorruptIdentity(format!("invalid utf8 id: {e}"))
+                })?;
+                let pid = PersistenceId::new(etype, eid)
+                    .map_err(|e| ActorPersistenceError::CorruptIdentity(e.to_string()))?;
+                regs.push((slot_id, pid));
+            }
+            SHARED_RECORD_APPEND_EVENTS => {
+                let slot_id = read_u32(body, &mut cur)
+                    .ok_or_else(|| ActorPersistenceError::CorruptWal("truncated append slot_id".into()))?;
+                let start_seq = read_u64(body, &mut cur)
+                    .ok_or_else(|| ActorPersistenceError::CorruptWal("truncated append start_seq".into()))?;
+                let ev_count = read_u32(body, &mut cur)
+                    .ok_or_else(|| ActorPersistenceError::CorruptWal("truncated append event_count".into()))?;
+                if ev_count == 0 {
+                    return Err(ActorPersistenceError::CorruptWal(
+                        "zero-event shared AppendEvents record".into(),
+                    ));
+                }
+                let mut events = Vec::with_capacity((ev_count as usize).min(1024));
+                for _ in 0..ev_count {
+                    let ev_ver = read_u16(body, &mut cur).ok_or_else(|| {
+                        ActorPersistenceError::CorruptWal("truncated schema_version".into())
+                    })?;
+                    let ml = read_u32(body, &mut cur).ok_or_else(|| {
+                        ActorPersistenceError::CorruptWal("truncated manifest_len".into())
+                    })? as usize;
+                    let mb = read_slice(body, &mut cur, ml).ok_or_else(|| {
+                        ActorPersistenceError::CorruptWal("truncated manifest".into())
+                    })?;
+                    if mb.contains(&0) {
+                        return Err(ActorPersistenceError::CorruptWal(
+                            "manifest contains NUL byte".into(),
+                        ));
+                    }
+                    let manifest = std::str::from_utf8(mb)
+                        .map_err(|e| {
+                            ActorPersistenceError::CorruptWal(format!("invalid utf8 manifest: {e}"))
+                        })?
+                        .to_owned();
+                    let pl = read_u32(body, &mut cur).ok_or_else(|| {
+                        ActorPersistenceError::CorruptWal("truncated payload_len".into())
+                    })? as usize;
+                    let payload = read_slice(body, &mut cur, pl)
+                        .ok_or_else(|| ActorPersistenceError::CorruptWal("truncated payload".into()))?
+                        .to_vec();
+                    events.push(EncodedEvent {
+                        manifest: std::borrow::Cow::Owned(manifest),
+                        schema_version: SchemaVersion::new(ev_ver),
+                        payload,
+                    });
+                }
+                appends.push((slot_id, start_seq, events));
+            }
+            other => {
+                return Err(ActorPersistenceError::CorruptWal(format!(
+                    "unknown shared WAL record tag {other}"
+                )));
+            }
+        }
+    }
+    if cur != body.len() {
+        return Err(ActorPersistenceError::CorruptWal(
+            "trailing bytes in shared WAL batch frame".into(),
+        ));
+    }
+    Ok((regs, appends))
+}
+
+fn read_shared_batch_frame(file: &mut File) -> Result<DecodedSharedBatch, ActorPersistenceError> {
+    let mut header = [0u8; HEADER_LEN];
+    file.read_exact(&mut header)
+        .map_err(|e| ActorPersistenceError::CorruptWal(format!("read shared header: {e}")))?;
+    if &header[0..8] != SHARED_WAL_MAGIC {
+        return Err(ActorPersistenceError::CorruptWal(
+            "bad shared WAL magic".into(),
+        ));
+    }
+    let body_len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+    if body_len == 0 || body_len > MAX_FRAME_BODY_BYTES {
+        return Err(ActorPersistenceError::CorruptWal(
+            "shared WAL frame body_len out of range".into(),
+        ));
+    }
+    let expected_crc = u64::from_le_bytes(header[12..20].try_into().unwrap());
+    let mut body = vec![0u8; body_len];
+    file.read_exact(&mut body)
+        .map_err(|e| ActorPersistenceError::CorruptWal(format!("read shared body: {e}")))?;
+    if xxh3_64(&body) != expected_crc {
+        return Err(ActorPersistenceError::CorruptWal(
+            "shared WAL frame checksum mismatch".into(),
+        ));
+    }
+    decode_shared_batch_body(&body)
+}
+
+fn recover_shared_wal_root(
+    root: &Path,
+    shared_dir: &Path,
+    streams_root: &Path,
+    fsync: bool,
+    stats: &ActorWalStats,
+) -> Result<(HashMap<PersistenceId, Arc<Mutex<StreamEntry>>>, SharedLogState), ActorPersistenceError> {
+    // 1. Scan shared_wal/ strictly with symlink_metadata.
+    let mut wal_files: Vec<(u64, PathBuf)> = Vec::new();
+    let mut gc_floor_path: Option<PathBuf> = None;
+    for item in fs::read_dir(shared_dir)? {
+        let item = item?;
+        let path = item.path();
+        let meta = fs::symlink_metadata(&path)?;
+        let raw_name = item.file_name();
+        let Some(name) = raw_name.to_str() else {
+            return Err(ActorPersistenceError::CorruptWal(format!(
+                "non-UTF-8 entry in {}",
+                shared_dir.display()
+            )));
+        };
+        if meta.file_type().is_symlink() {
+            return Err(ActorPersistenceError::CorruptWal(format!(
+                "symlink entry '{name}' in {}",
+                shared_dir.display()
+            )));
+        }
+        if !meta.file_type().is_file() {
+            return Err(ActorPersistenceError::CorruptWal(format!(
+                "unexpected non-file entry '{name}' in {}",
+                shared_dir.display()
+            )));
+        }
+        if name == GC_FLOOR_FILE_NAME {
+            gc_floor_path = Some(path);
+            continue;
+        }
+        if name == format!("{GC_FLOOR_FILE_NAME}.tmp") {
+            let _ = fs::remove_file(&path);
+            stats.orphan_tmps_removed.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        if let Some(seg) = parse_wal_segment_file_name(name) {
+            wal_files.push((seg, path));
+        } else {
+            return Err(ActorPersistenceError::CorruptWal(format!(
+                "unexpected file '{name}' in {}",
+                shared_dir.display()
+            )));
+        }
+    }
+    wal_files.sort_by_key(|(seg, _)| *seg);
+
+    // 2. Read optional gc_floor.bin.
+    let (min_retained_segment, raw_floors) = if let Some(fp) = gc_floor_path {
+        let bytes = fs::read(&fp)?;
+        decode_gc_floor_bytes(&bytes)?
+    } else {
+        (0u64, BTreeMap::new())
+    };
+    let mut stream_gc_floors: HashMap<PersistenceId, u64> = HashMap::new();
+    for ((etype, eid), seq) in raw_floors {
+        let pid = PersistenceId::new(&etype, &eid)
+            .map_err(|e| ActorPersistenceError::CorruptIdentity(e.to_string()))?;
+        stream_gc_floors.insert(pid, seq);
+    }
+
+    // 3. Enforce contiguous segment sequence starting at min_retained_segment.
+    if let Some(&(first_seg, _)) = wal_files.first() {
+        if first_seg != min_retained_segment {
+            return Err(ActorPersistenceError::CorruptWal(format!(
+                "shared WAL segment gap at start: expected {min_retained_segment}, found {first_seg}"
+            )));
+        }
+        for window in wal_files.windows(2) {
+            let exp = window[0].0.checked_add(1).ok_or_else(|| {
+                ActorPersistenceError::CorruptWal("shared WAL segment seq overflow".into())
+            })?;
+            if window[1].0 != exp {
+                return Err(ActorPersistenceError::CorruptWal(format!(
+                    "shared WAL segment gap: expected {exp}, found {}",
+                    window[1].0
+                )));
+            }
+        }
+    }
+
+    // 4. Discover existing snapshot stream directories under streams/<bucket>/<slot>/.
+    let mut stream_dirs: HashMap<PersistenceId, (PathBuf, bool, Option<StoredSnapshot>)> =
+        HashMap::new();
+    for bucket_entry in fs::read_dir(streams_root)? {
+        let bucket_entry = bucket_entry?;
+        let bucket_path = bucket_entry.path();
+        let bmeta = fs::symlink_metadata(&bucket_path)?;
+        let raw_b = bucket_entry.file_name();
+        let Some(bname) = raw_b.to_str() else {
+            return Err(ActorPersistenceError::CorruptIdentity(format!(
+                "non-UTF-8 bucket in {}",
+                streams_root.display()
+            )));
+        };
+        if bmeta.file_type().is_symlink() || !bmeta.file_type().is_dir() {
+            return Err(ActorPersistenceError::CorruptIdentity(format!(
+                "unexpected bucket entry '{bname}' in {}",
+                streams_root.display()
+            )));
+        }
+        for slot_entry in fs::read_dir(&bucket_path)? {
+            let slot_entry = slot_entry?;
+            let slot_path = slot_entry.path();
+            let smeta = fs::symlink_metadata(&slot_path)?;
+            let raw_s = slot_entry.file_name();
+            let Some(sname) = raw_s.to_str() else {
+                return Err(ActorPersistenceError::CorruptIdentity(format!(
+                    "non-UTF-8 slot in {}",
+                    bucket_path.display()
+                )));
+            };
+            if smeta.file_type().is_symlink() || !smeta.file_type().is_dir() {
+                return Err(ActorPersistenceError::CorruptIdentity(format!(
+                    "unexpected slot entry '{sname}' in {}",
+                    bucket_path.display()
+                )));
+            }
+            let mut has_id = false;
+            let mut has_snap = false;
+            for item in fs::read_dir(&slot_path)? {
+                let item = item?;
+                let ipath = item.path();
+                let imeta = fs::symlink_metadata(&ipath)?;
+                let raw_i = item.file_name();
+                let Some(iname) = raw_i.to_str() else {
+                    return Err(ActorPersistenceError::CorruptIdentity(format!(
+                        "non-UTF-8 entry in {}",
+                        slot_path.display()
+                    )));
+                };
+                if imeta.file_type().is_symlink() || !imeta.file_type().is_file() {
+                    return Err(ActorPersistenceError::CorruptIdentity(format!(
+                        "unexpected non-file '{iname}' in {}",
+                        slot_path.display()
+                    )));
+                }
+                if iname == ID_FILE_NAME {
+                    has_id = true;
+                } else if iname == SNAP_FILE_NAME {
+                    has_snap = true;
+                } else if iname.ends_with(".tmp") {
+                    let _ = fs::remove_file(&ipath);
+                    stats.orphan_tmps_removed.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    return Err(ActorPersistenceError::CorruptWal(format!(
+                        "unexpected file '{iname}' in shared-WAL stream dir {}",
+                        slot_path.display()
+                    )));
+                }
+            }
+            if !has_id {
+                if has_snap {
+                    return Err(ActorPersistenceError::CorruptIdentity(format!(
+                        "stream dir {} lacks id.bin",
+                        slot_path.display()
+                    )));
+                }
+                continue;
+            }
+            let id = read_identity_file(&slot_path.join(ID_FILE_NAME))?;
+            if stream_dirs.contains_key(&id) {
+                return Err(ActorPersistenceError::CorruptIdentity(format!(
+                    "duplicate stream directory for {id}"
+                )));
+            }
+            let snap = if has_snap {
+                read_snapshot_file(&slot_path.join(SNAP_FILE_NAME))?
+            } else {
+                None
+            };
+            stream_dirs.insert(id, (slot_path, has_snap, snap));
+        }
+    }
+
+    // 5. Replay all shared WAL segments in ascending order.
+    let mut id_to_slot: HashMap<PersistenceId, u32> = HashMap::new();
+    let mut slot_to_id: HashMap<u32, PersistenceId> = HashMap::new();
+    let mut next_slot_id = 0u32;
+    let mut registered_in_active_seg: HashSet<u32> = HashSet::new();
+    let mut seg_stream_ends: BTreeMap<u64, HashMap<PersistenceId, u64>> = BTreeMap::new();
+    let mut stream_batches: HashMap<PersistenceId, Vec<WalBatchIndex>> = HashMap::new();
+    let mut stream_heads: HashMap<PersistenceId, u64> = stream_gc_floors.clone();
+    let mut active_segment = min_retained_segment;
+    let mut active_wal_len = 0u64;
+
+    for (idx, (seg_seq, seg_path)) in wal_files.iter().enumerate() {
+        let is_newest = idx + 1 == wal_files.len();
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(is_newest)
+            .open(seg_path)?;
+        let total_len = file.metadata()?.len();
+        let mut offset = 0u64;
+        let mut truncated_tail = false;
+        let mut seg_regs: HashSet<u32> = HashSet::new();
+        let seg_ends = seg_stream_ends.entry(*seg_seq).or_default();
+
+        while offset < total_len {
+            let remaining = total_len - offset;
+            if remaining < HEADER_LEN as u64 {
+                let mut prefix = vec![0u8; remaining as usize];
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(&mut prefix)?;
+                let mlen = prefix.len().min(SHARED_WAL_MAGIC.len());
+                if is_newest && prefix[..mlen] == SHARED_WAL_MAGIC[..mlen] {
+                    truncated_tail = true;
+                    break;
+                }
+                return Err(ActorPersistenceError::CorruptWal(format!(
+                    "corrupt trailing header (is_newest={is_newest}) at offset {offset} in {}",
+                    seg_path.display()
+                )));
+            }
+            let mut header = [0u8; HEADER_LEN];
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut header)?;
+            if &header[0..8] != SHARED_WAL_MAGIC {
+                return Err(ActorPersistenceError::CorruptWal(format!(
+                    "bad shared WAL magic at offset {offset} in {}",
+                    seg_path.display()
+                )));
+            }
+            let body_len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+            if body_len == 0 || body_len > MAX_FRAME_BODY_BYTES {
+                return Err(ActorPersistenceError::CorruptWal(format!(
+                    "invalid shared WAL frame body_len ({body_len}) at offset {offset} in {}",
+                    seg_path.display()
+                )));
+            }
+            let frame_total = HEADER_LEN as u64 + body_len as u64;
+            if remaining < frame_total {
+                if is_newest {
+                    truncated_tail = true;
+                    break;
+                }
+                return Err(ActorPersistenceError::CorruptWal(format!(
+                    "truncated frame in sealed shared WAL segment at offset {offset} in {}",
+                    seg_path.display()
+                )));
+            }
+            let expected_crc = u64::from_le_bytes(header[12..20].try_into().unwrap());
+            let mut body = vec![0u8; body_len];
+            file.read_exact(&mut body)?;
+            if xxh3_64(&body) != expected_crc {
+                return Err(ActorPersistenceError::CorruptWal(format!(
+                    "shared WAL checksum mismatch at offset {offset} in {}",
+                    seg_path.display()
+                )));
+            }
+            let (regs, appends) = decode_shared_batch_body(&body)?;
+            for (slot_id, pid) in regs {
+                if let Some(existing_id) = slot_to_id.get(&slot_id) {
+                    if existing_id != &pid {
+                        return Err(ActorPersistenceError::CorruptIdentity(format!(
+                            "conflicting slot_id {slot_id} registration: {existing_id} vs {pid}"
+                        )));
+                    }
+                } else if let Some(existing_slot) = id_to_slot.get(&pid) {
+                    if *existing_slot != slot_id {
+                        return Err(ActorPersistenceError::CorruptIdentity(format!(
+                            "conflicting PersistenceId {pid} slot: {existing_slot} vs {slot_id}"
+                        )));
+                    }
+                } else {
+                    slot_to_id.insert(slot_id, pid.clone());
+                    id_to_slot.insert(pid, slot_id);
+                }
+                next_slot_id = next_slot_id.max(slot_id.saturating_add(1));
+                seg_regs.insert(slot_id);
+            }
+            for (slot_id, start_seq, events) in appends {
+                let Some(pid) = slot_to_id.get(&slot_id).cloned() else {
+                    return Err(ActorPersistenceError::CorruptIdentity(format!(
+                        "unregistered slot_id {slot_id} referenced in {}",
+                        seg_path.display()
+                    )));
+                };
+                let expected = stream_heads.get(&pid).copied().unwrap_or(0);
+                if start_seq != expected {
+                    return Err(ActorPersistenceError::CorruptWal(format!(
+                        "shared WAL seq mismatch for {pid}: expected {expected}, got {start_seq}"
+                    )));
+                }
+                let count_u32 = events.len() as u32;
+                let end_seq = start_seq.checked_add(u64::from(count_u32)).ok_or_else(|| {
+                    ActorPersistenceError::CorruptWal("shared WAL seq overflow".into())
+                })?;
+                stream_heads.insert(pid.clone(), end_seq);
+                let end_slot = seg_ends.entry(pid.clone()).or_insert(0);
+                *end_slot = (*end_slot).max(end_seq);
+                stream_batches
+                    .entry(pid)
+                    .or_default()
+                    .push(WalBatchIndex {
+                        segment_seq: *seg_seq,
+                        start_seq,
+                        count: count_u32,
+                        file_offset: offset,
+                    });
+            }
+            offset += frame_total;
+        }
+
+        if truncated_tail {
+            file.set_len(offset)?;
+            if fsync {
+                file.sync_data()?;
+            }
+            stats.torn_tails_truncated.fetch_add(1, Ordering::Relaxed);
+        }
+        if is_newest {
+            active_segment = *seg_seq;
+            active_wal_len = offset;
+            registered_in_active_seg = seg_regs;
+        }
+    }
+
+    // 6. Reconcile snapshots against recovered WAL heads and build StreamEntry map.
+    let mut all_ids: HashSet<PersistenceId> = HashSet::new();
+    for id in stream_dirs.keys() {
+        all_ids.insert(id.clone());
+    }
+    for id in stream_heads.keys() {
+        all_ids.insert(id.clone());
+    }
+    let mut streams: HashMap<PersistenceId, Arc<Mutex<StreamEntry>>> = HashMap::new();
+    for id in all_ids {
+        let head = stream_heads.get(&id).copied().unwrap_or(0);
+        let floor = stream_gc_floors.get(&id).copied().unwrap_or(0);
+        let batches = stream_batches.remove(&id).unwrap_or_default();
+        let has_events = head > 0 || !batches.is_empty();
+        let (dir, has_snapshot) = if let Some((dir, _, snap_opt)) = stream_dirs.remove(&id) {
+            if let Some(snap) = snap_opt {
+                if has_events && snap.next_seq_no.as_u64() > head {
+                    return Err(ActorPersistenceError::CorruptSnapshot(format!(
+                        "snapshot next_seq_no ({}) exceeds shared WAL head ({head}) for {id}",
+                        snap.next_seq_no
+                    )));
+                }
+                (dir, true)
+            } else {
+                (dir, false)
+            }
+        } else {
+            let dir = allocate_stream_dir(root, &id, fsync)?;
+            (dir, false)
+        };
+        streams.insert(
+            id,
+            Arc::new(Mutex::new(StreamEntry {
+                dir,
+                next_seq_no: SeqNo::new(head),
+                active_segment,
+                active_wal_len: 0,
+                active_file: None,
+                compacted_up_to_seq_no: floor,
+                has_meta: false,
+                has_events,
+                has_snapshot,
+                batches,
+            })),
+        );
+    }
+
+    Ok((
+        streams,
+        SharedLogState {
+            dir: shared_dir.to_path_buf(),
+            active_segment,
+            active_wal_len,
+            active_file: None,
+            next_slot_id,
+            id_to_slot,
+            slot_to_id,
+            registered_in_active_seg,
+            seg_stream_ends,
+            min_retained_segment,
+            stream_gc_floors,
+            poisoned: None,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2135,6 +3779,157 @@ mod tests {
             assert_eq!(events.len(), 12);
             assert!(events.iter().all(|e| e.event.payload == vec![shard as u8; 40]));
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_memory_store_passes_tellus_official_persistence_contract() {
+        let store = EphemeralMemoryStore::default();
+        tellus::persistence_tests::event_store_contract(store.clone()).await;
+        tellus::persistence_tests::snapshot_store_contract(store.clone()).await;
+        tellus::persistence_tests::snapshot_with_event_tail(store.clone(), store).await;
+    }
+
+    #[tokio::test]
+    async fn ephemeral_memory_store_bounds_retention_and_validates_edges() {
+        let store = EphemeralMemoryStore::default();
+        let id = shard_persistence_id(1, 3);
+        let mk_ev = |b: u8| EncodedEvent {
+            manifest: ShardWalEvent::MANIFEST.into(),
+            schema_version: SchemaVersion::new(1),
+            payload: vec![b; 16],
+        };
+        let mk_snap = || EncodedSnapshot {
+            manifest: ShardDurableSnapshot::MANIFEST.into(),
+            schema_version: SchemaVersion::new(1),
+            payload: vec![1, 2, 3],
+        };
+
+        // Unknown stream empty append at ZERO succeeds without inserting; != ZERO conflicts.
+        store.append(&id, SeqNo::ZERO, Vec::new()).await.unwrap();
+        assert_eq!(store.retained_event_count(&id), 0);
+        assert!(matches!(
+            store.append(&id, SeqNo::new(1), Vec::new()).await,
+            Err(AppendError::Conflict)
+        ));
+
+        // Append 256 events, save snapshot at 240 -> drains prefix and shrinks cap.
+        let batch: Vec<_> = (0u8..=255).map(mk_ev).collect();
+        store.append(&id, SeqNo::ZERO, batch).await.unwrap();
+        assert_eq!(store.retained_event_count(&id), 256);
+
+        // Snapshot ahead of stream fails closed.
+        assert!(store.save(&id, SeqNo::new(257), mk_snap()).await.is_err());
+
+        store.save(&id, SeqNo::new(240), mk_snap()).await.unwrap();
+        assert_eq!(store.retained_event_count(&id), 16);
+        let cap = store.retained_event_capacity(&id);
+        let target = 16usize;
+        assert!(cap <= target * 2, "expected shrunk cap <= {}, got {cap}", target * 2);
+
+        // Snapshot behind base_seq_no fails closed.
+        assert!(store.save(&id, SeqNo::new(100), mk_snap()).await.is_err());
+
+        // Read at u64::MAX with NonZeroUsize::MAX returns empty without overflow.
+        let empty = store
+            .read(&id, SeqNo::new(u64::MAX), NonZeroUsize::MAX)
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+
+        // Tail starting at 240 stays intact.
+        let tail = store
+            .read(&id, SeqNo::ZERO, NonZeroUsize::new(64).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(tail.len(), 16);
+        assert_eq!(tail[0].seq_no, SeqNo::new(240));
+    }
+
+    #[tokio::test]
+    async fn actor_wal_store_shared_log_passes_tellus_official_persistence_contract() {
+        let dir = temp_wal_dir("shared-contract");
+        let store = ActorWalStore::open(
+            ActorWalConfig::new(&dir)
+                .with_layout(ActorWalLayout::SharedLog)
+                .with_fsync(false),
+        )
+        .unwrap();
+        assert_eq!(store.layout(), ActorWalLayout::SharedLog);
+        tellus::persistence_tests::event_store_contract(store.clone()).await;
+        tellus::persistence_tests::snapshot_store_contract(store.clone()).await;
+        tellus::persistence_tests::snapshot_with_event_tail(store.clone(), store).await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn actor_wal_store_shared_log_autodetect_gc_rereg_and_hygiene() {
+        let dir = temp_wal_dir("shared-gc-rereg");
+        let id_a = shard_persistence_id(1, 0);
+        let id_b = shard_persistence_id(1, 1);
+        let cfg = ActorWalConfig::new(&dir)
+            .with_layout(ActorWalLayout::SharedLog)
+            .with_fsync(true)
+            .with_segment_max_bytes(220);
+        let store = ActorWalStore::open(cfg.clone()).unwrap();
+        let mk_ev = |b: u8| EncodedEvent {
+            manifest: ShardWalEvent::MANIFEST.into(),
+            schema_version: SchemaVersion::new(1),
+            payload: vec![b; 48],
+        };
+        let mk_snap = || EncodedSnapshot {
+            manifest: ShardDurableSnapshot::MANIFEST.into(),
+            schema_version: SchemaVersion::new(1),
+            payload: vec![7; 16],
+        };
+
+        // First two appends (~153B each) share seg 0 (> 220B total), next rotates to seg 1.
+        store.append(&id_a, SeqNo::ZERO, vec![mk_ev(1)]).await.unwrap();
+        store.append(&id_b, SeqNo::ZERO, vec![mk_ev(2)]).await.unwrap();
+        store.append(&id_a, SeqNo::new(1), vec![mk_ev(3)]).await.unwrap();
+        store.append(&id_b, SeqNo::new(1), vec![mk_ev(4)]).await.unwrap();
+        assert!(store.shared_fsyncs() <= store.shared_batches_written());
+        assert_eq!(store.shared_fsyncs(), store.shared_batches_written());
+        // Zero per-stream meta.bin files in SharedLog mode.
+        let sdir_a = store.stream_dir(&id_a).unwrap();
+        assert!(!sdir_a.join(META_FILE_NAME).exists());
+        assert!(dir.join(SHARED_WAL_DIR_NAME).join(wal_segment_file_name(0)).exists());
+        assert!(dir.join(SHARED_WAL_DIR_NAME).join(wal_segment_file_name(1)).exists());
+
+        // Snapshotting only id_a must NOT GC seg 0 still needed by id_b.
+        store.save(&id_a, SeqNo::new(1), mk_snap()).await.unwrap();
+        assert!(!store.compact_before_snapshot(&id_a).unwrap());
+        assert!(dir.join(SHARED_WAL_DIR_NAME).join(wal_segment_file_name(0)).exists());
+
+        // Snapshotting id_b too allows GC of sealed seg 0 (writes gc_floor.bin).
+        store.save(&id_b, SeqNo::new(1), mk_snap()).await.unwrap();
+        assert!(store.compact_before_snapshot(&id_a).unwrap());
+        assert!(!dir.join(SHARED_WAL_DIR_NAME).join(wal_segment_file_name(0)).exists());
+        assert!(dir.join(SHARED_WAL_DIR_NAME).join(wal_segment_file_name(1)).exists());
+        assert!(dir.join(SHARED_WAL_DIR_NAME).join(GC_FLOOR_FILE_NAME).exists());
+        drop(store);
+
+        // Reopen with DEFAULT PerStream config -> MUST auto-detect SharedLog!
+        let reopened = ActorWalStore::open(ActorWalConfig::new(&dir).with_fsync(true)).unwrap();
+        assert_eq!(reopened.layout(), ActorWalLayout::SharedLog);
+        let tail_a = reopened
+            .read(&id_a, SeqNo::ZERO, NonZeroUsize::new(10).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(tail_a.len(), 1);
+        assert_eq!(tail_a[0].seq_no, SeqNo::new(1));
+        let tail_b = reopened
+            .read(&id_b, SeqNo::ZERO, NonZeroUsize::new(10).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(tail_b.len(), 1);
+        assert_eq!(tail_b[0].seq_no, SeqNo::new(1));
+        drop(reopened);
+
+        // Mixed root (adding a per-stream wal_*.log alongside shared_wal/) fails closed.
+        fs::write(sdir_a.join(wal_segment_file_name(0)), b"HKVAWL01").unwrap();
+        assert!(ActorWalStore::open(ActorWalConfig::new(&dir)).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

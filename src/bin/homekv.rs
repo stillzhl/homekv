@@ -1783,6 +1783,12 @@ enum ActorRoutingArg {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ActorWalModeArg {
+    Shared,
+    PerStream,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum TlsClientAuthArg {
     None,
     Optional,
@@ -2011,6 +2017,9 @@ struct Opt {
     /// Disable `fsync` on actor WAL/snapshot writes (local testing only).
     #[arg(long = "actor_no_fsync", default_value = "false")]
     actor_no_fsync: bool,
+    /// On-disk WAL layout for `--cluster_mode actor --actor_data_dir` (defaults to `shared`).
+    #[arg(long = "actor_wal_mode", value_enum)]
+    actor_wal_mode: Option<ActorWalModeArg>,
 }
 
 fn validate_server_security(opt: &Opt) -> Result<ValidatedSecurityOptions, SecurityError> {
@@ -2476,6 +2485,42 @@ fn validate_actor_cli_options(
         replication_factor,
         persistence,
     })
+}
+
+fn validate_actor_wal_mode_option(opt: &Opt) -> Result<ActorWalModeArg, String> {
+    let explicit = opt.actor_wal_mode;
+    if opt.placement || opt.cluster_mode == ClusterModeArg::Raft {
+        if explicit.is_some() {
+            return Err("--actor_wal_mode is only supported with --cluster_mode actor".to_string());
+        }
+        return Ok(ActorWalModeArg::Shared);
+    }
+    match opt.cluster_mode {
+        ClusterModeArg::Single => {
+            if explicit.is_some() {
+                return Err(
+                    "--actor_wal_mode is only supported with --cluster_mode actor".to_string(),
+                );
+            }
+            Ok(ActorWalModeArg::Shared)
+        }
+        ClusterModeArg::Actor => {
+            if opt.actor_ephemeral_memory && explicit.is_some() {
+                return Err(
+                    "--actor_wal_mode cannot be combined with --actor_ephemeral_memory".to_string(),
+                );
+            }
+            Ok(explicit.unwrap_or(ActorWalModeArg::Shared))
+        }
+        ClusterModeArg::Raft => {
+            if explicit.is_some() {
+                return Err(
+                    "--actor_wal_mode is only supported with --cluster_mode actor".to_string(),
+                );
+            }
+            Ok(ActorWalModeArg::Shared)
+        }
+    }
 }
 
 fn compact_limits(opt: &Opt) -> Result<(CodecLimitsV2, RuntimeLimits), Box<dyn std::error::Error>> {
@@ -5278,12 +5323,13 @@ async fn run_actor(
     use homekv::cluster::actor::{
         ActorClusterNode, ActorFormationMode, ActorNodeConfig, ActorPersistenceConfig,
         ActorQuicRemotingConfig, ActorQuicTlsMode, ActorRoutingPolicy, ActorWalConfig,
-        ReadConsistency, ReadLeaseScope, ReplicaSpreadPolicy, ReplicationConfig, TopologyLocation,
-        WriteConsistency,
+        ActorWalLayout, ReadConsistency, ReadLeaseScope, ReplicaSpreadPolicy, ReplicationConfig,
+        TopologyLocation, WriteConsistency,
     };
     use std::num::{NonZeroU64, NonZeroUsize};
     use tellus::cluster::transport::QuicConfig;
 
+    let wal_mode = validate_actor_wal_mode_option(&opt)?;
     let validated = validate_actor_cli_options(
         opt.actor_bind,
         opt.actor_rf,
@@ -5385,9 +5431,14 @@ async fn run_actor(
     let resp_listener = bind_optional_resp_listener(resp_addr).await?;
 
     let snapshot_every_n_events = NonZeroU64::new(opt.actor_snapshot_interval);
+    let wal_layout = match wal_mode {
+        ActorWalModeArg::Shared => ActorWalLayout::SharedLog,
+        ActorWalModeArg::PerStream => ActorWalLayout::PerStream,
+    };
     let persistence = match validated.persistence {
         ValidatedActorPersistence::Disk(dir) => ActorPersistenceConfig::Disk(
             ActorWalConfig::new(dir)
+                .with_layout(wal_layout)
                 .with_fsync(!opt.actor_no_fsync)
                 .with_snapshot_every_n_events(snapshot_every_n_events),
         ),
@@ -5682,6 +5733,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opt = Opt::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
     // Validate TLS/mTLS/auth and consistency configuration fail-closed BEFORE initializing logs or binding ports.
     let resolved_consistency = resolve_consistency_from_matches(&opt, &matches)?;
+    let _ = validate_actor_wal_mode_option(&opt)?;
     let security = validate_server_security(&opt)?;
     let _ = TermLogger::init(
         opt.log_level.into(),
@@ -6540,5 +6592,76 @@ mod tests {
         assert!(grpc.set(rw_set).await.is_ok());
 
         store.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn actor_wal_mode_option_defaults_shared_and_fails_closed() {
+        let actor_default = Opt::try_parse_from([
+            "homekv",
+            "--cluster_mode",
+            "actor",
+            "--actor_data_dir",
+            "/tmp/wal",
+        ])
+        .unwrap();
+        assert_eq!(
+            validate_actor_wal_mode_option(&actor_default).unwrap(),
+            ActorWalModeArg::Shared
+        );
+
+        let actor_per_stream = Opt::try_parse_from([
+            "homekv",
+            "--cluster_mode",
+            "actor",
+            "--actor_data_dir",
+            "/tmp/wal",
+            "--actor_wal_mode",
+            "per-stream",
+        ])
+        .unwrap();
+        assert_eq!(
+            validate_actor_wal_mode_option(&actor_per_stream).unwrap(),
+            ActorWalModeArg::PerStream
+        );
+
+        let actor_mem_err = Opt::try_parse_from([
+            "homekv",
+            "--cluster_mode",
+            "actor",
+            "--actor_ephemeral_memory",
+            "--actor_wal_mode",
+            "shared",
+        ])
+        .unwrap();
+        assert!(validate_actor_wal_mode_option(&actor_mem_err).is_err());
+
+        let single_err = Opt::try_parse_from([
+            "homekv",
+            "--cluster_mode",
+            "single",
+            "--actor_wal_mode",
+            "shared",
+        ])
+        .unwrap();
+        assert!(validate_actor_wal_mode_option(&single_err).is_err());
+
+        let raft_err = Opt::try_parse_from([
+            "homekv",
+            "--cluster_mode",
+            "raft",
+            "--actor_wal_mode",
+            "per-stream",
+        ])
+        .unwrap();
+        assert!(validate_actor_wal_mode_option(&raft_err).is_err());
+
+        let placement_err = Opt::try_parse_from([
+            "homekv",
+            "--placement",
+            "--actor_wal_mode",
+            "shared",
+        ])
+        .unwrap();
+        assert!(validate_actor_wal_mode_option(&placement_err).is_err());
     }
 }

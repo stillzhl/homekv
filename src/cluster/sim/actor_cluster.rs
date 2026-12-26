@@ -1577,14 +1577,16 @@ impl SimRunner {
 
     fn core_committed_digest(&self, node_id: ClusterNodeId) -> u64 {
         let rep = &self.replicas[&node_id];
-        let lk_committed: Vec<(Vec<u8>, SlotId, CommittedKeyState)> = rep
+        let data = rep.durable.data();
+        let mut lk_committed: Vec<(Vec<u8>, SlotId, CommittedKeyState)> = rep
             .durable
             .lin_keys()
             .iter()
-            .map(|(k, v)| (k.clone(), v.committed_slot, v.committed_state.clone()))
+            .map(|(k, v)| (k.to_vec(), v.committed_slot, v.reconstruct_committed(&data, k)))
             .collect();
+        lk_committed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let bytes = bincode::serialize(&(
-            &rep.durable.data().entries,
+            &data.entries,
             &lk_committed,
             rep.durable.promised_fence(),
             rep.durable.committed_seq(),

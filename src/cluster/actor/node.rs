@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tellus::{
-    ActorConfig, ActorRef, ActorSystem, AskError, Host, HostEnvelope, InMemoryStore,
-    MailboxCapacity, Persistence, RestartPolicy, SupervisionStrategy,
+    ActorConfig, ActorRef, ActorSystem, AskError, Host, HostEnvelope, MailboxCapacity, Persistence,
+    RestartPolicy, SupervisionStrategy,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
@@ -33,7 +33,8 @@ use crate::cluster::actor::messages::{
     REPLY_SNAPSHOT,
 };
 use crate::cluster::actor::persistence::{
-    ActorPersistenceConfig, ActorWalStatsSnapshot, ActorWalStore, MeteredStore,
+    ActorPersistenceConfig, ActorWalStatsSnapshot, ActorWalStore, EphemeralMemoryStore,
+    MeteredStore,
 };
 use crate::cluster::actor::replication::{
     ReadConsistency, ReadLeaseScope, ReplicationConfig, WriteConsistency,
@@ -1034,7 +1035,7 @@ impl ActorClusterNode {
             ShardHostSpawner,
         ) = match config.persistence {
             ActorPersistenceConfig::Memory { .. } => {
-                let store = MeteredStore::new(InMemoryStore::default(), metrics.clone());
+                let store = MeteredStore::new(EphemeralMemoryStore::default(), metrics.clone());
                 let metrics_cb = metrics.clone();
                 let views_cb = read_views.clone();
                 let batcher_cb = replication_batcher.clone();
