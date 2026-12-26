@@ -36,11 +36,11 @@ transitions, without an execution-length cutoff.
 | Read | A distinguished GET records the largest version returned before invocation. It acquires a quorum barrier in the current ballot and waits for local application. A completed read sees the committed image at a position between that barrier and the current commit. |
 | Snapshot and reopen | Saving copies the applied projection. Installing a matching committed image advances local state. Reopen restores the last saved prefix, discards a local pending read and preserves durable log entries. |
 
-The solver checks 52 proof obligations and 15 controls (40 Raft + 12 `cluster-actor` proofs; 5 witnesses; 10 mutants). Three Raft concrete
+The solver checks 55 proof obligations and 17 controls (40 Raft + 15 `cluster-actor` proofs; 6 witnesses; 11 mutants; 72 total). Three Raft concrete
 traces witness normal operation across restart and election, delayed commit
 after connectivity returns, and replacement of a timed-out command by
-another leader; two actor witnesses cover 0-RTT backup reads and crash/reboot
-failover. Ten deliberately broken predicates (six Raft, four actor) must admit
+another leader; three actor witnesses cover 0-RTT backup reads, crash/reboot
+failover, and joint-quorum `N=5, RF=3` reconfiguration. Eleven deliberately broken predicates (six Raft, five actor) must admit
 a violating state. Some negative controls start from arbitrary inductive states,
 so their models need not be reachable traces.
 
@@ -48,9 +48,13 @@ so their models need not be reachable traces.
 subleases, primary failover fences, and same-`node_id` reboot quiet guards
 under bounded +/-5% monotonic clock rate skew (`L=120`, `DELTA=15`, `EPS=1/20`),
 along with inductive 3-replica durable-before-promise fence safety, dirty-slot
-read holding, majority recovery quorum intersection, and 4 adversarial mutants
+read holding, majority recovery quorum intersection, 5-node `N=5, RF=3`
+joint-quorum reconfiguration (`actor-joint-quorum-intersection`,
+`actor-joint-fence-handover`, `actor-joint-bodega-read-safe`,
+`actor-joint-reconfig-reachable`), and 5 adversarial mutants
 (`bad-actor-same-node-zero-guard`, `bad-actor-delayed-clear-dirty`,
-`bad-actor-unpersisted-promise`, `bad-actor-zero-drift-margin`).
+`bad-actor-unpersisted-promise`, `bad-actor-zero-drift-margin`,
+`bad-actor-direct-switch-no-joint`).
 
 ## Connecting proof to Rust
 

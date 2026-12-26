@@ -464,6 +464,18 @@ struct Opt {
     /// Local-replica reconciliation interval in milliseconds.
     #[arg(long = "placement_reconcile_interval_ms", default_value = "5000")]
     placement_reconcile_interval_ms: u64,
+    /// Local Raft node identity for multi-process `--cluster_mode raft`.
+    #[arg(long = "raft_node_id")]
+    raft_node_id: Option<u64>,
+    /// Inbound TCP bind address for `"HKRW"` Raft peer RPCs (multi-process `--cluster_mode raft`).
+    #[arg(long = "raft_peer_bind")]
+    raft_peer_bind: Option<SocketAddr>,
+    /// Comma-separated peer Raft RPC endpoints `id=host:port,...` (enables multi-process `--cluster_mode raft`).
+    #[arg(long = "raft_peers")]
+    raft_peers: Option<String>,
+    /// Optional comma-separated peer client data-plane endpoints `id=host:port,...`.
+    #[arg(long = "raft_data_peers")]
+    raft_data_peers: Option<String>,
     /// Node identity for `--cluster_mode actor`.
     #[arg(long = "actor_node_id", default_value = "1")]
     actor_node_id: u64,
@@ -531,18 +543,21 @@ struct Opt {
     actor_no_fsync: bool,
 }
 
+#[cfg(any(feature = "cluster-actor", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ValidatedActorPersistence {
     Disk(String),
     EphemeralMemory,
 }
 
+#[cfg(any(feature = "cluster-actor", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ValidatedActorCliOptions {
     replication_factor: usize,
     persistence: ValidatedActorPersistence,
 }
 
+#[cfg(any(feature = "cluster-actor", test))]
 fn validate_actor_cli_options(
     actor_bind: Option<SocketAddr>,
     actor_rf: Option<usize>,
@@ -633,6 +648,30 @@ async fn bind_optional_metrics_listener(
     }
 }
 
+#[cfg(feature = "cluster-raft")]
+#[derive(Clone)]
+enum RaftMetricsTarget {
+    Embedded(Arc<homekv::placement_node::PlacementNode>),
+    MultiProcess(Arc<homekv::cluster::raft_wire::MultiProcessRaftNode>),
+}
+
+#[cfg(feature = "cluster-raft")]
+impl RaftMetricsTarget {
+    async fn is_ready(&self) -> bool {
+        match self {
+            Self::Embedded(node) => node.committed_state().await.is_ok(),
+            Self::MultiProcess(node) => node.committed_state().await.is_ok(),
+        }
+    }
+
+    fn group_leader(&self, shard_id: u16) -> Option<u64> {
+        match self {
+            Self::Embedded(node) => node.group_leader(shard_id),
+            Self::MultiProcess(node) => node.group_leader(shard_id),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum MetricsBackend {
     Single(ShardStore),
@@ -640,7 +679,7 @@ enum MetricsBackend {
     Actor(Arc<homekv::cluster::actor::ActorClusterNode>),
     #[cfg(feature = "cluster-raft")]
     Raft {
-        node: Arc<homekv::placement_node::PlacementNode>,
+        node: RaftMetricsTarget,
         shards: Vec<u16>,
     },
 }
@@ -664,7 +703,7 @@ impl MetricsState {
             #[cfg(feature = "cluster-actor")]
             MetricsBackend::Actor(_) => true,
             #[cfg(feature = "cluster-raft")]
-            MetricsBackend::Raft { node, .. } => node.committed_state().await.is_ok(),
+            MetricsBackend::Raft { node, .. } => node.is_ready().await,
         }
     }
 
@@ -1241,7 +1280,163 @@ fn parse_node_ids(spec: &str) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
 }
 
 #[cfg(feature = "cluster-raft")]
+fn parse_peer_addr_map(
+    spec: &str,
+    flag_name: &str,
+) -> Result<std::collections::BTreeMap<u64, SocketAddr>, Box<dyn std::error::Error>> {
+    let mut map = std::collections::BTreeMap::new();
+    for raw in spec.split(',') {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((id_str, addr_str)) = entry.split_once('=') else {
+            return Err(format!("{flag_name}: expected id=host:port, got {entry:?}").into());
+        };
+        let id: u64 = id_str.trim().parse()?;
+        let addr: SocketAddr = addr_str.trim().parse()?;
+        if map.insert(id, addr).is_some() {
+            return Err(format!("{flag_name}: duplicate node id {id}").into());
+        }
+    }
+    if map.is_empty() {
+        return Err(format!("{flag_name} must not be empty").into());
+    }
+    Ok(map)
+}
+
+#[cfg(feature = "cluster-raft")]
+async fn run_multiprocess_raft(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
+    use homekv::cluster::raft_wire::{
+        default_shared_peer_transport_config, MultiProcessRaftConfig, MultiProcessRaftNode,
+        RaftWireConfig,
+    };
+    use homekv::data_model::SystemClock;
+    use std::collections::BTreeMap;
+
+    let local_node_id = opt
+        .raft_node_id
+        .ok_or("--raft_node_id is required when --raft_peers is set")?;
+    let peer_bind = opt
+        .raft_peer_bind
+        .ok_or("--raft_peer_bind is required when --raft_peers is set")?;
+    let peers_spec = opt
+        .raft_peers
+        .as_deref()
+        .ok_or("--raft_peers is required for multi-process raft mode")?;
+
+    let cluster_id = parse_cluster_id(&opt.placement_cluster_id, "placement_cluster_id")?;
+    let peer_addrs = parse_peer_addr_map(peers_spec, "raft_peers")?;
+    if peer_addrs.len() < 3 {
+        return Err("--raft_peers requires at least 3 cluster peers".into());
+    }
+    if !peer_addrs.contains_key(&local_node_id) {
+        return Err(format!(
+            "--raft_node_id {local_node_id} must be listed in --raft_peers"
+        )
+        .into());
+    }
+    let voter_ids: Vec<u64> = peer_addrs.keys().copied().take(3).collect();
+    let catalog_voters = [voter_ids[0], voter_ids[1], voter_ids[2]];
+
+    let shards = parse_shards(&opt.placement_shards)?;
+    let compact_addr: SocketAddr = format!("{}:{}", opt.compact_host, opt.compact_port).parse()?;
+    let (codec_limits, runtime_limits) = compact_limits(&opt)?;
+    let metrics_addr = parse_metrics_addr(&opt)?;
+
+    let compact_listener = TcpListener::bind(compact_addr).await?;
+    let advertised_compact_addr = compact_listener.local_addr()?.to_string();
+    let metrics_listener = bind_optional_metrics_listener(metrics_addr).await?;
+
+    let mut data_endpoints: BTreeMap<u64, String> = match opt.raft_data_peers.as_deref() {
+        Some(spec) => parse_peer_addr_map(spec, "raft_data_peers")?
+            .into_iter()
+            .map(|(id, addr)| (id, addr.to_string()))
+            .collect(),
+        None => BTreeMap::new(),
+    };
+    data_endpoints
+        .entry(local_node_id)
+        .or_insert(advertised_compact_addr);
+
+    let config = MultiProcessRaftConfig {
+        local_node_id,
+        cluster_id,
+        catalog_voters,
+        peer_addrs,
+        data_endpoints,
+        peer_bind,
+        data_dir: opt.placement_data_dir.into(),
+        shards: shards.clone(),
+        drive_interval: Duration::from_millis(opt.placement_drive_interval_ms),
+        reconcile_interval: Duration::from_millis(opt.placement_reconcile_interval_ms),
+        max_concurrent_movements: 4,
+        per_node_max_concurrent: 2,
+        heartbeat_ms: 100,
+        election_min_ms: 500,
+        election_max_ms: 1000,
+        wire: RaftWireConfig::default(),
+        transport: default_shared_peer_transport_config(),
+    };
+    config.validate()?;
+
+    let node = Arc::new(MultiProcessRaftNode::start(config).await?);
+    let compact_handle = node.serve_data_plane_v2_listener(
+        compact_listener,
+        codec_limits,
+        runtime_limits,
+        opt.compact_max_in_flight,
+        Arc::new(SystemClock),
+    )?;
+    let dp_metrics = compact_handle.metrics().clone();
+
+    let draining = Arc::new(AtomicBool::new(false));
+    let metrics_state = MetricsState {
+        mode: "raft",
+        draining: draining.clone(),
+        grpc_cmds_count: Arc::new(RelaxedCounter::new(0)),
+        dp_metrics,
+        backend: MetricsBackend::Raft {
+            node: RaftMetricsTarget::MultiProcess(node.clone()),
+            shards,
+        },
+    };
+    let metrics_handle = metrics_listener
+        .map(|listener| spawn_metrics_server(listener, metrics_state))
+        .transpose()?;
+
+    log::info!(
+        "homekv multi-process raft node running: id={} peer={:?} compact={} metrics={:?}",
+        local_node_id,
+        node.peer_local_addr(),
+        compact_handle.local_addr(),
+        metrics_handle.as_ref().map(MetricsServerHandle::local_addr),
+    );
+
+    unix_signal::wait_for_shutdown_signal().await;
+    draining.store(true, Ordering::Release);
+    log::info!("shutdown signal received; draining homekv (multi-process raft mode)");
+
+    if let Some(handle) = metrics_handle {
+        handle.shutdown().await;
+    }
+    compact_handle.shutdown().await;
+    if let Ok(node) = Arc::try_unwrap(node) {
+        node.shutdown().await;
+    } else {
+        log::warn!(
+            "multi-process raft node still referenced during shutdown; skipping explicit shutdown"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cluster-raft")]
 async fn run_placement(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
+    if opt.raft_peers.is_some() || opt.raft_node_id.is_some() || opt.raft_peer_bind.is_some() {
+        return run_multiprocess_raft(opt).await;
+    }
+
     use homekv::data_model::SystemClock;
     use homekv::placement_node::{PlacementNode, PlacementNodeConfig};
     use std::collections::BTreeMap;
@@ -1293,7 +1488,7 @@ async fn run_placement(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
         grpc_cmds_count: Arc::new(RelaxedCounter::new(0)),
         dp_metrics,
         backend: MetricsBackend::Raft {
-            node: node.clone(),
+            node: RaftMetricsTarget::Embedded(node.clone()),
             shards,
         },
     };
@@ -1897,5 +2092,43 @@ mod tests {
         );
         append_raft_metrics(&mut out, 4, 3);
         assert_eq!(count_prometheus_series(&out), RAFT_METRICS_SERIES_COUNT);
+    }
+
+    #[cfg(feature = "cluster-raft")]
+    #[test]
+    fn raft_multiprocess_cli_flags_and_peer_map_parsing() {
+        let opt = Opt::try_parse_from([
+            "homekv",
+            "--cluster_mode",
+            "raft",
+            "--raft_node_id",
+            "2",
+            "--raft_peer_bind",
+            "127.0.0.1:31002",
+            "--raft_peers",
+            "1=127.0.0.1:31001,2=127.0.0.1:31002,3=127.0.0.1:31003",
+            "--raft_data_peers",
+            "1=127.0.0.1:20011,2=127.0.0.1:20012,3=127.0.0.1:20013",
+        ])
+        .unwrap();
+        assert_eq!(opt.cluster_mode, ClusterModeArg::Raft);
+        assert_eq!(opt.raft_node_id, Some(2));
+        assert_eq!(
+            opt.raft_peer_bind,
+            Some("127.0.0.1:31002".parse().unwrap())
+        );
+        let peers = parse_peer_addr_map(opt.raft_peers.as_deref().unwrap(), "raft_peers").unwrap();
+        assert_eq!(peers.len(), 3);
+        assert_eq!(peers[&2], "127.0.0.1:31002".parse().unwrap());
+        let data_peers =
+            parse_peer_addr_map(opt.raft_data_peers.as_deref().unwrap(), "raft_data_peers")
+                .unwrap();
+        assert_eq!(data_peers.len(), 3);
+        assert_eq!(data_peers[&3], "127.0.0.1:20013".parse().unwrap());
+
+        assert!(parse_peer_addr_map("", "raft_peers").is_err());
+        assert!(parse_peer_addr_map("1=bad", "raft_peers").is_err());
+        assert!(parse_peer_addr_map("1:127.0.0.1:1000", "raft_peers").is_err());
+        assert!(parse_peer_addr_map("1=127.0.0.1:1000,1=127.0.0.1:1001", "raft_peers").is_err());
     }
 }

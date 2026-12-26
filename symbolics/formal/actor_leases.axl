@@ -3,7 +3,8 @@
 ;;; durable-before-promise recovery, and majority-sealed fence handover.
 ;;;
 ;;; 1-to-1 mathematical translation of symbolics/formal/actor_leases.py
-;;; (18 obligations: 12 proofs, 2 witnesses, 4 mutants).
+;;; extended with Spec 0013 joint-quorum dynamic reconfiguration
+;;; (23 obligations: 15 proofs, 3 witnesses, 5 mutants).
 
 (def L [:rat 120 1])
 (def DELTA [:rat 15 1])
@@ -97,6 +98,57 @@
    :pf_0 :df_0 :as_0 :cs_0 :av_0 :cv_0 :dirty_0 :lease_0
    :pf_1 :df_1 :as_1 :cs_1 :av_1 :cv_1 :dirty_1 :lease_1
    :pf_2 :df_2 :as_2 :cs_2 :av_2 :cv_2 :dirty_2 :lease_2])
+
+;; --- 5-node (N=5, RF=3) joint-quorum definitions: C_old={0,1,2}, C_new={2,3,4} ---
+(def joint-state-inv-def
+  {:name :joint-state-inv
+   :params [[:af :int] [:ao :int] [:pl :bool] [:hs :int] [:hv :int]
+            [:r0 :bool] [:r1 :bool] [:r2 :bool] [:r3 :bool] [:r4 :bool]
+            [:pf0 :int] [:df0 :int] [:as0 :int] [:cs0 :int]
+            [:av0 :int] [:cv0 :int] [:d0 :bool] [:l0 :bool]
+            [:pf1 :int] [:df1 :int] [:as1 :int] [:cs1 :int]
+            [:av1 :int] [:cv1 :int] [:d1 :bool] [:l1 :bool]
+            [:pf2 :int] [:df2 :int] [:as2 :int] [:cs2 :int]
+            [:av2 :int] [:cv2 :int] [:d2 :bool] [:l2 :bool]
+            [:pf3 :int] [:df3 :int] [:as3 :int] [:cs3 :int]
+            [:av3 :int] [:cv3 :int] [:d3 :bool] [:l3 :bool]
+            [:pf4 :int] [:df4 :int] [:as4 :int] [:cs4 :int]
+            [:av4 :int] [:cv4 :int] [:d4 :bool] [:l4 :bool]]
+   :return :bool
+   :body [:and
+          [:> :af 0]
+          [:>= :ao 0]
+          [:< :ao 5]
+          [:>= :hs 0]
+          [:implies [:= :hs 0] [:= :hv 0]]
+          [:majority [:>= :pf0 :af] [:>= :pf1 :af] [:>= :pf2 :af]]
+          [:majority [:>= :pf2 :af] [:>= :pf3 :af] [:>= :pf4 :af]]
+          [:majority [:>= :df0 :af] [:>= :df1 :af] [:>= :df2 :af]]
+          [:majority [:>= :df2 :af] [:>= :df3 :af] [:>= :df4 :af]]
+          [:node-inv 0 :af :ao :pl :hs :hv :r0 :pf0 :df0 :as0 :cs0 :av0 :cv0 :d0 :l0]
+          [:node-inv 1 :af :ao :pl :hs :hv :r1 :pf1 :df1 :as1 :cs1 :av1 :cv1 :d1 :l1]
+          [:node-inv 2 :af :ao :pl :hs :hv :r2 :pf2 :df2 :as2 :cs2 :av2 :cv2 :d2 :l2]
+          [:node-inv 3 :af :ao :pl :hs :hv :r3 :pf3 :df3 :as3 :cs3 :av3 :cv3 :d3 :l3]
+          [:node-inv 4 :af :ao :pl :hs :hv :r4 :pf4 :df4 :as4 :cs4 :av4 :cv4 :d4 :l4]]})
+
+(def joint-defs [node-inv-def joint-state-inv-def])
+(def joint-rate-defs [valid-rate-def node-inv-def joint-state-inv-def])
+
+(def joint-state-sorts
+  (merge state-sorts
+         {:roster_3 :bool :roster_4 :bool
+          :pf_3 :int :df_3 :int :as_3 :int :cs_3 :int :av_3 :int :cv_3 :int :dirty_3 :bool :lease_3 :bool
+          :pf_4 :int :df_4 :int :as_4 :int :cs_4 :int :av_4 :int :cv_4 :int :dirty_4 :bool :lease_4 :bool}))
+
+(def joint-state-inv-s
+  [:joint-state-inv
+   :active_fence :active_owner :primary_leased :history_slot :history_val
+   :roster_0 :roster_1 :roster_2 :roster_3 :roster_4
+   :pf_0 :df_0 :as_0 :cs_0 :av_0 :cv_0 :dirty_0 :lease_0
+   :pf_1 :df_1 :as_1 :cs_1 :av_1 :cv_1 :dirty_1 :lease_1
+   :pf_2 :df_2 :as_2 :cs_2 :av_2 :cv_2 :dirty_2 :lease_2
+   :pf_3 :df_3 :as_3 :cs_3 :av_3 :cv_3 :dirty_3 :lease_3
+   :pf_4 :df_4 :as_4 :cs_4 :av_4 :cv_4 :dirty_4 :lease_4])
 
 (def t-old-exp [:+ :t_p_send [rdiv L :r_p]])
 
@@ -283,6 +335,108 @@
                   [:and :q1_1 :q2_1]
                   [:and :q1_2 :q2_2]])
 
+   ;; --- 2b. Spec 0013 N=5, RF=3 joint-quorum reconfiguration proofs ---
+
+   (defproof "actor-joint-quorum-intersection"
+     :sorts {:q1_0 :bool :q1_1 :bool :q1_2 :bool :q1_3 :bool :q1_4 :bool
+             :q2_0 :bool :q2_1 :bool :q2_2 :bool :q2_3 :bool :q2_4 :bool
+             :s_old_0 :bool :s_old_1 :bool :s_old_2 :bool
+             :s_new_2 :bool :s_new_3 :bool :s_new_4 :bool}
+     :premise [:and
+               [:majority :q1_0 :q1_1 :q1_2]
+               [:majority :q1_2 :q1_3 :q1_4]
+               [:majority :q2_0 :q2_1 :q2_2]
+               [:majority :q2_2 :q2_3 :q2_4]
+               [:majority :s_old_0 :s_old_1 :s_old_2]
+               [:majority :s_new_2 :s_new_3 :s_new_4]]
+     :conclusion [:and
+                  [:or [:and :q1_0 :q2_0] [:and :q1_1 :q2_1] [:and :q1_2 :q2_2]]
+                  [:or [:and :q1_2 :q2_2] [:and :q1_3 :q2_3] [:and :q1_4 :q2_4]]
+                  [:or [:and :q1_0 :s_old_0] [:and :q1_1 :s_old_1] [:and :q1_2 :s_old_2]]
+                  [:or [:and :q1_2 :s_new_2] [:and :q1_3 :s_new_3] [:and :q1_4 :s_new_4]]])
+
+   (defproof "actor-joint-fence-handover"
+     :sorts (merge joint-state-sorts
+                   {:q_0 :bool :q_1 :bool :q_2 :bool :q_3 :bool :q_4 :bool
+                    :nf :int :recovered_slot :int :recovered_val :int
+                    :finalize_ok :bool
+                    :df_0_next :int :df_1_next :int :df_2_next :int :df_3_next :int :df_4_next :int})
+     :defs joint-defs
+     :premise [:and
+               joint-state-inv-s
+               [:> :history_slot 0]
+               [:= :nf [:+ :active_fence 1]]
+               [:majority :q_0 :q_1 :q_2]
+               [:majority :q_2 :q_3 :q_4]
+               ;; Slot (history_slot, history_val) reached at least C_old majority or C_new majority.
+               [:or
+                [:majority [:= :as_0 :history_slot] [:= :as_1 :history_slot] [:= :as_2 :history_slot]]
+                [:majority [:= :as_2 :history_slot] [:= :as_3 :history_slot] [:= :as_4 :history_slot]]]
+               [:<= :as_0 :history_slot] [:<= :as_1 :history_slot] [:<= :as_2 :history_slot]
+               [:<= :as_3 :history_slot] [:<= :as_4 :history_slot]
+               [:implies [:= :as_0 :history_slot] [:= :av_0 :history_val]]
+               [:implies [:= :as_1 :history_slot] [:= :av_1 :history_val]]
+               [:implies [:= :as_2 :history_slot] [:= :av_2 :history_val]]
+               [:implies [:= :as_3 :history_slot] [:= :av_3 :history_val]]
+               [:implies [:= :as_4 :history_slot] [:= :av_4 :history_val]]
+               ;; merge_fence_snapshots picks the max accepted slot & value across the joint quorum.
+               [:>= :recovered_slot 0]
+               [:implies :q_0 [:>= :recovered_slot :as_0]]
+               [:implies :q_1 [:>= :recovered_slot :as_1]]
+               [:implies :q_2 [:>= :recovered_slot :as_2]]
+               [:implies :q_3 [:>= :recovered_slot :as_3]]
+               [:implies :q_4 [:>= :recovered_slot :as_4]]
+               [:or
+                [:and :q_0 [:= :recovered_slot :as_0] [:= :recovered_val :av_0]]
+                [:and :q_1 [:= :recovered_slot :as_1] [:= :recovered_val :av_1]]
+                [:and :q_2 [:= :recovered_slot :as_2] [:= :recovered_val :av_2]]
+                [:and :q_3 [:= :recovered_slot :as_3] [:= :recovered_val :av_3]]
+                [:and :q_4 [:= :recovered_slot :as_4] [:= :recovered_val :av_4]]]
+               ;; Durable-before-promise update on every joint-quorum responder.
+               [:= :df_0_next [:ite :q_0 :nf :df_0]]
+               [:= :df_1_next [:ite :q_1 :nf :df_1]]
+               [:= :df_2_next [:ite :q_2 :nf :df_2]]
+               [:= :df_3_next [:ite :q_3 :nf :df_3]]
+               [:= :df_4_next [:ite :q_4 :nf :df_4]]
+               ;; FinalizeReconfig catch-up barrier for learners {3, 4} = C_new \ C_old.
+               [:implies :finalize_ok [:and [:>= :cs_3 :history_slot] [:>= :cs_4 :history_slot]]]]
+     :conclusion [:and
+                  [:= :recovered_slot :history_slot]
+                  [:= :recovered_val :history_val]
+                  [:majority [:>= :df_0_next :nf] [:>= :df_1_next :nf] [:>= :df_2_next :nf]]
+                  [:majority [:>= :df_2_next :nf] [:>= :df_3_next :nf] [:>= :df_4_next :nf]]
+                  [:implies :finalize_ok [:and [:= :cs_3 :history_slot] [:= :cs_4 :history_slot]]]])
+
+   (defproof "actor-joint-bodega-read-safe"
+     :sorts (merge joint-state-sorts
+                   {:r_p :real :r_a :real :r_n :real
+                    :t_p_send :real :t_a_recv :real
+                    :d_elapsed :real :wait_local :real
+                    :finalize_ok :bool})
+     :defs joint-rate-defs
+     :premise [:and
+               joint-state-inv-s
+               [:valid-rate :r_p]
+               [:valid-rate :r_a]
+               [:valid-rate :r_n]
+               [:<= :t_p_send :t_a_recv]
+               [:>= :d_elapsed R0]
+               [:>= :wait_local [:- [:+ L DELTA] [:* :d_elapsed :r_a]]]
+               [:>= :wait_local R0]
+               [:implies :finalize_ok [:and [:>= :cs_3 :history_slot] [:>= :cs_4 :history_slot]]]]
+     :conclusion [:and
+                  [:not
+                   [:or
+                    [:and [:not= 0 :active_owner] :lease_0 [:not :dirty_0] [:not= :cv_0 :history_val]]
+                    [:and [:not= 1 :active_owner] :lease_1 [:not :dirty_1] [:not= :cv_1 :history_val]]
+                    [:and [:not= 2 :active_owner] :lease_2 [:not :dirty_2] [:not= :cv_2 :history_val]]
+                    [:and [:not= 3 :active_owner] :lease_3 [:not :dirty_3] [:not= :cv_3 :history_val]]
+                    [:and [:not= 4 :active_owner] :lease_4 [:not :dirty_4] [:not= :cv_4 :history_val]]]]
+                  [:< t-old-exp [:+ [:+ :t_a_recv :d_elapsed] [rdiv :wait_local :r_n]]]
+                  [:implies :finalize_ok
+                   [:and [:= :cs_3 :history_slot] [:= :cv_3 :history_val]
+                         [:= :cs_4 :history_slot] [:= :cv_4 :history_val]]]])
+
    ;; --- 3. Reachability witnesses ---
 
    (defwitness "actor-0rtt-backup-read-reachable"
@@ -307,6 +461,32 @@
      :conclusion [:and
                   [:= :active_fence :active_fence]
                   [:not false]])
+
+   (defwitness "actor-joint-reconfig-reachable"
+     :sorts (merge joint-state-sorts
+                   {:q_old_0 :bool :q_old_1 :bool :q_old_2 :bool
+                    :q_new_2 :bool :q_new_3 :bool :q_new_4 :bool
+                    :finalize_ok :bool})
+     :defs joint-defs
+     :premise [:and
+               joint-state-inv-s
+               [:= :active_owner 4]
+               [:> :history_slot 0]
+               :lease_3
+               [:not :dirty_3]
+               ;; Disjoint old/new single-config majorities exist in N=5, RF=3 ({0,1} vs {3,4}).
+               :q_old_0 :q_old_1 [:not :q_old_2]
+               [:not :q_new_2] :q_new_3 :q_new_4
+               [:>= :cs_3 :history_slot]
+               [:>= :cs_4 :history_slot]
+               :finalize_ok]
+     :conclusion [:and
+                  [:majority :q_old_0 :q_old_1 :q_old_2]
+                  [:majority :q_new_2 :q_new_3 :q_new_4]
+                  [:= :cs_3 :history_slot]
+                  [:= :cs_4 :history_slot]
+                  [:= :cv_3 :history_val]
+                  :finalize_ok])
 
    ;; --- 4. Adversarial mutants (must produce SAT counterexamples) ---
 
@@ -366,4 +546,19 @@
                [:= :t_p_send :t_a_recv]
                [:= :d_elapsed R0]
                [:= :wait_local L]]
-     :conclusion [:< t-old-exp [:+ :t_a_recv [rdiv :wait_local :r_n]]])])
+     :conclusion [:< t-old-exp [:+ :t_a_recv [rdiv :wait_local :r_n]]])
+
+   (defmutant "bad-actor-direct-switch-no-joint"
+     :sorts {:q_old_0 :bool :q_old_1 :bool :q_old_2 :bool :q_old_3 :bool :q_old_4 :bool
+             :q_new_0 :bool :q_new_1 :bool :q_new_2 :bool :q_new_3 :bool :q_new_4 :bool}
+     :premise [:and
+               [:not :q_old_3] [:not :q_old_4]
+               [:not :q_new_0] [:not :q_new_1]
+               [:majority :q_old_0 :q_old_1 :q_old_2]
+               [:majority :q_new_2 :q_new_3 :q_new_4]]
+     :conclusion [:or
+                  [:and :q_old_0 :q_new_0]
+                  [:and :q_old_1 :q_new_1]
+                  [:and :q_old_2 :q_new_2]
+                  [:and :q_old_3 :q_new_3]
+                  [:and :q_old_4 :q_new_4]])])

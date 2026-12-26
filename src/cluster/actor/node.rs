@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,12 +18,13 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 
+use crate::cluster::actor::consensus::reconfig_guard_wait_ms;
 use crate::cluster::actor::coordinator_actor::{
     ClusterNodeActor, ClusterNodeActorConfig, ShardHostSpawner,
 };
 use crate::cluster::actor::messages::{
     ActorClusterMetrics, ActorClusterMetricsSnapshot, ActorNodeError, ActorRoutingPolicy,
-    ClusterWireMessage, ShardOutcome, REPLY_PEER_ACK,
+    ClusterWireMessage, ShardOutcome, REPLY_OK_DATA, REPLY_PEER_ACK, REPLY_SNAPSHOT,
 };
 use crate::cluster::actor::persistence::{
     ActorPersistenceConfig, ActorWalStatsSnapshot, ActorWalStore, MeteredStore,
@@ -47,7 +49,7 @@ use crate::data_plane_runtime::{
     serve_listener_v2_with_metrics, DataPlaneV2Metrics, HandlerResponse, HandlerResponseV2,
     RequestHandler, RequestHandlerV2, RuntimeError, RuntimeLimits,
 };
-use crate::storage::shard_for_key;
+use crate::storage::{shard_for_key, LOGICAL_SHARD_COUNT};
 
 /// Configuration for one symmetric [`ActorClusterNode`].
 #[derive(Clone)]
@@ -381,6 +383,8 @@ pub struct ActorClusterNode {
     ask_timeout: Duration,
     node_ref: ActorRef<ClusterWireMessage>,
     placement_rx: watch::Receiver<Arc<ShardPlacementTable>>,
+    peers_rx: watch::Receiver<BTreeMap<ClusterNodeId, ActorRef<ClusterWireMessage>>>,
+    next_config_epoch: AtomicU64,
     metrics: Arc<ActorClusterMetrics>,
     wal_store: Option<ActorWalStore>,
     system: Mutex<Option<ActorSystem<ClusterWireMessage>>>,
@@ -406,6 +410,7 @@ impl ActorClusterNode {
             initial_members,
         ));
         let (placement_tx, placement_rx) = watch::channel(initial_placement);
+        let (peers_tx, peers_rx) = watch::channel(BTreeMap::new());
         let metrics = Arc::new(ActorClusterMetrics::default());
 
         let node_id = config.node_id;
@@ -500,6 +505,7 @@ impl ActorClusterNode {
             shard_idle_passivation: config.shard_idle_passivation,
             clock: config.clock,
             placement_tx,
+            peers_tx,
             metrics: metrics.clone(),
             initial_touched_shards,
             spawn_shard_host,
@@ -528,6 +534,8 @@ impl ActorClusterNode {
             ask_timeout: config.ask_timeout,
             node_ref,
             placement_rx,
+            peers_rx,
+            next_config_epoch: AtomicU64::new(2),
             metrics,
             wal_store,
             system: Mutex::new(Some(system)),
@@ -722,6 +730,312 @@ impl ActorClusterNode {
         self.serve_data_plane_v2_listener(listener, codec_limits, runtime_limits)
     }
 
+    fn allocate_config_epoch(&self) -> u64 {
+        let min_epoch = self.placement_rx.borrow().epoch().saturating_add(1);
+        loop {
+            let cur = self.next_config_epoch.load(Ordering::Relaxed);
+            let next = cur.max(min_epoch);
+            if self
+                .next_config_epoch
+                .compare_exchange(
+                    cur,
+                    next.saturating_add(2),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                return next;
+            }
+        }
+    }
+
+    /// Initiate a consensus-safe joint-quorum reconfiguration
+    /// (`Stable -> Joint(config_epoch, old_voters, new_voters, learners)`) on `shard_id`.
+    pub async fn begin_shard_reconfig(
+        &self,
+        shard_id: u16,
+        config_epoch: u64,
+        old_voters: BTreeSet<ClusterNodeId>,
+        new_voters: BTreeSet<ClusterNodeId>,
+    ) -> Result<(), ActorNodeError> {
+        if shard_id >= LOGICAL_SHARD_COUNT {
+            return Err(ActorNodeError::WrongShard);
+        }
+        let old_vec: Vec<u64> = old_voters.into_iter().collect();
+        let new_vec: Vec<u64> = new_voters.into_iter().collect();
+        let ack = self
+            .node_ref
+            .ask(self.ask_timeout, |reply_to| {
+                ClusterWireMessage::BeginShardReconfig {
+                    shard_id,
+                    config_epoch,
+                    old_voters: old_vec,
+                    new_voters: new_vec,
+                    reply_to: Some(reply_to),
+                }
+            })
+            .await
+            .map_err(|e| ActorNodeError::Ask(e.to_string()))?;
+        if !ack.ok {
+            return Err(ActorNodeError::Internal(format!(
+                "BeginShardReconfig rejected for shard {shard_id} epoch {config_epoch}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Finalize a `Joint` reconfiguration (`Joint -> Stable(config_epoch + 1)`).
+    /// Fails closed if any learner has not caught up to `committed_seq`.
+    pub async fn finalize_shard_reconfig(
+        &self,
+        shard_id: u16,
+        config_epoch: u64,
+    ) -> Result<(), ActorNodeError> {
+        if shard_id >= LOGICAL_SHARD_COUNT {
+            return Err(ActorNodeError::WrongShard);
+        }
+        let ack = self
+            .node_ref
+            .ask(self.ask_timeout, |reply_to| {
+                ClusterWireMessage::FinalizeShardReconfig {
+                    shard_id,
+                    config_epoch,
+                    reply_to: Some(reply_to),
+                }
+            })
+            .await
+            .map_err(|e| ActorNodeError::Ask(e.to_string()))?;
+        if !ack.ok {
+            return Err(ActorNodeError::Internal(format!(
+                "FinalizeShardReconfig rejected fail-closed for shard {shard_id} epoch {config_epoch}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Transfer primary ownership of `shard_id` to `target_node_id` after
+    /// snapshot catch-up (via `Joint` if `target_node_id` is outside current
+    /// voters) and waiting out the monotonic `ceil(L + DELTA)` lease guard.
+    pub async fn transfer_shard_primary(
+        &self,
+        shard_id: u16,
+        target_node_id: ClusterNodeId,
+    ) -> Result<(), ActorNodeError> {
+        if shard_id >= LOGICAL_SHARD_COUNT {
+            return Err(ActorNodeError::WrongShard);
+        }
+        if target_node_id == 0 {
+            return Err(ActorNodeError::InvalidConfig(
+                "target_node_id must be > 0".into(),
+            ));
+        }
+        let peers = self.peers_rx.borrow().clone();
+        if target_node_id != self.node_id && !peers.contains_key(&target_node_id) {
+            return Err(ActorNodeError::Unavailable);
+        }
+
+        let placement = self.placement();
+        let old_voters = placement.voter_set_for(shard_id);
+        let mut handoff_voters = old_voters.clone();
+        handoff_voters.insert(target_node_id);
+
+        if target_node_id != self.node_id {
+            let target_ref = peers
+                .get(&target_node_id)
+                .cloned()
+                .ok_or(ActorNodeError::Unavailable)?;
+
+            // Push fresh snapshot from self to target and wait for durable install ack.
+            let snap_reply = self
+                .node_ref
+                .ask(self.ask_timeout, |reply_to| {
+                    ClusterWireMessage::FetchShardSnapshot { shard_id, reply_to }
+                })
+                .await
+                .map_err(|e| ActorNodeError::Ask(e.to_string()))?;
+            if snap_reply.status_tag != REPLY_SNAPSHOT {
+                return Err(ActorNodeError::Internal(format!(
+                    "FetchShardSnapshot failed with tag {}",
+                    snap_reply.status_tag
+                )));
+            }
+            let (snap_epoch, snapshot_bincode): (u64, Vec<u8>) =
+                bincode::deserialize(&snap_reply.payload_bincode)
+                    .map_err(|e| ActorNodeError::Encoding(e.to_string()))?;
+            let install_ack = target_ref
+                .ask(self.ask_timeout, |reply_to| {
+                    ClusterWireMessage::InstallShardSnapshot {
+                        shard_id,
+                        epoch: snap_epoch.max(placement.epoch()),
+                        snapshot_bincode,
+                        ack_to: Some(reply_to),
+                    }
+                })
+                .await
+                .map_err(|e| ActorNodeError::Ask(e.to_string()))?;
+            if !install_ack.ok {
+                return Err(ActorNodeError::Internal(format!(
+                    "target {target_node_id} rejected snapshot install for shard {shard_id}"
+                )));
+            }
+
+            // Enter Joint if target is outside current voters, await learner catch-up & finalize.
+            if !old_voters.contains(&target_node_id) && !old_voters.is_empty() {
+                let config_epoch = self.allocate_config_epoch();
+                self.begin_shard_reconfig(
+                    shard_id,
+                    config_epoch,
+                    old_voters.clone(),
+                    handoff_voters.clone(),
+                )
+                .await?;
+                let deadline = tokio::time::Instant::now() + self.ask_timeout;
+                loop {
+                    if self
+                        .finalize_shard_reconfig(shard_id, config_epoch)
+                        .await
+                        .is_ok()
+                    {
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(ActorNodeError::QuorumTimeout);
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+
+        // Wait out unacked old Bodega Roster Leases across ceil(L + DELTA).
+        tokio::time::sleep(Duration::from_millis(reconfig_guard_wait_ms())).await;
+
+        let handoff_epoch = self.placement().epoch().saturating_add(1);
+        let voter_vec: Vec<u64> = handoff_voters.into_iter().collect();
+
+        // Step down local primary first (when transferring away), update all peers,
+        // and trigger fenced takeover on the target.
+        if target_node_id != self.node_id {
+            let step_ack = self
+                .node_ref
+                .ask(self.ask_timeout, |reply_to| {
+                    ClusterWireMessage::ShardPrimaryHandoff {
+                        shard_id,
+                        epoch: handoff_epoch,
+                        new_primary_id: target_node_id,
+                        voters: voter_vec.clone(),
+                        reply_to: Some(reply_to),
+                    }
+                })
+                .await
+                .map_err(|e| ActorNodeError::Ask(e.to_string()))?;
+            if !step_ack.ok {
+                return Err(ActorNodeError::Internal(format!(
+                    "local step-down failed for shard {shard_id}"
+                )));
+            }
+            for (&pid, pref) in &peers {
+                if pid != target_node_id {
+                    pref.tell(ClusterWireMessage::ShardPrimaryHandoff {
+                        shard_id,
+                        epoch: handoff_epoch,
+                        new_primary_id: target_node_id,
+                        voters: voter_vec.clone(),
+                        reply_to: None,
+                    });
+                }
+            }
+            let target_ref = peers
+                .get(&target_node_id)
+                .cloned()
+                .ok_or(ActorNodeError::Unavailable)?;
+            let fence_ack = target_ref
+                .ask(self.ask_timeout, |reply_to| {
+                    ClusterWireMessage::ShardPrimaryHandoff {
+                        shard_id,
+                        epoch: handoff_epoch,
+                        new_primary_id: target_node_id,
+                        voters: voter_vec,
+                        reply_to: Some(reply_to),
+                    }
+                })
+                .await
+                .map_err(|e| ActorNodeError::Ask(e.to_string()))?;
+            if !fence_ack.ok {
+                return Err(ActorNodeError::QuorumTimeout);
+            }
+        } else {
+            let fence_ack = self
+                .node_ref
+                .ask(self.ask_timeout, |reply_to| {
+                    ClusterWireMessage::ShardPrimaryHandoff {
+                        shard_id,
+                        epoch: handoff_epoch,
+                        new_primary_id: self.node_id,
+                        voters: voter_vec,
+                        reply_to: Some(reply_to),
+                    }
+                })
+                .await
+                .map_err(|e| ActorNodeError::Ask(e.to_string()))?;
+            if !fence_ack.ok {
+                return Err(ActorNodeError::QuorumTimeout);
+            }
+        }
+        Ok(())
+    }
+
+    /// Gracefully drain all shards for which this node holds primary ownership,
+    /// transferring leadership to caught-up peers after waiting out
+    /// `ceil(L + DELTA)` unacked Bodega Roster Leases, and broadcast
+    /// `LeaveNotice` to connected peers.
+    pub async fn drain_and_handoff(&self) -> Result<(), ActorNodeError> {
+        let reply = self
+            .node_ref
+            .ask(self.ask_timeout, |reply_to| {
+                ClusterWireMessage::DrainNodeShards { reply_to }
+            })
+            .await
+            .map_err(|e| ActorNodeError::Ask(e.to_string()))?;
+        if reply.status_tag != REPLY_OK_DATA {
+            return Err(ActorNodeError::Internal(format!(
+                "DrainNodeShards failed with status tag {}",
+                reply.status_tag
+            )));
+        }
+        let resp: DataResponse = bincode::deserialize(&reply.payload_bincode)
+            .map_err(|e| ActorNodeError::Encoding(e.to_string()))?;
+        let DataResponse::OptBytes(Some(bytes)) = resp else {
+            return Err(ActorNodeError::Encoding(
+                "unexpected DrainNodeShards payload".into(),
+            ));
+        };
+        let handoffs: Vec<(u16, ClusterNodeId)> =
+            bincode::deserialize(&bytes).map_err(|e| ActorNodeError::Encoding(e.to_string()))?;
+
+        let mut waited_guard = false;
+        for (shard_id, target_node_id) in handoffs {
+            if target_node_id == 0 {
+                return Err(ActorNodeError::Unavailable);
+            }
+            self.transfer_shard_primary(shard_id, target_node_id)
+                .await?;
+            waited_guard = true;
+        }
+
+        if !waited_guard {
+            tokio::time::sleep(Duration::from_millis(reconfig_guard_wait_ms())).await;
+        }
+
+        let peers = self.peers_rx.borrow().clone();
+        for pref in peers.values() {
+            pref.tell(ClusterWireMessage::LeaveNotice {
+                node_id: self.node_id,
+            });
+        }
+        Ok(())
+    }
+
     /// Stop this node cleanly (leaving QUIC cluster first if enabled), causing
     /// all watchers to receive `tellus` `Incoming::Terminated` signals.
     pub async fn shutdown(&self) -> Result<(), ActorNodeError> {
@@ -810,5 +1124,209 @@ impl ActorClusterMesh {
             node.wait_for_members(nodes.len(), timeout).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reconfig_tests {
+    use super::*;
+
+    fn find_key_for_primary(
+        placement: &ShardPlacementTable,
+        primary: ClusterNodeId,
+    ) -> (u16, Vec<u8>) {
+        for i in 0..20_000u32 {
+            let key = format!("rc-k-{i}").into_bytes();
+            let shard_id = shard_for_key(&key).as_u16();
+            if placement.primary_replica_for(shard_id) == Some(primary) {
+                return (shard_id, key);
+            }
+        }
+        panic!("could not find key for primary {primary}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn n5_rf3_transfer_shard_primary_and_drain_and_handoff_preserve_linearizable_state() {
+        let cluster_id = *b"homekv-reconfig5";
+        let mut nodes = Vec::new();
+        for (id, region, zone) in [
+            (1u64, "us-east-1", "a"),
+            (2u64, "us-east-1", "b"),
+            (3u64, "us-west-2", "a"),
+            (4u64, "us-west-2", "b"),
+            (5u64, "eu-west-1", "a"),
+        ] {
+            let node = Arc::new(
+                ActorClusterNode::start(ActorNodeConfig {
+                    node_id: id,
+                    cluster_id,
+                    data_endpoint: format!("127.0.0.1:{}", 21000 + id),
+                    location: TopologyLocation::new(region, zone),
+                    replication: ReplicationConfig::linearizable(3, Duration::from_secs(2)),
+                    routing_policy: ActorRoutingPolicy::TransparentForward { max_hops: 2 },
+                    ..ActorNodeConfig::default()
+                })
+                .await
+                .expect("start actor node"),
+            );
+            nodes.push(node);
+        }
+        ActorClusterMesh::form(&nodes, Duration::from_secs(5))
+            .await
+            .expect("form N=5, RF=3 mesh");
+
+        let placement = nodes[0].placement();
+        let (shard_id, key) = find_key_for_primary(&placement, 1);
+        let old_voters = placement.voter_set_for(shard_id);
+        let target_node_id = (1u64..=5)
+            .find(|id| !old_voters.contains(id))
+            .expect("N=5, RF=3 has non-voter peer");
+
+        // Write initial value via primary node 1.
+        assert_eq!(
+            nodes[0]
+                .execute(
+                    None,
+                    DataCommand::Set {
+                        key: key.clone(),
+                        value: b"before-handoff".to_vec(),
+                        condition: SetCondition::Always,
+                        ttl: TtlSpec::Clear,
+                        return_prev: false,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .is_applied_mutation(),
+            true
+        );
+
+        // Transfer primary ownership to a peer outside old_voters (exercises Joint + catch-up + guard).
+        let started = tokio::time::Instant::now();
+        nodes[0]
+            .transfer_shard_primary(shard_id, target_node_id)
+            .await
+            .expect("transfer_shard_primary succeeds");
+        assert!(
+            started.elapsed() >= Duration::from_millis(reconfig_guard_wait_ms()),
+            "transfer_shard_primary must wait out ceil(L + DELTA)"
+        );
+        assert_eq!(
+            nodes[0].placement().primary_replica_for(shard_id),
+            Some(target_node_id)
+        );
+        assert_eq!(
+            nodes[(target_node_id - 1) as usize]
+                .placement()
+                .primary_replica_for(shard_id),
+            Some(target_node_id)
+        );
+
+        // New primary serves read of pre-handoff value and accepts a fresh write.
+        let target = &nodes[(target_node_id - 1) as usize];
+        assert_eq!(
+            target
+                .execute(None, DataCommand::Get { key: key.clone() })
+                .await
+                .unwrap()
+                .unwrap(),
+            DataResponse::OptBytes(Some(b"before-handoff".to_vec()))
+        );
+        target
+            .execute(
+                None,
+                DataCommand::Set {
+                    key: key.clone(),
+                    value: b"after-handoff".to_vec(),
+                    condition: SetCondition::Always,
+                    ttl: TtlSpec::Clear,
+                    return_prev: false,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Gracefully drain target_node_id and verify survivors observe departure and retain value.
+        target
+            .drain_and_handoff()
+            .await
+            .expect("drain_and_handoff succeeds");
+        let survivor = nodes
+            .iter()
+            .find(|n| n.node_id() != target_node_id)
+            .unwrap();
+        survivor
+            .wait_for_max_members(4, Duration::from_secs(5))
+            .await
+            .expect("survivor sees drained departure");
+        assert_eq!(
+            survivor
+                .execute(None, DataCommand::Get { key })
+                .await
+                .unwrap()
+                .unwrap(),
+            DataResponse::OptBytes(Some(b"after-handoff".to_vec()))
+        );
+        assert_eq!(ActorClusterMetricsSnapshot::SERIES_COUNT, 24);
+
+        for n in nodes {
+            n.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn premature_finalize_reconfig_rejected_fail_closed_before_learner_catchup() {
+        let cluster_id = *b"homekv-reconfail";
+        let mut nodes = Vec::new();
+        for id in 1u64..=3 {
+            let node = Arc::new(
+                ActorClusterNode::start(ActorNodeConfig {
+                    node_id: id,
+                    cluster_id,
+                    data_endpoint: format!("127.0.0.1:{}", 21100 + id),
+                    location: TopologyLocation::new("us-east-1", format!("z-{id}")),
+                    replication: ReplicationConfig::linearizable(3, Duration::from_secs(2)),
+                    ..ActorNodeConfig::default()
+                })
+                .await
+                .expect("start node"),
+            );
+            nodes.push(node);
+        }
+        ActorClusterMesh::form(&nodes, Duration::from_secs(5))
+            .await
+            .expect("form RF=3 mesh");
+
+        let shard_id = 0u16;
+        let old_voters: BTreeSet<ClusterNodeId> = [1, 2, 3].into_iter().collect();
+        let new_voters: BTreeSet<ClusterNodeId> = [3, 4, 5].into_iter().collect();
+        nodes[0]
+            .begin_shard_reconfig(shard_id, 10, old_voters, new_voters)
+            .await
+            .expect("enter joint with unreachable learners 4 and 5");
+        // Finalize MUST fail closed because learners 4 and 5 have not caught up.
+        assert!(
+            nodes[0]
+                .finalize_shard_reconfig(shard_id, 10)
+                .await
+                .is_err(),
+            "premature finalize before learner catch-up must fail closed"
+        );
+
+        for n in nodes {
+            n.shutdown().await.unwrap();
+        }
+    }
+
+    trait DataRespExt {
+        fn is_applied_mutation(&self) -> bool;
+    }
+
+    impl DataRespExt for DataResponse {
+        fn is_applied_mutation(&self) -> bool {
+            matches!(self, DataResponse::Mutation(m) if m.applied)
+        }
     }
 }

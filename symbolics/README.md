@@ -12,7 +12,7 @@ relation its own Axiom obligation. Production builds have no Lisp runtime depend
 (`replication.axl`, `admission.axl`, and `actor_leases.axl`) through Axiom's
 `axsmt`/`axadz3` engine and pinned Z3 `4.13.3`, proves equivalence of the
 extracted Rust snapshot rejection guards to the admission specification,
-executes the twenty Rust models, and requires Axiom to allow the tested tree.
+executes the twenty-one Rust models, and requires Axiom to allow the tested tree.
 See the linked guide for assumptions, counterexamples and the separate GitHub
 ruleset.
 
@@ -46,7 +46,7 @@ digests, dependency and evidence evaluation, process supervisor, patch
 admission, finite relation checker (`axrel`), SMT compiler (`axsmt`), and
 bounded Z3 adapter (`axadz3`).
 
-`check` runs all twenty models on a commit. It prints the path to a fresh
+`check` runs all twenty-one models on a commit. It prints the path to a fresh
 evidence directory, then the decision. Exit 0 means complete and allowed,
 2 means a counterexample, and 3 means insufficient coverage. Invalid data,
 setup failures and failed commands also return nonzero. Inspect
@@ -106,8 +106,9 @@ necessary conditions. The source requirements remain in
 | [Actor cluster and persistence contracts](models/actor_cluster.edn) | 10 backend × scenario cases | Cross `memory` (`InMemoryStore`) and `disk-fsync` (`ActorWalStore`) across bodega-0rtt-and-dirty-hold, fenced-failover-and-same-node-reboot, snapshot-tail-and-dedup-recovery, corruption-and-torn-tail-matrix and passivation-guard-and-fixed-metrics over `ActorClusterNode`, `ShardReplicaActor` (`EventSourced`), and `tellus::persistence_tests`. Verify Bodega 0-RTT local backup reads & dirty-slot hold, epoch-fenced failover & same-`node_id` quiet-guard enforcement, official `tellus` persistence contracts, snapshot + WAL-tail + shard-wide `DedupTable` reboot recovery, R3 newest-only torn-tail truncation vs fail-closed sealed/meta/snapshot/WAL/id corruption, passivation guard safety, and fixed 24-series `ActorClusterMetricsSnapshot` cardinality. |
 | [VOPR failure-simulation contracts](models/vopr_simulation.axl) | 12 backend × profile × topology cells (`216` runs) | Cross `cluster-actor` (`24` seeds/cell = `144` runs) and `cluster-raft` (`12` seeds/cell = `72` runs) across `city-breeze`, `red-desert`, and `radioactive` on `rf3-multi-az` and `rf5-multi-region` (`>= 12` seeds/cell, `>= 2000` states/cell) via `hkvsim` / `homekv::cluster::sim` ([probe](probes/vopr_simulation.rs)). Verify bit-for-bit seed replay determinism, WGL real-time linearizability & exact-once dedup, fail-closed minority storage quarantine (`9` Actor + `8` Raft classes) & active torn-tail truncation, non-vacuous fault counts & Raft `InstallSnapshot` catch-ups, Phase 2 majority core-quorum liveness healing (0-RTT reads for Actor, heartbeat `ReadIndex` reads for Raft), all 12 negative controls (`6` Actor + `6` Raft), and the Actor `send_now` `disk-fsync` regression (`S4`). |
 | [v0.4.0 release-readiness contracts](models/release_readiness.axl) | 3 server modes (`single`, `actor`, `raft`) | Spawn real `homekv` and `hkvctl` subprocesses ([probe](probes/release_readiness.rs)) with filesystem-only checks (no `.git` dependency). Verify zero `todo!()`/`unimplemented!()` in `src/`, zero `println!`/`eprintln!` in `src/bin/homekv.rs`, `Cargo.toml` `0.4.0` + 8 metadata fields, `SERIES_COUNT == 24` constants, zero stdout payload leaks, clean `SIGTERM` (`single`/`actor`/`raft`) and `SIGINT` (`single`) exit `0`, fail-closed actor persistence XOR rejection & WAL restart durability, HTTP bounds (`/healthz` `200`, `/readyz` `200`, `/metrics` `200` `0.0.4`, `404`, `405`, `8192`B `200`, `8193`B `431`), fixed Prometheus series counts (`single=33`, `actor=61`, `raft=31`) across churn, all 6 `hkvctl` v2 command families & piped `repl`, Spec 0009 `Status: Verified` (`26` `PASS`, `0` pending), and all 8 release artifacts. |
+| [v1.0 consensus wire and reconfig contracts](models/cluster_v1_consensus.axl) | 2 surfaces (`raft-wire`, `actor-reconfig`) | Exercise `"HKRW"` v1 TCP framing, `TCP_NODELAY`, connect/IO/RPC deadlines, drop-cancel permit safety, separate `source_node_id`/`target_node_id` spoofing, wrong `cluster_id`, `request_id == 0`, oversize pre-alloc caps, `SharedPeerTransport` saturation -> `RPCError::Network`, CLI Raft flags, 3-OS-process `homekv --cluster_mode raft` leader `SIGKILL` failover + restart catch-up + clean `SIGTERM`, `cluster-actor` `N=5, RF=3` joint-quorum intersection, premature learner-barrier rejection, `transfer_shard_primary`, `drain_and_handoff`, `hkvsim` `:skip-joint-quorum-on-reconfig` caught in `<= 32` seeds (`VoprBugMutation::ALL` len `6`), `72/72` Z3 obligations (`55` proofs, `6` witnesses, `11` mutants), `SERIES_COUNT == 24`, `17` protected modules present, and `4/4` pinned `requirements.md` Git blob SHA-1 checks (filesystem-only, no `.git`) ([probe](probes/cluster_v1_consensus.rs)). |
 
-Declarative `.axl` design-first meta-harness models live under [`axl/`](axl/) (`actor_persistence_{defer,deny,allow}.axl`, `formal_migration_{defer,deny,allow}.axl`, `vopr_simulation_{defer,deny,allow}.axl`, `v040_release_{defer,deny,allow}.axl`).
+Declarative `.axl` design-first meta-harness models live under [`axl/`](axl/) (`actor_persistence_{defer,deny,allow}.axl`, `formal_migration_{defer,deny,allow}.axl`, `vopr_simulation_{defer,deny,allow}.axl`, `v040_release_{defer,deny,allow}.axl`, `consensus_v1_{defer,deny,allow}.axl`).
 
 ### One rule in use
 
@@ -196,7 +197,7 @@ Use a base that is an ancestor of the candidate. The pilot permits exactly
 `src/raft.rs` and `tests/m5_snapshot_admission.rs`. The one-shot process
 worker replays those committed blobs in a disposable copy of the base.
 Axiom checks the proposal, content digests and actual patch. The trusted
-recipe pins the regression corpus, runs formatting, the twenty models,
+recipe pins the regression corpus, runs formatting, the twenty-one models,
 focused tests, the complete locked Rust suite and Clippy. The controller
 recomputes the relations from raw evidence before calling Axiom. The
 directory also contains `report.edn`, `scenario.edn` and verification logs.

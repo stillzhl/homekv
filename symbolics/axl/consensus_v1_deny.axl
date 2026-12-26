@@ -1,0 +1,818 @@
+;;; HomeKV Spec 0013 (Multi-Process Raft Wire Transport & Actor Joint-Quorum Reconfig)
+;;; Stage 2: Adversarial counterexample harness expecting :deny (exit 2).
+;;; Supplies complete observations for all 4 domains with concrete bug rows
+;;; falsifying every violation predicate (:raft-wire-violation,
+;;; :actor-reconfig-violation, :formal-z3-violation, :protected-boundary-violation).
+
+(defmacro defconsensus-v1-harness [project-id cfg events]
+  (let [max-rpc-frame-bytes (get cfg :max-rpc-frame-bytes 4194304)
+        max-snapshot-frame-bytes (get cfg :max-snapshot-frame-bytes 16777216)
+        min-raft-processes (get cfg :min-raft-processes 3)
+        expected-wire-version (get cfg :expected-wire-version 1)
+        expected-wire-magic (get cfg :expected-wire-magic "HKRW")
+        min-actor-nodes (get cfg :min-actor-nodes 5)
+        min-actor-rf (get cfg :min-actor-rf 3)
+        max-mutation-catch-seeds (get cfg :max-mutation-catch-seeds 32)
+        expected-actor-proofs (get cfg :expected-actor-proofs 15)
+        expected-actor-witnesses (get cfg :expected-actor-witnesses 3)
+        expected-actor-mutants (get cfg :expected-actor-mutants 5)
+        expected-actor-total (get cfg :expected-actor-total 23)
+        expected-total-proofs (get cfg :expected-total-proofs 55)
+        expected-total-witnesses (get cfg :expected-total-witnesses 6)
+        expected-total-mutants (get cfg :expected-total-mutants 11)
+        expected-total-obligations (get cfg :expected-total-obligations 72)
+        expected-z3-version (get cfg :expected-z3-version "4.13.3")
+        expected-protected-module-count (get cfg :expected-protected-module-count 17)
+        expected-pinned-requirements-count (get cfg :expected-pinned-requirements-count 4)
+        expected-actor-metrics-series-count (get cfg :expected-actor-metrics-series-count 24)
+        expected-protected-diff-bytes (get cfg :expected-protected-diff-bytes 0)
+        rpc-kinds #{:append-entries :vote :install-snapshot}
+        reconfig-transitions #{:expand-join-3-to-5
+                               :replace-voter-disjoint-maj
+                               :controlled-drain-handoff}
+        formal-scopes #{:actor-leases :total-formal-suite}
+        boundary-items #{:protected-rust-modules
+                         :pinned-requirements-blobs
+                         :actor-metrics-series-count}
+        static-rules
+        (quote [
+        ;; --- M3: Derived catalogs gated on observation domain headers ---
+        {:id :req-rw-append
+          :head [:expected-raft-rpc-kind "rw-append-entries" :append-entries]
+          :body [[:consensus/raft-wire-rpc-check :?_]]}
+        {:id :req-rw-vote
+          :head [:expected-raft-rpc-kind "rw-vote" :vote]
+          :body [[:consensus/raft-wire-rpc-check :?_]]}
+        {:id :req-rw-snapshot
+          :head [:expected-raft-rpc-kind "rw-install-snapshot" :install-snapshot]
+          :body [[:consensus/raft-wire-rpc-check :?_]]}
+        {:id :req-rw-id
+          :head [:expected-raft-rpc-kind-id :?kid]
+          :body [[:expected-raft-rpc-kind :?kid :?_]]}
+        {:id :req-ajr-expand
+          :head [:expected-reconfig-transition "ajr-expand-3-to-5" :expand-join-3-to-5]
+          :body [[:consensus/actor-joint-reconfig-check :?_]]}
+        {:id :req-ajr-replace
+          :head [:expected-reconfig-transition "ajr-replace-disjoint" :replace-voter-disjoint-maj]
+          :body [[:consensus/actor-joint-reconfig-check :?_]]}
+        {:id :req-ajr-drain
+          :head [:expected-reconfig-transition "ajr-drain-handoff" :controlled-drain-handoff]
+          :body [[:consensus/actor-joint-reconfig-check :?_]]}
+        {:id :req-ajr-id
+          :head [:expected-reconfig-transition-id :?tid]
+          :body [[:expected-reconfig-transition :?tid :?_]]}
+        {:id :req-fz-actor
+          :head [:expected-formal-scope "fz-actor-leases" :actor-leases]
+          :body [[:consensus/formal-z3-extension-check :?_]]}
+        {:id :req-fz-total
+          :head [:expected-formal-scope "fz-total-suite" :total-formal-suite]
+          :body [[:consensus/formal-z3-extension-check :?_]]}
+        {:id :req-fz-id
+          :head [:expected-formal-scope-id :?sid]
+          :body [[:expected-formal-scope :?sid :?_]]}
+        {:id :req-pb-modules
+          :head [:expected-boundary-item "pb-protected-modules" :protected-rust-modules]
+          :body [[:consensus/protected-boundary-check :?_]]}
+        {:id :req-pb-reqs
+          :head [:expected-boundary-item "pb-pinned-requirements" :pinned-requirements-blobs]
+          :body [[:consensus/protected-boundary-check :?_]]}
+        {:id :req-pb-series
+          :head [:expected-boundary-item "pb-actor-series-count" :actor-metrics-series-count]
+          :body [[:consensus/protected-boundary-check :?_]]}
+        {:id :req-pb-id
+          :head [:expected-boundary-item-id :?bid]
+          :body [[:expected-boundary-item :?bid :?_]]}
+        ;; --- M5: Derived subject sets ---
+        {:id :subj-rw
+          :head [:raft-wire-subject :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-ajr
+          :head [:actor-reconfig-subject :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-fz
+          :head [:formal-z3-subject :?id]
+          :body [[:formal-z3-extension-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-pb
+          :head [:protected-boundary-subject :?id]
+          :body [[:protected-boundary-check :?id :?_ :?_ :?_ :?_]]}
+        ;; --- Domain 1: :consensus/raft-wire-rpc-check ---
+        {:id :rw-rec-not-ok
+          :head [:raft-wire-violation :record-not-ok :?id]
+          :body [[:raft-wire-subject :?id] [:not [:raft-wire-record-ok :?id]]]}
+        {:id :rw-disallowed-kind
+          :head [:raft-wire-violation :disallowed-rpc-kind :?id]
+          :body [[:raft-wire-rpc-check :?id :?kind :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not [:expected-raft-rpc-kind :?_ :?kind]]]}
+        {:id :rw-frame-bound
+          :head [:raft-wire-violation :frame-bound-not-enforced :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?fb :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?fb :prealloc-enforced]]}
+        {:id :rw-peer-auth
+          :head [:raft-wire-violation :peer-identity-not-verified :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?pa :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?pa :cluster-and-node-verified]]}
+        {:id :rw-admission
+          :head [:raft-wire-violation :shared-admission-not-enforced :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?adm :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?adm :global-peer-group-snapshot-enforced]]}
+        {:id :rw-forged-cluster
+          :head [:raft-wire-violation :forged-cluster-id-not-rejected :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?fc :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?fc :fail-closed]]}
+        {:id :rw-oversized
+          :head [:raft-wire-violation :oversized-frame-not-rejected :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?ov :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?ov :fail-closed]]}
+        {:id :rw-saturation
+          :head [:raft-wire-violation :saturation-not-fail-closed :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?sat :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?sat :fail-closed]]}
+        {:id :rw-failover
+          :head [:raft-wire-violation :multiprocess-failover-not-linearizable :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?fo :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?fo :linearizable]]}
+        {:id :rw-catchup
+          :head [:raft-wire-violation :snapshot-catchup-not-linearizable :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?cu :?_ :?_ :?_ :?_ :?_]
+          [:not= :?cu :linearizable]]}
+        {:id :rw-cap-order
+          :head [:raft-wire-violation :snapshot-cap-below-rpc-cap :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?rc :?sc :?_ :?_]
+          [:< :?sc :?rc]]}
+        {:id :rw-ok
+          :head [:raft-wire-rpc-kind-ok :?kind]
+          :body [[:raft-wire-rpc-check :?id :?kind :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:raft-wire-record-ok :?id]]}
+        {:id :rw-dup-c1
+          :head [:raft-wire-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-wire-rpc-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:raft-wire-rpc-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rw-dup-c2
+          :head [:raft-wire-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:raft-wire-rpc-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rw-dup-c3
+          :head [:raft-wire-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:raft-wire-rpc-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rw-dup-c4
+          :head [:raft-wire-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:raft-wire-rpc-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rw-dup-c5
+          :head [:raft-wire-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rw-dup-c6
+          :head [:raft-wire-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rw-dup-c7
+          :head [:raft-wire-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rw-dup-c8
+          :head [:raft-wire-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+          [:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rw-dup-c9
+          :head [:raft-wire-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+          [:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rw-dup-c10
+          :head [:raft-wire-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+          [:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rw-dup-c11
+          :head [:raft-wire-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+          [:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rw-dup-c12
+          :head [:raft-wire-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+          [:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rw-dup-c13
+          :head [:raft-wire-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+          [:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+          [:not= :?a :?b]]}
+        {:id :rw-dup-c14
+          :head [:raft-wire-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+          [:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+          [:not= :?a :?b]]}
+        {:id :rw-missing-kind
+          :head [:raft-wire-violation :missing-rpc-kind :?kid]
+          :body [[:expected-raft-rpc-kind :?kid :?kind]
+          [:not [:raft-wire-rpc-kind-ok :?kind]]]}
+        ;; --- Domain 2: :consensus/actor-joint-reconfig-check ---
+        {:id :ajr-rec-not-ok
+          :head [:actor-reconfig-violation :record-not-ok :?id]
+          :body [[:actor-reconfig-subject :?id] [:not [:actor-reconfig-record-ok :?id]]]}
+        {:id :ajr-disallowed-transition
+          :head [:actor-reconfig-violation :disallowed-transition :?id]
+          :body [[:actor-joint-reconfig-check :?id :?tr :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not [:expected-reconfig-transition :?_ :?tr]]]}
+        {:id :ajr-n-not-gt-rf
+          :head [:actor-reconfig-violation :node-count-not-above-rf :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?n :?rf :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:<= :?n :?rf]]}
+        {:id :ajr-joint-quorum
+          :head [:actor-reconfig-violation :joint-quorum-not-enforced :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?jq :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?jq :maj-old-and-maj-new-enforced]]}
+        {:id :ajr-learner-barrier
+          :head [:actor-reconfig-violation :learner-catchup-barrier-skipped :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?lb :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?lb :committed-seq-reached]]}
+        {:id :ajr-lease-guard
+          :head [:actor-reconfig-violation :lease-guard-not-ceil-l-plus-delta :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?lg :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?lg :ceil-l-plus-delta]]}
+        {:id :ajr-split-brain
+          :head [:actor-reconfig-violation :split-brain-detected :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?sb :?_ :?_ :?_ :?_ :?_]
+          [:not= :?sb 0]]}
+        {:id :ajr-stale-read
+          :head [:actor-reconfig-violation :stale-bodega-read-detected :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?sr :?_ :?_ :?_ :?_]
+          [:not= :?sr 0]]}
+        {:id :ajr-wrong-mutation
+          :head [:actor-reconfig-violation :wrong-vopr-mutation-id :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?mid :?_ :?_ :?_]
+          [:not= :?mid :skip-joint-quorum-on-reconfig]]}
+        {:id :ajr-mutation-missed
+          :head [:actor-reconfig-violation :vopr-mutation-not-caught :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?mst :?_ :?_]
+          [:not= :?mst :caught]]}
+        {:id :ajr-roster-union
+          :head [:actor-reconfig-violation :active-roster-union-not-enforced :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?ru]
+          [:not= :?ru :union-old-and-new-enforced]]}
+        {:id :ajr-ok
+          :head [:actor-reconfig-transition-ok :?tr]
+          :body [[:actor-joint-reconfig-check :?id :?tr :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:actor-reconfig-record-ok :?id]]}
+        {:id :ajr-dup-c1
+          :head [:actor-reconfig-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-joint-reconfig-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:actor-joint-reconfig-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :ajr-dup-c2
+          :head [:actor-reconfig-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:actor-joint-reconfig-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :ajr-dup-c3
+          :head [:actor-reconfig-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:actor-joint-reconfig-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :ajr-dup-c4
+          :head [:actor-reconfig-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :ajr-dup-c5
+          :head [:actor-reconfig-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :ajr-dup-c6
+          :head [:actor-reconfig-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+          [:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :ajr-dup-c7
+          :head [:actor-reconfig-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+          [:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :ajr-dup-c8
+          :head [:actor-reconfig-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+          [:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :ajr-dup-c9
+          :head [:actor-reconfig-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+          [:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :ajr-dup-c10
+          :head [:actor-reconfig-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+          [:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :ajr-dup-c11
+          :head [:actor-reconfig-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+          [:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+          [:not= :?a :?b]]}
+        {:id :ajr-dup-c12
+          :head [:actor-reconfig-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+          [:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+          [:not= :?a :?b]]}
+        {:id :ajr-missing-transition
+          :head [:actor-reconfig-violation :missing-reconfig-transition :?tid]
+          :body [[:expected-reconfig-transition :?tid :?tr]
+          [:not [:actor-reconfig-transition-ok :?tr]]]}
+        ;; --- Domain 3: :consensus/formal-z3-extension-check ---
+        {:id :fz-rec-not-ok
+          :head [:formal-z3-violation :record-not-ok :?id]
+          :body [[:formal-z3-subject :?id] [:not [:formal-z3-record-ok :?id]]]}
+        {:id :fz-disallowed-scope
+          :head [:formal-z3-violation :disallowed-formal-scope :?id]
+          :body [[:formal-z3-extension-check :?id :?sc :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not [:expected-formal-scope :?_ :?sc]]]}
+        {:id :fz-failures
+          :head [:formal-z3-violation :nonzero-formal-failures :?id]
+          :body [[:formal-z3-extension-check :?id :?_ :?_ :?_ :?_ :?_ :?fail :?_ :?_]
+          [:not= :?fail 0]]}
+        {:id :fz-verdict
+          :head [:formal-z3-violation :formal-verdict-not-allow :?id]
+          :body [[:formal-z3-extension-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?ver]
+          [:not= :?ver :allow]]}
+        {:id :fz-ok
+          :head [:formal-z3-scope-ok :?sc]
+          :body [[:formal-z3-extension-check :?id :?sc :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:formal-z3-record-ok :?id]]}
+        {:id :fz-dup-c1
+          :head [:formal-z3-violation :duplicate-conflicting-id :?id]
+          :body [[:formal-z3-extension-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:formal-z3-extension-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :fz-dup-c2
+          :head [:formal-z3-violation :duplicate-conflicting-id :?id]
+          :body [[:formal-z3-extension-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+          [:formal-z3-extension-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :fz-dup-c3
+          :head [:formal-z3-violation :duplicate-conflicting-id :?id]
+          :body [[:formal-z3-extension-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+          [:formal-z3-extension-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :fz-dup-c4
+          :head [:formal-z3-violation :duplicate-conflicting-id :?id]
+          :body [[:formal-z3-extension-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+          [:formal-z3-extension-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :fz-dup-c5
+          :head [:formal-z3-violation :duplicate-conflicting-id :?id]
+          :body [[:formal-z3-extension-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+          [:formal-z3-extension-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :fz-dup-c6
+          :head [:formal-z3-violation :duplicate-conflicting-id :?id]
+          :body [[:formal-z3-extension-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+          [:formal-z3-extension-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :fz-dup-c7
+          :head [:formal-z3-violation :duplicate-conflicting-id :?id]
+          :body [[:formal-z3-extension-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+          [:formal-z3-extension-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+          [:not= :?a :?b]]}
+        {:id :fz-dup-c8
+          :head [:formal-z3-violation :duplicate-conflicting-id :?id]
+          :body [[:formal-z3-extension-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+          [:formal-z3-extension-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+          [:not= :?a :?b]]}
+        {:id :fz-missing-scope
+          :head [:formal-z3-violation :missing-formal-scope :?sid]
+          :body [[:expected-formal-scope :?sid :?sc]
+          [:not [:formal-z3-scope-ok :?sc]]]}
+        ;; --- Domain 4: :consensus/protected-boundary-check ---
+        {:id :pb-rec-not-ok
+          :head [:protected-boundary-violation :record-not-ok :?id]
+          :body [[:protected-boundary-subject :?id] [:not [:protected-boundary-record-ok :?id]]]}
+        {:id :pb-disallowed-item
+          :head [:protected-boundary-violation :disallowed-boundary-item :?id]
+          :body [[:protected-boundary-check :?id :?item :?_ :?_ :?_]
+          [:not [:expected-boundary-item :?_ :?item]]]}
+        {:id :pb-status
+          :head [:protected-boundary-violation :boundary-status-not-untouched :?id]
+          :body [[:protected-boundary-check :?id :?_ :?_ :?_ :?st]
+          [:not= :?st :untouched]]}
+        {:id :pb-ok
+          :head [:protected-boundary-item-ok :?item]
+          :body [[:protected-boundary-check :?id :?item :?_ :?_ :?_]
+          [:protected-boundary-record-ok :?id]]}
+        {:id :pb-dup-c1
+          :head [:protected-boundary-violation :duplicate-conflicting-id :?id]
+          :body [[:protected-boundary-check :?id :?a :?_ :?_ :?_]
+          [:protected-boundary-check :?id :?b :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :pb-dup-c2
+          :head [:protected-boundary-violation :duplicate-conflicting-id :?id]
+          :body [[:protected-boundary-check :?id :?_ :?a :?_ :?_]
+          [:protected-boundary-check :?id :?_ :?b :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :pb-dup-c3
+          :head [:protected-boundary-violation :duplicate-conflicting-id :?id]
+          :body [[:protected-boundary-check :?id :?_ :?_ :?a :?_]
+          [:protected-boundary-check :?id :?_ :?_ :?b :?_]
+          [:not= :?a :?b]]}
+        {:id :pb-dup-c4
+          :head [:protected-boundary-violation :duplicate-conflicting-id :?id]
+          :body [[:protected-boundary-check :?id :?_ :?_ :?_ :?a]
+          [:protected-boundary-check :?id :?_ :?_ :?_ :?b]
+          [:not= :?a :?b]]}
+        {:id :pb-missing-item
+          :head [:protected-boundary-violation :missing-boundary-item :?bid]
+          :body [[:expected-boundary-item :?bid :?item]
+          [:not [:protected-boundary-item-ok :?item]]]}
+        ;; --- Aggregate violations & Horn Goal ---
+        {:id :av-rw
+          :head [:any-consensus-v1-violation :raft-wire :?spec]
+          :body [[:consensus/raft-wire-rpc-check :?spec] [:raft-wire-violation :?_ :?_]]}
+        {:id :av-ajr
+          :head [:any-consensus-v1-violation :actor-reconfig :?spec]
+          :body [[:consensus/actor-joint-reconfig-check :?spec] [:actor-reconfig-violation :?_ :?_]]}
+        {:id :av-fz
+          :head [:any-consensus-v1-violation :formal-z3 :?spec]
+          :body [[:consensus/formal-z3-extension-check :?spec] [:formal-z3-violation :?_ :?_]]}
+        {:id :av-pb
+          :head [:any-consensus-v1-violation :protected-boundary :?spec]
+          :body [[:consensus/protected-boundary-check :?spec] [:protected-boundary-violation :?_ :?_]]}
+        {:id :consensus-v1-complete
+          :head [:consensus-v1-verification-complete :?spec]
+          :body [[:consensus/raft-wire-rpc-check :?spec]
+          [:consensus/actor-joint-reconfig-check :?spec]
+          [:consensus/formal-z3-extension-check :?spec]
+          [:consensus/protected-boundary-check :?spec]
+          [:raft-wire-rpc-kind-ok :append-entries]
+          [:raft-wire-rpc-kind-ok :vote]
+          [:raft-wire-rpc-kind-ok :install-snapshot]
+          [:actor-reconfig-transition-ok :expand-join-3-to-5]
+          [:actor-reconfig-transition-ok :replace-voter-disjoint-maj]
+          [:actor-reconfig-transition-ok :controlled-drain-handoff]
+          [:formal-z3-scope-ok :actor-leases]
+          [:formal-z3-scope-ok :total-formal-suite]
+          [:protected-boundary-item-ok :protected-rust-modules]
+          [:protected-boundary-item-ok :pinned-requirements-blobs]
+          [:protected-boundary-item-ok :actor-metrics-series-count]
+          [:not [:any-consensus-v1-violation :?_ :?spec]]]}
+        ])
+        dyn-rules
+        [
+        ;; --- M1 + M2 bound-pinned positive & negative rules ---
+        {:id :rw-rec-ok
+          :head [:raft-wire-record-ok :?id]
+          :body [[:raft-wire-rpc-check :?id :?kind
+                  :prealloc-enforced :cluster-and-node-verified :global-peer-group-snapshot-enforced
+                  :fail-closed :fail-closed :fail-closed
+                  :linearizable :linearizable
+                  :?procs :?rc :?sc expected-wire-version expected-wire-magic]
+          [:in :?kind rpc-kinds]
+          [:>= :?procs min-raft-processes]
+          [:> :?rc 0] [:<= :?rc max-rpc-frame-bytes]
+          [:> :?sc 0] [:<= :?sc max-snapshot-frame-bytes]
+          [:>= :?sc :?rc]]}
+        {:id :rw-procs-low
+          :head [:raft-wire-violation :insufficient-raft-processes :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?procs :?_ :?_ :?_ :?_]
+          [:< :?procs min-raft-processes]]}
+        {:id :rw-rc-lo
+          :head [:raft-wire-violation :rpc-frame-cap-out-of-bounds :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?rc :?_ :?_ :?_]
+          [:<= :?rc 0]]}
+        {:id :rw-rc-hi
+          :head [:raft-wire-violation :rpc-frame-cap-out-of-bounds :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?rc :?_ :?_ :?_]
+          [:> :?rc max-rpc-frame-bytes]]}
+        {:id :rw-sc-lo
+          :head [:raft-wire-violation :snapshot-frame-cap-out-of-bounds :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?sc :?_ :?_]
+          [:<= :?sc 0]]}
+        {:id :rw-sc-hi
+          :head [:raft-wire-violation :snapshot-frame-cap-out-of-bounds :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?sc :?_ :?_]
+          [:> :?sc max-snapshot-frame-bytes]]}
+        {:id :rw-wire-ver
+          :head [:raft-wire-violation :wire-version-mismatch :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?ver :?_]
+          [:not= :?ver expected-wire-version]]}
+        {:id :rw-wire-magic
+          :head [:raft-wire-violation :wire-magic-mismatch :?id]
+          :body [[:raft-wire-rpc-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?mag]
+          [:not= :?mag expected-wire-magic]]}
+        {:id :ajr-rec-ok
+          :head [:actor-reconfig-record-ok :?id]
+          :body [[:actor-joint-reconfig-check :?id :?tr
+                  :?n :?rf
+                  :maj-old-and-maj-new-enforced
+                  :committed-seq-reached
+                  :ceil-l-plus-delta
+                  0 0
+                  :skip-joint-quorum-on-reconfig :caught :?seed
+                  :union-old-and-new-enforced]
+          [:in :?tr reconfig-transitions]
+          [:>= :?n min-actor-nodes]
+          [:>= :?rf min-actor-rf]
+          [:> :?n :?rf]
+          [:>= :?seed 1] [:<= :?seed max-mutation-catch-seeds]]}
+        {:id :ajr-n-low
+          :head [:actor-reconfig-violation :node-count-below-bound :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?n :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:< :?n min-actor-nodes]]}
+        {:id :ajr-rf-low
+          :head [:actor-reconfig-violation :rf-below-bound :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?rf :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:< :?rf min-actor-rf]]}
+        {:id :ajr-seed-lo
+          :head [:actor-reconfig-violation :mutation-catch-seed-out-of-bounds :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?seed :?_]
+          [:<= :?seed 0]]}
+        {:id :ajr-seed-hi
+          :head [:actor-reconfig-violation :mutation-catch-seed-out-of-bounds :?id]
+          :body [[:actor-joint-reconfig-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?seed :?_]
+          [:> :?seed max-mutation-catch-seeds]]}
+        {:id :fz-rec-ok-actor
+          :head [:formal-z3-record-ok :?id]
+          :body [[:formal-z3-extension-check :?id :actor-leases
+                  expected-actor-proofs expected-actor-witnesses expected-actor-mutants expected-actor-total
+                  0 expected-z3-version :allow]]}
+        {:id :fz-rec-ok-total
+          :head [:formal-z3-record-ok :?id]
+          :body [[:formal-z3-extension-check :?id :total-formal-suite
+                  expected-total-proofs expected-total-witnesses expected-total-mutants expected-total-obligations
+                  0 expected-z3-version :allow]]}
+        {:id :fz-actor-proofs
+          :head [:formal-z3-violation :actor-proof-count-mismatch :?id]
+          :body [[:formal-z3-extension-check :?id :actor-leases :?p :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?p expected-actor-proofs]]}
+        {:id :fz-actor-witnesses
+          :head [:formal-z3-violation :actor-witness-count-mismatch :?id]
+          :body [[:formal-z3-extension-check :?id :actor-leases :?_ :?w :?_ :?_ :?_ :?_ :?_]
+          [:not= :?w expected-actor-witnesses]]}
+        {:id :fz-actor-mutants
+          :head [:formal-z3-violation :actor-mutant-count-mismatch :?id]
+          :body [[:formal-z3-extension-check :?id :actor-leases :?_ :?_ :?m :?_ :?_ :?_ :?_]
+          [:not= :?m expected-actor-mutants]]}
+        {:id :fz-actor-total
+          :head [:formal-z3-violation :actor-total-count-mismatch :?id]
+          :body [[:formal-z3-extension-check :?id :actor-leases :?_ :?_ :?_ :?t :?_ :?_ :?_]
+          [:not= :?t expected-actor-total]]}
+        {:id :fz-total-proofs
+          :head [:formal-z3-violation :total-proof-count-mismatch :?id]
+          :body [[:formal-z3-extension-check :?id :total-formal-suite :?p :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?p expected-total-proofs]]}
+        {:id :fz-total-witnesses
+          :head [:formal-z3-violation :total-witness-count-mismatch :?id]
+          :body [[:formal-z3-extension-check :?id :total-formal-suite :?_ :?w :?_ :?_ :?_ :?_ :?_]
+          [:not= :?w expected-total-witnesses]]}
+        {:id :fz-total-mutants
+          :head [:formal-z3-violation :total-mutant-count-mismatch :?id]
+          :body [[:formal-z3-extension-check :?id :total-formal-suite :?_ :?_ :?m :?_ :?_ :?_ :?_]
+          [:not= :?m expected-total-mutants]]}
+        {:id :fz-total-count
+          :head [:formal-z3-violation :total-obligation-count-mismatch :?id]
+          :body [[:formal-z3-extension-check :?id :total-formal-suite :?_ :?_ :?_ :?t :?_ :?_ :?_]
+          [:not= :?t expected-total-obligations]]}
+        {:id :fz-z3-ver
+          :head [:formal-z3-violation :z3-version-mismatch :?id]
+          :body [[:formal-z3-extension-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?zv :?_]
+          [:not= :?zv expected-z3-version]]}
+        {:id :pb-rec-ok-modules
+          :head [:protected-boundary-record-ok :?id]
+          :body [[:protected-boundary-check :?id :protected-rust-modules expected-protected-module-count expected-protected-diff-bytes :untouched]]}
+        {:id :pb-rec-ok-reqs
+          :head [:protected-boundary-record-ok :?id]
+          :body [[:protected-boundary-check :?id :pinned-requirements-blobs expected-pinned-requirements-count expected-protected-diff-bytes :untouched]]}
+        {:id :pb-rec-ok-series
+          :head [:protected-boundary-record-ok :?id]
+          :body [[:protected-boundary-check :?id :actor-metrics-series-count expected-actor-metrics-series-count expected-protected-diff-bytes :untouched]]}
+        {:id :pb-modules-count
+          :head [:protected-boundary-violation :protected-module-count-mismatch :?id]
+          :body [[:protected-boundary-check :?id :protected-rust-modules :?cnt :?_ :?_]
+          [:not= :?cnt expected-protected-module-count]]}
+        {:id :pb-reqs-count
+          :head [:protected-boundary-violation :pinned-requirements-count-mismatch :?id]
+          :body [[:protected-boundary-check :?id :pinned-requirements-blobs :?cnt :?_ :?_]
+          [:not= :?cnt expected-pinned-requirements-count]]}
+        {:id :pb-series-count
+          :head [:protected-boundary-violation :actor-metrics-series-count-mismatch :?id]
+          :body [[:protected-boundary-check :?id :actor-metrics-series-count :?cnt :?_ :?_]
+          [:not= :?cnt expected-actor-metrics-series-count]]}
+        {:id :pb-diff-nonzero
+          :head [:protected-boundary-violation :protected-diff-nonzero :?id]
+          :body [[:protected-boundary-check :?id :?_ :?_ :?diff :?_]
+          [:not= :?diff expected-protected-diff-bytes]]}
+        ]
+        all-rules (into static-rules dyn-rules)
+        all-invs
+        (quote [
+        {:id :raft-wire-rpc-safe
+         :severity :deny
+         :expr [:and
+           [:forall [:?id :raft-wire-subject] [:not [:raft-wire-violation :?_ :?id]]]
+           [:forall [:?kid :expected-raft-rpc-kind-id] [:not [:raft-wire-violation :missing-rpc-kind :?kid]]]]}
+        {:id :actor-joint-reconfig-safe
+         :severity :deny
+         :expr [:and
+           [:forall [:?id :actor-reconfig-subject] [:not [:actor-reconfig-violation :?_ :?id]]]
+           [:forall [:?tid :expected-reconfig-transition-id] [:not [:actor-reconfig-violation :missing-reconfig-transition :?tid]]]]}
+        {:id :formal-z3-extension-valid
+         :severity :deny
+         :expr [:and
+           [:forall [:?id :formal-z3-subject] [:not [:formal-z3-violation :?_ :?id]]]
+           [:forall [:?sid :expected-formal-scope-id] [:not [:formal-z3-violation :missing-formal-scope :?sid]]]]}
+        {:id :protected-boundary-untouched
+         :severity :deny
+         :expr [:and
+           [:forall [:?id :protected-boundary-subject] [:not [:protected-boundary-violation :?_ :?id]]]
+           [:forall [:?bid :expected-boundary-item-id] [:not [:protected-boundary-violation :missing-boundary-item :?bid]]]]}
+        ])]
+    (if (or (not (integer? max-rpc-frame-bytes))
+            (<= max-rpc-frame-bytes 0)
+            (> max-rpc-frame-bytes 4194304)
+            (not (integer? max-snapshot-frame-bytes))
+            (<= max-snapshot-frame-bytes 0)
+            (> max-snapshot-frame-bytes 16777216)
+            (< max-snapshot-frame-bytes max-rpc-frame-bytes)
+            (not (integer? min-raft-processes))
+            (< min-raft-processes 3)
+            (not (integer? expected-wire-version))
+            (not (= expected-wire-version 1))
+            (not (string? expected-wire-magic))
+            (not (= expected-wire-magic "HKRW"))
+            (not (integer? min-actor-nodes))
+            (< min-actor-nodes 5)
+            (not (integer? min-actor-rf))
+            (< min-actor-rf 3)
+            (<= min-actor-nodes min-actor-rf)
+            (not (integer? max-mutation-catch-seeds))
+            (<= max-mutation-catch-seeds 0)
+            (> max-mutation-catch-seeds 32)
+            (not (integer? expected-actor-proofs))
+            (not (= expected-actor-proofs 15))
+            (not (integer? expected-actor-witnesses))
+            (not (= expected-actor-witnesses 3))
+            (not (integer? expected-actor-mutants))
+            (not (= expected-actor-mutants 5))
+            (not (integer? expected-actor-total))
+            (not (= expected-actor-total 23))
+            (not (integer? expected-total-proofs))
+            (not (= expected-total-proofs 55))
+            (not (integer? expected-total-witnesses))
+            (not (= expected-total-witnesses 6))
+            (not (integer? expected-total-mutants))
+            (not (= expected-total-mutants 11))
+            (not (integer? expected-total-obligations))
+            (not (= expected-total-obligations 72))
+            (not (string? expected-z3-version))
+            (not (= expected-z3-version "4.13.3"))
+            (not (integer? expected-protected-module-count))
+            (not (= expected-protected-module-count 17))
+            (not (integer? expected-pinned-requirements-count))
+            (not (= expected-pinned-requirements-count 4))
+            (not (integer? expected-actor-metrics-series-count))
+            (not (= expected-actor-metrics-series-count 24))
+            (not (integer? expected-protected-diff-bytes))
+            (not (= expected-protected-diff-bytes 0)))
+        (error "invalid consensus v1 harness config bounds")
+        nil)
+    `(defharness ~project-id
+       ;; Models the post-approval :accepted target contract for Spec 0013 (v1.0.0);
+       ;; Spec 0013 docs remain Status: Review until Claude Opus 5.5 approves.
+       :specs [(defspec "spec-0013-multiprocess-raft-and-actor-reconfig" "r1" :accepted)]
+       :required-observations #{:consensus/raft-wire-rpc-check
+                                :consensus/actor-joint-reconfig-check
+                                :consensus/formal-z3-extension-check
+                                :consensus/protected-boundary-check}
+       :obligations
+       (into [(defobligation "ob-raft-wire-rpc-safe" :trace-invariant
+                :invariant :raft-wire-rpc-safe)
+              (defobligation "ob-actor-joint-reconfig-safe" :trace-invariant
+                :invariant :actor-joint-reconfig-safe)
+              (defobligation "ob-formal-z3-extension-valid" :trace-invariant
+                :invariant :formal-z3-extension-valid)
+              (defobligation "ob-protected-boundary-untouched" :trace-invariant
+                :invariant :protected-boundary-untouched)
+              (defobligation "ob-consensus-v1-verification-complete" :horn-goal
+                :goal [:consensus-v1-verification-complete "spec-0013"])]
+             (deffault-matrix "fm-consensus-v1"
+               {:faults [:forged-cluster-id-and-saturation
+                         :node-kill-and-disjoint-reconfig]
+                :topologies [:raft-3proc
+                             :actor-n5-rf3]
+                :durations [5000]
+                :suite "homekv-consensus-v1"
+                :profile "consensus-v1-matrix"}))
+       :rules (quote ~all-rules)
+       :invariants (quote ~all-invs)
+       :tasks
+       (quote [{:id "T1-raft-multiprocess-wire-transport"
+                 :spec "spec-0013-multiprocess-raft-and-actor-reconfig"
+                 :depends-on #{}
+                 :scope #{"src/cluster/raft_wire.rs"
+                           "src/cluster/mod.rs"
+                           "src/bin/homekv.rs"}
+                 :obligations #{"ob-raft-wire-rpc-safe"}}
+               {:id "T2-actor-joint-quorum-reconfig-and-z3"
+                 :spec "spec-0013-multiprocess-raft-and-actor-reconfig"
+                 :depends-on #{}
+                 :scope #{"src/cluster/actor/consensus.rs"
+                           "src/cluster/actor/messages.rs"
+                           "src/cluster/actor/sharding.rs"
+                           "src/cluster/actor/shard_actor.rs"
+                           "src/cluster/actor/coordinator_actor.rs"
+                           "src/cluster/actor/node.rs"
+                           "src/cluster/sim/actor_cluster.rs"
+                           "symbolics/formal/actor_leases.axl"
+                           "symbolics/formal/obligations.edn"
+                           "symbolics/formal/gate.lisp"
+                           "symbolics/formal/README.md"}
+                 :obligations #{"ob-actor-joint-reconfig-safe"
+                                 "ob-formal-z3-extension-valid"}}
+               {:id "T3-multiprocess-and-reconfig-axiom-gate"
+                 :spec "spec-0013-multiprocess-raft-and-actor-reconfig"
+                 :depends-on #{"T1-raft-multiprocess-wire-transport"
+                                "T2-actor-joint-quorum-reconfig-and-z3"}
+                 :scope #{"tests/v100_consensus_wire_and_reconfig.rs"
+                           "symbolics/models/cluster_v1_consensus.axl"
+                           "symbolics/probes/cluster_v1_consensus.rs"
+                           "symbolics/models.lisp"
+                           "symbolics/probe"
+                           "symbolics/README.md"
+                           "symbolics/tests/relation_test.lisp"
+                           "specs/0013-multiprocess-raft-and-actor-reconfig/"}
+                 :obligations #{"ob-protected-boundary-untouched"
+                                 "ob-consensus-v1-verification-complete"
+                                 "fm-consensus-v1-0"
+                                 "fm-consensus-v1-1"
+                                 "fm-consensus-v1-2"
+                                 "fm-consensus-v1-3"}}])
+       :events ~events)))
+
+(defconsensus-v1-harness "homekv-consensus-v1-deny"
+  {:max-rpc-frame-bytes 4194304
+   :max-snapshot-frame-bytes 16777216
+   :min-raft-processes 3
+   :expected-wire-version 1
+   :expected-wire-magic "HKRW"
+   :min-actor-nodes 5
+   :min-actor-rf 3
+   :max-mutation-catch-seeds 32
+   :expected-actor-proofs 15
+   :expected-actor-witnesses 3
+   :expected-actor-mutants 5
+   :expected-actor-total 23
+   :expected-total-proofs 55
+   :expected-total-witnesses 6
+   :expected-total-mutants 11
+   :expected-total-obligations 72
+   :expected-z3-version "4.13.3"
+   :expected-protected-module-count 17
+   :expected-pinned-requirements-count 4
+   :expected-actor-metrics-series-count 24
+   :expected-protected-diff-bytes 0}
+  [{:id "ev-obs-rw-bad"
+    :type :observation-recorded
+    :payload {:kind :consensus/raft-wire-rpc-check
+              :complete? true
+              :facts [[:consensus/raft-wire-rpc-check "spec-0013"]
+                      [:raft-wire-rpc-check "rw-ok-append" :append-entries :prealloc-enforced :cluster-and-node-verified :global-peer-group-snapshot-enforced :fail-closed :fail-closed :fail-closed :linearizable :linearizable 3 4194304 16777216 1 "HKRW"]
+                      [:raft-wire-rpc-check "rw-ok-vote" :vote :prealloc-enforced :cluster-and-node-verified :global-peer-group-snapshot-enforced :fail-closed :fail-closed :fail-closed :linearizable :linearizable 3 4194304 16777216 1 "HKRW"]
+                      [:raft-wire-rpc-check "rw-ok-snapshot" :install-snapshot :prealloc-enforced :cluster-and-node-verified :global-peer-group-snapshot-enforced :fail-closed :fail-closed :fail-closed :linearizable :linearizable 3 4194304 16777216 1 "HKRW"]
+                      [:raft-wire-rpc-check "rw-bad-wire" :append-entries :unbounded :unverified-peer :bypassed :accepted :accepted :accepted :diverged :stale 1 8388608 4194304 2 "BAD!"]
+                      [:raft-wire-rpc-check "rw-dup-conflict" :vote :prealloc-enforced :cluster-and-node-verified :global-peer-group-snapshot-enforced :fail-closed :fail-closed :fail-closed :linearizable :linearizable 3 4194304 16777216 1 "HKRW"]
+                      [:raft-wire-rpc-check "rw-dup-conflict" :vote :prealloc-enforced :cluster-and-node-verified :global-peer-group-snapshot-enforced :accepted :fail-closed :fail-closed :linearizable :linearizable 3 4194304 16777216 1 "HKRW"]]}}
+   {:id "ev-obs-ajr-bad"
+    :type :observation-recorded
+    :payload {:kind :consensus/actor-joint-reconfig-check
+              :complete? true
+              :facts [[:consensus/actor-joint-reconfig-check "spec-0013"]
+                      [:actor-joint-reconfig-check "ajr-ok-expand" :expand-join-3-to-5 5 3 :maj-old-and-maj-new-enforced :committed-seq-reached :ceil-l-plus-delta 0 0 :skip-joint-quorum-on-reconfig :caught 7 :union-old-and-new-enforced]
+                      [:actor-joint-reconfig-check "ajr-ok-replace" :replace-voter-disjoint-maj 5 3 :maj-old-and-maj-new-enforced :committed-seq-reached :ceil-l-plus-delta 0 0 :skip-joint-quorum-on-reconfig :caught 9 :union-old-and-new-enforced]
+                      [:actor-joint-reconfig-check "ajr-ok-drain" :controlled-drain-handoff 5 3 :maj-old-and-maj-new-enforced :committed-seq-reached :ceil-l-plus-delta 0 0 :skip-joint-quorum-on-reconfig :caught 11 :union-old-and-new-enforced]
+                      [:actor-joint-reconfig-check "ajr-bad-skip-joint" :replace-voter-disjoint-maj 3 3 :direct-switch-no-joint :skipped :zero-guard 1 2 :skip-joint-quorum-on-reconfig :missed 40 :old-only]]}}
+   {:id "ev-obs-fz-bad"
+    :type :observation-recorded
+    :payload {:kind :consensus/formal-z3-extension-check
+              :complete? true
+              :facts [[:consensus/formal-z3-extension-check "spec-0013"]
+                      [:formal-z3-extension-check "fz-ok-actor-leases" :actor-leases 15 3 5 23 0 "4.13.3" :allow]
+                      [:formal-z3-extension-check "fz-ok-total-suite" :total-formal-suite 55 6 11 72 0 "4.13.3" :allow]
+                      [:formal-z3-extension-check "fz-bad-mutant-missed" :total-formal-suite 54 6 10 70 1 "4.12.0" :deny]]}}
+   {:id "ev-obs-pb-bad"
+    :type :observation-recorded
+    :payload {:kind :consensus/protected-boundary-check
+              :complete? true
+              :facts [[:consensus/protected-boundary-check "spec-0013"]
+                      [:protected-boundary-check "pb-ok-modules" :protected-rust-modules 17 0 :untouched]
+                      [:protected-boundary-check "pb-ok-reqs" :pinned-requirements-blobs 4 0 :untouched]
+                      [:protected-boundary-check "pb-ok-series" :actor-metrics-series-count 24 0 :untouched]
+                      [:protected-boundary-check "pb-bad-protected-diff" :protected-rust-modules 16 42 :modified]]}}])

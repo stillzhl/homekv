@@ -17,7 +17,7 @@
 //! bounded clock drift guard `DEFAULT_CLOCK_DRIFT_GUARD`):
 //! `T_backup_lease < T_primary_roster_guard <= T_primary_lease < T_majority_fence_guard`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use serde_derive::{Deserialize, Serialize};
@@ -257,6 +257,266 @@ pub fn ceil_duration_ms(dur: Duration) -> u64 {
     let nanos = dur.as_nanos();
     let ms = nanos.div_ceil(1_000_000);
     u64::try_from(ms).unwrap_or(u64::MAX)
+}
+
+/// Monotonic quiet/lease guard duration `ceil(L + DELTA)` required before
+/// retiring old voters or activating a newly transferred primary across a
+/// membership reconfiguration.
+pub fn reconfig_guard_wait_ms() -> u64 {
+    ceil_duration_ms(DEFAULT_LEASE_DURATION.saturating_add(DEFAULT_CLOCK_DRIFT_GUARD))
+}
+
+/// Monotonic guard deadline `now + L + DELTA` applied when entering `Joint` or
+/// retiring old voters/leaseholders.
+pub fn reconfig_guard_until(now: Instant) -> Instant {
+    compute_grantor_guard_until(now, DEFAULT_LEASE_DURATION, DEFAULT_CLOCK_DRIFT_GUARD)
+}
+
+/// Consensus-safe dynamic membership reconfiguration state for a shard (`N > RF`).
+///
+/// Transitions:
+/// `Stable { epoch, voters }`
+///   -> `Joint { epoch, old_voters, new_voters, learners }`
+///   -> `Stable { epoch: epoch + 1, voters: new_voters }`.
+///
+/// During `Joint`, epoch fencing, 1-RTT linearizable slot accepts, and primary
+/// lease renewals MUST satisfy `majority(old_voters) && majority(new_voters)`
+/// plus active Bodega `leased_roster` coverage across `old_voters ∪ new_voters`.
+/// Newly added replicas enter as `learners` and MUST catch up via snapshot+WAL
+/// tail to `committed_seq` before `finalize` permits leaving `Joint`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShardReconfigState {
+    Stable {
+        epoch: u64,
+        voters: BTreeSet<ClusterNodeId>,
+    },
+    Joint {
+        epoch: u64,
+        old_voters: BTreeSet<ClusterNodeId>,
+        new_voters: BTreeSet<ClusterNodeId>,
+        learners: BTreeSet<ClusterNodeId>,
+    },
+}
+
+impl ShardReconfigState {
+    pub fn stable(epoch: u64, voters: BTreeSet<ClusterNodeId>) -> Self {
+        Self::Stable { epoch, voters }
+    }
+
+    pub fn config_epoch(&self) -> u64 {
+        match self {
+            Self::Stable { epoch, .. } | Self::Joint { epoch, .. } => *epoch,
+        }
+    }
+
+    pub fn is_joint(&self) -> bool {
+        matches!(self, Self::Joint { .. })
+    }
+
+    pub fn voters_union(&self) -> BTreeSet<ClusterNodeId> {
+        match self {
+            Self::Stable { voters, .. } => voters.clone(),
+            Self::Joint {
+                old_voters,
+                new_voters,
+                ..
+            } => old_voters.union(new_voters).copied().collect(),
+        }
+    }
+
+    pub fn target_voters(&self) -> &BTreeSet<ClusterNodeId> {
+        match self {
+            Self::Stable { voters, .. } => voters,
+            Self::Joint { new_voters, .. } => new_voters,
+        }
+    }
+
+    pub fn old_voters(&self) -> Option<&BTreeSet<ClusterNodeId>> {
+        match self {
+            Self::Stable { .. } => None,
+            Self::Joint { old_voters, .. } => Some(old_voters),
+        }
+    }
+
+    pub fn learners(&self) -> Option<&BTreeSet<ClusterNodeId>> {
+        match self {
+            Self::Stable { .. } => None,
+            Self::Joint { learners, .. } => Some(learners),
+        }
+    }
+
+    pub fn is_voter(&self, node_id: ClusterNodeId) -> bool {
+        match self {
+            Self::Stable { voters, .. } => voters.contains(&node_id),
+            Self::Joint {
+                old_voters,
+                new_voters,
+                ..
+            } => old_voters.contains(&node_id) || new_voters.contains(&node_id),
+        }
+    }
+
+    pub fn is_learner(&self, node_id: ClusterNodeId) -> bool {
+        match self {
+            Self::Stable { .. } => false,
+            Self::Joint { learners, .. } => learners.contains(&node_id),
+        }
+    }
+
+    pub fn is_primary_eligible(&self, node_id: ClusterNodeId) -> bool {
+        match self {
+            Self::Stable { voters, .. } => voters.contains(&node_id),
+            Self::Joint {
+                old_voters,
+                new_voters,
+                learners,
+                ..
+            } => {
+                old_voters.contains(&node_id)
+                    || (new_voters.contains(&node_id) && !learners.contains(&node_id))
+            }
+        }
+    }
+
+    /// Transition `Stable(epoch, old_voters) -> Joint(next_epoch, old_voters, new_voters, learners)`.
+    ///
+    /// Rejects overlapping joint transitions, non-monotonic epochs, or empty
+    /// voter sets fail-closed.
+    pub fn begin_joint(
+        &self,
+        next_epoch: u64,
+        new_voters: BTreeSet<ClusterNodeId>,
+    ) -> Result<Self, String> {
+        let Self::Stable { epoch, voters } = self else {
+            return Err("cannot begin joint reconfiguration while already in Joint state".into());
+        };
+        if next_epoch <= *epoch {
+            return Err(format!(
+                "reconfig epoch {next_epoch} must exceed current epoch {epoch}"
+            ));
+        }
+        if voters.is_empty() || new_voters.is_empty() {
+            return Err("voter sets must be non-empty for joint reconfiguration".into());
+        }
+        let learners = new_voters.difference(voters).copied().collect();
+        Ok(Self::Joint {
+            epoch: next_epoch,
+            old_voters: voters.clone(),
+            new_voters,
+            learners,
+        })
+    }
+
+    /// Returns true iff `acked` satisfies `majority(voters)` (in `Stable`) or
+    /// `majority(old_voters) && majority(new_voters)` (in `Joint`).
+    pub fn is_quorum_satisfied(&self, acked: &BTreeSet<ClusterNodeId>) -> bool {
+        match self {
+            Self::Stable { voters, .. } => {
+                !voters.is_empty()
+                    && voters.iter().filter(|id| acked.contains(*id)).count()
+                        >= majority_quorum(voters.len())
+            }
+            Self::Joint {
+                old_voters,
+                new_voters,
+                ..
+            } => {
+                if old_voters.is_empty() || new_voters.is_empty() {
+                    return false;
+                }
+                let old_acks = old_voters.iter().filter(|id| acked.contains(*id)).count();
+                let new_acks = new_voters.iter().filter(|id| acked.contains(*id)).count();
+                old_acks >= majority_quorum(old_voters.len())
+                    && new_acks >= majority_quorum(new_voters.len())
+            }
+        }
+    }
+
+    /// Returns true iff `acked` satisfies both the config quorum (`maj(C_old) && maj(C_new)`
+    /// during `Joint`) AND covers every node in `active_leased_roster ∩ voters_union`.
+    pub fn is_quorum_and_roster_satisfied(
+        &self,
+        acked: &BTreeSet<ClusterNodeId>,
+        active_leased_roster: &BTreeSet<ClusterNodeId>,
+    ) -> bool {
+        if !self.is_quorum_satisfied(acked) {
+            return false;
+        }
+        let union = self.voters_union();
+        active_leased_roster
+            .iter()
+            .filter(|id| union.contains(*id))
+            .all(|id| acked.contains(id))
+    }
+
+    /// Validate whether `FinalizeReconfig { config_epoch }` is permitted given
+    /// observed learner catch-up progress (`node_id -> caught_up_seq`) and the
+    /// shard's `committed_seq` barrier.
+    pub fn can_finalize(
+        &self,
+        config_epoch: u64,
+        learner_progress: &BTreeMap<ClusterNodeId, u64>,
+        committed_seq: u64,
+    ) -> Result<(), String> {
+        let Self::Joint {
+            epoch, learners, ..
+        } = self
+        else {
+            return Err("cannot finalize reconfiguration outside Joint state".into());
+        };
+        if config_epoch != *epoch {
+            return Err(format!(
+                "finalize epoch mismatch: got {config_epoch}, expected {epoch}"
+            ));
+        }
+        for learner_id in learners {
+            match learner_progress.get(learner_id) {
+                Some(&prog) if prog >= committed_seq => {}
+                Some(&prog) => {
+                    return Err(format!(
+                        "learner {learner_id} caught up to seq {prog} < committed_seq {committed_seq}"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "learner {learner_id} has not acknowledged snapshot catch-up (barrier committed_seq={committed_seq})"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Finalize `Joint(epoch, old_voters, new_voters, learners) -> Stable(epoch + 1, new_voters)`.
+    pub fn finalize(
+        &self,
+        config_epoch: u64,
+        learner_progress: &BTreeMap<ClusterNodeId, u64>,
+        committed_seq: u64,
+    ) -> Result<Self, String> {
+        self.can_finalize(config_epoch, learner_progress, committed_seq)?;
+        let Self::Joint {
+            epoch, new_voters, ..
+        } = self
+        else {
+            unreachable!("validated Joint in can_finalize");
+        };
+        let next_epoch = epoch
+            .checked_add(1)
+            .ok_or_else(|| "reconfig epoch overflow".to_string())?;
+        Ok(Self::Stable {
+            epoch: next_epoch,
+            voters: new_voters.clone(),
+        })
+    }
+
+    pub fn encode_bincode(&self) -> Vec<u8> {
+        bincode::serialize(self).expect("ShardReconfigState serializes")
+    }
+
+    pub fn decode_bincode(bytes: &[u8]) -> Result<Self, String> {
+        bincode::deserialize(bytes).map_err(|e| e.to_string())
+    }
 }
 
 /// Commutatively merge `src`'s shard-wide [`DedupTable`] into `dst` while
@@ -718,5 +978,86 @@ mod tests {
             },
         );
         assert!(matches!(cas_ok, Ok(DataResponse::Mutation(m)) if m.applied));
+    }
+
+    #[test]
+    fn joint_quorum_requires_both_old_and_new_majorities_and_union_roster() {
+        let c_old: BTreeSet<ClusterNodeId> = [1, 2, 3].into_iter().collect();
+        let c_new: BTreeSet<ClusterNodeId> = [3, 4, 5].into_iter().collect();
+        let stable = ShardReconfigState::stable(1, c_old.clone());
+        let joint = stable
+            .begin_joint(2, c_new.clone())
+            .expect("enter joint state");
+
+        assert!(joint.is_joint());
+        assert_eq!(joint.config_epoch(), 2);
+        assert_eq!(joint.learners(), Some(&[4, 5].into_iter().collect()));
+        assert!(joint.is_primary_eligible(1));
+        assert!(!joint.is_primary_eligible(4)); // learner until caught up & finalized
+
+        // Disjoint single-config majorities ({1,2} in C_old, {4,5} in C_new) MUST fail!
+        assert!(!joint.is_quorum_satisfied(&[1, 2].into_iter().collect()));
+        assert!(!joint.is_quorum_satisfied(&[4, 5].into_iter().collect()));
+        assert!(!joint.is_quorum_satisfied(&[1, 2, 3].into_iter().collect()));
+        assert!(!joint.is_quorum_satisfied(&[3, 4, 5].into_iter().collect()));
+
+        // Dual majorities MUST succeed!
+        assert!(joint.is_quorum_satisfied(&[1, 2, 4, 5].into_iter().collect()));
+        assert!(joint.is_quorum_satisfied(&[1, 3, 4].into_iter().collect()));
+        assert!(joint.is_quorum_satisfied(&[2, 3, 5].into_iter().collect()));
+
+        // Active leased roster across C_old ∪ C_new must also be covered.
+        let roster: BTreeSet<ClusterNodeId> = [2, 5].into_iter().collect();
+        assert!(!joint.is_quorum_and_roster_satisfied(&[1, 3, 4].into_iter().collect(), &roster));
+        assert!(
+            joint.is_quorum_and_roster_satisfied(&[1, 2, 3, 4, 5].into_iter().collect(), &roster)
+        );
+        assert!(joint.is_quorum_and_roster_satisfied(&[2, 3, 5].into_iter().collect(), &roster));
+
+        // Guard wait rounds up L + DELTA (120 + 15 = 135ms).
+        assert_eq!(reconfig_guard_wait_ms(), 135);
+    }
+
+    #[test]
+    fn joint_reconfig_rejects_premature_finalize_and_enforces_learner_catchup_barrier() {
+        let c_old: BTreeSet<ClusterNodeId> = [1, 2, 3].into_iter().collect();
+        let c_new: BTreeSet<ClusterNodeId> = [3, 4, 5].into_iter().collect();
+        let stable = ShardReconfigState::stable(1, c_old);
+        assert!(stable.finalize(1, &BTreeMap::new(), 0).is_err());
+
+        let joint = stable.begin_joint(2, c_new.clone()).expect("enter joint");
+        // Overlapping joint transition must fail closed.
+        assert!(joint.begin_joint(3, c_new.clone()).is_err());
+        // Wrong epoch fails closed.
+        let mut progress = BTreeMap::new();
+        progress.insert(4, 10);
+        progress.insert(5, 10);
+        assert!(joint.finalize(1, &progress, 10).is_err());
+
+        // Missing learner 5 fails closed even if learner 4 reached committed_seq.
+        let mut partial = BTreeMap::new();
+        partial.insert(4, 10);
+        assert!(joint.finalize(2, &partial, 10).is_err());
+
+        // Lagging learner 5 (seq 9 < committed_seq 10) fails closed.
+        partial.insert(5, 9);
+        assert!(joint.finalize(2, &partial, 10).is_err());
+
+        // At committed_seq == 0, unacked learners still fail closed.
+        assert!(joint.finalize(2, &BTreeMap::new(), 0).is_err());
+
+        // Both learners reaching committed_seq permits finalize -> Stable { epoch: 3, voters: C_new }.
+        partial.insert(5, 10);
+        let finalized = joint.finalize(2, &partial, 10).expect("finalize succeeds");
+        assert_eq!(
+            finalized,
+            ShardReconfigState::Stable {
+                epoch: 3,
+                voters: c_new,
+            }
+        );
+        assert!(!finalized.is_primary_eligible(1)); // retired voter relinquished eligibility
+        assert!(finalized.is_primary_eligible(4));
+        assert!(finalized.is_primary_eligible(5));
     }
 }

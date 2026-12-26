@@ -20,6 +20,7 @@ use std::net::SocketAddr;
 
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::cluster::actor::consensus::ShardReconfigState;
 use crate::cluster::types::{ClusterNodeId, PlacementEpoch};
 use crate::data_plane::{TopologyNodeInfo, TopologyShardInfo, TopologySnapshot};
 use crate::storage::LOGICAL_SHARD_COUNT;
@@ -150,6 +151,7 @@ pub struct ShardPlacementTable {
     spread_policy: ReplicaSpreadPolicy,
     members: BTreeMap<ClusterNodeId, ActorMemberInfo>,
     shard_replicas: Vec<Vec<ClusterNodeId>>,
+    primary_overrides: BTreeMap<u16, ClusterNodeId>,
 }
 
 impl ShardPlacementTable {
@@ -159,6 +161,24 @@ impl ShardPlacementTable {
         replication_factor: usize,
         spread_policy: ReplicaSpreadPolicy,
         members: BTreeMap<ClusterNodeId, ActorMemberInfo>,
+    ) -> Self {
+        Self::compute_with_overrides(
+            cluster_id,
+            epoch,
+            replication_factor,
+            spread_policy,
+            members,
+            BTreeMap::new(),
+        )
+    }
+
+    pub fn compute_with_overrides(
+        cluster_id: [u8; 16],
+        epoch: PlacementEpoch,
+        replication_factor: usize,
+        spread_policy: ReplicaSpreadPolicy,
+        members: BTreeMap<ClusterNodeId, ActorMemberInfo>,
+        primary_overrides: BTreeMap<u16, ClusterNodeId>,
     ) -> Self {
         let rf = replication_factor.max(1);
         let mut shard_replicas = Vec::with_capacity(LOGICAL_SHARD_COUNT as usize);
@@ -171,6 +191,12 @@ impl ShardPlacementTable {
                 &members,
             ));
         }
+        let filtered_overrides = primary_overrides
+            .into_iter()
+            .filter(|&(shard_id, target_id)| {
+                members.contains_key(&target_id) && (shard_id as usize) < shard_replicas.len()
+            })
+            .collect();
         Self {
             cluster_id,
             epoch,
@@ -178,7 +204,20 @@ impl ShardPlacementTable {
             spread_policy,
             members,
             shard_replicas,
+            primary_overrides: filtered_overrides,
         }
+    }
+
+    pub fn with_primary_override(&self, shard_id: u16, target_node_id: ClusterNodeId) -> Self {
+        let mut next = self.clone();
+        if self.members.contains_key(&target_node_id) {
+            next.primary_overrides.insert(shard_id, target_node_id);
+        }
+        next
+    }
+
+    pub fn primary_overrides(&self) -> &BTreeMap<u16, ClusterNodeId> {
+        &self.primary_overrides
     }
 
     pub fn cluster_id(&self) -> [u8; 16] {
@@ -213,14 +252,60 @@ impl ShardPlacementTable {
             .unwrap_or(&[])
     }
 
+    /// Returns the voter set for `shard_id`.
+    pub fn voter_set_for(&self, shard_id: u16) -> BTreeSet<ClusterNodeId> {
+        self.replicas_for(shard_id).iter().copied().collect()
+    }
+
+    /// Returns `(shard_id, old_voters, new_voters)` for every shard whose voter
+    /// set differs between `self` and `next`.
+    pub fn changed_shards_between(
+        &self,
+        next: &ShardPlacementTable,
+    ) -> Vec<(u16, BTreeSet<ClusterNodeId>, BTreeSet<ClusterNodeId>)> {
+        let mut out = Vec::new();
+        for shard_id in 0..LOGICAL_SHARD_COUNT {
+            let old_v = self.voter_set_for(shard_id);
+            let new_v = next.voter_set_for(shard_id);
+            if old_v != new_v {
+                out.push((shard_id, old_v, new_v));
+            }
+        }
+        out
+    }
+
+    /// Plan a `Stable -> Joint` [`ShardReconfigState`] transition when `next`
+    /// advances placement epoch and changes `shard_id`'s voter set.
+    pub fn reconfig_state_for_transition(
+        &self,
+        shard_id: u16,
+        current: &ShardReconfigState,
+        next: &ShardPlacementTable,
+    ) -> Option<ShardReconfigState> {
+        let next_voters = next.voter_set_for(shard_id);
+        if next.epoch() <= current.config_epoch() || next_voters.is_empty() {
+            return None;
+        }
+        if current.target_voters() == &next_voters {
+            return None;
+        }
+        current.begin_joint(next.epoch(), next_voters).ok()
+    }
+
     pub fn is_replica(&self, shard_id: u16, node_id: ClusterNodeId) -> bool {
         self.replicas_for(shard_id).contains(&node_id)
     }
 
-    /// Returns the deterministic highest-ranked live replica for `shard_id`,
+    /// Returns the deterministic highest-ranked live replica for `shard_id`
+    /// (honoring any active primary transfer override targeting a live member),
     /// acting as its epoch-fenced single-writer primary actor in `Linearizable`
     /// mode (and zero-election fallback to the next replica on Death Watch).
     pub fn primary_replica_for(&self, shard_id: u16) -> Option<ClusterNodeId> {
+        if let Some(&override_id) = self.primary_overrides.get(&shard_id) {
+            if self.members.contains_key(&override_id) {
+                return Some(override_id);
+            }
+        }
         self.replicas_for(shard_id).first().copied()
     }
 

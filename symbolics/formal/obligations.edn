@@ -13,13 +13,17 @@
           "actor-reboot-guard-non-overlap" "actor-init" "actor-fence-elect"
           "actor-slot-accept" "actor-slot-commit" "actor-sublease-grant"
           "actor-crash-reopen" "actor-no-split-brain"
-          "actor-bodega-read-linearizable" "actor-recovery-quorum-safety"]
+          "actor-bodega-read-linearizable" "actor-recovery-quorum-safety"
+          "actor-joint-quorum-intersection" "actor-joint-fence-handover"
+          "actor-joint-bodega-read-safe"]
  :witnesses ["reachable" "timeout-then-commit" "timeout-then-replace"
-             "actor-0rtt-backup-read-reachable" "actor-crash-reboot-failover-reachable"]
+             "actor-0rtt-backup-read-reachable" "actor-crash-reboot-failover-reachable"
+             "actor-joint-reconfig-reachable"]
  :mutants ["bad-election" "bad-commit" "bad-read" "bad-ack"
             "bad-restart" "bad-term-only"
             "bad-actor-same-node-zero-guard" "bad-actor-delayed-clear-dirty"
-            "bad-actor-unpersisted-promise" "bad-actor-zero-drift-margin"]
+            "bad-actor-unpersisted-promise" "bad-actor-zero-drift-margin"
+            "bad-actor-direct-switch-no-joint"]
  :requirements {"specs/0001-homekv-v1/requirements.md" "22f8d4163e3e022e68b1dbb36c376d842e5f7ab8"
                 "specs/0005-three-node-openraft/requirements.md" "22839371d9f513a568609b70e82575c1a2a7211b"
                 "specs/0006-multi-raft-placement/requirements.md" "a96df8cd3a1859ed4a8143982dc3b8c3cdad2492"
