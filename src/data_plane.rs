@@ -18,12 +18,14 @@ pub const MAX_SHARD_ID: u16 = 1023;
 const REQ_FLAG_HAS_IDEMPOTENCY_TOKEN: u16 = 0x0001;
 const REQ_PAYLOAD_DATA: u8 = 1;
 const REQ_PAYLOAD_TOPOLOGY_QUERY: u8 = 2;
+const REQ_PAYLOAD_SHARD_SCAN: u8 = 3;
 
 const RESP_PAYLOAD_EMPTY: u8 = 0;
 const RESP_PAYLOAD_DATA: u8 = 1;
 const RESP_PAYLOAD_DOMAIN_ERROR: u8 = 2;
 const RESP_PAYLOAD_REDIRECT: u8 = 3;
 const RESP_PAYLOAD_TOPOLOGY: u8 = 4;
+const RESP_PAYLOAD_SHARD_SCAN: u8 = 5;
 
 const ZADD_FLAG_NX: u8 = 0x01;
 const ZADD_FLAG_XX: u8 = 0x02;
@@ -260,10 +262,34 @@ pub struct TopologySnapshot {
     pub shards: Vec<TopologyShardInfo>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardScanQuery {
+    pub start_key: Vec<u8>,
+    pub end_key: Option<Vec<u8>>,
+    pub prefix: Option<Vec<u8>>,
+    pub limit: u32,
+    pub include_values: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardScanEntry {
+    pub key: Vec<u8>,
+    pub value_type: ValueType,
+    pub version: u64,
+    pub value: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardScanPage {
+    pub entries: Vec<ShardScanEntry>,
+    pub next_start_key: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum RequestPayloadV2 {
     Data(DataCommand),
     TopologyQuery { min_epoch: Option<u64> },
+    ShardScan(ShardScanQuery),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -281,6 +307,7 @@ pub enum ResponsePayloadV2 {
     DomainError(DataError),
     Redirect(RouteRedirect),
     Topology(TopologySnapshot),
+    ShardScan(ShardScanPage),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -588,17 +615,23 @@ pub fn encode_request_v2(
     } else {
         0
     };
-    if let RequestPayloadV2::TopologyQuery { .. } = &request.payload {
-        if request.shard_id != 0 {
-            return Err(CodecError::InvalidRequestShape(
-                "TopologyQuery requires shard_id == 0",
-            ));
+    match &request.payload {
+        RequestPayloadV2::TopologyQuery { .. } => {
+            if request.shard_id != 0 {
+                return Err(CodecError::InvalidRequestShape(
+                    "TopologyQuery requires shard_id == 0",
+                ));
+            }
+            if request.token.is_some() {
+                return Err(CodecError::InvalidRequestShape(
+                    "TopologyQuery must not carry an idempotency token",
+                ));
+            }
         }
-        if request.token.is_some() {
-            return Err(CodecError::InvalidRequestShape(
-                "TopologyQuery must not carry an idempotency token",
-            ));
+        RequestPayloadV2::ShardScan(query) => {
+            validate_shard_scan_query(request.token, query, limits)?;
         }
+        RequestPayloadV2::Data(_) => {}
     }
 
     let mut payload = Vec::new();
@@ -618,6 +651,10 @@ pub fn encode_request_v2(
         RequestPayloadV2::TopologyQuery { min_epoch } => {
             payload.push(REQ_PAYLOAD_TOPOLOGY_QUERY);
             put_opt_u64(&mut payload, *min_epoch);
+        }
+        RequestPayloadV2::ShardScan(query) => {
+            payload.push(REQ_PAYLOAD_SHARD_SCAN);
+            encode_shard_scan_query(&mut payload, query, limits)?;
         }
     }
 
@@ -660,6 +697,15 @@ pub fn decode_request_v2(frame: &[u8], limits: CodecLimitsV2) -> Result<RequestV
             let min_epoch = read_opt_u64(&mut cursor)?;
             RequestPayloadV2::TopologyQuery { min_epoch }
         }
+        REQ_PAYLOAD_SHARD_SCAN => {
+            if token.is_some() {
+                return Err(CodecError::InvalidRequestShape(
+                    "ShardScan must not carry an idempotency token",
+                ));
+            }
+            let query = decode_shard_scan_query(&mut cursor, limits)?;
+            RequestPayloadV2::ShardScan(query)
+        }
         other => return Err(CodecError::InvalidPayloadKind(other)),
     };
     cursor.finish()?;
@@ -701,6 +747,9 @@ pub fn encode_response_v2(
         ResponsePayloadV2::Topology(snapshot) => {
             encode_topology_snapshot(&mut payload, snapshot, limits)?;
         }
+        ResponsePayloadV2::ShardScan(page) => {
+            encode_shard_scan_page(&mut payload, page, limits)?;
+        }
     }
 
     encode_frame_with_version(VERSION_V2, FrameKind::Response, &payload, limits.base)
@@ -740,6 +789,10 @@ pub fn decode_response_v2(frame: &[u8], limits: CodecLimitsV2) -> Result<Respons
             validate_status_payload_kind(status, payload_kind)?;
             ResponsePayloadV2::Topology(decode_topology_snapshot(&mut cursor, limits)?)
         }
+        RESP_PAYLOAD_SHARD_SCAN => {
+            validate_status_payload_kind(status, payload_kind)?;
+            ResponsePayloadV2::ShardScan(decode_shard_scan_page(&mut cursor, limits)?)
+        }
         other => return Err(CodecError::InvalidPayloadKind(other)),
     };
     cursor.finish()?;
@@ -757,12 +810,16 @@ fn payload_kind_of(payload: &ResponsePayloadV2) -> u8 {
         ResponsePayloadV2::DomainError(_) => RESP_PAYLOAD_DOMAIN_ERROR,
         ResponsePayloadV2::Redirect(_) => RESP_PAYLOAD_REDIRECT,
         ResponsePayloadV2::Topology(_) => RESP_PAYLOAD_TOPOLOGY,
+        ResponsePayloadV2::ShardScan(_) => RESP_PAYLOAD_SHARD_SCAN,
     }
 }
 
 fn validate_status_payload_kind(status: Status, payload_kind: u8) -> Result<(), CodecError> {
     let valid = match status {
-        Status::Ok => matches!(payload_kind, RESP_PAYLOAD_DATA | RESP_PAYLOAD_TOPOLOGY),
+        Status::Ok => matches!(
+            payload_kind,
+            RESP_PAYLOAD_DATA | RESP_PAYLOAD_TOPOLOGY | RESP_PAYLOAD_SHARD_SCAN
+        ),
         Status::NotFound => matches!(payload_kind, RESP_PAYLOAD_EMPTY | RESP_PAYLOAD_DATA),
         Status::StaleRouteOrNotOwner => {
             matches!(payload_kind, RESP_PAYLOAD_REDIRECT | RESP_PAYLOAD_EMPTY)
@@ -2635,6 +2692,439 @@ impl<'a> Cursor<'a> {
     }
 }
 
+pub fn validate_shard_scan_query(
+    token: Option<IdempotencyToken>,
+    query: &ShardScanQuery,
+    limits: CodecLimitsV2,
+) -> Result<(), CodecError> {
+    if token.is_some() {
+        return Err(CodecError::InvalidRequestShape(
+            "ShardScan must not carry an idempotency token",
+        ));
+    }
+    if query.limit == 0 {
+        return Err(CodecError::InvalidRequestShape(
+            "ShardScan limit must be >= 1",
+        ));
+    }
+    validate_element_count(query.limit as usize, limits.max_command_elements)?;
+    validate_key(&query.start_key, limits.base)?;
+    if let Some(end) = &query.end_key {
+        validate_key(end, limits.base)?;
+    }
+    if let Some(prefix) = &query.prefix {
+        validate_key(prefix, limits.base)?;
+    }
+    Ok(())
+}
+
+fn encode_opt_key(
+    out: &mut Vec<u8>,
+    value: &Option<Vec<u8>>,
+    limits: CodecLimits,
+) -> Result<(), CodecError> {
+    match value {
+        None => put_bool(out, false),
+        Some(key) => {
+            put_bool(out, true);
+            put_key(out, key, limits)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_opt_key(
+    cursor: &mut Cursor<'_>,
+    limits: CodecLimits,
+) -> Result<Option<Vec<u8>>, CodecError> {
+    if read_bool(cursor)? {
+        Ok(Some(read_key(cursor, limits)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn encode_opt_value_bytes(
+    out: &mut Vec<u8>,
+    value: &Option<Vec<u8>>,
+    limits: CodecLimits,
+) -> Result<(), CodecError> {
+    match value {
+        None => put_bool(out, false),
+        Some(bytes) => {
+            put_bool(out, true);
+            put_value_bytes(out, bytes, limits)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_opt_value_bytes(
+    cursor: &mut Cursor<'_>,
+    limits: CodecLimits,
+) -> Result<Option<Vec<u8>>, CodecError> {
+    if read_bool(cursor)? {
+        Ok(Some(read_value_bytes(cursor, limits)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn encode_shard_scan_query(
+    out: &mut Vec<u8>,
+    query: &ShardScanQuery,
+    limits: CodecLimitsV2,
+) -> Result<(), CodecError> {
+    put_key(out, &query.start_key, limits.base)?;
+    encode_opt_key(out, &query.end_key, limits.base)?;
+    encode_opt_key(out, &query.prefix, limits.base)?;
+    out.extend_from_slice(&query.limit.to_be_bytes());
+    put_bool(out, query.include_values);
+    Ok(())
+}
+
+fn decode_shard_scan_query(
+    cursor: &mut Cursor<'_>,
+    limits: CodecLimitsV2,
+) -> Result<ShardScanQuery, CodecError> {
+    let start_key = read_key(cursor, limits.base)?;
+    let end_key = read_opt_key(cursor, limits.base)?;
+    let prefix = read_opt_key(cursor, limits.base)?;
+    let limit = cursor.u32()?;
+    let include_values = read_bool(cursor)?;
+    let query = ShardScanQuery {
+        start_key,
+        end_key,
+        prefix,
+        limit,
+        include_values,
+    };
+    validate_shard_scan_query(None, &query, limits)?;
+    Ok(query)
+}
+
+fn encode_shard_scan_page(
+    out: &mut Vec<u8>,
+    page: &ShardScanPage,
+    limits: CodecLimitsV2,
+) -> Result<(), CodecError> {
+    validate_element_count(page.entries.len(), limits.max_response_elements)?;
+    put_len_u32(out, page.entries.len())?;
+    let mut prev_key: Option<&[u8]> = None;
+    for entry in &page.entries {
+        if let Some(prev) = prev_key {
+            if entry.key.as_slice() <= prev {
+                return Err(CodecError::InvalidResponseShape(
+                    "ShardScan entries must be strictly ascending",
+                ));
+            }
+        }
+        put_key(out, &entry.key, limits.base)?;
+        encode_value_type(out, entry.value_type);
+        out.extend_from_slice(&entry.version.to_be_bytes());
+        encode_opt_value_bytes(out, &entry.value, limits.base)?;
+        prev_key = Some(&entry.key);
+    }
+    if let Some(next) = &page.next_start_key {
+        validate_key(next, limits.base)?;
+        if let Some(prev) = prev_key {
+            if next.as_slice() <= prev {
+                return Err(CodecError::InvalidResponseShape(
+                    "ShardScan next_start_key must be strictly greater than last entry key",
+                ));
+            }
+        }
+    }
+    encode_opt_key(out, &page.next_start_key, limits.base)?;
+    Ok(())
+}
+
+fn decode_shard_scan_page(
+    cursor: &mut Cursor<'_>,
+    limits: CodecLimitsV2,
+) -> Result<ShardScanPage, CodecError> {
+    let count = cursor.u32()? as usize;
+    validate_element_count(count, limits.max_response_elements)?;
+    let mut entries = Vec::with_capacity(count.min(4096));
+    let mut prev_key: Option<Vec<u8>> = None;
+    for _ in 0..count {
+        let key = read_key(cursor, limits.base)?;
+        if let Some(ref prev) = prev_key {
+            if key.as_slice() <= prev.as_slice() {
+                return Err(CodecError::InvalidResponseShape(
+                    "ShardScan entries must be strictly ascending",
+                ));
+            }
+        }
+        let value_type = decode_value_type(cursor)?;
+        let version = cursor.u64()?;
+        let value = read_opt_value_bytes(cursor, limits.base)?;
+        prev_key = Some(key.clone());
+        entries.push(ShardScanEntry {
+            key,
+            value_type,
+            version,
+            value,
+        });
+    }
+    let next_start_key = read_opt_key(cursor, limits.base)?;
+    if let (Some(ref next), Some(ref prev)) = (&next_start_key, &prev_key) {
+        if next.as_slice() <= prev.as_slice() {
+            return Err(CodecError::InvalidResponseShape(
+                "ShardScan next_start_key must be strictly greater than last entry key",
+            ));
+        }
+    }
+    Ok(ShardScanPage {
+        entries,
+        next_start_key,
+    })
+}
+
+/// Exclusive upper bound for raw byte prefix scan.
+/// Returns `None` (`+∞`) when `prefix` is empty or consists solely of `0xFF`.
+pub fn prefix_exclusive_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
+    if prefix.is_empty() {
+        return None;
+    }
+    for i in (0..prefix.len()).rev() {
+        if prefix[i] < 0xFF {
+            let mut upper = prefix[..=i].to_vec();
+            upper[i] += 1;
+            return Some(upper);
+        }
+    }
+    None
+}
+
+/// Compute effective half-open byte range `[effective_start .. effective_end)`
+/// intersecting `[start_key .. end_key)` with `prefix`. Returns `None` when the
+/// effective range is empty (`effective_start >= effective_end`).
+pub fn compute_effective_scan_range(
+    start_key: &[u8],
+    end_key: Option<&[u8]>,
+    prefix: Option<&[u8]>,
+) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let prefix_upper = prefix.and_then(prefix_exclusive_upper_bound);
+    let effective_start = match prefix {
+        Some(p) if p > start_key => p.to_vec(),
+        _ => start_key.to_vec(),
+    };
+    let effective_end = match (end_key, prefix_upper) {
+        (Some(e), Some(pu)) => Some(if e <= pu.as_slice() {
+            e.to_vec()
+        } else {
+            pu
+        }),
+        (Some(e), None) => Some(e.to_vec()),
+        (None, Some(pu)) => Some(pu),
+        (None, None) => None,
+    };
+    if effective_end
+        .as_ref()
+        .is_some_and(|e| effective_start.as_slice() >= e.as_slice())
+    {
+        return None;
+    }
+    Some((effective_start, effective_end))
+}
+
+#[inline]
+pub fn max_scan_payload_bytes(limits: CodecLimitsV2) -> usize {
+    limits.base.max_frame.saturating_sub(256)
+}
+
+fn encode_scan_value_bytes(value: &DataValue) -> Vec<u8> {
+    match value {
+        DataValue::Bytes(b) => b.clone(),
+        DataValue::Int64(n) => n.to_string().into_bytes(),
+        other => bincode::serialize(other).unwrap_or_default(),
+    }
+}
+
+fn scan_entry_wire_bytes(key_len: usize, value_len: Option<usize>) -> usize {
+    // key(4 + key_len) + value_type(1) + version(8) + opt_val(1 + optional 4 + val_len)
+    4usize
+        .saturating_add(key_len)
+        .saturating_add(1 + 8 + 1)
+        .saturating_add(value_len.map_or(0, |vl| 4usize.saturating_add(vl)))
+}
+
+fn push_scan_entry_budgeted(
+    entries: &mut Vec<ShardScanEntry>,
+    used_bytes: &mut usize,
+    budget: usize,
+    limit: usize,
+    key: &[u8],
+    value_type: ValueType,
+    version: u64,
+    value: Option<Vec<u8>>,
+) -> Result<bool, CodecError> {
+    if entries.len() >= limit {
+        return Ok(false);
+    }
+    let val_len = value.as_ref().map(|v| v.len());
+    let entry_bytes = scan_entry_wire_bytes(key.len(), val_len);
+    let cursor_reserve = 1usize.saturating_add(4).saturating_add(key.len());
+    let projected = used_bytes
+        .saturating_add(entry_bytes)
+        .saturating_add(cursor_reserve);
+    if projected > budget {
+        if entries.is_empty() {
+            return Err(CodecError::ValueTooLarge {
+                actual: projected,
+                max: budget,
+            });
+        }
+        return Ok(false);
+    }
+    *used_bytes = used_bytes.saturating_add(entry_bytes);
+    entries.push(ShardScanEntry {
+        key: key.to_vec(),
+        value_type,
+        version,
+        value,
+    });
+    Ok(true)
+}
+
+/// Shared bounded, TTL-filtered, frame-budgeted range scan over [`ShardData`].
+pub fn scan_shard_data_at(
+    data: &ShardData,
+    as_of_ts_ms: u64,
+    query: &ShardScanQuery,
+    limits: CodecLimitsV2,
+) -> Result<ShardScanPage, CodecError> {
+    validate_shard_scan_query(None, query, limits)?;
+    let Some((effective_start, effective_end)) =
+        compute_effective_scan_range(&query.start_key, query.end_key.as_deref(), query.prefix.as_deref())
+    else {
+        return Ok(ShardScanPage {
+            entries: Vec::new(),
+            next_start_key: None,
+        });
+    };
+    let end_bound = match effective_end.as_deref() {
+        Some(e) => std::ops::Bound::Excluded(e),
+        None => std::ops::Bound::Unbounded,
+    };
+    let limit = query.limit as usize;
+    let budget = max_scan_payload_bytes(limits);
+    let mut entries = Vec::with_capacity(limit.min(256));
+    let mut used_bytes = 4usize; // entry_count u32
+    let mut next_start_key = None;
+
+    for (key, record) in data
+        .entries
+        .range::<[u8], _>((std::ops::Bound::Included(effective_start.as_slice()), end_bound))
+    {
+        if record.is_expired(as_of_ts_ms) {
+            continue;
+        }
+        let value = if query.include_values {
+            Some(encode_scan_value_bytes(&record.value))
+        } else {
+            None
+        };
+        if !push_scan_entry_budgeted(
+            &mut entries,
+            &mut used_bytes,
+            budget,
+            limit,
+            key,
+            record.value.value_type(),
+            record.version,
+            value,
+        )? {
+            next_start_key = Some(key.clone());
+            break;
+        }
+    }
+
+    Ok(ShardScanPage {
+        entries,
+        next_start_key,
+    })
+}
+
+/// Shared scan helper merging `EventualMemoryShard::fast_bytes` with `ShardData::entries`.
+pub fn scan_fast_bytes_and_data_at(
+    fast_bytes: impl Iterator<Item = (Vec<u8>, u64, Vec<u8>)>,
+    data: &ShardData,
+    as_of_ts_ms: u64,
+    query: &ShardScanQuery,
+    limits: CodecLimitsV2,
+) -> Result<ShardScanPage, CodecError> {
+    validate_shard_scan_query(None, query, limits)?;
+    let Some((effective_start, effective_end)) =
+        compute_effective_scan_range(&query.start_key, query.end_key.as_deref(), query.prefix.as_deref())
+    else {
+        return Ok(ShardScanPage {
+            entries: Vec::new(),
+            next_start_key: None,
+        });
+    };
+    let end_bound = match effective_end.as_deref() {
+        Some(e) => std::ops::Bound::Excluded(e),
+        None => std::ops::Bound::Unbounded,
+    };
+
+    // Merge live entries into a temporary BTreeMap keyed strictly within [effective_start .. effective_end).
+    let mut merged: BTreeMap<Vec<u8>, (ValueType, u64, Option<Vec<u8>>)> = BTreeMap::new();
+    for (key, record) in data
+        .entries
+        .range::<[u8], _>((std::ops::Bound::Included(effective_start.as_slice()), end_bound))
+    {
+        if record.is_expired(as_of_ts_ms) {
+            continue;
+        }
+        let val = query
+            .include_values
+            .then(|| encode_scan_value_bytes(&record.value));
+        merged.insert(key.clone(), (record.value.value_type(), record.version, val));
+    }
+    for (key, version, bytes) in fast_bytes {
+        if key.as_slice() < effective_start.as_slice() {
+            continue;
+        }
+        if effective_end
+            .as_deref()
+            .is_some_and(|e| key.as_slice() >= e)
+        {
+            continue;
+        }
+        let val = query.include_values.then_some(bytes);
+        merged.insert(key, (ValueType::Bytes, version, val));
+    }
+
+    let limit = query.limit as usize;
+    let budget = max_scan_payload_bytes(limits);
+    let mut entries = Vec::with_capacity(limit.min(256));
+    let mut used_bytes = 4usize;
+    let mut next_start_key = None;
+
+    for (key, (value_type, version, value)) in merged {
+        if !push_scan_entry_budgeted(
+            &mut entries,
+            &mut used_bytes,
+            budget,
+            limit,
+            &key,
+            value_type,
+            version,
+            value,
+        )? {
+            next_start_key = Some(key);
+            break;
+        }
+    }
+
+    Ok(ShardScanPage {
+        entries,
+        next_start_key,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3373,5 +3863,262 @@ mod tests {
             decode_response_v2(&wire, tiny_limits_v2()),
             Err(CodecError::InvalidUtf8)
         );
+    }
+
+    #[test]
+    fn shard_scan_wire_roundtrip_and_negative_guards() {
+        let limits = CodecLimitsV2 {
+            base: CodecLimits {
+                max_frame: 512,
+                max_key: 16,
+                max_value: 64,
+                max_batch_mutations: 8,
+                max_batch_payload: 128,
+            },
+            max_command_elements: 10,
+            max_response_elements: 4,
+            max_topology_nodes: 16,
+            max_topology_shards: 16,
+        };
+
+        let req = RequestV2 {
+            request_id: 42,
+            shard_id: 7,
+            token: None,
+            payload: RequestPayloadV2::ShardScan(ShardScanQuery {
+                start_key: b"a".to_vec(),
+                end_key: Some(b"z".to_vec()),
+                prefix: Some(b"ab".to_vec()),
+                limit: 5,
+                include_values: true,
+            }),
+        };
+        let wire = encode_request_v2(&req, limits).unwrap();
+        assert_eq!(decode_request_v2(&wire, limits).unwrap(), req);
+
+        // Reject token on ShardScan
+        let mut bad = req.clone();
+        bad.token = Some(IdempotencyToken {
+            client_id: 1,
+            seq_no: 2,
+        });
+        assert!(matches!(
+            encode_request_v2(&bad, limits),
+            Err(CodecError::InvalidRequestShape(_))
+        ));
+        // Reject shard_id > 1023
+        let mut bad = req.clone();
+        bad.shard_id = 1024;
+        assert_eq!(
+            encode_request_v2(&bad, limits),
+            Err(CodecError::InvalidShardId(1024))
+        );
+        // Reject limit == 0 and limit > max_command_elements
+        let mut bad = req.clone();
+        if let RequestPayloadV2::ShardScan(ref mut q) = bad.payload {
+            q.limit = 0;
+        }
+        assert!(matches!(
+            encode_request_v2(&bad, limits),
+            Err(CodecError::InvalidRequestShape(_))
+        ));
+        let mut bad = req.clone();
+        if let RequestPayloadV2::ShardScan(ref mut q) = bad.payload {
+            q.limit = 11;
+        }
+        assert!(matches!(
+            encode_request_v2(&bad, limits),
+            Err(CodecError::ElementCountTooLarge { .. })
+        ));
+        // Reject oversized prefix/key
+        let mut bad = req.clone();
+        if let RequestPayloadV2::ShardScan(ref mut q) = bad.payload {
+            q.prefix = Some(vec![0u8; 17]);
+        }
+        assert!(matches!(
+            encode_request_v2(&bad, limits),
+            Err(CodecError::KeyTooLarge { .. })
+        ));
+        // Reject invalid include_values byte tag
+        let mut bad_wire = wire.clone();
+        let last = bad_wire.len() - 1;
+        bad_wire[last] = 2;
+        assert_eq!(
+            decode_request_v2(&bad_wire, limits),
+            Err(CodecError::InvalidTag(2))
+        );
+
+        // Response round-trip & Status::Ok exclusivity
+        let resp = ResponseV2 {
+            request_id: 42,
+            status: Status::Ok,
+            payload: ResponsePayloadV2::ShardScan(ShardScanPage {
+                entries: vec![
+                    ShardScanEntry {
+                        key: b"ab1".to_vec(),
+                        value_type: ValueType::Bytes,
+                        version: 1,
+                        value: Some(b"v1".to_vec()),
+                    },
+                    ShardScanEntry {
+                        key: b"ab2".to_vec(),
+                        value_type: ValueType::Int64,
+                        version: 2,
+                        value: Some(b"99".to_vec()),
+                    },
+                ],
+                next_start_key: Some(b"ab3".to_vec()),
+            }),
+        };
+        let rwire = encode_response_v2(&resp, limits).unwrap();
+        assert_eq!(decode_response_v2(&rwire, limits).unwrap(), resp);
+        for st in [
+            Status::NotFound,
+            Status::DomainError,
+            Status::WrongShard,
+            Status::MalformedRequest,
+        ] {
+            let bad_r = ResponseV2 {
+                request_id: 42,
+                status: st,
+                payload: resp.payload.clone(),
+            };
+            assert!(matches!(
+                encode_response_v2(&bad_r, limits),
+                Err(CodecError::InvalidResponseShape(_))
+            ));
+        }
+
+        // Reject non-ascending keys and next_start_key <= last_key
+        let bad_order = ResponseV2 {
+            request_id: 42,
+            status: Status::Ok,
+            payload: ResponsePayloadV2::ShardScan(ShardScanPage {
+                entries: vec![
+                    ShardScanEntry {
+                        key: b"b".to_vec(),
+                        value_type: ValueType::Bytes,
+                        version: 1,
+                        value: None,
+                    },
+                    ShardScanEntry {
+                        key: b"a".to_vec(),
+                        value_type: ValueType::Bytes,
+                        version: 2,
+                        value: None,
+                    },
+                ],
+                next_start_key: None,
+            }),
+        };
+        assert!(matches!(
+            encode_response_v2(&bad_order, limits),
+            Err(CodecError::InvalidResponseShape(_))
+        ));
+        let bad_cursor = ResponseV2 {
+            request_id: 42,
+            status: Status::Ok,
+            payload: ResponsePayloadV2::ShardScan(ShardScanPage {
+                entries: vec![ShardScanEntry {
+                    key: b"m".to_vec(),
+                    value_type: ValueType::Bytes,
+                    version: 1,
+                    value: None,
+                }],
+                next_start_key: Some(b"m".to_vec()),
+            }),
+        };
+        assert!(matches!(
+            encode_response_v2(&bad_cursor, limits),
+            Err(CodecError::InvalidResponseShape(_))
+        ));
+    }
+
+    #[test]
+    fn shard_scan_prefix_ff_empty_ttl_and_frame_budget() {
+        assert_eq!(prefix_exclusive_upper_bound(b""), None);
+        assert_eq!(prefix_exclusive_upper_bound(&[0xFF, 0xFF]), None);
+        assert_eq!(
+            prefix_exclusive_upper_bound(&[0x12, 0xFF]),
+            Some(vec![0x13])
+        );
+        assert_eq!(
+            prefix_exclusive_upper_bound(&[0x01, 0x02]),
+            Some(vec![0x01, 0x03])
+        );
+        assert_eq!(
+            compute_effective_scan_range(b"z", Some(b"a"), None),
+            None
+        );
+        assert_eq!(
+            compute_effective_scan_range(b"b", Some(b"b"), None),
+            None
+        );
+        assert_eq!(
+            compute_effective_scan_range(b"a", Some(b"ab"), Some(b"ac")),
+            None
+        );
+
+        let mut data = ShardData::default();
+        for (k, v, exp) in [
+            (vec![0xFE, 0x01], vec![b'a'; 40], None),
+            (vec![0xFE, 0x02], vec![b'b'; 40], Some(100)),
+            (vec![0xFF, 0xFE], vec![b'c'; 40], None),
+            (vec![0xFF, 0xFF], vec![b'd'; 40], None),
+        ] {
+            data.entries.insert(
+                k,
+                EntryRecord {
+                    value: DataValue::Bytes(v),
+                    version: 1,
+                    expires_at_ms: exp,
+                },
+            );
+        }
+
+        // Tight frame budget: 350 - 256 = 94 bytes payload budget -> forces 1 entry per page!
+        let tight = CodecLimitsV2 {
+            base: CodecLimits {
+                max_frame: 350,
+                max_key: 16,
+                max_value: 64,
+                max_batch_mutations: 8,
+                max_batch_payload: 128,
+            },
+            max_command_elements: 100,
+            max_response_elements: 100,
+            max_topology_nodes: 16,
+            max_topology_shards: 16,
+        };
+        let q1 = ShardScanQuery {
+            start_key: vec![],
+            end_key: None,
+            prefix: None,
+            limit: 10,
+            include_values: true,
+        };
+        let p1 = scan_shard_data_at(&data, 100, &q1, tight).unwrap();
+        assert_eq!(p1.entries.len(), 1);
+        assert_eq!(p1.entries[0].key, vec![0xFE, 0x01]);
+        // [0xFE, 0x02] expired at ts=100 == exp -> skipped!
+        assert_eq!(p1.next_start_key, Some(vec![0xFF, 0xFE]));
+
+        let q2 = ShardScanQuery {
+            start_key: p1.next_start_key.unwrap(),
+            ..q1.clone()
+        };
+        let p2 = scan_shard_data_at(&data, 100, &q2, tight).unwrap();
+        assert_eq!(p2.entries.len(), 1);
+        assert_eq!(p2.entries[0].key, vec![0xFF, 0xFE]);
+        assert_eq!(p2.next_start_key, Some(vec![0xFF, 0xFF]));
+
+        let q3 = ShardScanQuery {
+            start_key: p2.next_start_key.unwrap(),
+            ..q1
+        };
+        let p3 = scan_shard_data_at(&data, 100, &q3, tight).unwrap();
+        assert_eq!(p3.entries.len(), 1);
+        assert_eq!(p3.entries[0].key, vec![0xFF, 0xFF]);
+        assert_eq!(p3.next_start_key, None);
     }
 }

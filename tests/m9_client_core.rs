@@ -363,6 +363,12 @@ impl RequestHandlerV2 for BackpressureHandler {
                 permit.forget();
                 HandlerResponseV2::ok_data(DataResponse::Bool(true))
             }
+            RequestPayloadV2::ShardScan(_) => {
+                HandlerResponseV2::ok_shard_scan(homekv::data_plane::ShardScanPage {
+                    entries: Vec::new(),
+                    next_start_key: None,
+                })
+            }
         }
     }
 
@@ -1450,6 +1456,7 @@ impl RequestHandlerV2 for ScriptedStatusHandler {
                     .unwrap_or(Status::InternalError);
                 HandlerResponseV2::empty(status)
             }
+            RequestPayloadV2::ShardScan(_) => HandlerResponseV2::empty(Status::MalformedRequest),
         }
     }
 
@@ -1551,6 +1558,7 @@ impl RequestHandlerV2 for OverloadAndDupHandler {
                     .pop_front()
                     .unwrap_or_else(|| HandlerResponseV2::empty(Status::Overloaded))
             }
+            RequestPayloadV2::ShardScan(_) => HandlerResponseV2::empty(Status::MalformedRequest),
         }
     }
 

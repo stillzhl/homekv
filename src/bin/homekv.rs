@@ -894,6 +894,69 @@ impl HomeKvService for HomeKvServer {
         Ok(Response::new(homekv_v1::GetResponse { entries }))
     }
 
+    async fn scan(
+        &self,
+        request: Request<homekv_v1::ScanRequest>,
+    ) -> std::result::Result<Response<homekv_v1::ScanResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadOnly)?;
+        self.status.cmds_count.inc();
+        let req = request.into_inner();
+        let query = homekv::data_plane::ShardScanQuery {
+            start_key: req.start_key,
+            end_key: req.end_key,
+            prefix: req.prefix,
+            limit: req.limit,
+            include_values: req.include_values,
+        };
+        if let Err(err) =
+            homekv::data_plane::validate_shard_scan_query(None, &query, CodecLimitsV2::default())
+        {
+            return Err(Status::new(
+                Code::InvalidArgument,
+                format!("invalid scan query: {err:?}"),
+            ));
+        }
+        let shard_id = match req.shard_id {
+            Some(sid) if sid <= homekv::data_plane::MAX_SHARD_ID as u32 => Some(sid as u16),
+            Some(sid) => {
+                return Err(Status::new(
+                    Code::InvalidArgument,
+                    format!("shard_id {sid} out of range (0..=1023)"),
+                ));
+            }
+            None => None,
+        };
+        let res = match shard_id {
+            Some(sid) => self.state.dispatch_shard_scan(sid, query).await,
+            None => self.state.dispatch_scan_all(query).await,
+        };
+        match res {
+            Ok(page) => Ok(Response::new(homekv_v1::ScanResponse {
+                entries: page
+                    .entries
+                    .into_iter()
+                    .map(|e| homekv_v1::ScanEntry {
+                        key: e.key,
+                        value_type: value_type_to_proto(e.value_type) as i32,
+                        version: e.version,
+                        value: e.value,
+                    })
+                    .collect(),
+                next_start_key: page.next_start_key,
+                error: None,
+                redirect: None,
+            })),
+            Err((http_status, val)) => {
+                let code = if http_status.starts_with("400") {
+                    Code::InvalidArgument
+                } else {
+                    Code::Unavailable
+                };
+                Err(Status::new(code, val.to_string()))
+            }
+        }
+    }
+
     async fn set(
         &self,
         request: Request<homekv_v1::SetRequest>,
@@ -2731,6 +2794,131 @@ impl MetricsState {
         }
     }
 
+    async fn dispatch_shard_scan(
+        &self,
+        shard_id: u16,
+        query: homekv::data_plane::ShardScanQuery,
+    ) -> std::result::Result<homekv::data_plane::ShardScanPage, (&'static str, serde_json::Value)>
+    {
+        if shard_id > homekv::data_plane::MAX_SHARD_ID {
+            return Err((
+                "400 Bad Request",
+                json!({ "error": format!("shard_id {shard_id} out of range (0..=1023)") }),
+            ));
+        }
+        let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        let resp = self
+            .handler()
+            .handle_v2(RequestV2 {
+                request_id: req_id,
+                shard_id,
+                token: None,
+                payload: RequestPayloadV2::ShardScan(query),
+            })
+            .await;
+        match (resp.status, resp.payload) {
+            (homekv::data_plane::Status::Ok, ResponsePayloadV2::ShardScan(page)) => Ok(page),
+            (homekv::data_plane::Status::MalformedRequest, _) => Err((
+                "400 Bad Request",
+                json!({ "error": "invalid scan request" }),
+            )),
+            (homekv::data_plane::Status::WrongShard, _) => Err((
+                "400 Bad Request",
+                json!({ "error": "wrong shard_id" }),
+            )),
+            (homekv::data_plane::Status::StaleRouteOrNotOwner, ResponsePayloadV2::Redirect(r)) => Err((
+                "503 Service Unavailable",
+                json!({ "error": "redirect", "route_epoch": r.route_epoch, "endpoint_hint": r.endpoint_hint }),
+            )),
+            (status, _) => Err((
+                "503 Service Unavailable",
+                json!({ "error": format!("status={status:?}") }),
+            )),
+        }
+    }
+
+    async fn dispatch_scan_all(
+        &self,
+        query: homekv::data_plane::ShardScanQuery,
+    ) -> std::result::Result<homekv::data_plane::ShardScanPage, (&'static str, serde_json::Value)>
+    {
+        let limits = CodecLimitsV2::default();
+        if let Err(e) = homekv::data_plane::validate_shard_scan_query(None, &query, limits) {
+            return Err((
+                "400 Bad Request",
+                json!({ "error": format!("invalid scan query: {e:?}") }),
+            ));
+        }
+        if homekv::data_plane::compute_effective_scan_range(
+            &query.start_key,
+            query.end_key.as_deref(),
+            query.prefix.as_deref(),
+        )
+        .is_none()
+        {
+            return Ok(homekv::data_plane::ShardScanPage {
+                entries: Vec::new(),
+                next_start_key: None,
+            });
+        }
+        let mut pages = Vec::new();
+        for shard_id in 0..homekv::storage::LOGICAL_SHARD_COUNT {
+            let page = self.dispatch_shard_scan(shard_id, query.clone()).await?;
+            if !page.entries.is_empty() || page.next_start_key.is_some() {
+                pages.push(page);
+            }
+        }
+        let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(Vec<u8>, usize, usize)>> =
+            std::collections::BinaryHeap::new();
+        let mut earliest_cursor: Option<Vec<u8>> = None;
+        let update_cursor = |cur: &mut Option<Vec<u8>>, cand: &[u8]| {
+            if cur.as_deref().is_none_or(|c| cand < c) {
+                *cur = Some(cand.to_vec());
+            }
+        };
+        for (p_idx, page) in pages.iter().enumerate() {
+            if let Some(first) = page.entries.first() {
+                heap.push(std::cmp::Reverse((first.key.clone(), p_idx, 0)));
+            } else if let Some(ref next) = page.next_start_key {
+                update_cursor(&mut earliest_cursor, next);
+            }
+        }
+        let limit = query.limit as usize;
+        let mut entries = Vec::with_capacity(limit.min(256));
+        let mut next_start_key = None;
+        while let Some(std::cmp::Reverse((key, p_idx, e_idx))) = heap.pop() {
+            if earliest_cursor
+                .as_deref()
+                .is_some_and(|c| c <= key.as_slice())
+            {
+                next_start_key = earliest_cursor.take();
+                break;
+            }
+            if entries.len() == limit {
+                next_start_key = Some(key);
+                break;
+            }
+            entries.push(pages[p_idx].entries[e_idx].clone());
+            let next_idx = e_idx + 1;
+            if let Some(next_entry) = pages[p_idx].entries.get(next_idx) {
+                heap.push(std::cmp::Reverse((
+                    next_entry.key.clone(),
+                    p_idx,
+                    next_idx,
+                )));
+            } else if let Some(ref next_cur) = pages[p_idx].next_start_key {
+                update_cursor(&mut earliest_cursor, next_cur);
+            }
+        }
+        if next_start_key.is_none() {
+            next_start_key = earliest_cursor;
+        }
+        Ok(homekv::data_plane::ShardScanPage {
+            entries,
+            next_start_key,
+        })
+    }
+
     async fn structured_metrics(&self) -> StructuredMetrics {
         let ready = self.is_ready().await;
         let draining = self.draining.load(Ordering::Acquire);
@@ -3426,6 +3614,7 @@ enum HttpRoute {
     Readyz,
     Metrics,
     KvRoot,
+    KvScan,
     KvKey,
     IntOp,
     HashOp,
@@ -3450,6 +3639,7 @@ fn classify_http_route<'a>(path: &'a str) -> Option<(HttpRoute, &'a str)> {
         "/readyz" => Some((HttpRoute::Readyz, "")),
         "/metrics" => Some((HttpRoute::Metrics, "")),
         "/v1/kv" => Some((HttpRoute::KvRoot, "")),
+        "/v1/kv/scan" => Some((HttpRoute::KvScan, "")),
         "/v1/batch" => Some((HttpRoute::Batch, "")),
         "/v1/topology" => Some((HttpRoute::Topology, "")),
         "/v1/admin/status" => Some((HttpRoute::AdminStatus, "")),
@@ -3477,6 +3667,175 @@ fn classify_http_route<'a>(path: &'a str) -> Option<(HttpRoute, &'a str)> {
     }
 }
 
+fn resolve_scan_field_pair(
+    plain: Option<Vec<u8>>,
+    b64: Option<Vec<u8>>,
+    name: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    match (plain, b64) {
+        (Some(_), Some(_)) => Err(format!("conflicting {name} and {name}_b64 parameters")),
+        (Some(v), None) | (None, Some(v)) => Ok(Some(v)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn finalize_http_scan_query(
+    start: Option<Vec<u8>>,
+    end: Option<Vec<u8>>,
+    prefix: Option<Vec<u8>>,
+    cursor: Option<Vec<u8>>,
+    limit: u32,
+    include_values: bool,
+    shard_id: Option<u16>,
+) -> Result<(homekv::data_plane::ShardScanQuery, Option<u16>), String> {
+    let start_key = match (start, cursor) {
+        (Some(s), Some(c)) if s != c => {
+            return Err("conflicting start and cursor parameters".to_string());
+        }
+        (_, Some(c)) => c,
+        (Some(s), None) => s,
+        (None, None) => Vec::new(),
+    };
+    if let Some(sid) = shard_id {
+        if sid > homekv::data_plane::MAX_SHARD_ID {
+            return Err(format!("shard_id {sid} out of range (0..=1023)"));
+        }
+    }
+    let query = homekv::data_plane::ShardScanQuery {
+        start_key,
+        end_key: end,
+        prefix,
+        limit,
+        include_values,
+    };
+    homekv::data_plane::validate_shard_scan_query(None, &query, CodecLimitsV2::default())
+        .map_err(|e| format!("invalid scan query: {e:?}"))?;
+    Ok((query, shard_id))
+}
+
+fn parse_http_scan_query_params(
+    raw_query: &str,
+) -> Result<(homekv::data_plane::ShardScanQuery, Option<u16>), String> {
+    let mut start: Option<Vec<u8>> = None;
+    let mut start_b64: Option<Vec<u8>> = None;
+    let mut end: Option<Vec<u8>> = None;
+    let mut end_b64: Option<Vec<u8>> = None;
+    let mut prefix: Option<Vec<u8>> = None;
+    let mut prefix_b64: Option<Vec<u8>> = None;
+    let mut cursor: Option<Vec<u8>> = None;
+    let mut cursor_b64: Option<Vec<u8>> = None;
+    let mut limit: u32 = 100;
+    let mut include_values = false;
+    let mut shard_id: Option<u16> = None;
+
+    for pair in raw_query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let val_bytes = percent_decode(v).map_err(|e| format!("invalid query encoding: {e}"))?;
+        match k {
+            "start" => start = Some(val_bytes),
+            "start_b64" => {
+                let s = std::str::from_utf8(&val_bytes).map_err(|_| "invalid start_b64 utf8")?;
+                start_b64 = Some(base64_decode(s)?);
+            }
+            "end" => end = Some(val_bytes),
+            "end_b64" => {
+                let s = std::str::from_utf8(&val_bytes).map_err(|_| "invalid end_b64 utf8")?;
+                end_b64 = Some(base64_decode(s)?);
+            }
+            "prefix" => prefix = Some(val_bytes),
+            "prefix_b64" => {
+                let s = std::str::from_utf8(&val_bytes).map_err(|_| "invalid prefix_b64 utf8")?;
+                prefix_b64 = Some(base64_decode(s)?);
+            }
+            "cursor" => cursor = Some(val_bytes),
+            "cursor_b64" => {
+                let s = std::str::from_utf8(&val_bytes).map_err(|_| "invalid cursor_b64 utf8")?;
+                cursor_b64 = Some(base64_decode(s)?);
+            }
+            "limit" => {
+                let s = std::str::from_utf8(&val_bytes).map_err(|_| "invalid limit")?;
+                limit = s.parse::<u32>().map_err(|_| "invalid limit integer")?;
+            }
+            "include_values" => {
+                let s = std::str::from_utf8(&val_bytes).map_err(|_| "invalid include_values")?;
+                include_values = match s {
+                    "true" | "1" => true,
+                    "false" | "0" => false,
+                    _ => return Err("include_values must be true/false/1/0".to_string()),
+                };
+            }
+            "shard_id" => {
+                let s = std::str::from_utf8(&val_bytes).map_err(|_| "invalid shard_id")?;
+                shard_id = Some(s.parse::<u16>().map_err(|_| "invalid shard_id integer")?);
+            }
+            _ => {}
+        }
+    }
+    finalize_http_scan_query(
+        resolve_scan_field_pair(start, start_b64, "start")?,
+        resolve_scan_field_pair(end, end_b64, "end")?,
+        resolve_scan_field_pair(prefix, prefix_b64, "prefix")?,
+        resolve_scan_field_pair(cursor, cursor_b64, "cursor")?,
+        limit,
+        include_values,
+        shard_id,
+    )
+}
+
+fn parse_http_scan_json_body(
+    body: &[u8],
+) -> Result<(homekv::data_plane::ShardScanQuery, Option<u16>), String> {
+    if body.is_empty() {
+        return finalize_http_scan_query(None, None, None, None, 100, false, None);
+    }
+    let obj = parse_json_object(body)?;
+    let get_str_pair = |name: &str| -> Result<Option<Vec<u8>>, String> {
+        let plain = match obj.get(name) {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => Some(s.as_bytes().to_vec()),
+            Some(_) => return Err(format!("{name} must be a string")),
+        };
+        let b64_key = format!("{name}_b64");
+        let b64 = match obj.get(&b64_key) {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => Some(base64_decode(s)?),
+            Some(_) => return Err(format!("{b64_key} must be a base64 string")),
+        };
+        resolve_scan_field_pair(plain, b64, name)
+    };
+    let limit = match obj.get("limit") {
+        None | Some(serde_json::Value::Null) => 100u32,
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| "limit must be a positive u32".to_string())?,
+        Some(_) => return Err("limit must be an integer".to_string()),
+    };
+    let include_values = match obj.get("include_values") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => return Err("include_values must be a boolean".to_string()),
+    };
+    let shard_id = match obj.get("shard_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Number(n)) => Some(
+            n.as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+                .ok_or_else(|| "shard_id must be a u16 in 0..=1023".to_string())?,
+        ),
+        Some(_) => return Err("shard_id must be an integer".to_string()),
+    };
+    finalize_http_scan_query(
+        get_str_pair("start")?,
+        get_str_pair("end")?,
+        get_str_pair("prefix")?,
+        get_str_pair("cursor")?,
+        limit,
+        include_values,
+        shard_id,
+    )
+}
+
 fn route_method_and_role(
     route: HttpRoute,
     sub: &str,
@@ -3497,6 +3856,10 @@ fn route_method_and_role(
                 Err("Allow: POST\r\n")
             }
         }
+        HttpRoute::KvScan => match method {
+            "GET" | "POST" => Ok(PrincipalRole::ReadOnly),
+            _ => Err("Allow: GET, POST\r\n"),
+        },
         HttpRoute::KvKey => match method {
             "GET" => Ok(PrincipalRole::ReadOnly),
             "PUT" | "POST" | "DELETE" => Ok(PrincipalRole::ReadWrite),
@@ -4489,6 +4852,63 @@ async fn handle_http_connection_io<S: AsyncRead + AsyncWrite + Unpin>(
                 &body,
             )
             .await
+        }
+        HttpRoute::KvScan => {
+            let parsed = if method == "GET" {
+                parse_http_scan_query_params(query)
+            } else {
+                parse_http_scan_json_body(&body)
+            };
+            let (scan_query, shard_id) = match parsed {
+                Ok(v) => v,
+                Err(e) => {
+                    return write_json_response(&mut stream, "400 Bad Request", &json!({ "error": e })).await;
+                }
+            };
+            let include_values = scan_query.include_values;
+            let res = match shard_id {
+                Some(sid) => state.dispatch_shard_scan(sid, scan_query).await,
+                None => state.dispatch_scan_all(scan_query).await,
+            };
+            match res {
+                Ok(page) => {
+                    let entries: Vec<serde_json::Value> = page
+                        .entries
+                        .into_iter()
+                        .map(|e| {
+                            let vt = match e.value_type {
+                                ModelValueType::Bytes => "bytes",
+                                ModelValueType::Int64 => "int64",
+                                ModelValueType::Hash => "hash",
+                                ModelValueType::List => "list",
+                                ModelValueType::Set => "set",
+                                ModelValueType::ZSet => "zset",
+                            };
+                            let mut obj = serde_json::Map::new();
+                            obj.insert("key_b64".into(), json!(base64_encode(&e.key)));
+                            obj.insert("value_type".into(), json!(vt));
+                            obj.insert("version".into(), json!(e.version));
+                            if include_values {
+                                if let Some(v) = e.value {
+                                    obj.insert("value_b64".into(), json!(base64_encode(&v)));
+                                }
+                            }
+                            serde_json::Value::Object(obj)
+                        })
+                        .collect();
+                    let next_b64 = page.next_start_key.as_deref().map(base64_encode);
+                    write_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "entries": entries,
+                            "next_start_key_b64": next_b64,
+                        }),
+                    )
+                    .await
+                }
+                Err((status, val)) => write_json_response(&mut stream, status, &val).await,
+            }
         }
         HttpRoute::KvRoot => {
             let obj = match parse_json_object(&body) {

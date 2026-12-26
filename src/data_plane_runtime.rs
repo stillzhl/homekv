@@ -227,6 +227,10 @@ impl HandlerResponseV2 {
         Self::new(Status::Ok, ResponsePayloadV2::Topology(snapshot))
     }
 
+    pub fn ok_shard_scan(page: crate::data_plane::ShardScanPage) -> Self {
+        Self::new(Status::Ok, ResponsePayloadV2::ShardScan(page))
+    }
+
     pub fn domain_error(error: DataError) -> Self {
         Self::new(Status::DomainError, ResponsePayloadV2::DomainError(error))
     }
@@ -2940,6 +2944,12 @@ mod tests {
                         shards: Vec::new(),
                     })
                 }
+                RequestPayloadV2::ShardScan(_) => {
+                    HandlerResponseV2::ok_shard_scan(crate::data_plane::ShardScanPage {
+                        entries: Vec::new(),
+                        next_start_key: None,
+                    })
+                }
             }
         }
 
@@ -3159,6 +3169,12 @@ mod tests {
                         shards: Vec::new(),
                     })
                 }
+                RequestPayloadV2::ShardScan(_) => {
+                    HandlerResponseV2::ok_shard_scan(crate::data_plane::ShardScanPage {
+                        entries: Vec::new(),
+                        next_start_key: None,
+                    })
+                }
             }
         }
 
@@ -3177,7 +3193,9 @@ mod tests {
                         cmd.key().to_vec(),
                     ))))
                 }
-                RequestPayloadV2::TopologyQuery { .. } => Err(request),
+                RequestPayloadV2::TopologyQuery { .. } | RequestPayloadV2::ShardScan(_) => {
+                    Err(request)
+                }
             }
         }
     }

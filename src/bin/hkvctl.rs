@@ -267,6 +267,31 @@ enum Cmd {
     /// Check whether a key exists.
     #[command(disable_help_flag = true)]
     Exists { key: String },
+    /// Ordered range scan over Compact Data Plane v2 (single shard or global k-way merge).
+    #[command(disable_help_flag = true)]
+    Scan {
+        /// Inclusive start key (defaults to empty bytes).
+        #[arg(long, default_value = "")]
+        start: String,
+        /// Exclusive end key.
+        #[arg(long)]
+        end: Option<String>,
+        /// Key prefix filter (raw lexicographical bytes).
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Resume cursor key (must not conflict with --start).
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Maximum entries to return (1..=10000).
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+        /// Include entry values in the response.
+        #[arg(long = "with-values")]
+        with_values: bool,
+        /// Restrict scan to a single logical shard (0..=1023).
+        #[arg(long = "shard-id")]
+        shard_id: Option<u16>,
+    },
     /// Get remaining TTL in seconds (or milliseconds with --ms).
     #[command(disable_help_flag = true)]
     Ttl {
@@ -1717,6 +1742,108 @@ async fn execute_command(
                     write_json(out, &json_items[0])?;
                 } else {
                     write_json(out, &json!({ "results": json_items }))?;
+                }
+            }
+            Ok(())
+        }
+        Cmd::Scan {
+            start,
+            end,
+            prefix,
+            cursor,
+            limit,
+            with_values,
+            shard_id,
+        } => {
+            let start_bytes = decode_input_bytes(&start, opts.hex)?;
+            let cursor_bytes = match cursor {
+                Some(c) => Some(decode_input_bytes(&c, opts.hex)?),
+                None => None,
+            };
+            let start_key = match (start_bytes, cursor_bytes) {
+                (s, Some(c)) if !s.is_empty() && s != c => {
+                    return Err("conflicting --start and --cursor arguments".to_string());
+                }
+                (_, Some(c)) => c,
+                (s, None) => s,
+            };
+            let end_key = match end {
+                Some(e) => Some(decode_input_bytes(&e, opts.hex)?),
+                None => None,
+            };
+            let prefix = match prefix {
+                Some(p) => Some(decode_input_bytes(&p, opts.hex)?),
+                None => None,
+            };
+            let query = homekv::data_plane::ShardScanQuery {
+                start_key,
+                end_key,
+                prefix,
+                limit,
+                include_values: with_values,
+            };
+            let page = match shard_id {
+                Some(sid) => client.scan_shard(sid, query).await,
+                None => client.scan(query).await,
+            }
+            .map_err(|e| e.to_string())?;
+            if opts.json {
+                let entries: Vec<Value> = page
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        let vt = match e.value_type {
+                            ValueType::Bytes => "bytes",
+                            ValueType::Int64 => "int64",
+                            ValueType::Hash => "hash",
+                            ValueType::List => "list",
+                            ValueType::Set => "set",
+                            ValueType::ZSet => "zset",
+                        };
+                        let mut m = Map::new();
+                        m.insert("key".into(), json!(format_bytes(&e.key, opts.hex)));
+                        m.insert("type".into(), json!(vt));
+                        m.insert("version".into(), json!(e.version));
+                        if with_values {
+                            match &e.value {
+                                Some(v) => {
+                                    m.insert("value".into(), json!(format_bytes(v, opts.hex)));
+                                }
+                                None => {
+                                    m.insert("value".into(), Value::Null);
+                                }
+                            }
+                        }
+                        Value::Object(m)
+                    })
+                    .collect();
+                let next_val = match &page.next_start_key {
+                    Some(k) => json!(format_bytes(k, opts.hex)),
+                    None => Value::Null,
+                };
+                write_json(
+                    out,
+                    &json!({
+                        "entries": entries,
+                        "next_start_key": next_val,
+                    }),
+                )?;
+            } else {
+                for e in &page.entries {
+                    let key_s = format_bytes(&e.key, opts.hex);
+                    if with_values {
+                        let val_s = e
+                            .value
+                            .as_deref()
+                            .map(|v| format_bytes(v, opts.hex))
+                            .unwrap_or_else(|| "(nil)".to_string());
+                        write_line(out, &format!("{key_s}\t{val_s}"))?;
+                    } else {
+                        write_line(out, &key_s)?;
+                    }
+                }
+                if let Some(next_k) = &page.next_start_key {
+                    write_line(out, &format!("next_cursor={}", format_bytes(next_k, opts.hex)))?;
                 }
             }
             Ok(())

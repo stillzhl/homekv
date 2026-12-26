@@ -491,6 +491,54 @@ impl ReplicatedShardRequestHandler {
         }
     }
 
+    pub async fn execute_shard_scan_v2(
+        &self,
+        claimed_shard: u16,
+        token: Option<IdempotencyToken>,
+        query: crate::data_plane::ShardScanQuery,
+    ) -> HandlerResponseV2 {
+        let limits = crate::data_plane::CodecLimitsV2::default();
+        if claimed_shard > crate::data_plane::MAX_SHARD_ID {
+            return HandlerResponseV2::empty(Status::WrongShard);
+        }
+        if crate::data_plane::validate_shard_scan_query(token, &query, limits).is_err() {
+            return HandlerResponseV2::empty(Status::MalformedRequest);
+        }
+        if let Err(leader_hint) = is_raft_leader(&self.raft) {
+            let local_id = self.local_node_id();
+            let hint = leader_hint.filter(|id| *id != local_id);
+            return self.not_leader_response(hint);
+        }
+        let Ok((_permit, _admission)) = self.try_admit() else {
+            return HandlerResponseV2::empty(Status::Overloaded);
+        };
+        if let Err(err) = self.raft.ensure_linearizable().await {
+            return match err {
+                openraft::error::RaftError::APIError(
+                    openraft::error::CheckIsLeaderError::ForwardToLeader(forward),
+                ) => {
+                    let local_id = self.local_node_id();
+                    let hint = forward.leader_id.filter(|id| *id != local_id);
+                    self.not_leader_response(hint)
+                }
+                _ => HandlerResponseV2::empty(Status::ClosedOrUnavailable),
+            };
+        }
+        let view = self.state_machine.view_v2().await;
+        let floor = self
+            .runtime
+            .proposal_clock()
+            .observe_floor(view.data.logical_clock_ms);
+        let as_of_ts_ms = self.runtime.clock().now_ms().max(floor);
+        match crate::data_plane::scan_shard_data_at(&view.data, as_of_ts_ms, &query, limits) {
+            Ok(page) => HandlerResponseV2::ok_shard_scan(page),
+            Err(crate::data_plane::CodecError::ValueTooLarge { .. }) => {
+                HandlerResponseV2::empty(Status::InternalError)
+            }
+            Err(_) => HandlerResponseV2::empty(Status::MalformedRequest),
+        }
+    }
+
     pub async fn execute_v2(&self, request: RequestV2) -> HandlerResponseV2 {
         match request.payload {
             RequestPayloadV2::TopologyQuery { .. } => {
@@ -500,10 +548,14 @@ impl ReplicatedShardRequestHandler {
                     HandlerResponseV2::empty(Status::ClosedOrUnavailable)
                 }
             }
+            RequestPayloadV2::ShardScan(query) => {
+                self.execute_shard_scan_v2(request.shard_id, request.token, query)
+                    .await
+            }
             RequestPayloadV2::Data(op) => {
                 self.execute_data_v2(request.shard_id, request.token, op)
                     .await
-            }
+                }
         }
     }
 }
@@ -524,7 +576,7 @@ impl RequestHandlerV2 for ReplicatedShardRequestHandler {
     async fn handle_v2(&self, request: RequestV2) -> HandlerResponseV2 {
         let read = match &request.payload {
             RequestPayloadV2::Data(op) => op.is_read_only(),
-            RequestPayloadV2::TopologyQuery { .. } => true,
+            RequestPayloadV2::TopologyQuery { .. } | RequestPayloadV2::ShardScan(_) => true,
         };
         self.metrics.request_started(read);
         let response = self.execute_v2(request).await;
@@ -954,6 +1006,74 @@ impl RequestHandlerV2 for PlacementNodeDataPlaneHandler {
                         HandlerResponseV2::empty(Status::ClosedOrUnavailable)
                     }
                 };
+            }
+            RequestPayloadV2::ShardScan(query) => {
+                let limits = crate::data_plane::CodecLimitsV2::default();
+                if request.shard_id > crate::data_plane::MAX_SHARD_ID {
+                    self.ingress_metrics
+                        .wrong_shard_rejections
+                        .fetch_add(1, Ordering::Relaxed);
+                    return HandlerResponseV2::empty(Status::WrongShard);
+                }
+                if crate::data_plane::validate_shard_scan_query(request.token, &query, limits)
+                    .is_err()
+                {
+                    self.ingress_metrics
+                        .malformed_requests
+                        .fetch_add(1, Ordering::Relaxed);
+                    return HandlerResponseV2::empty(Status::MalformedRequest);
+                }
+                self.ingress_metrics
+                    .data_requests
+                    .fetch_add(1, Ordering::Relaxed);
+                let Some(state) = self.committed_catalog_state().await else {
+                    self.redirect_metrics
+                        .record(RedirectCause::NoCommittedPlacement);
+                    self.ingress_metrics
+                        .unavailable_responses
+                        .fetch_add(1, Ordering::Relaxed);
+                    return HandlerResponseV2::empty(Status::ClosedOrUnavailable);
+                };
+                match CommittedRouteResolver::decide(
+                    self.serving_node_id,
+                    Some(&state),
+                    request.shard_id,
+                ) {
+                    RouteDecision::Unavailable => {
+                        self.redirect_metrics
+                            .record(RedirectCause::NoCommittedPlacement);
+                        self.ingress_metrics
+                            .unavailable_responses
+                            .fetch_add(1, Ordering::Relaxed);
+                        return HandlerResponseV2::empty(Status::ClosedOrUnavailable);
+                    }
+                    RouteDecision::Redirect(mut redirect) => {
+                        self.redirect_metrics
+                            .record(RedirectCause::NotCommittedVoter);
+                        self.ingress_metrics
+                            .not_committed_voter_redirects
+                            .fetch_add(1, Ordering::Relaxed);
+                        redirect.endpoint_hint = redirect
+                            .leader_hint
+                            .and_then(|id| self.data_endpoints.get(&id).cloned());
+                        return HandlerResponseV2::redirect(redirect);
+                    }
+                    RouteDecision::Local { .. } => {}
+                }
+                let Some(handler) = self.shard_handlers.get(&request.shard_id) else {
+                    self.ingress_metrics
+                        .unavailable_responses
+                        .fetch_add(1, Ordering::Relaxed);
+                    return HandlerResponseV2::empty(Status::ClosedOrUnavailable);
+                };
+                return handler
+                    .handle_v2(RequestV2 {
+                        request_id: request.request_id,
+                        shard_id: request.shard_id,
+                        token: None,
+                        payload: RequestPayloadV2::ShardScan(query),
+                    })
+                    .await;
             }
             RequestPayloadV2::Data(op) => op,
         };

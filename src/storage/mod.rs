@@ -1,5 +1,6 @@
 pub mod btree_store;
 pub mod mvcc;
+pub mod ordered_index;
 pub mod shard_engine;
 pub mod shard_store;
 
@@ -9,6 +10,11 @@ pub use crate::data_model::{
 };
 pub use btree_store::BTreeStore;
 pub use mvcc::Mvcc;
+pub use ordered_index::{
+    run_ordered_index_bench, CompactBTreeSeqlockIndex, ConcurrentSkipListSeqlockIndex,
+    OrderedIndexBenchReport, OrderedIndexBenchRow, OrderedIndexMetrics, OrderedScanItem,
+    OrderedShardIndex, OrderedValueEntry, OrderedWriteOp,
+};
 pub use shard_engine::{
     shard_for_key, Mutation, ShardBatch, ShardEngine, ShardEngineError, ShardEngineResult, ShardId,
     ShardMetrics, LOGICAL_SHARD_COUNT,

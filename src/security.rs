@@ -777,7 +777,9 @@ impl AuthConfig {
     /// Required role for a Compact Data Plane v2 [`RequestPayloadV2`].
     pub const fn role_for_v2_payload(payload: &RequestPayloadV2) -> PrincipalRole {
         match payload {
-            RequestPayloadV2::TopologyQuery { .. } => PrincipalRole::ReadOnly,
+            RequestPayloadV2::TopologyQuery { .. } | RequestPayloadV2::ShardScan(_) => {
+                PrincipalRole::ReadOnly
+            }
             RequestPayloadV2::Data(cmd) => Self::role_for_data_command(cmd),
         }
     }

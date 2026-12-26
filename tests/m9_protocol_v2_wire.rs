@@ -894,11 +894,20 @@ fn response_v2_invalid_flags_invalid_status_and_payload_kind() {
         Err(CodecError::InvalidStatus(11))
     );
 
+    let mut bad_pair = wire.clone();
+    bad_pair[FRAME_PREFIX_LEN + 12] = 5;
+    assert_eq!(
+        decode_response_v2(&bad_pair, default_v2()),
+        Err(CodecError::InvalidResponseShape(
+            "response payload_kind is incompatible with status"
+        ))
+    );
+
     let mut bad_kind = wire;
-    bad_kind[FRAME_PREFIX_LEN + 12] = 5;
+    bad_kind[FRAME_PREFIX_LEN + 12] = 6;
     assert_eq!(
         decode_response_v2(&bad_kind, default_v2()),
-        Err(CodecError::InvalidPayloadKind(5))
+        Err(CodecError::InvalidPayloadKind(6))
     );
 }
 

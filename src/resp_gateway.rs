@@ -1530,6 +1530,278 @@ async fn dispatch_command(
                 ExecOutcome::InfraErr(msg) => write_error(out, &msg),
             }
         }
+        b"SCAN" => {
+            if args.len() < 2 {
+                write_error(out, "ERR wrong number of arguments for 'scan' command");
+                return;
+            }
+            if config.require_auth {
+                if let Err(msg) = require_role(config, session, PrincipalRole::ReadOnly) {
+                    write_error(out, msg);
+                    return;
+                }
+            }
+            let limits = crate::data_plane::CodecLimitsV2::default();
+            let (mut shard_id, mut start_key) =
+                match parse_resp_scan_cursor(args[1], limits.base.max_key) {
+                    Ok(c) => c,
+                    Err(msg) => {
+                        write_error(out, msg);
+                        return;
+                    }
+                };
+            let mut pattern: Option<&[u8]> = None;
+            let mut count: usize = 10;
+            let mut type_filter: Option<ValueType> = None;
+            let mut i = 2;
+            while i < args.len() {
+                let mut opt_buf = [0u8; 32];
+                let opt = to_upper_cmd(args[i], &mut opt_buf);
+                match opt {
+                    b"MATCH" => {
+                        if i + 1 >= args.len() {
+                            write_error(out, "ERR syntax error");
+                            return;
+                        }
+                        if args[i + 1].len() > limits.base.max_key {
+                            write_error(out, "ERR match pattern too large");
+                            return;
+                        }
+                        pattern = Some(args[i + 1]);
+                        i += 2;
+                    }
+                    b"COUNT" => {
+                        if i + 1 >= args.len() {
+                            write_error(out, "ERR syntax error");
+                            return;
+                        }
+                        match parse_i64(args[i + 1]) {
+                            Ok(n) if n > 0 && (n as usize) <= limits.max_command_elements => {
+                                count = n as usize;
+                            }
+                            _ => {
+                                write_error(
+                                    out,
+                                    "ERR value is not an integer or out of range",
+                                );
+                                return;
+                            }
+                        }
+                        i += 2;
+                    }
+                    b"TYPE" => {
+                        if i + 1 >= args.len() {
+                            write_error(out, "ERR syntax error");
+                            return;
+                        }
+                        match parse_resp_value_type(args[i + 1]) {
+                            Some(vt) => type_filter = Some(vt),
+                            None => {
+                                write_error(out, "ERR invalid TYPE filter");
+                                return;
+                            }
+                        }
+                        i += 2;
+                    }
+                    _ => {
+                        write_error(out, "ERR syntax error");
+                        return;
+                    }
+                }
+            }
+            let mut keys_out: Vec<Vec<u8>> = Vec::with_capacity(count.min(256));
+            let mut next_cursor = "0".to_string();
+            let batch_limit = (count.max(16)).min(limits.max_command_elements) as u32;
+            let mut shards_visited = 0usize;
+            const MAX_SHARDS_PER_SCAN: usize = 64;
+            while shard_id < crate::storage::LOGICAL_SHARD_COUNT {
+                let q = crate::data_plane::ShardScanQuery {
+                    start_key: start_key.clone(),
+                    end_key: None,
+                    prefix: None,
+                    limit: batch_limit,
+                    include_values: false,
+                };
+                let page = match exec_shard_scan(shard_id, q, backend, req_seq).await {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        write_error(out, &msg);
+                        return;
+                    }
+                };
+                let mut stopped_mid_page = false;
+                for (idx, entry) in page.entries.iter().enumerate() {
+                    let type_ok = type_filter.is_none_or(|ft| entry.value_type == ft);
+                    let match_ok = pattern.is_none_or(|pat| glob_match_iterative(pat, &entry.key));
+                    if type_ok && match_ok {
+                        keys_out.push(entry.key.clone());
+                        if keys_out.len() >= count {
+                            if let Some(next_e) = page.entries.get(idx + 1) {
+                                next_cursor = format_resp_scan_cursor(shard_id, &next_e.key);
+                            } else if let Some(ref cur) = page.next_start_key {
+                                next_cursor = format_resp_scan_cursor(shard_id, cur);
+                            } else if shard_id + 1 < crate::storage::LOGICAL_SHARD_COUNT {
+                                next_cursor = format_resp_scan_cursor(shard_id + 1, &[]);
+                            }
+                            stopped_mid_page = true;
+                            break;
+                        }
+                    }
+                }
+                if stopped_mid_page {
+                    break;
+                }
+                if let Some(next_k) = page.next_start_key {
+                    start_key = next_k;
+                    // Bounded work per call: return progress cursor if we hit page cap with filters active.
+                    next_cursor = format_resp_scan_cursor(shard_id, &start_key);
+                    break;
+                }
+                shard_id += 1;
+                start_key.clear();
+                shards_visited += 1;
+                if shards_visited >= MAX_SHARDS_PER_SCAN
+                    && shard_id < crate::storage::LOGICAL_SHARD_COUNT
+                {
+                    next_cursor = format_resp_scan_cursor(shard_id, &[]);
+                    break;
+                }
+            }
+            write_array_header(out, 2, itoa_buf);
+            write_bulk(out, next_cursor.as_bytes(), itoa_buf);
+            write_array_header(out, keys_out.len(), itoa_buf);
+            for k in &keys_out {
+                write_bulk(out, k, itoa_buf);
+            }
+        }
+        b"HKV.SCAN" => {
+            if args.len() < 3 {
+                write_error(out, "ERR wrong number of arguments for 'hkv.scan' command");
+                return;
+            }
+            if config.require_auth {
+                if let Err(msg) = require_role(config, session, PrincipalRole::ReadOnly) {
+                    write_error(out, msg);
+                    return;
+                }
+            }
+            let limits = crate::data_plane::CodecLimitsV2::default();
+            let start_key = args[1].to_vec();
+            let end_key = if args[2].is_empty() {
+                None
+            } else {
+                Some(args[2].to_vec())
+            };
+            let mut prefix: Option<Vec<u8>> = None;
+            let mut limit: u32 = 100;
+            let mut include_values = false;
+            let mut shard_filter: Option<u16> = None;
+            let mut i = 3;
+            while i < args.len() {
+                let mut opt_buf = [0u8; 32];
+                let opt = to_upper_cmd(args[i], &mut opt_buf);
+                match opt {
+                    b"PREFIX" => {
+                        if i + 1 >= args.len() {
+                            write_error(out, "ERR syntax error");
+                            return;
+                        }
+                        prefix = Some(args[i + 1].to_vec());
+                        i += 2;
+                    }
+                    b"LIMIT" => {
+                        if i + 1 >= args.len() {
+                            write_error(out, "ERR syntax error");
+                            return;
+                        }
+                        match parse_i64(args[i + 1]) {
+                            Ok(n) if n > 0 && (n as usize) <= limits.max_command_elements => {
+                                limit = n as u32;
+                            }
+                            _ => {
+                                write_error(
+                                    out,
+                                    "ERR value is not an integer or out of range",
+                                );
+                                return;
+                            }
+                        }
+                        i += 2;
+                    }
+                    b"WITHVALUES" => {
+                        include_values = true;
+                        i += 1;
+                    }
+                    b"SHARD" => {
+                        if i + 1 >= args.len() {
+                            write_error(out, "ERR syntax error");
+                            return;
+                        }
+                        match parse_i64(args[i + 1]) {
+                            Ok(n) if (0..=crate::data_plane::MAX_SHARD_ID as i64).contains(&n) => {
+                                shard_filter = Some(n as u16);
+                            }
+                            _ => {
+                                write_error(out, "ERR shard id out of range (0..=1023)");
+                                return;
+                            }
+                        }
+                        i += 2;
+                    }
+                    _ => {
+                        write_error(out, "ERR syntax error");
+                        return;
+                    }
+                }
+            }
+            let query = crate::data_plane::ShardScanQuery {
+                start_key,
+                end_key,
+                prefix,
+                limit,
+                include_values,
+            };
+            if let Err(err) = crate::data_plane::validate_shard_scan_query(None, &query, limits) {
+                write_error(out, &format!("ERR invalid scan query: {err:?}"));
+                return;
+            }
+            let page = match shard_filter {
+                Some(sid) => exec_shard_scan(sid, query, backend, req_seq).await,
+                None => exec_scan_all(query, backend, req_seq).await,
+            };
+            match page {
+                Ok(page) => {
+                    write_array_header(out, 2, itoa_buf);
+                    write_array_header(out, page.entries.len(), itoa_buf);
+                    for entry in &page.entries {
+                        let vt_str = match entry.value_type {
+                            ValueType::Bytes => "bytes",
+                            ValueType::Int64 => "int64",
+                            ValueType::Hash => "hash",
+                            ValueType::List => "list",
+                            ValueType::Set => "set",
+                            ValueType::ZSet => "zset",
+                        };
+                        let tuple_len = if include_values { 4 } else { 3 };
+                        write_array_header(out, tuple_len, itoa_buf);
+                        write_bulk(out, &entry.key, itoa_buf);
+                        write_bulk(out, vt_str.as_bytes(), itoa_buf);
+                        write_int(out, entry.version as i64, itoa_buf);
+                        if include_values {
+                            match &entry.value {
+                                Some(v) => write_bulk(out, v, itoa_buf),
+                                None => write_null(out, session.proto),
+                            }
+                        }
+                    }
+                    match &page.next_start_key {
+                        Some(k) => write_bulk(out, k, itoa_buf),
+                        None => write_null(out, session.proto),
+                    }
+                }
+                Err(msg) => write_error(out, &msg),
+            }
+        }
         b"MGET" => {
             if args.len() < 2 {
                 write_error(out, "ERR wrong number of arguments for 'mget' command");
@@ -2637,6 +2909,272 @@ fn build_slot_ranges(
         out.push((start, end, resolved_ep, id));
     }
     out
+}
+
+fn format_resp_scan_cursor(shard_id: u16, resume_key: &[u8]) -> String {
+    let mut out = String::with_capacity(6 + resume_key.len() * 2);
+    use std::fmt::Write as _;
+    let _ = write!(&mut out, "{shard_id}:");
+    for b in resume_key {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn parse_resp_scan_cursor(raw: &[u8], max_key: usize) -> Result<(u16, Vec<u8>), &'static str> {
+    if raw == b"0" {
+        return Ok((0, Vec::new()));
+    }
+    let s = std::str::from_utf8(raw).map_err(|_| "ERR invalid cursor")?;
+    let (sid_str, hex_str) = s.split_once(':').ok_or("ERR invalid cursor")?;
+    let sid = sid_str.parse::<u16>().map_err(|_| "ERR invalid cursor")?;
+    if sid > crate::data_plane::MAX_SHARD_ID {
+        return Err("ERR invalid cursor");
+    }
+    if hex_str.len() > max_key.saturating_mul(2) || hex_str.len() % 2 != 0 {
+        return Err("ERR invalid cursor");
+    }
+    let bytes = hex_str.as_bytes();
+    let mut key = Vec::with_capacity(bytes.len() / 2);
+    let hex_val = |c: u8| -> Result<u8, &'static str> {
+        match c {
+            b'0'..=b'9' => Ok(c - b'0'),
+            b'a'..=b'f' => Ok(c - b'a' + 10),
+            b'A'..=b'F' => Ok(c - b'A' + 10),
+            _ => Err("ERR invalid cursor"),
+        }
+    };
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let hi = hex_val(bytes[idx])?;
+        let lo = hex_val(bytes[idx + 1])?;
+        key.push((hi << 4) | lo);
+        idx += 2;
+    }
+    Ok((sid, key))
+}
+
+fn parse_resp_value_type(raw: &[u8]) -> Option<ValueType> {
+    let mut buf = [0u8; 32];
+    match to_upper_cmd(raw, &mut buf) {
+        b"STRING" | b"BYTES" => Some(ValueType::Bytes),
+        b"INT64" => Some(ValueType::Int64),
+        b"HASH" => Some(ValueType::Hash),
+        b"LIST" => Some(ValueType::List),
+        b"SET" => Some(ValueType::Set),
+        b"ZSET" => Some(ValueType::ZSet),
+        _ => None,
+    }
+}
+
+/// Bounded iterative (non-recursive) Redis-style glob matcher supporting
+/// `*`, `?`, `[...]` (with `^`/`!` negation and `a-z` ranges), and `\`.
+fn glob_match_iterative(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < text.len() {
+        if pi < pattern.len() && pattern[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+            continue;
+        }
+        if pi < pattern.len() {
+            if let Some((matched, next_pi)) = match_glob_atom(pattern, pi, text[ti]) {
+                if matched {
+                    pi = next_pi;
+                    ti += 1;
+                    continue;
+                }
+            } else {
+                // Malformed bracket class fails closed.
+                return false;
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+fn match_glob_atom(pattern: &[u8], pi: usize, ch: u8) -> Option<(bool, usize)> {
+    match pattern[pi] {
+        b'?' => Some((true, pi + 1)),
+        b'\\' => {
+            let next = pattern.get(pi + 1)?;
+            Some((*next == ch, pi + 2))
+        }
+        b'[' => {
+            let mut j = pi + 1;
+            if j >= pattern.len() {
+                return None;
+            }
+            let negated = pattern[j] == b'^' || pattern[j] == b'!';
+            if negated {
+                j += 1;
+            }
+            let mut matched = false;
+            let mut closed = false;
+            while j < pattern.len() {
+                if pattern[j] == b']' {
+                    j += 1;
+                    closed = true;
+                    break;
+                }
+                let start_c = if pattern[j] == b'\\' && j + 1 < pattern.len() {
+                    j += 1;
+                    pattern[j]
+                } else {
+                    pattern[j]
+                };
+                if j + 2 < pattern.len() && pattern[j + 1] == b'-' && pattern[j + 2] != b']' {
+                    let end_c = pattern[j + 2];
+                    if ch >= start_c && ch <= end_c {
+                        matched = true;
+                    }
+                    j += 3;
+                } else {
+                    if ch == start_c {
+                        matched = true;
+                    }
+                    j += 1;
+                }
+            }
+            if !closed {
+                return None;
+            }
+            Some((if negated { !matched } else { matched }, j))
+        }
+        lit => Some((lit == ch, pi + 1)),
+    }
+}
+
+async fn exec_shard_scan(
+    shard_id: u16,
+    query: crate::data_plane::ShardScanQuery,
+    backend: &RespBackend,
+    req_seq: &AtomicU64,
+) -> Result<crate::data_plane::ShardScanPage, String> {
+    let limits = crate::data_plane::CodecLimitsV2::default();
+    match backend {
+        RespBackend::Store { store, clock, .. } => {
+            let now_ms = clock.now_ms();
+            match store.try_scan_shard_at(shard_id, now_ms, query, limits).await {
+                Ok(Ok(page)) => Ok(page),
+                Ok(Err(e)) => Err(format!("ERR scan error: {e:?}")),
+                Err(e) => Err(format!("ERR storage error: {e:?}")),
+            }
+        }
+        RespBackend::Handler { handler, .. } => {
+            let req_id = req_seq.fetch_add(1, Ordering::Relaxed);
+            let resp = handler
+                .handle_v2(RequestV2 {
+                    request_id: req_id,
+                    shard_id,
+                    token: None,
+                    payload: RequestPayloadV2::ShardScan(query),
+                })
+                .await;
+            match (resp.status, resp.payload) {
+                (Status::Ok, ResponsePayloadV2::ShardScan(page)) => Ok(page),
+                (status, _) => Err(format!("ERR backend status: {status:?}")),
+            }
+        }
+        RespBackend::Client { client, .. } => client
+            .scan_shard(shard_id, query)
+            .await
+            .map_err(|e| format!("ERR proxy error: {e}")),
+    }
+}
+
+async fn exec_scan_all(
+    query: crate::data_plane::ShardScanQuery,
+    backend: &RespBackend,
+    req_seq: &AtomicU64,
+) -> Result<crate::data_plane::ShardScanPage, String> {
+    if let RespBackend::Client { client, .. } = backend {
+        return client
+            .scan(query)
+            .await
+            .map_err(|e| format!("ERR proxy error: {e}"));
+    }
+    if crate::data_plane::compute_effective_scan_range(
+        &query.start_key,
+        query.end_key.as_deref(),
+        query.prefix.as_deref(),
+    )
+    .is_none()
+    {
+        return Ok(crate::data_plane::ShardScanPage {
+            entries: Vec::new(),
+            next_start_key: None,
+        });
+    }
+    let mut pages = Vec::new();
+    for shard_id in 0..crate::storage::LOGICAL_SHARD_COUNT {
+        let page = exec_shard_scan(shard_id, query.clone(), backend, req_seq).await?;
+        if !page.entries.is_empty() || page.next_start_key.is_some() {
+            pages.push(page);
+        }
+    }
+    let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(Vec<u8>, usize, usize)>> =
+        std::collections::BinaryHeap::new();
+    let mut earliest_cursor: Option<Vec<u8>> = None;
+    let update_cursor = |cur: &mut Option<Vec<u8>>, cand: &[u8]| {
+        if cur.as_deref().is_none_or(|c| cand < c) {
+            *cur = Some(cand.to_vec());
+        }
+    };
+    for (p_idx, page) in pages.iter().enumerate() {
+        if let Some(first) = page.entries.first() {
+            heap.push(std::cmp::Reverse((first.key.clone(), p_idx, 0)));
+        } else if let Some(ref next) = page.next_start_key {
+            update_cursor(&mut earliest_cursor, next);
+        }
+    }
+    let limit = query.limit as usize;
+    let mut entries = Vec::with_capacity(limit.min(256));
+    let mut next_start_key = None;
+    while let Some(std::cmp::Reverse((key, p_idx, e_idx))) = heap.pop() {
+        if earliest_cursor
+            .as_deref()
+            .is_some_and(|c| c <= key.as_slice())
+        {
+            next_start_key = earliest_cursor.take();
+            break;
+        }
+        if entries.len() == limit {
+            next_start_key = Some(key);
+            break;
+        }
+        entries.push(pages[p_idx].entries[e_idx].clone());
+        let next_idx = e_idx + 1;
+        if let Some(next_entry) = pages[p_idx].entries.get(next_idx) {
+            heap.push(std::cmp::Reverse((
+                next_entry.key.clone(),
+                p_idx,
+                next_idx,
+            )));
+        } else if let Some(ref next_cur) = pages[p_idx].next_start_key {
+            update_cursor(&mut earliest_cursor, next_cur);
+        }
+    }
+    if next_start_key.is_none() {
+        next_start_key = earliest_cursor;
+    }
+    Ok(crate::data_plane::ShardScanPage {
+        entries,
+        next_start_key,
+    })
 }
 
 /// Helper to parse a `ScoreBound` if needed by callers extending RESP range ops.

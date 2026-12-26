@@ -43,8 +43,8 @@ use crate::cluster::actor::consensus::{
 use crate::cluster::actor::coordinator_actor::{AsyncReplicationBatcher, FxBuildHasher};
 use crate::cluster::actor::messages::{
     ActorClusterMetrics, BatchedReplicaEntryWire, ClusterWireMessage, ClusterWireReply,
-    LeaseRenewReplyWire, PrimaryReadLeaseReplyWire, ReplicaAckWire, ReplicaEntryReadWire,
-    ShardFenceReplyWire, SlotAcceptReplyWire,
+    LeaseRenewReplyWire, PrimaryReadLeaseReplyWire, PrimaryShardScanReplyWire, ReplicaAckWire,
+    ReplicaEntryReadWire, ShardFenceReplyWire, SlotAcceptReplyWire,
 };
 use crate::cluster::actor::persistence::{
     shard_persistence_id, ShardDurableSnapshot, ShardWalEvent,
@@ -57,6 +57,10 @@ use crate::cluster::types::ClusterNodeId;
 use crate::data_model::{
     Clock, DataCommand, DataError, DataResponse, DedupLookup, EntryRecord, IdempotencyToken,
     ProposalClock, ShardData,
+};
+use crate::data_plane::{
+    compute_effective_scan_range, encode_response_v2, scan_shard_data_at, CodecError,
+    CodecLimitsV2, ResponsePayloadV2, ResponseV2, ShardScanPage, ShardScanQuery, Status,
 };
 use crate::storage::shard_for_key;
 
@@ -700,6 +704,98 @@ impl ShardReadFastView {
         Some(outcome)
     }
 
+    /// Execute a 0-RTT Bodega-leased linearizable range scan strictly when the
+    /// shard view is eligible, clean, non-persisting, seqlock-even, and inside
+    /// its monotonic lease window both before and after reading.
+    /// Callers MUST verify `ReadLeaseScope::SameRegion` before invoking.
+    pub fn try_scan(
+        &self,
+        expected_epoch: u64,
+        clock: &dyn Clock,
+        query: &ShardScanQuery,
+        limits: CodecLimitsV2,
+    ) -> Option<Result<ShardScanPage, CodecError>> {
+        if !self.eligible.load(Ordering::Acquire) {
+            return None;
+        }
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 & 1 != 0
+            || self.epoch.load(Ordering::Acquire) != expected_epoch
+            || self.dirty_count.load(Ordering::Acquire) != 0
+            || self.inflight_persist_ops.load(Ordering::Acquire) != 0
+        {
+            return None;
+        }
+        let now_ms = self.monotonic_now_ms();
+        if now_ms >= self.valid_until_ms.load(Ordering::Acquire) {
+            return None;
+        }
+        let outer = self.data.try_read().ok()?;
+        let arc = outer.as_ref()?;
+        let data = arc.try_read().ok()?;
+        if self.seq.load(Ordering::Acquire) != s1
+            || !self.eligible.load(Ordering::Acquire)
+            || self.epoch.load(Ordering::Acquire) != expected_epoch
+            || self.dirty_count.load(Ordering::Acquire) != 0
+            || self.inflight_persist_ops.load(Ordering::Acquire) != 0
+            || now_ms >= self.valid_until_ms.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let ts_ms = clock
+            .now_ms()
+            .max(data.logical_clock_ms)
+            .max(self.hlc_floor_ms.load(Ordering::Acquire));
+        let outcome = scan_shard_data_at(&data, ts_ms, query, limits);
+        drop(data);
+        drop(outer);
+        if self.seq.load(Ordering::Acquire) != s1
+            || !self.eligible.load(Ordering::Acquire)
+            || self.epoch.load(Ordering::Acquire) != expected_epoch
+            || self.dirty_count.load(Ordering::Acquire) != 0
+            || self.inflight_persist_ops.load(Ordering::Acquire) != 0
+            || self.monotonic_now_ms() >= self.valid_until_ms.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        Some(outcome)
+    }
+
+    /// Execute a `ReadConsistency::LocalOne` range scan directly from the
+    /// mirrored snapshot, skipping Bodega lease deadline checks while retaining
+    /// `has_snapshot`, even/matching seqlock safety, and TTL filtering.
+    pub fn try_scan_local_one(
+        &self,
+        clock: &dyn Clock,
+        query: &ShardScanQuery,
+        limits: CodecLimitsV2,
+    ) -> Option<Result<ShardScanPage, CodecError>> {
+        if !self.has_snapshot.load(Ordering::Acquire) {
+            return None;
+        }
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            return None;
+        }
+        let outer = self.data.try_read().ok()?;
+        let arc = outer.as_ref()?;
+        let data = arc.try_read().ok()?;
+        if self.seq.load(Ordering::Acquire) != s1 || !self.has_snapshot.load(Ordering::Acquire) {
+            return None;
+        }
+        let ts_ms = clock
+            .now_ms()
+            .max(data.logical_clock_ms)
+            .max(self.hlc_floor_ms.load(Ordering::Acquire));
+        let outcome = scan_shard_data_at(&data, ts_ms, query, limits);
+        drop(data);
+        drop(outer);
+        if self.seq.load(Ordering::Acquire) != s1 || !self.has_snapshot.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(outcome)
+    }
+
     /// Zero-allocation linearizable Bytes GET directly into `out` (appending).
     /// Returns `Some(true)` if live bytes appended, `Some(false)` if missing/expired,
     /// or `None` to fall back cleanly (lease invalid, dirty, WrongType, or contention).
@@ -963,6 +1059,17 @@ pub enum ShardReplicaCommand {
         replication: ReplicationConfig,
         reply_to: ReplyTo<PrimaryReadLeaseReplyWire>,
     },
+    /// Handle a 1-RTT linearizable shard range scan on the fenced primary,
+    /// holding while any dirty key overlaps `[effective_start .. effective_end)`.
+    HandlePrimaryShardScan {
+        epoch: u64,
+        as_of_ts_ms: u64,
+        query: ShardScanQuery,
+        limits: CodecLimitsV2,
+        siblings: Vec<SiblingReplica>,
+        replication: ReplicationConfig,
+        reply_to: ReplyTo<PrimaryShardScanReplyWire>,
+    },
     /// Internal callback from a sibling during LWW quorum writes.
     WriteAcked {
         op_seq: u64,
@@ -1122,6 +1229,14 @@ enum PendingPrimaryAction {
         deadline: Instant,
         reply_to: ReplyTo<PrimaryReadLeaseReplyWire>,
     },
+    PrimaryShardScan {
+        as_of_ts_ms: u64,
+        query: ShardScanQuery,
+        limits: CodecLimitsV2,
+        replication: ReplicationConfig,
+        deadline: Instant,
+        reply_to: ReplyTo<PrimaryShardScanReplyWire>,
+    },
 }
 
 impl PendingPrimaryAction {
@@ -1129,7 +1244,8 @@ impl PendingPrimaryAction {
         match self {
             Self::Write { deadline, .. }
             | Self::LocalRead { deadline, .. }
-            | Self::RemoteReadLease { deadline, .. } => *deadline,
+            | Self::RemoteReadLease { deadline, .. }
+            | Self::PrimaryShardScan { deadline, .. } => *deadline,
         }
     }
 
@@ -1137,7 +1253,8 @@ impl PendingPrimaryAction {
         match self {
             Self::Write { replication, .. }
             | Self::LocalRead { replication, .. }
-            | Self::RemoteReadLease { replication, .. } => replication.replication_factor.max(1),
+            | Self::RemoteReadLease { replication, .. }
+            | Self::PrimaryShardScan { replication, .. } => replication.replication_factor.max(1),
         }
         .max(default_rf.min(1))
     }
@@ -1160,7 +1277,77 @@ impl PendingPrimaryAction {
                     sync_snapshot_bincode: Vec::new(),
                 });
             }
+            Self::PrimaryShardScan { reply_to, .. } => {
+                reply_to.reply(PrimaryShardScanReplyWire {
+                    shard_id: 0,
+                    ok: false,
+                    timed_out: true,
+                    response_frame: Vec::new(),
+                });
+            }
         }
+    }
+}
+
+struct HeldRangeScan {
+    effective_start: Vec<u8>,
+    effective_end: Option<Vec<u8>>,
+    query: ShardScanQuery,
+    limits: CodecLimitsV2,
+    as_of_ts_ms: u64,
+    deadline: Instant,
+    reply_to: ReplyTo<PrimaryShardScanReplyWire>,
+}
+
+fn range_overlaps_dirty(
+    dirty: &BTreeMap<Vec<u8>, BTreeSet<u64>>,
+    effective_start: &[u8],
+    effective_end: Option<&[u8]>,
+) -> bool {
+    let end_bound = match effective_end {
+        Some(e) => std::ops::Bound::Excluded(e),
+        None => std::ops::Bound::Unbounded,
+    };
+    dirty
+        .range::<[u8], _>((std::ops::Bound::Included(effective_start), end_bound))
+        .next()
+        .is_some()
+}
+
+fn reply_primary_shard_scan(
+    shard_id: u16,
+    outcome: Result<ShardScanPage, CodecError>,
+    limits: CodecLimitsV2,
+    reply_to: ReplyTo<PrimaryShardScanReplyWire>,
+) {
+    match outcome {
+        Ok(page) => match encode_response_v2(
+            &ResponseV2 {
+                request_id: 1,
+                status: Status::Ok,
+                payload: ResponsePayloadV2::ShardScan(page),
+            },
+            limits,
+        ) {
+            Ok(response_frame) => reply_to.reply(PrimaryShardScanReplyWire {
+                shard_id,
+                ok: true,
+                timed_out: false,
+                response_frame,
+            }),
+            Err(_) => reply_to.reply(PrimaryShardScanReplyWire {
+                shard_id,
+                ok: false,
+                timed_out: false,
+                response_frame: Vec::new(),
+            }),
+        },
+        Err(_) => reply_to.reply(PrimaryShardScanReplyWire {
+            shard_id,
+            ok: false,
+            timed_out: false,
+            response_frame: Vec::new(),
+        }),
     }
 }
 
@@ -1898,6 +2085,7 @@ struct ShardEphemeralRuntime {
     ack_sent_instants: BTreeMap<u64, Instant>,
     pending_backup_read_rpcs: BTreeMap<u64, PendingBackupReadRpc>,
     held_reads: BTreeMap<Vec<u8>, Vec<HeldLocalRead>>,
+    held_range_scans: Vec<HeldRangeScan>,
     passivate_requested: bool,
 }
 
@@ -1933,6 +2121,7 @@ impl ShardEphemeralRuntime {
             ack_sent_instants: BTreeMap::new(),
             pending_backup_read_rpcs: BTreeMap::new(),
             held_reads: BTreeMap::new(),
+            held_range_scans: Vec::new(),
             passivate_requested: false,
         }
     }
@@ -2072,6 +2261,14 @@ impl ShardEphemeralRuntime {
             });
         }
         self.primary_dirty_keys.clear();
+        for h in std::mem::take(&mut self.held_range_scans) {
+            h.reply_to.reply(PrimaryShardScanReplyWire {
+                shard_id: 0,
+                ok: false,
+                timed_out: true,
+                response_frame: Vec::new(),
+            });
+        }
         let queued = std::mem::take(&mut self.per_key_write_queue);
         for (_, mut q) in queued {
             while let Some(w) = q.pop_front() {
@@ -2093,6 +2290,7 @@ impl ShardEphemeralRuntime {
             && self.per_key_write_queue.is_empty()
             && self.pending_backup_read_rpcs.is_empty()
             && self.held_reads.is_empty()
+            && self.held_range_scans.is_empty()
             && self.backup_dirty_slots.is_empty()
             && self.fence_guard_until.is_none_or(|u| u <= now)
             && self.reconfig_guard_until.is_none_or(|u| u <= now)
@@ -2137,6 +2335,9 @@ impl ShardEphemeralRuntime {
             for h in holds {
                 consider(h.hold_until.min(h.deadline));
             }
+        }
+        for h in &self.held_range_scans {
+            consider(h.deadline);
         }
         for rpc in self.pending_backup_read_rpcs.values() {
             consider(rpc.deadline);
@@ -2260,6 +2461,92 @@ impl ShardReplicaActor {
         }
         self.arm_next_deadline_timer(context, rt);
         effect
+    }
+
+    fn answer_ready_held_range_scans(
+        shard_id: u16,
+        metrics: &ActorClusterMetrics,
+        state: &ShardDurableState,
+        rt: &mut ShardEphemeralRuntime,
+    ) {
+        if rt.held_range_scans.is_empty() {
+            return;
+        }
+        let held = std::mem::take(&mut rt.held_range_scans);
+        let mut keep = Vec::new();
+        for h in held {
+            if range_overlaps_dirty(
+                &rt.primary_dirty_keys,
+                &h.effective_start,
+                h.effective_end.as_deref(),
+            ) {
+                keep.push(h);
+                continue;
+            }
+            let effective_ts = state
+                .data()
+                .logical_clock_ms
+                .max(h.as_of_ts_ms)
+                .max(rt.hlc.last_stamped_ms());
+            let _ = rt.hlc.observe_floor(effective_ts);
+            let outcome = scan_shard_data_at(&state.data(), effective_ts, &h.query, h.limits);
+            // Strictly do NOT increment local_lease_reads_total for held/primary ShardScan replies.
+            metrics
+                .quorum_reads_completed
+                .fetch_add(1, Ordering::Relaxed);
+            reply_primary_shard_scan(shard_id, outcome, h.limits, h.reply_to);
+        }
+        rt.held_range_scans = keep;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_primary_shard_scan(
+        &self,
+        context: &ActorContext<Hosted<ShardReplicaCommand>, Timed, Unstashed>,
+        state: &ShardDurableState,
+        rt: &mut ShardEphemeralRuntime,
+        as_of_ts_ms: u64,
+        query: ShardScanQuery,
+        limits: CodecLimitsV2,
+        deadline: Instant,
+        reply_to: ReplyTo<PrimaryShardScanReplyWire>,
+    ) {
+        let ts_ms = rt
+            .hlc
+            .stamp(self.clock.as_ref(), state.data().logical_clock_ms)
+            .max(as_of_ts_ms);
+        if let Some((effective_start, effective_end)) = compute_effective_scan_range(
+            &query.start_key,
+            query.end_key.as_deref(),
+            query.prefix.as_deref(),
+        ) {
+            if range_overlaps_dirty(
+                &rt.primary_dirty_keys,
+                &effective_start,
+                effective_end.as_deref(),
+            ) {
+                self.metrics
+                    .held_reads_total
+                    .fetch_add(1, Ordering::Relaxed);
+                rt.held_range_scans.push(HeldRangeScan {
+                    effective_start,
+                    effective_end,
+                    query,
+                    limits,
+                    as_of_ts_ms: ts_ms,
+                    deadline,
+                    reply_to,
+                });
+                self.arm_next_deadline_timer(context, rt);
+                return;
+            }
+        }
+        let outcome = scan_shard_data_at(&state.data(), ts_ms, &query, limits);
+        // Strictly do NOT increment local_lease_reads_total on primary fallback ShardScan.
+        self.metrics
+            .quorum_reads_completed
+            .fetch_add(1, Ordering::Relaxed);
+        reply_primary_shard_scan(self.shard_id, outcome, limits, reply_to);
     }
 
     fn answer_held_reads_for_key_in(
@@ -2769,6 +3056,36 @@ impl ShardReplicaActor {
                         );
                     }
                 }
+                PendingPrimaryAction::PrimaryShardScan {
+                    as_of_ts_ms,
+                    query,
+                    limits,
+                    replication,
+                    deadline,
+                    reply_to,
+                } => {
+                    if rt.primary_lease_until.is_none_or(|u| Instant::now() >= u) {
+                        deferred.push_back(PendingPrimaryAction::PrimaryShardScan {
+                            as_of_ts_ms,
+                            query,
+                            limits,
+                            replication,
+                            deadline,
+                            reply_to,
+                        });
+                    } else {
+                        self.execute_primary_shard_scan(
+                            context,
+                            state,
+                            rt,
+                            as_of_ts_ms,
+                            query,
+                            limits,
+                            deadline,
+                            reply_to,
+                        );
+                    }
+                }
             }
         }
         rt.pending_primary_actions = deferred;
@@ -3254,6 +3571,7 @@ impl ShardReplicaActor {
                     Self::answer_held_reads_for_key_in(
                         shard_id, &metrics, new_state, &mut rt, &slot.key,
                     );
+                    Self::answer_ready_held_range_scans(shard_id, &metrics, new_state, &mut rt);
                 }
                 rt.sync_fast_view(&fast_view, new_state, false, Some(&slot.key));
             }
@@ -3393,6 +3711,7 @@ impl ShardReplicaActor {
                     seqs.remove(&slot.seq);
                     if seqs.is_empty() {
                         rt.primary_dirty_keys.remove(&slot.key);
+                        Self::answer_ready_held_range_scans(self.shard_id, &self.metrics, state, rt);
                     }
                 }
                 self.metrics
@@ -3400,6 +3719,27 @@ impl ShardReplicaActor {
                     .fetch_add(1, Ordering::Relaxed);
                 slot.reply_to.reply(ClusterWireReply::quorum_timeout());
             }
+        }
+
+        if !rt.held_range_scans.is_empty() {
+            let held = std::mem::take(&mut rt.held_range_scans);
+            let mut keep = Vec::new();
+            for h in held {
+                if h.deadline <= now {
+                    self.metrics
+                        .quorum_timeouts_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    h.reply_to.reply(PrimaryShardScanReplyWire {
+                        shard_id: self.shard_id,
+                        ok: false,
+                        timed_out: true,
+                        response_frame: Vec::new(),
+                    });
+                } else {
+                    keep.push(h);
+                }
+            }
+            rt.held_range_scans = keep;
         }
 
         // Escalate or time out held reads whose lease/hold window expired.
@@ -5026,6 +5366,97 @@ impl EventSourced for ShardReplicaActor {
                     key,
                     as_of_ts_ms,
                     op,
+                    deadline,
+                    reply_to,
+                );
+                Effect::none()
+            }
+
+            ShardReplicaCommand::HandlePrimaryShardScan {
+                epoch,
+                as_of_ts_ms,
+                query,
+                limits,
+                siblings,
+                replication,
+                reply_to,
+            } => {
+                let rf = replication.replication_factor.max(1);
+                let timeout = replication
+                    .read_consistency
+                    .timeout()
+                    .unwrap_or(Duration::from_secs(2));
+                let deadline = Instant::now() + timeout;
+                if !has_quorum_capacity(state.reconfig_state.as_ref(), rf, self.node_id, &siblings)
+                {
+                    rt.primary_lease_until = None;
+                    self.fast_view.invalidate();
+                    reply_to.reply(PrimaryShardScanReplyWire {
+                        shard_id: self.shard_id,
+                        ok: false,
+                        timed_out: true,
+                        response_frame: Vec::new(),
+                    });
+                    return Ok(self.maybe_finish_with_passivation(
+                        context,
+                        &mut rt,
+                        Effect::none(),
+                    ));
+                }
+                let needs_fence = rt.primary_fence.is_none() || rt.primary_placement_epoch < epoch;
+                if needs_fence || rt.fence_phase.is_some() {
+                    rt.pending_primary_actions
+                        .push_back(PendingPrimaryAction::PrimaryShardScan {
+                            as_of_ts_ms,
+                            query,
+                            limits,
+                            replication,
+                            deadline,
+                            reply_to,
+                        });
+                    let eff = if rt.fence_phase.is_none() {
+                        self.start_fence(
+                            context,
+                            state,
+                            &mut rt,
+                            epoch,
+                            Ballot::ZERO,
+                            siblings,
+                            rf,
+                            deadline,
+                        )?
+                    } else {
+                        Effect::none()
+                    };
+                    return Ok(self.maybe_finish_with_passivation(context, &mut rt, eff));
+                }
+                if rt.primary_lease_until.is_none_or(|u| Instant::now() >= u) {
+                    let fence = rt.primary_fence.expect("checked fenced");
+                    rt.pending_primary_actions
+                        .push_back(PendingPrimaryAction::PrimaryShardScan {
+                            as_of_ts_ms,
+                            query,
+                            limits,
+                            replication,
+                            deadline,
+                            reply_to,
+                        });
+                    let eff = if rt.lease_renew.is_none() {
+                        self.start_lease_renew(
+                            context, state, &mut rt, fence, epoch, &siblings, rf, deadline,
+                        )?
+                    } else {
+                        Effect::none()
+                    };
+                    return Ok(self.maybe_finish_with_passivation(context, &mut rt, eff));
+                }
+                self.execute_primary_shard_scan(
+                    context,
+                    state,
+                    &mut rt,
+                    as_of_ts_ms,
+                    query,
+                    limits,
                     deadline,
                     reply_to,
                 );

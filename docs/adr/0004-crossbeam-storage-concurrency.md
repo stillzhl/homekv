@@ -1,6 +1,6 @@
 # ADR 0004 — Crossbeam for HomeKV storage concurrency
 
-- Status: Proposed
+- Status: Accepted (with Spec 0019 Addendum below)
 - Scope: M1 shard-owned in-memory engine
 - Tracking issue: #9
 
@@ -200,3 +200,52 @@ It also cleanly separates three optimizations:
 1. Crossbeam bounded queues for mutation dispatch;
 2. Crossbeam SkipMap for safe concurrent/direct read experiments;
 3. lower-level `crossbeam-epoch` custom structures only after profiling proves they are justified.
+
+## Addendum (Spec 0019 — Measured `--release` Ordered Shard Index Microbenchmark)
+
+- Date: 2026-12-26
+- Branch: `feat/spec-0019-range-scan-and-ordered-index`
+- Command: `hkvv1bench --suite ordered-index` (`--release --offline --locked`, `lto = "thin"`, `codegen-units = 1`, `rustc 1.100.0 (0ef1bc386 2026-11-09)`)
+- Parameters: `num_keys = 10_000`, `value_size = 64` (12-byte keys `k:{idx:010}`, `76.0` logical bytes/entry), `ops_per_thread = 50_000`, `seed = 1369948382` (`0x51a7_c0de`)
+- Environment (**non-authoritative shared VM**): Linux x86_64, `4` vCPUs (`INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.10GHz`, 1 thread/core). Run standalone with zero competing background builds/tests. No new `.json` artifact was added under `benchmarks/results/` to preserve the 14 existing digested result files.
+
+### Why In-Tree SWMR Skip-List Instead of `crossbeam-skiplist` / `crossbeam-epoch`
+
+Spec 0019 operates under an offline, zero-new-crate constraint (`Cargo.lock == 330` `[[package]]`, `0` `parking_lot`). Rather than adding external `crossbeam-skiplist` / `crossbeam-epoch` crates, Candidate B (`ConcurrentSkipListSeqlockIndex`, [`src/storage/ordered_index.rs`](../../src/storage/ordered_index.rs)) implements an in-tree `std`-only single-writer / multi-reader skip-list (`MAX_HEIGHT = 20`) with:
+
+- cache-line-aligned `#[repr(align(64))]` odd/even `ShardVersion` seqlock + fail-closed `poisoned: AtomicBool` on writer panic unwind;
+- lock-free `AtomicPtr` bottom-up insert / top-down unlink preserving `node.next[l]` for concurrent traversers;
+- collision-free per-thread registered `ReaderSlot`s (`thread_local!` + re-entrancy `depth` + exit recycling) with a Dekker-fenced retry `loop` in `enter_reader()` (`global_epoch >= 1`);
+- `VecDeque<(u64, RetiredItem)>` post-unlink epoch reclamation (minimal documented `unsafe impl Send for RetiredItem {}`), value-only replace retiring `old_value.len()` only, and leak-free `Drop` walking `head.next[0]`.
+
+Candidate A (`CompactBTreeSeqlockIndex`) pairs the same `ShardVersion` seqlock with `std::sync::RwLock<BTreeMap<Box<[u8]>, OrderedValueEntry>>` (zero `unsafe`).
+
+### Measured `--release` Results
+
+| Candidate | Workload | Threads | Total Ops | Elapsed (ms) | Ops/sec | p50 (ns) | p95 (ns) | p99 (ns) | p99.9 (ns) | Logical B/entry | Retired (B) | Seqlock Retries* |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `compact_btree_seqlock` | `point_get` | 1 | 50,000 | 14.61 | 3,423,089 | 279 | 608 | 986 | 5,854 | 76.0 | 0 | 0 |
+| `compact_btree_seqlock` | `point_get` | 8 | 400,000 | 80.24 | 4,985,175 | 635 | 1,418 | 2,023 | 12,596 | 76.0 | 0 | 0 |
+| `compact_btree_seqlock` | `point_get` | 32 | 1,600,000 | 318.05 | 5,030,630 | 689 | 1,575 | 2,267 | 22,173 | 76.0 | 0 | 0 |
+| `compact_btree_seqlock` | `mixed_80_20` | 8 | 400,000 | 321.30 | 1,244,933 | 715 | 34,732 | 140,084 | 312,367 | 76.0 | 0 | 260,307 |
+| `compact_btree_seqlock` | `atomic_batch_4`† | 1 | 12,500 | 13.09 | 955,000 | 776 | 1,389 | 1,884 | 23,788 | 76.0 | 0 | 260,307 |
+| `compact_btree_seqlock` | `range_scan_100` | 8 | 40,000 | 107.87 | 370,823 | 8,888 | 10,563 | 33,360 | 4,044,530 | 76.0 | 0 | 260,307 |
+| `concurrent_skiplist_seqlock` | `point_get` | 1 | 50,000 | 29.98 | 1,667,885 | 558 | 1,017 | 1,475 | 29,176 | 76.0 | 0 | 0 |
+| `concurrent_skiplist_seqlock` | `point_get` | 8 | 400,000 | 69.72 | 5,736,863 | 555 | 1,003 | 1,320 | 11,402 | 76.0 | 0 | 0 |
+| `concurrent_skiplist_seqlock` | `point_get` | 32 | 1,600,000 | 244.57 | 6,542,179 | 550 | 977 | 1,250 | 12,141 | 76.0 | 0 | 0 |
+| `concurrent_skiplist_seqlock` | `mixed_80_20` | 8 | 400,000 | 268.40 | 1,490,321 | 1,106 | 5,405 | 89,771 | 498,092 | 76.0 | 1,664 | 1,127,677 |
+| `concurrent_skiplist_seqlock` | `atomic_batch_4`† | 1 | 12,500 | 27.99 | 446,549 | 1,636 | 4,309 | 8,867 | 30,453 | 76.0 | 2,560 | 1,127,677 |
+| `concurrent_skiplist_seqlock` | `range_scan_100` | 8 | 40,000 | 135.67 | 294,824 | 11,831 | 16,111 | 42,769 | 4,053,886 | 76.0 | 2,560 | 1,127,677 |
+| `fxhashmap_rwlock_baseline` | `point_get` | 1 | 50,000 | 7.70 | 6,494,434 | 160 | 459 | 704 | 1,661 | 76.0 | 0 | 0 |
+| `fxhashmap_rwlock_baseline` | `point_get` | 8 | 400,000 | 101.18 | 3,953,298 | 841 | 2,129 | 3,102 | 15,137 | 76.0 | 0 | 0 |
+| `fxhashmap_rwlock_baseline` | `point_get` | 32 | 1,600,000 | 431.99 | 3,703,800 | 857 | 2,168 | 3,137 | 15,569 | 76.0 | 0 | 0 |
+
+\*`seqlock_retries` is cumulative on each index instance across workloads (all retries occurred during `mixed_80_20`; `atomic_batch_4` and `range_scan_100` report the unchanged cumulative counter).
+†`run_trait_bench` executes `atomic_batch_4` with `threads: 1` (single-writer 4-key batch latency without concurrent reader threads; an inline comment in `ordered_index.rs` mentions `1 writer + 7 readers`).
+
+### Decision & Takeaways
+
+1. **Multi-reader scaling confirmed**: Under 8 and 32 concurrent reader threads, `ConcurrentSkipListSeqlockIndex` outperforms both `CompactBTreeSeqlockIndex` (`+15%` at 8t, `+30%` at 32t) and `FxHashMap+RwLock` (`+45%` at 8t, `+77%` at 32t), while cutting p99 from `3,137 ns` to `1,250 ns` at 32t by eliminating `RwLock` reader-refcount cache-line bouncing. Under `mixed_80_20` (8t), it achieves `+20%` throughput and `36%` lower p99 (`89.8 µs` vs `140.1 µs`) than `CompactBTreeSeqlockIndex` at the cost of higher seqlock retries (`1.13M` vs `260K`) and small bounded deferred retirement (`1,664`–`2,560` B).
+2. **Range scans, single-threaded GET, and batches**: `CompactBTreeSeqlockIndex` wins `point_get` 1t (`2.05×`), `atomic_batch_4` (`2.14×`), and `range_scan_100` 8t (`1.26×`, cache-local B-tree leaves) with `0` retired bytes and `0` `unsafe`.
+3. **Production path selection**: Do **not** replace `ShardData`'s existing single-owner `FxHashMap` point-KV path (`6.49M ops/s`, `160 ns` p50 single-threaded) on the strength of a microbenchmark alone. Production range scans in Spec 0019 reuse `scan_shard_data_at` across `single`, `cluster-actor` (0-RTT Bodega lease / `LocalOne` / `EventualMemoryShard` / fenced primary), and `cluster-raft` (`ensure_linearizable().await`), while `CompactBTreeSeqlockIndex` and `ConcurrentSkipListSeqlockIndex` remain available in-tree as verified ADR 0004 ordered index implementations for future dedicated multi-reader shard workloads.
+
