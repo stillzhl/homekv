@@ -871,7 +871,7 @@
          (mem-cor (funcall t-find-row (axv:make-ax-str "memory") (axv:make-ax-str "corruption-and-torn-tail-matrix")))
          (disk-pass (funcall t-find-row (axv:make-ax-str "disk-fsync") (axv:make-ax-str "passivation-guard-and-fixed-metrics"))))
     (is (clj-= (axv:make-ax-int 10) (clj-count t-rows)))
-    (is (clj-= (axv:make-ax-int 20) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:make-ax-int 21) (clj-count hkv-models:*models*)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
     (is (clj-= (axv:make-ax-str "REQ-ACT-004/bodega-0rtt-and-dirty-hold") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "zero-rtt-backup-reads") (axv:make-ax-int 0)))))
     (is (clj-= (axv:make-ax-str "REQ-ACT-004/bodega-0rtt-and-dirty-hold") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "stale-read-observed") axv:+true+))))
@@ -1065,3 +1065,128 @@
     (is (clj-= (axv:make-ax-str "REQ-REL-006/release-artifacts-and-spec0009") (violated (axv:make-ax-str "release_readiness") (clj-assoc r-raft (axv:kw "spec0009-pending-rows") (axv:make-ax-int 1)))))
     (is (clj-= (axv:make-ax-str "REQ-REL-006/release-artifacts-and-spec0009") (violated (axv:make-ax-str "release_readiness") (clj-assoc r-single (axv:kw "release-artifacts-present") (axv:make-ax-int 7)))))
     (is (clj-= (axv:make-ax-str "control/release-mode-matrix-completeness") (violated (axv:make-ax-str "release_readiness") (clj-assoc r-single (axv:kw "wal-durable-after-restart") axv:+true+))))))
+
+(deftest cluster-v1-consensus-contracts
+  (let* ((t-spec (hkv-models:model "cluster_v1_consensus"))
+         (r-wire (axv:ax-map-of
+                  (axv:kw "surface") (axv:make-ax-str "raft-wire")
+                  (axv:kw "wire-magic-ok") axv:+true+
+                  (axv:kw "wire-version") (axv:make-ax-int 1)
+                  (axv:kw "header-bytes") (axv:make-ax-int 60)
+                  (axv:kw "max-rpc-frame-bytes") (axv:make-ax-int 4194304)
+                  (axv:kw "max-snapshot-frame-bytes") (axv:make-ax-int 16777216)
+                  (axv:kw "tcp-nodelay-enabled") axv:+true+
+                  (axv:kw "connect-deadline-enforced") axv:+true+
+                  (axv:kw "io-deadline-enforced") axv:+true+
+                  (axv:kw "rpc-deadline-enforced") axv:+true+
+                  (axv:kw "drop-cancel-permit-leaks") (axv:make-ax-int 0)
+                  (axv:kw "wrong-cluster-id-rejected") axv:+true+
+                  (axv:kw "spoofed-source-node-rejected") axv:+true+
+                  (axv:kw "spoofed-target-node-rejected") axv:+true+
+                  (axv:kw "zero-request-id-rejected") axv:+true+
+                  (axv:kw "oversize-prealloc-rejected") axv:+true+
+                  (axv:kw "saturation-retryable-network") axv:+true+
+                  (axv:kw "cli-raft-flags-ok") axv:+true+
+                  (axv:kw "multiprocess-nodes") (axv:make-ax-int 3)
+                  (axv:kw "leader-sigkill-failover-ok") axv:+true+
+                  (axv:kw "restarted-node-catchup-ok") axv:+true+
+                  (axv:kw "clean-sigterm-all-zero") axv:+true+
+                  (axv:kw "actor-nodes") (axv:make-ax-int 0)
+                  (axv:kw "actor-rf") (axv:make-ax-int 0)
+                  (axv:kw "joint-quorum-enforced") axv:+false+
+                  (axv:kw "learner-barrier-rejected-premature") axv:+false+
+                  (axv:kw "transfer-guard-wait-ok") axv:+false+
+                  (axv:kw "drain-handoff-ok") axv:+false+
+                  (axv:kw "split-brain-count") (axv:make-ax-int 0)
+                  (axv:kw "stale-read-count") (axv:make-ax-int 0)
+                  (axv:kw "lost-key-count") (axv:make-ax-int 0)
+                  (axv:kw "vopr-base-mutations-len") (axv:make-ax-int 0)
+                  (axv:kw "vopr-reconfig-scenarios-ok") (axv:make-ax-int 0)
+                  (axv:kw "vopr-reconfig-mutant-caught") axv:+false+
+                  (axv:kw "vopr-reconfig-mutant-seeds") (axv:make-ax-int 0)
+                  (axv:kw "formal-proofs") (axv:make-ax-int 55)
+                  (axv:kw "formal-witnesses") (axv:make-ax-int 6)
+                  (axv:kw "formal-mutants") (axv:make-ax-int 11)
+                  (axv:kw "formal-total") (axv:make-ax-int 72)
+                  (axv:kw "actor-series-count") (axv:make-ax-int 24)
+                  (axv:kw "protected-modules-present") (axv:make-ax-int 17)
+                  (axv:kw "pinned-requirements-matched") (axv:make-ax-int 4)))
+         (r-actor (axv:ax-map-of
+                   (axv:kw "surface") (axv:make-ax-str "actor-reconfig")
+                   (axv:kw "wire-magic-ok") axv:+false+
+                   (axv:kw "wire-version") (axv:make-ax-int 0)
+                   (axv:kw "header-bytes") (axv:make-ax-int 0)
+                   (axv:kw "max-rpc-frame-bytes") (axv:make-ax-int 0)
+                   (axv:kw "max-snapshot-frame-bytes") (axv:make-ax-int 0)
+                   (axv:kw "tcp-nodelay-enabled") axv:+false+
+                   (axv:kw "connect-deadline-enforced") axv:+false+
+                   (axv:kw "io-deadline-enforced") axv:+false+
+                   (axv:kw "rpc-deadline-enforced") axv:+false+
+                   (axv:kw "drop-cancel-permit-leaks") (axv:make-ax-int 0)
+                   (axv:kw "wrong-cluster-id-rejected") axv:+false+
+                   (axv:kw "spoofed-source-node-rejected") axv:+false+
+                   (axv:kw "spoofed-target-node-rejected") axv:+false+
+                   (axv:kw "zero-request-id-rejected") axv:+false+
+                   (axv:kw "oversize-prealloc-rejected") axv:+false+
+                   (axv:kw "saturation-retryable-network") axv:+false+
+                   (axv:kw "cli-raft-flags-ok") axv:+false+
+                   (axv:kw "multiprocess-nodes") (axv:make-ax-int 0)
+                   (axv:kw "leader-sigkill-failover-ok") axv:+false+
+                   (axv:kw "restarted-node-catchup-ok") axv:+false+
+                   (axv:kw "clean-sigterm-all-zero") axv:+false+
+                   (axv:kw "actor-nodes") (axv:make-ax-int 5)
+                   (axv:kw "actor-rf") (axv:make-ax-int 3)
+                   (axv:kw "joint-quorum-enforced") axv:+true+
+                   (axv:kw "learner-barrier-rejected-premature") axv:+true+
+                   (axv:kw "transfer-guard-wait-ok") axv:+true+
+                   (axv:kw "drain-handoff-ok") axv:+true+
+                   (axv:kw "split-brain-count") (axv:make-ax-int 0)
+                   (axv:kw "stale-read-count") (axv:make-ax-int 0)
+                   (axv:kw "lost-key-count") (axv:make-ax-int 0)
+                   (axv:kw "vopr-base-mutations-len") (axv:make-ax-int 6)
+                   (axv:kw "vopr-reconfig-scenarios-ok") (axv:make-ax-int 3)
+                   (axv:kw "vopr-reconfig-mutant-caught") axv:+true+
+                   (axv:kw "vopr-reconfig-mutant-seeds") (axv:make-ax-int 1)
+                   (axv:kw "formal-proofs") (axv:make-ax-int 55)
+                   (axv:kw "formal-witnesses") (axv:make-ax-int 6)
+                   (axv:kw "formal-mutants") (axv:make-ax-int 11)
+                   (axv:kw "formal-total") (axv:make-ax-int 72)
+                   (axv:kw "actor-series-count") (axv:make-ax-int 24)
+                   (axv:kw "protected-modules-present") (axv:make-ax-int 17)
+                   (axv:kw "pinned-requirements-matched") (axv:make-ax-int 4)))
+         (t-rows (axv:ax-vec-of r-wire r-actor)))
+    (is (clj-= (axv:make-ax-int 2) (clj-count t-rows)))
+    (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
+    (is (clj-= (axv:kw "defer") (clj-kw-get (axv:kw "result") (axrel:check t-spec (axv:ax-vec-of r-wire)))))
+    (is (clj-= (axv:make-ax-str "REQ-C1-001/wire-framing-and-spoofing-fail-closed")
+               (violated (axv:make-ax-str "cluster_v1_consensus") (clj-assoc r-wire (axv:kw "spoofed-source-node-rejected") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C1-001/wire-framing-and-spoofing-fail-closed")
+               (violated (axv:make-ax-str "cluster_v1_consensus") (clj-assoc r-wire (axv:kw "spoofed-target-node-rejected") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C1-001/wire-framing-and-spoofing-fail-closed")
+               (violated (axv:make-ax-str "cluster_v1_consensus") (clj-assoc r-wire (axv:kw "zero-request-id-rejected") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C1-002/transport-nodelay-deadlines-cancel-and-backpressure")
+               (violated (axv:make-ax-str "cluster_v1_consensus") (clj-assoc r-wire (axv:kw "tcp-nodelay-enabled") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C1-002/transport-nodelay-deadlines-cancel-and-backpressure")
+               (violated (axv:make-ax-str "cluster_v1_consensus") (clj-assoc r-wire (axv:kw "drop-cancel-permit-leaks") (axv:make-ax-int 1)))))
+    (is (clj-= (axv:make-ax-str "REQ-C1-002/transport-nodelay-deadlines-cancel-and-backpressure")
+               (violated (axv:make-ax-str "cluster_v1_consensus") (clj-assoc r-wire (axv:kw "saturation-retryable-network") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C1-003/multiprocess-raft-cli-failover-and-catchup")
+               (violated (axv:make-ax-str "cluster_v1_consensus") (clj-assoc r-wire (axv:kw "cli-raft-flags-ok") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C1-003/multiprocess-raft-cli-failover-and-catchup")
+               (violated (axv:make-ax-str "cluster_v1_consensus") (clj-assoc r-wire (axv:kw "leader-sigkill-failover-ok") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C1-004/actor-joint-quorum-barrier-and-handoff")
+               (violated (axv:make-ax-str "cluster_v1_consensus") (clj-assoc r-actor (axv:kw "joint-quorum-enforced") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C1-004/actor-joint-quorum-barrier-and-handoff")
+               (violated (axv:make-ax-str "cluster_v1_consensus") (clj-assoc r-actor (axv:kw "split-brain-count") (axv:make-ax-int 1)))))
+    (is (clj-= (axv:make-ax-str "REQ-C1-006/vopr-reconfig-scenarios-and-mutant-catch")
+               (violated (axv:make-ax-str "cluster_v1_consensus") (clj-assoc r-actor (axv:kw "vopr-base-mutations-len") (axv:make-ax-int 7)))))
+    (is (clj-= (axv:make-ax-str "REQ-C1-006/vopr-reconfig-scenarios-and-mutant-catch")
+               (violated (axv:make-ax-str "cluster_v1_consensus") (clj-assoc r-actor (axv:kw "vopr-reconfig-mutant-seeds") (axv:make-ax-int 33)))))
+    (is (clj-= (axv:make-ax-str "REQ-C1-005-007/formal-obligations-series-and-boundaries")
+               (violated (axv:make-ax-str "cluster_v1_consensus") (clj-assoc r-actor (axv:kw "formal-total") (axv:make-ax-int 67)))))
+    (is (clj-= (axv:make-ax-str "REQ-C1-005-007/formal-obligations-series-and-boundaries")
+               (violated (axv:make-ax-str "cluster_v1_consensus") (clj-assoc r-wire (axv:kw "actor-series-count") (axv:make-ax-int 25)))))
+    (is (clj-= (axv:make-ax-str "REQ-C1-005-007/formal-obligations-series-and-boundaries")
+               (violated (axv:make-ax-str "cluster_v1_consensus") (clj-assoc r-wire (axv:kw "pinned-requirements-matched") (axv:make-ax-int 3)))))
+    (is (clj-= (axv:make-ax-str "control/consensus-v1-surface-separation")
+               (violated (axv:make-ax-str "cluster_v1_consensus") (clj-assoc r-wire (axv:kw "actor-nodes") (axv:make-ax-int 5)))))))

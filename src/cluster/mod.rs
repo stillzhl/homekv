@@ -19,6 +19,9 @@ pub mod types;
 #[cfg(feature = "cluster-raft")]
 pub mod raft_backend;
 
+#[cfg(feature = "cluster-raft")]
+pub mod raft_wire;
+
 #[cfg(feature = "cluster-actor")]
 pub mod actor;
 

@@ -39,7 +39,7 @@ use crate::cluster::actor::replication::{
 use crate::cluster::actor::shard_actor::{ShardReplicaCommand, SiblingReplica};
 use crate::cluster::actor::sharding::{ActorMemberInfo, ShardPlacementTable, TopologyLocation};
 use crate::cluster::types::{ClusterNodeId, RouteRedirect, ROUTE_REDIRECT_FORMAT_VERSION};
-use crate::data_model::{Clock, DataCommand, EntryRecord, IdempotencyToken};
+use crate::data_model::{Clock, DataCommand, DataResponse, EntryRecord, IdempotencyToken};
 use crate::storage::{shard_for_key, LOGICAL_SHARD_COUNT};
 
 /// Factory spawning the `tellus::Host` supervising `EventSourced` shard actors.
@@ -67,6 +67,9 @@ pub struct ClusterNodeState {
     /// recovered disk streams) so they are pushed during membership expansions
     /// or AZ/node failures.
     touched_shards: BTreeSet<u16>,
+    /// Explicit primary transfer overrides honored by `ShardPlacementTable`
+    /// until the target leaves or a subsequent transfer supersedes it.
+    primary_overrides: BTreeMap<u16, ClusterNodeId>,
 }
 
 /// Configuration passed into [`ClusterNodeActor`].
@@ -79,6 +82,7 @@ pub struct ClusterNodeActorConfig {
     pub shard_idle_passivation: Option<Duration>,
     pub clock: Arc<dyn Clock>,
     pub placement_tx: watch::Sender<Arc<ShardPlacementTable>>,
+    pub peers_tx: watch::Sender<BTreeMap<ClusterNodeId, ActorRef<ClusterWireMessage>>>,
     pub metrics: Arc<ActorClusterMetrics>,
     pub initial_touched_shards: BTreeSet<u16>,
     pub spawn_shard_host: ShardHostSpawner,
@@ -101,16 +105,23 @@ impl ClusterNodeActor {
     ) -> Arc<ShardPlacementTable> {
         let mut members = BTreeMap::new();
         members.insert(self.cfg.self_info.node_id, self.cfg.self_info.clone());
+        let mut peer_refs = BTreeMap::new();
         for (id, entry) in &state.peers {
             members.insert(*id, entry.info.clone());
+            peer_refs.insert(*id, entry.node_ref.clone());
         }
+        let _ = self.cfg.peers_tx.send(peer_refs);
+        state
+            .primary_overrides
+            .retain(|_, target_id| members.contains_key(target_id));
         let next_epoch = min_next_epoch.max(state.placement.epoch());
-        let next = Arc::new(ShardPlacementTable::compute(
+        let next = Arc::new(ShardPlacementTable::compute_with_overrides(
             self.cfg.cluster_id,
             next_epoch,
             self.cfg.replication.replication_factor,
             self.cfg.replication.spread_policy,
             members,
+            state.primary_overrides.clone(),
         ));
         state.placement = next.clone();
         let _ = self.cfg.placement_tx.send(next.clone());
@@ -274,6 +285,7 @@ impl Actor for ClusterNodeActor {
             actor_id_to_node: BTreeMap::new(),
             placement: initial_placement,
             touched_shards: self.cfg.initial_touched_shards.clone(),
+            primary_overrides: BTreeMap::new(),
         })
     }
 
@@ -844,6 +856,196 @@ impl Actor for ClusterNodeActor {
                         message: ShardReplicaCommand::ExportSnapshot { reply_to },
                     });
                 }
+            }
+
+            Incoming::Message(ClusterWireMessage::BeginShardReconfig {
+                shard_id,
+                config_epoch,
+                old_voters,
+                new_voters,
+                reply_to,
+            }) => {
+                if shard_id >= LOGICAL_SHARD_COUNT {
+                    if let Some(rt) = reply_to {
+                        rt.reply(ReplicaAckWire {
+                            shard_id,
+                            epoch: config_epoch,
+                            from_node_id: self.cfg.self_info.node_id,
+                            ok: false,
+                        });
+                    }
+                    return Ok(Control::Continue(state));
+                }
+                let old_set: BTreeSet<ClusterNodeId> = old_voters.into_iter().collect();
+                let new_set: BTreeSet<ClusterNodeId> = new_voters.into_iter().collect();
+                let learner_refs: Vec<(ClusterNodeId, ActorRef<ClusterWireMessage>)> = new_set
+                    .difference(&old_set)
+                    .filter_map(|id| state.peers.get(id).map(|p| (*id, p.node_ref.clone())))
+                    .collect();
+                state.touched_shards.insert(shard_id);
+                state.host.tell(HostEnvelope {
+                    key: shard_id,
+                    message: ShardReplicaCommand::BeginReconfig {
+                        config_epoch,
+                        old_voters: old_set,
+                        new_voters: new_set,
+                        learner_refs,
+                        reply_to,
+                    },
+                });
+            }
+
+            Incoming::Message(ClusterWireMessage::FinalizeShardReconfig {
+                shard_id,
+                config_epoch,
+                reply_to,
+            }) => {
+                if shard_id >= LOGICAL_SHARD_COUNT {
+                    if let Some(rt) = reply_to {
+                        rt.reply(ReplicaAckWire {
+                            shard_id,
+                            epoch: config_epoch,
+                            from_node_id: self.cfg.self_info.node_id,
+                            ok: false,
+                        });
+                    }
+                    return Ok(Control::Continue(state));
+                }
+                state.host.tell(HostEnvelope {
+                    key: shard_id,
+                    message: ShardReplicaCommand::FinalizeReconfig {
+                        config_epoch,
+                        reply_to,
+                    },
+                });
+            }
+
+            Incoming::Message(ClusterWireMessage::ShardPrimaryHandoff {
+                shard_id,
+                epoch,
+                new_primary_id,
+                voters,
+                reply_to,
+            }) => {
+                if shard_id >= LOGICAL_SHARD_COUNT || new_primary_id == 0 {
+                    if let Some(rt) = reply_to {
+                        rt.reply(ReplicaAckWire {
+                            shard_id,
+                            epoch,
+                            from_node_id: self.cfg.self_info.node_id,
+                            ok: false,
+                        });
+                    }
+                    return Ok(Control::Continue(state));
+                }
+                state.primary_overrides.insert(shard_id, new_primary_id);
+                let target_epoch = epoch.max(state.placement.epoch());
+                let next_placement = self.publish_placement(&mut state, target_epoch);
+                let self_id = self.cfg.self_info.node_id;
+                let self_region = &self.cfg.self_info.location.cloud_region;
+                if new_primary_id == self_id {
+                    state.touched_shards.insert(shard_id);
+                    let mut sib_ids: BTreeSet<ClusterNodeId> = voters.into_iter().collect();
+                    for &rid in next_placement.replicas_for(shard_id) {
+                        sib_ids.insert(rid);
+                    }
+                    let siblings: Vec<SiblingReplica> = sib_ids
+                        .into_iter()
+                        .filter(|&id| id != self_id)
+                        .filter_map(|id| {
+                            state.peers.get(&id).map(|peer| SiblingReplica {
+                                node_id: id,
+                                same_region: peer.info.location.cloud_region == *self_region,
+                                node_ref: peer.node_ref.clone(),
+                            })
+                        })
+                        .collect();
+                    let timeout = self
+                        .cfg
+                        .replication
+                        .write_consistency
+                        .timeout()
+                        .unwrap_or(Duration::from_secs(2));
+                    state.host.tell(HostEnvelope {
+                        key: shard_id,
+                        message: ShardReplicaCommand::TriggerPrimaryFence {
+                            epoch: next_placement.epoch(),
+                            siblings,
+                            rf: self.cfg.replication.replication_factor.max(1),
+                            timeout,
+                            reply_to,
+                        },
+                    });
+                } else {
+                    state.host.tell(HostEnvelope {
+                        key: shard_id,
+                        message: ShardReplicaCommand::StepDownPrimary { reply_to },
+                    });
+                }
+            }
+
+            Incoming::Message(ClusterWireMessage::TransferShardPrimary {
+                shard_id,
+                target_node_id,
+                reply_to,
+            }) => {
+                if shard_id >= LOGICAL_SHARD_COUNT {
+                    reply_to.reply(ClusterWireReply::wrong_shard());
+                    return Ok(Control::Continue(state));
+                }
+                let self_id = self.cfg.self_info.node_id;
+                if target_node_id == 0
+                    || (target_node_id != self_id && !state.peers.contains_key(&target_node_id))
+                {
+                    reply_to.reply(ClusterWireReply::unavailable());
+                    return Ok(Control::Continue(state));
+                }
+                let voters = state.placement.replicas_for(shard_id).to_vec();
+                state.primary_overrides.insert(shard_id, target_node_id);
+                let next_epoch = state.placement.epoch().saturating_add(1);
+                let next_placement = self.publish_placement(&mut state, next_epoch);
+                if target_node_id != self_id {
+                    state.host.tell(HostEnvelope {
+                        key: shard_id,
+                        message: ShardReplicaCommand::StepDownPrimary { reply_to: None },
+                    });
+                    if let Some(peer) = state.peers.get(&target_node_id) {
+                        peer.node_ref.tell(ClusterWireMessage::ShardPrimaryHandoff {
+                            shard_id,
+                            epoch: next_placement.epoch(),
+                            new_primary_id: target_node_id,
+                            voters,
+                            reply_to: None,
+                        });
+                    }
+                }
+                let encoded = bincode::serialize(&(shard_id, target_node_id))
+                    .expect("transfer ack serializes");
+                reply_to.reply(ClusterWireReply::ok_data(&DataResponse::OptBytes(Some(
+                    encoded,
+                ))));
+            }
+
+            Incoming::Message(ClusterWireMessage::DrainNodeShards { reply_to }) => {
+                let self_id = self.cfg.self_info.node_id;
+                let mut handoffs: Vec<(u16, ClusterNodeId)> = Vec::new();
+                for &shard_id in &state.touched_shards {
+                    if state.placement.primary_replica_for(shard_id) == Some(self_id) {
+                        let target = state
+                            .placement
+                            .replicas_for(shard_id)
+                            .iter()
+                            .copied()
+                            .find(|&id| id != self_id && state.peers.contains_key(&id))
+                            .or_else(|| state.peers.keys().copied().next())
+                            .unwrap_or(0);
+                        handoffs.push((shard_id, target));
+                    }
+                }
+                let encoded = bincode::serialize(&handoffs).expect("drain handoffs serialize");
+                reply_to.reply(ClusterWireReply::ok_data(&DataResponse::OptBytes(Some(
+                    encoded,
+                ))));
             }
         }
 

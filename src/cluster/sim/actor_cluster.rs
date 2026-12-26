@@ -12,9 +12,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::cluster::actor::consensus::{
-    eval_command_on_key_state, majority_quorum, merge_dedup_table, merge_fence_snapshots, Ballot,
-    CommittedKeyState, LinearizableKeySnapshot, SlotId, DEFAULT_CLOCK_DRIFT_GUARD,
-    DEFAULT_LEASE_DURATION,
+    eval_command_on_key_state, majority_quorum, merge_dedup_table, merge_fence_snapshots,
+    reconfig_guard_wait_ms, Ballot, CommittedKeyState, LinearizableKeySnapshot, ShardReconfigState,
+    SlotId, DEFAULT_CLOCK_DRIFT_GUARD, DEFAULT_LEASE_DURATION,
 };
 use crate::cluster::actor::persistence::ShardWalEvent;
 use crate::cluster::actor::replication::{ReplicaStamp, ShardReplicaSnapshot};
@@ -64,7 +64,12 @@ const fn slot_to_sim(s: SlotId) -> SimLogSlot {
     }
 }
 
-/// Six built-in Actor negative-control bug mutations that the oracle MUST catch.
+/// Built-in Actor negative-control bug mutations that the oracle MUST catch.
+///
+/// [`VoprBugMutation::ALL`] preserves the 6 Spec 0011 baseline mutations so
+/// `origin/main`'s `symbolics/models/vopr_simulation.axl` (`expected-mutations == 6`)
+/// remains green; Spec 0013 adds [`Self::SkipJointQuorumOnReconfig`] via
+/// [`Self::RECONFIG_ALL`] and [`Self::ALL_WITH_RECONFIG`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum VoprBugMutation {
     SkipRebootQuietGuard,
@@ -73,6 +78,7 @@ pub enum VoprBugMutation {
     IgnoreWalChecksumCorruption,
     DropIdempotencyDedupOnFailover,
     ClearDirtySlotsOnDelayedLeaseReply,
+    SkipJointQuorumOnReconfig,
 }
 
 impl VoprBugMutation {
@@ -85,6 +91,18 @@ impl VoprBugMutation {
         Self::ClearDirtySlotsOnDelayedLeaseReply,
     ];
 
+    pub const RECONFIG_ALL: [Self; 1] = [Self::SkipJointQuorumOnReconfig];
+
+    pub const ALL_WITH_RECONFIG: [Self; 7] = [
+        Self::SkipRebootQuietGuard,
+        Self::SkipDirtySlotReadHold,
+        Self::ZeroClockDriftMargin,
+        Self::IgnoreWalChecksumCorruption,
+        Self::DropIdempotencyDedupOnFailover,
+        Self::ClearDirtySlotsOnDelayedLeaseReply,
+        Self::SkipJointQuorumOnReconfig,
+    ];
+
     pub const fn as_cli_name(self) -> &'static str {
         match self {
             Self::SkipRebootQuietGuard => "skip-reboot-quiet-guard",
@@ -93,6 +111,7 @@ impl VoprBugMutation {
             Self::IgnoreWalChecksumCorruption => "ignore-wal-checksum-corruption",
             Self::DropIdempotencyDedupOnFailover => "drop-idempotency-dedup-on-failover",
             Self::ClearDirtySlotsOnDelayedLeaseReply => "clear-dirty-slots-on-delayed-lease-reply",
+            Self::SkipJointQuorumOnReconfig => "skip-joint-quorum-on-reconfig",
         }
     }
 
@@ -104,6 +123,7 @@ impl VoprBugMutation {
             Self::IgnoreWalChecksumCorruption => ":ignore-wal-checksum-corruption",
             Self::DropIdempotencyDedupOnFailover => ":drop-idempotency-dedup-on-failover",
             Self::ClearDirtySlotsOnDelayedLeaseReply => ":clear-dirty-slots-on-delayed-lease-reply",
+            Self::SkipJointQuorumOnReconfig => ":skip-joint-quorum-on-reconfig",
         }
     }
 
@@ -123,7 +143,42 @@ impl VoprBugMutation {
             "clear-dirty-slots-on-delayed-lease-reply" | "ClearDirtySlotsOnDelayedLeaseReply" => {
                 Ok(Self::ClearDirtySlotsOnDelayedLeaseReply)
             }
+            "skip-joint-quorum-on-reconfig" | "SkipJointQuorumOnReconfig" => {
+                Ok(Self::SkipJointQuorumOnReconfig)
+            }
             other => Err(format!("unknown actor mutation '{other}'")),
+        }
+    }
+}
+
+/// Spec 0013 `N=5, RF=3` dynamic joint-quorum reconfiguration scenarios.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReconfigScenario {
+    ExpandJoin3To5,
+    ReplaceVoterDisjointMaj,
+    ControlledDrainHandoff,
+}
+
+impl ReconfigScenario {
+    pub const ALL: [Self; 3] = [
+        Self::ExpandJoin3To5,
+        Self::ReplaceVoterDisjointMaj,
+        Self::ControlledDrainHandoff,
+    ];
+
+    pub const fn as_cli_name(self) -> &'static str {
+        match self {
+            Self::ExpandJoin3To5 => "expand-join-3-to-5",
+            Self::ReplaceVoterDisjointMaj => "replace-voter-disjoint-maj",
+            Self::ControlledDrainHandoff => "controlled-drain-handoff",
+        }
+    }
+
+    pub const fn as_axiom_kw(self) -> &'static str {
+        match self {
+            Self::ExpandJoin3To5 => ":expand-join-3-to-5",
+            Self::ReplaceVoterDisjointMaj => ":replace-voter-disjoint-maj",
+            Self::ControlledDrainHandoff => ":controlled-drain-handoff",
         }
     }
 }
@@ -3837,4 +3892,617 @@ pub fn verify_all_mutations(max_seeds: usize) -> Result<Vec<MutationCatchResult>
         }
     }
     Ok(results)
+}
+
+/// Run a deterministic `N=5, RF=3` dynamic membership reconfiguration scenario
+/// using real [`ShardReconfigState`], [`ShardDurableState`], [`SimClockCluster`],
+/// and [`VoprOracle`] linearizability / split-brain checks.
+///
+/// When `mutation == Some(VoprBugMutation::SkipJointQuorumOnReconfig)`, the
+/// simulator directly switches voters from `C_old={1,2,3}` to `C_new={3,4,5}`
+/// without the `Joint` dual-quorum phase so disjoint majorities `{1,2}` and
+/// `{4,5}` produce overlapping active primaries and stale reads caught by the
+/// oracle.
+pub fn run_joint_reconfig_simulation(
+    seed: u64,
+    scenario: ReconfigScenario,
+    mutation: Option<VoprBugMutation>,
+) -> Result<VoprRunReport, String> {
+    let skip_joint = match mutation {
+        None => false,
+        Some(VoprBugMutation::SkipJointQuorumOnReconfig) => true,
+        Some(other) => {
+            return Err(format!(
+                "unsupported mutation '{}' for joint reconfig simulation",
+                other.as_cli_name()
+            ));
+        }
+    };
+
+    let mut prng = SimPrng::from_seed(seed);
+    let node_ids: Vec<ClusterNodeId> = vec![1, 2, 3, 4, 5];
+    let clocks = SimClockCluster::new(&node_ids, &mut prng, true, false, false);
+    let mut oracle = VoprOracle::new(seed);
+    let limits = DataModelLimits::default();
+    let mut durable: BTreeMap<ClusterNodeId, ShardDurableState> = node_ids
+        .iter()
+        .map(|&id| (id, ShardDurableState::new()))
+        .collect();
+    let mut history: Vec<SimClientOp> = Vec::new();
+    let mut tick = 0u64;
+    let mut next_op_id = 1u64;
+    let mut backup_0rtt_reads = 0u64;
+    let mut primary_0rtt_reads = 0u64;
+    let mut visited_states = BTreeSet::new();
+
+    let key = b"reconfig-k".to_vec();
+    let c_old: BTreeSet<ClusterNodeId> = [1, 2, 3].into_iter().collect();
+    let (c_new, expected_learners): (BTreeSet<ClusterNodeId>, Vec<ClusterNodeId>) = match scenario {
+        ReconfigScenario::ExpandJoin3To5 => ([1, 2, 3, 4, 5].into_iter().collect(), vec![4, 5]),
+        ReconfigScenario::ReplaceVoterDisjointMaj => ([3, 4, 5].into_iter().collect(), vec![4, 5]),
+        ReconfigScenario::ControlledDrainHandoff => ([2, 3, 4].into_iter().collect(), vec![4]),
+    };
+
+    let apply_write = |durable: &mut BTreeMap<ClusterNodeId, ShardDurableState>,
+                       voters: &BTreeSet<ClusterNodeId>,
+                       fence: Ballot,
+                       seq: u64,
+                       epoch: u64,
+                       ts_ms: u64,
+                       val: &[u8]| {
+        let base = durable[&fence.node_id].base_key_state(&key);
+        let stamp = ReplicaStamp::next(base.stamp, ts_ms, fence.node_id, seq);
+        let (next_key, outcome) = eval_command_on_key_state(
+            &base,
+            &durable[&fence.node_id].data().dedup,
+            limits,
+            ts_ms,
+            stamp,
+            None,
+            DataCommand::Set {
+                key: key.clone(),
+                value: val.to_vec(),
+                condition: crate::data_model::SetCondition::Always,
+                ttl: crate::data_model::TtlSpec::Clear,
+                return_prev: false,
+            },
+        );
+        let ev = ShardWalEvent::LinearizableSlotCommitted {
+            epoch,
+            fence,
+            seq,
+            origin_seq: stamp.origin_seq,
+            max_stamp: stamp,
+            key: key.clone(),
+            as_of_ts_ms: ts_ms,
+            state_bincode: next_key.encode_bincode(),
+        };
+        for &vid in voters {
+            let st = durable.get(&vid).unwrap().clone().apply_event(ev.clone());
+            durable.insert(vid, st);
+        }
+        outcome
+    };
+
+    let check_primaries = |oracle: &mut VoprOracle,
+                           tick: &mut u64,
+                           g_ns: u64,
+                           durable: &BTreeMap<ClusterNodeId, ShardDurableState>,
+                           active: &[(ClusterNodeId, Ballot, u64, u64)],
+                           rf: usize| {
+        *tick = tick.saturating_add(1);
+        let states: Vec<ReplicaTickState> = node_ids
+            .iter()
+            .map(|&id| {
+                let pf = durable[&id].promised_fence();
+                let act = active.iter().find(|(nid, _, _, _)| *nid == id);
+                ReplicaTickState {
+                    node_id: id,
+                    quarantined_corrupt: false,
+                    durable_promised_fence: ballot_to_sim(pf),
+                    last_promised_fence_sent: ballot_to_sim(pf),
+                    primary_fence: act.map(|(_, b, _, _)| ballot_to_sim(*b)),
+                    primary_lease_exp_floor_ns: act.map(|(_, _, fl, _)| *fl),
+                    primary_lease_exp_ceil_ns: act.map(|(_, _, _, cl)| *cl),
+                }
+            })
+            .collect();
+        oracle.check_tick(*tick, g_ns, rf, &states);
+    };
+
+    // 1. Initial Stable(epoch=1, C_old={1,2,3}) fence on node 1 + write v1 + 0-RTT read on backup 2.
+    let mut rc = ShardReconfigState::stable(1, c_old.clone());
+    let f1 = Ballot::next_fence_above(Ballot::ZERO, 1, 1);
+    for &vid in &c_old {
+        let ev = ShardWalEvent::FencePromised {
+            epoch: 1,
+            fence: f1,
+            as_of_ts_ms: 1_000,
+        };
+        let st = durable[&vid].clone().apply_event(ev);
+        durable.insert(vid, st);
+    }
+    let g0 = clocks.global_ns();
+    let p1_lease_local = clocks.local_ns(1) + DEFAULT_LEASE_MS * 1_000_000;
+    let p1_floor = clocks
+        .node(1)
+        .local_deadline_to_global_floor_ns(p1_lease_local);
+    let p1_ceil = clocks
+        .node(1)
+        .local_deadline_to_global_ceil_ns(p1_lease_local);
+    check_primaries(
+        &mut oracle,
+        &mut tick,
+        g0,
+        &durable,
+        &[(1, f1, p1_floor, p1_ceil)],
+        3,
+    );
+    visited_states.insert(xxh3_64(b"stable-1"));
+
+    let w1_res = apply_write(&mut durable, &c_old, f1, 1, 1, 1_001, b"v1");
+    history.push(SimClientOp {
+        op_id: next_op_id,
+        client_id: 1,
+        key: key.clone(),
+        command: SimCommandKind::SetAlways {
+            value: b"v1".to_vec(),
+        },
+        token: None,
+        invoke_ns: g0,
+        complete_ns: Some(g0 + 2_000_000),
+        effective_ts_ms: 1_001,
+        result: Some(w1_res),
+        served_by_backup: false,
+        is_retry: false,
+        post_heal: false,
+    });
+    next_op_id += 1;
+
+    // 0-RTT Bodega read on backup 2 (holds valid lease).
+    let r1_res = durable[&2]
+        .data()
+        .read_at(1_002, &DataCommand::Get { key: key.clone() });
+    backup_0rtt_reads += 1;
+    history.push(SimClientOp {
+        op_id: next_op_id,
+        client_id: 2,
+        key: key.clone(),
+        command: SimCommandKind::Get,
+        token: None,
+        invoke_ns: g0 + 3_000_000,
+        complete_ns: Some(g0 + 4_000_000),
+        effective_ts_ms: 1_002,
+        result: Some(r1_res),
+        served_by_backup: true,
+        is_retry: false,
+        post_heal: false,
+    });
+    next_op_id += 1;
+
+    // 2. Reconfiguration transition C_old={1,2,3} -> C_new.
+    let g_reconfig = g0 + 10_000_000;
+    if skip_joint {
+        // Negative-control bug: skip Joint dual-quorum phase and allow C_new majority {4, 5}
+        // to elect primary 4 concurrently with unexpired C_old primary 1 on {1, 2}!
+        let f_bad = Ballot::next_fence_above(f1, 2, 4);
+        for &vid in &[4u64, 5u64] {
+            let ev = ShardWalEvent::FencePromised {
+                epoch: 2,
+                fence: f_bad,
+                as_of_ts_ms: 1_010,
+            };
+            let st = durable[&vid].clone().apply_event(ev);
+            durable.insert(vid, st);
+        }
+        let p4_lease_local = clocks.local_ns(4) + DEFAULT_LEASE_MS * 1_000_000;
+        let p4_floor = clocks
+            .node(4)
+            .local_deadline_to_global_floor_ns(p4_lease_local);
+        let p4_ceil = clocks
+            .node(4)
+            .local_deadline_to_global_ceil_ns(p4_lease_local);
+        // Overlapping active primaries {1 (C_old={1,2}), 4 (C_new={4,5})}!
+        check_primaries(
+            &mut oracle,
+            &mut tick,
+            g_reconfig,
+            &durable,
+            &[(1, f1, p1_floor, p1_ceil), (4, f_bad, p4_floor, p4_ceil)],
+            3,
+        );
+        // Conflicting write committed on {4,5} while backup 2 still serves stale v1!
+        let w2_res = apply_write(
+            &mut durable,
+            &[4, 5].into_iter().collect(),
+            f_bad,
+            1,
+            2,
+            1_011,
+            b"v2-split",
+        );
+        history.push(SimClientOp {
+            op_id: next_op_id,
+            client_id: 3,
+            key: key.clone(),
+            command: SimCommandKind::SetAlways {
+                value: b"v2-split".to_vec(),
+            },
+            token: None,
+            invoke_ns: g_reconfig + 1_000_000,
+            complete_ns: Some(g_reconfig + 2_000_000),
+            effective_ts_ms: 1_011,
+            result: Some(w2_res),
+            served_by_backup: false,
+            is_retry: false,
+            post_heal: false,
+        });
+        next_op_id += 1;
+        let stale_r = durable[&2]
+            .data()
+            .read_at(1_012, &DataCommand::Get { key: key.clone() });
+        backup_0rtt_reads += 1;
+        history.push(SimClientOp {
+            op_id: next_op_id,
+            client_id: 4,
+            key: key.clone(),
+            command: SimCommandKind::Get,
+            token: None,
+            invoke_ns: g_reconfig + 3_000_000,
+            complete_ns: Some(g_reconfig + 4_000_000),
+            effective_ts_ms: 1_012,
+            result: Some(stale_r),
+            served_by_backup: true,
+            is_retry: false,
+            post_heal: false,
+        });
+    } else {
+        // Safe protocol: Stable(1, C_old) -> Joint(2, C_old, C_new, learners) -> Stable(3, C_new).
+        rc = rc.begin_joint(2, c_new.clone())?;
+        let union = rc.voters_union();
+        visited_states.insert(xxh3_64(b"joint-2"));
+
+        // Verify disjoint single-config majorities CANNOT form quorum during Joint.
+        let disjoint_old: BTreeSet<ClusterNodeId> = [1, 2].into_iter().collect();
+        let disjoint_new: BTreeSet<ClusterNodeId> = [4, 5].into_iter().collect();
+        if scenario == ReconfigScenario::ReplaceVoterDisjointMaj
+            && (rc.is_quorum_satisfied(&disjoint_old) || rc.is_quorum_satisfied(&disjoint_new))
+        {
+            oracle.record_violation(
+                tick,
+                g_reconfig,
+                "joint-quorum-bypass",
+                "single-config majority satisfied Joint quorum",
+            );
+        }
+
+        // Verify premature FinalizeReconfig before learner catch-up fails closed.
+        let committed_seq = durable[&1].committed_seq();
+        if rc.finalize(2, &BTreeMap::new(), committed_seq).is_ok() {
+            oracle.record_violation(
+                tick,
+                g_reconfig,
+                "premature-finalize-allowed",
+                "FinalizeReconfig succeeded before learner catch-up",
+            );
+        }
+
+        // Write v2 during Joint requiring maj(C_old) && maj(C_new) + active leased backup 2.
+        let joint_quorum: BTreeSet<ClusterNodeId> = if c_new.contains(&4) && c_new.contains(&5) {
+            [1, 2, 3, 4, 5].into_iter().collect()
+        } else {
+            union.clone()
+        };
+        let active_roster: BTreeSet<ClusterNodeId> = [2].into_iter().collect();
+        if !rc.is_quorum_and_roster_satisfied(&joint_quorum, &active_roster) {
+            oracle.record_violation(
+                tick,
+                g_reconfig,
+                "joint-roster-not-covered",
+                "joint write lacked union leased roster coverage",
+            );
+        }
+        let w2_res = apply_write(&mut durable, &joint_quorum, f1, 2, 2, 1_015, b"v2-joint");
+        history.push(SimClientOp {
+            op_id: next_op_id,
+            client_id: 3,
+            key: key.clone(),
+            command: SimCommandKind::SetAlways {
+                value: b"v2-joint".to_vec(),
+            },
+            token: None,
+            invoke_ns: g_reconfig + 1_000_000,
+            complete_ns: Some(g_reconfig + 2_000_000),
+            effective_ts_ms: 1_015,
+            result: Some(w2_res),
+            served_by_backup: false,
+            is_retry: false,
+            post_heal: false,
+        });
+        next_op_id += 1;
+
+        // Snapshot + WAL tail catch-up to every learner up to committed_seq.
+        let snap_bin =
+            bincode::serialize(&durable[&1].build_snapshot()).expect("snapshot serializes");
+        let new_committed_seq = durable[&1].committed_seq();
+        let mut learner_progress = BTreeMap::new();
+        for &lid in &expected_learners {
+            let ev = ShardWalEvent::SnapshotMerged {
+                epoch: 2,
+                snapshot_bincode: snap_bin.clone(),
+            };
+            let st = durable[&lid].clone().apply_event(ev);
+            durable.insert(lid, st);
+            learner_progress.insert(lid, new_committed_seq);
+        }
+
+        // Wait out unacked old Bodega Roster Leases across ceil(L + DELTA) (135ms) + worst-case skew.
+        let guard_wait_ns = reconfig_guard_wait_ms()
+            .saturating_mul(1_000_000)
+            .saturating_mul(106)
+            / 100;
+        let g_after_guard = g_reconfig.max(p1_ceil) + guard_wait_ns;
+
+        // Finalize Joint(2) -> Stable(3, C_new).
+        rc = rc.finalize(2, &learner_progress, new_committed_seq)?;
+        visited_states.insert(xxh3_64(b"stable-3"));
+
+        // Elect fresh primary in C_new strictly AFTER old primary lease expires.
+        let new_primary = *c_new.iter().next_back().expect("non-empty C_new");
+        let f2 = Ballot::next_fence_above(f1, 3, new_primary);
+        for &vid in &c_new {
+            let ev = ShardWalEvent::FencePromised {
+                epoch: 3,
+                fence: f2,
+                as_of_ts_ms: 1_200,
+            };
+            let st = durable[&vid].clone().apply_event(ev);
+            durable.insert(vid, st);
+        }
+        let np_lease_local = clocks.node(new_primary).global_to_local_ns(g_after_guard)
+            + DEFAULT_LEASE_MS * 1_000_000;
+        let np_floor = clocks
+            .node(new_primary)
+            .local_deadline_to_global_floor_ns(np_lease_local);
+        let np_ceil = clocks
+            .node(new_primary)
+            .local_deadline_to_global_ceil_ns(np_lease_local);
+        check_primaries(
+            &mut oracle,
+            &mut tick,
+            g_after_guard,
+            &durable,
+            &[(new_primary, f2, np_floor, np_ceil)],
+            c_new.len(),
+        );
+
+        // Post-reconfig write + 0-RTT read on new_primary and caught-up voter.
+        let w3_res = apply_write(&mut durable, &c_new, f2, 1, 3, 1_205, b"v3-final");
+        history.push(SimClientOp {
+            op_id: next_op_id,
+            client_id: 4,
+            key: key.clone(),
+            command: SimCommandKind::SetAlways {
+                value: b"v3-final".to_vec(),
+            },
+            token: None,
+            invoke_ns: g_after_guard + 1_000_000,
+            complete_ns: Some(g_after_guard + 2_000_000),
+            effective_ts_ms: 1_205,
+            result: Some(w3_res),
+            served_by_backup: false,
+            is_retry: false,
+            post_heal: true,
+        });
+        next_op_id += 1;
+
+        let r_final = durable[&new_primary]
+            .data()
+            .read_at(1_206, &DataCommand::Get { key: key.clone() });
+        primary_0rtt_reads += 1;
+        history.push(SimClientOp {
+            op_id: next_op_id,
+            client_id: 5,
+            key: key.clone(),
+            command: SimCommandKind::Get,
+            token: None,
+            invoke_ns: g_after_guard + 3_000_000,
+            complete_ns: Some(g_after_guard + 4_000_000),
+            effective_ts_ms: 1_206,
+            result: Some(r_final),
+            served_by_backup: false,
+            is_retry: false,
+            post_heal: true,
+        });
+        if rc.voters_union() != c_new {
+            oracle.record_violation(
+                tick,
+                g_after_guard,
+                "reconfig-final-voters-mismatch",
+                "finalized voters did not match C_new",
+            );
+        }
+    }
+
+    oracle.verify_linearizability(
+        tick,
+        clocks.global_ns().max(g_reconfig + 20_000_000),
+        &history,
+    );
+    let status_kw = if oracle.violations.iter().any(|v| {
+        v.category == "wgl-linearizability"
+            || v.category == "duplicate-token-execution"
+            || v.category == "split-brain"
+    }) {
+        ":non-linearizable"
+    } else {
+        ":linearizable"
+    };
+    oracle.mix_digest(scenario.as_cli_name(), seed);
+    let replay_digest = oracle.replay_digest();
+    let ops_completed = history.iter().filter(|op| op.result.is_some()).count() as u64;
+
+    Ok(VoprRunReport {
+        backend: VoprBackendMode::Actor.as_cli_name().to_string(),
+        backend_kw: VoprBackendMode::Actor.as_axiom_kw().to_string(),
+        seed,
+        profile: VoprProfile::Radioactive.as_cli_name().to_string(),
+        profile_kw: VoprProfile::Radioactive.as_axiom_kw().to_string(),
+        topology: VoprTopology::Rf5MultiRegion.as_cli_name().to_string(),
+        topo_kw: VoprTopology::Rf5MultiRegion.as_axiom_kw().to_string(),
+        rf: 3,
+        mutation: mutation.map(|m| m.as_cli_name().to_string()),
+        replay_digest,
+        replay_run2_digest: None,
+        replay_run2_ticks: None,
+        ticks: tick,
+        states_explored: visited_states.len() as u64,
+        ops_completed,
+        ops_in_flight: 0,
+        backup_0rtt_reads,
+        primary_0rtt_reads,
+        post_heal_read_index_reads: 0,
+        dirty_read_holds: 0,
+        hold_fallbacks: 0,
+        lease_renewals: 0,
+        fence_elections: 2,
+        raft_elections: 0,
+        raft_commits: 0,
+        raft_read_index_reads: 0,
+        raft_snapshot_installs: 0,
+        raft_snapshot_catchups: 0,
+        reboots: 0,
+        presend_fsync_delays: 0,
+        packets_sent: 0,
+        packets_delivered: 0,
+        packets_dropped: 0,
+        packets_duplicated: 0,
+        packets_reordered: 0,
+        symmetric_partitions: 0,
+        asymmetric_partitions: 0,
+        wal_events_persisted: 0,
+        wal_snapshots_saved: 0,
+        wal_compactions: 0,
+        transient_io_errors: 0,
+        active_torn_tails: 0,
+        torn_tails_truncated: 0,
+        permanent_corruptions: 0,
+        corrupt_quarantines: 0,
+        corrupt_votes_cast: oracle.corrupt_votes_cast,
+        lost_acked_writes: oracle.lost_acked_writes,
+        clock_rates_ppm: clocks.rates_ppm(),
+        liveness: LivenessHealSummary {
+            id: format!("reconfig-{}-{seed}", scenario.as_cli_name()),
+            backend_kw: VoprBackendMode::Actor.as_axiom_kw().to_string(),
+            profile_kw: VoprProfile::Radioactive.as_axiom_kw().to_string(),
+            rf: 3,
+            core_nodes: c_new.len(),
+            non_core_nodes: node_ids.len().saturating_sub(c_new.len()),
+            heal_elapsed_ms: reconfig_guard_wait_ms(),
+            core_divergent_replicas: 0,
+            post_heal_writes: u64::from(!skip_joint),
+            post_heal_0rtt_reads: primary_0rtt_reads,
+            primary_node: Some(*c_new.iter().next_back().unwrap_or(&1)),
+            healed: !skip_joint && oracle.violations.is_empty(),
+        },
+        lin_history: LinHistorySample {
+            id: format!("reconfig-lin-{}-{seed}", scenario.as_cli_name()),
+            backend_kw: VoprBackendMode::Actor.as_axiom_kw().to_string(),
+            profile_kw: VoprProfile::Radioactive.as_axiom_kw().to_string(),
+            topo_kw: VoprTopology::Rf5MultiRegion.as_axiom_kw().to_string(),
+            status_kw: status_kw.to_string(),
+            ops: ops_completed,
+            read_ver: u64::from(!skip_joint) * 3,
+            prior_ver: u64::from(!skip_joint) * 3,
+            invariant_violations: oracle.violations.len() as u64,
+        },
+        dedup_samples: Vec::new(),
+        lease_samples: Vec::new(),
+        reboot_samples: Vec::new(),
+        raft_election_samples: Vec::new(),
+        raft_commit_samples: Vec::new(),
+        raft_read_index_samples: Vec::new(),
+        raft_snapshot_samples: Vec::new(),
+        storage_samples: Vec::new(),
+        trace_events: Vec::new(),
+        violations: oracle.violations,
+    })
+}
+
+/// Verify that [`VoprBugMutation::SkipJointQuorumOnReconfig`] is caught
+/// deterministically by the VOPR oracle within `max_seeds` (`1..=32`).
+pub fn verify_reconfig_mutation(max_seeds: usize) -> Result<MutationCatchResult, String> {
+    let limit = max_seeds.max(1);
+    let backend_kw = VoprBackendMode::Actor.as_axiom_kw().to_string();
+    let mutation = VoprBugMutation::SkipJointQuorumOnReconfig;
+    for idx in 0..limit {
+        let seed = 8_000 + (idx as u64);
+        let report = run_joint_reconfig_simulation(
+            seed,
+            ReconfigScenario::ReplaceVoterDisjointMaj,
+            Some(mutation),
+        )?;
+        if !report.violations.is_empty() {
+            let v = &report.violations[0];
+            return Ok(MutationCatchResult {
+                backend_kw,
+                mutation_name: mutation.as_cli_name().to_string(),
+                mutation_kw: mutation.as_axiom_kw().to_string(),
+                caught: true,
+                seeds_to_catch: idx + 1,
+                catch_seed: Some(seed),
+                violation_category: Some(v.category.clone()),
+                violation_detail: Some(v.detail.clone()),
+            });
+        }
+    }
+    Ok(MutationCatchResult {
+        backend_kw,
+        mutation_name: mutation.as_cli_name().to_string(),
+        mutation_kw: mutation.as_axiom_kw().to_string(),
+        caught: false,
+        seeds_to_catch: limit,
+        catch_seed: None,
+        violation_category: None,
+        violation_detail: None,
+    })
+}
+
+#[cfg(test)]
+mod reconfig_tests {
+    use super::*;
+
+    #[test]
+    fn all_three_n5_rf3_reconfig_scenarios_pass_and_skip_joint_mutation_is_caught() {
+        assert_eq!(VoprBugMutation::ALL.len(), 6);
+        assert_eq!(VoprBugMutation::ALL_WITH_RECONFIG.len(), 7);
+        assert_eq!(
+            VoprBugMutation::parse_cli("skip-joint-quorum-on-reconfig").unwrap(),
+            VoprBugMutation::SkipJointQuorumOnReconfig
+        );
+
+        for scenario in ReconfigScenario::ALL {
+            for seed in 9_000..9_008 {
+                let rep = run_joint_reconfig_simulation(seed, scenario, None)
+                    .expect("joint reconfig sim");
+                assert!(
+                    rep.violations.is_empty(),
+                    "scenario {:?} seed {seed} failed: {:?}",
+                    scenario,
+                    rep.violations
+                );
+                assert_eq!(rep.lin_history.status_kw, ":linearizable");
+            }
+        }
+
+        let catch = verify_reconfig_mutation(32).expect("verify reconfig mutation");
+        assert!(
+            catch.caught && catch.seeds_to_catch >= 1 && catch.seeds_to_catch <= 32,
+            "skip-joint-quorum-on-reconfig not caught cleanly: {catch:?}"
+        );
+        println!(
+            "reconfig_mutation_catch={:?} seeds_to_catch={} catch_seed={:?} category={:?}",
+            catch.mutation_kw, catch.seeds_to_catch, catch.catch_seed, catch.violation_category
+        );
+    }
 }

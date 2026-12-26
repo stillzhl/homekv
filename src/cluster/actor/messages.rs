@@ -453,6 +453,43 @@ pub enum ClusterWireMessage {
     },
     /// Graceful departure notice from a peer leaving the cluster.
     LeaveNotice { node_id: u64 },
+    /// Begin a consensus-safe joint-quorum reconfiguration (`Stable -> Joint`)
+    /// for `shard_id`, adding `new_voters \ old_voters` as learners until
+    /// snapshot+WAL catch-up reaches `committed_seq`.
+    BeginShardReconfig {
+        shard_id: u16,
+        config_epoch: u64,
+        old_voters: Vec<u64>,
+        new_voters: Vec<u64>,
+        reply_to: Option<ReplyTo<ReplicaAckWire>>,
+    },
+    /// Finalize a `Joint` reconfiguration (`Joint -> Stable(config_epoch + 1)`),
+    /// failing closed if any learner has not reached `committed_seq`.
+    FinalizeShardReconfig {
+        shard_id: u16,
+        config_epoch: u64,
+        reply_to: Option<ReplyTo<ReplicaAckWire>>,
+    },
+    /// Transfer primary ownership of `shard_id` to `target_node_id` after
+    /// catch-up and the monotonic `ceil(L + DELTA)` lease guard.
+    TransferShardPrimary {
+        shard_id: u16,
+        target_node_id: u64,
+        reply_to: ReplyTo<ClusterWireReply>,
+    },
+    /// Notify a peer that shard primary ownership moved to `new_primary_id`
+    /// under `(old_voters, new_voters)` (and optionally instruct the target to
+    /// execute a fenced takeover).
+    ShardPrimaryHandoff {
+        shard_id: u16,
+        epoch: u64,
+        new_primary_id: u64,
+        voters: Vec<u64>,
+        reply_to: Option<ReplyTo<ReplicaAckWire>>,
+    },
+    /// Drain all shards for which this node is primary, handing ownership to
+    /// caught-up peers before announcing graceful departure.
+    DrainNodeShards { reply_to: ReplyTo<ClusterWireReply> },
 }
 
 impl Schema for ClusterWireMessage {}

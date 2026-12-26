@@ -36,8 +36,9 @@ use xxhash_rust::xxh3::xxh3_64;
 use crate::cluster::actor::consensus::{
     ceil_duration_ms, compute_grantee_valid_until, compute_grantor_guard_until,
     compute_sublease_grant_ms, eval_command_on_key_state, majority_quorum, merge_dedup_table,
-    merge_fence_snapshots, Ballot, CommittedKeyState, CommittedTokenRecord, LinearizableKeyState,
-    SlotId, DEFAULT_CLOCK_DRIFT_GUARD, DEFAULT_LEASE_DURATION,
+    merge_fence_snapshots, reconfig_guard_until, Ballot, CommittedKeyState, CommittedTokenRecord,
+    LinearizableKeyState, ShardReconfigState, SlotId, DEFAULT_CLOCK_DRIFT_GUARD,
+    DEFAULT_LEASE_DURATION,
 };
 use crate::cluster::actor::messages::{
     ActorClusterMetrics, ClusterWireMessage, ClusterWireReply, LeaseRenewReplyWire,
@@ -60,6 +61,108 @@ use crate::storage::shard_for_key;
 
 const DEADLINE_TIMER_KEY: &str = "quorum-deadline";
 const ACK_INSTANT_RETENTION: Duration = Duration::from_millis(270);
+
+/// Unambiguous envelope sentinel (`u64::MAX` prefix + ASCII tag) carried inside
+/// `ShardWalEvent::SnapshotMerged` / `ShardDurableSnapshot::replica_snapshot_bincode`
+/// when persisting [`ShardReconfigState`] without changing `persistence.rs` schema.
+/// Legacy raw `ShardReplicaSnapshot` payloads begin with `logical_clock_ms: u64 < u64::MAX`.
+const RECONFIG_ENVELOPE_MAGIC: &[u8; 16] = b"\xff\xff\xff\xff\xff\xff\xff\xffHKVRCS01";
+const RECONFIG_TAG_ONLY: u8 = 1;
+const RECONFIG_TAG_WITH_SNAPSHOT: u8 = 2;
+
+fn encode_reconfig_only_envelope(state: &ShardReconfigState) -> Vec<u8> {
+    let body = state.encode_bincode();
+    let mut out = Vec::with_capacity(RECONFIG_ENVELOPE_MAGIC.len() + 1 + body.len());
+    out.extend_from_slice(RECONFIG_ENVELOPE_MAGIC);
+    out.push(RECONFIG_TAG_ONLY);
+    out.extend_from_slice(&body);
+    out
+}
+
+fn encode_snapshot_with_optional_reconfig(
+    snap: &ShardReplicaSnapshot,
+    reconfig: Option<&ShardReconfigState>,
+) -> Vec<u8> {
+    let snap_bytes = bincode::serialize(snap).expect("ShardReplicaSnapshot serializes");
+    let Some(rc) = reconfig else {
+        return snap_bytes;
+    };
+    let body = bincode::serialize(&(rc.encode_bincode(), snap_bytes))
+        .expect("reconfig snapshot envelope serializes");
+    let mut out = Vec::with_capacity(RECONFIG_ENVELOPE_MAGIC.len() + 1 + body.len());
+    out.extend_from_slice(RECONFIG_ENVELOPE_MAGIC);
+    out.push(RECONFIG_TAG_WITH_SNAPSHOT);
+    out.extend_from_slice(&body);
+    out
+}
+
+fn decode_snapshot_envelope(
+    bytes: &[u8],
+) -> Result<(Option<ShardReconfigState>, Option<ShardReplicaSnapshot>), String> {
+    if bytes.len() > RECONFIG_ENVELOPE_MAGIC.len()
+        && &bytes[..RECONFIG_ENVELOPE_MAGIC.len()] == RECONFIG_ENVELOPE_MAGIC
+    {
+        let tag = bytes[RECONFIG_ENVELOPE_MAGIC.len()];
+        let payload = &bytes[RECONFIG_ENVELOPE_MAGIC.len() + 1..];
+        match tag {
+            RECONFIG_TAG_ONLY => {
+                let rc = ShardReconfigState::decode_bincode(payload)?;
+                Ok((Some(rc), None))
+            }
+            RECONFIG_TAG_WITH_SNAPSHOT => {
+                let (rc_bytes, snap_bytes): (Vec<u8>, Vec<u8>) =
+                    bincode::deserialize(payload).map_err(|e| e.to_string())?;
+                let rc = ShardReconfigState::decode_bincode(&rc_bytes)?;
+                let snap: ShardReplicaSnapshot =
+                    bincode::deserialize(&snap_bytes).map_err(|e| e.to_string())?;
+                Ok((Some(rc), Some(snap)))
+            }
+            other => Err(format!("unknown reconfig envelope tag {other}")),
+        }
+    } else {
+        let snap: ShardReplicaSnapshot = bincode::deserialize(bytes).map_err(|e| e.to_string())?;
+        Ok((None, Some(snap)))
+    }
+}
+
+fn quorum_satisfied(
+    reconfig: Option<&ShardReconfigState>,
+    rf: usize,
+    acked: &BTreeSet<ClusterNodeId>,
+) -> bool {
+    match reconfig {
+        Some(rc) if rc.is_joint() => rc.is_quorum_satisfied(acked),
+        _ => acked.len() >= majority_quorum(rf),
+    }
+}
+
+fn quorum_and_roster_satisfied(
+    reconfig: Option<&ShardReconfigState>,
+    rf: usize,
+    acked: &BTreeSet<ClusterNodeId>,
+    active_roster: &BTreeSet<ClusterNodeId>,
+) -> bool {
+    match reconfig {
+        Some(rc) if rc.is_joint() => rc.is_quorum_and_roster_satisfied(acked, active_roster),
+        _ => {
+            acked.len() >= majority_quorum(rf) && active_roster.iter().all(|id| acked.contains(id))
+        }
+    }
+}
+
+fn has_quorum_capacity(
+    reconfig: Option<&ShardReconfigState>,
+    rf: usize,
+    self_id: ClusterNodeId,
+    siblings: &[SiblingReplica],
+) -> bool {
+    let mut avail = BTreeSet::new();
+    avail.insert(self_id);
+    for sib in siblings {
+        avail.insert(sib.node_id);
+    }
+    quorum_satisfied(reconfig, rf, &avail)
+}
 
 /// Failure type returned by [`ShardReplicaActor`] (triggers `tellus` supervision).
 #[derive(Debug)]
@@ -208,6 +311,45 @@ pub enum ShardReplicaCommand {
         snapshot: ShardReplicaSnapshot,
         ack_to: Option<ReplyTo<ReplicaAckWire>>,
     },
+    /// Enter `Joint(config_epoch, old_voters, new_voters, learners)` and push
+    /// catch-up snapshots to newly added learners.
+    BeginReconfig {
+        config_epoch: u64,
+        old_voters: BTreeSet<ClusterNodeId>,
+        new_voters: BTreeSet<ClusterNodeId>,
+        learner_refs: Vec<(ClusterNodeId, ActorRef<ClusterWireMessage>)>,
+        reply_to: Option<ReplyTo<ReplicaAckWire>>,
+    },
+    /// Ack from a learner completing snapshot catch-up up to `pushed_seq`.
+    LearnerCatchUpAcked {
+        config_epoch: u64,
+        pushed_seq: u64,
+        ack: ReplicaAckWire,
+    },
+    /// Explicitly advance observed learner catch-up progress (`node_id -> seq`).
+    RecordLearnerProgress {
+        learner_id: ClusterNodeId,
+        caught_up_seq: u64,
+    },
+    /// Finalize `Joint -> Stable(config_epoch + 1, new_voters)`, failing closed
+    /// if any learner has not reached `committed_seq`.
+    FinalizeReconfig {
+        config_epoch: u64,
+        reply_to: Option<ReplyTo<ReplicaAckWire>>,
+    },
+    /// Step down this replica's active primary role and clear its primary lease.
+    StepDownPrimary {
+        reply_to: Option<ReplyTo<ReplicaAckWire>>,
+    },
+    /// Trigger an epoch-fenced primary takeover on this replica (after catch-up
+    /// and the monotonic `ceil(L + DELTA)` lease guard).
+    TriggerPrimaryFence {
+        epoch: u64,
+        siblings: Vec<SiblingReplica>,
+        rf: usize,
+        timeout: Duration,
+        reply_to: Option<ReplyTo<ReplicaAckWire>>,
+    },
 }
 
 struct PendingWriteQuorum {
@@ -313,6 +455,7 @@ enum FencePhase {
         rpc_seq: u64,
         fence: Ballot,
         epoch: u64,
+        rf: usize,
         t_send: Instant,
         needed_total: usize,
         replies: BTreeMap<ClusterNodeId, ShardReplicaSnapshot>,
@@ -325,6 +468,7 @@ enum FencePhase {
         rpc_seq: u64,
         fence: Ballot,
         epoch: u64,
+        rf: usize,
         t_send: Instant,
         needed_total: usize,
         acked_nodes: BTreeSet<ClusterNodeId>,
@@ -345,8 +489,8 @@ enum FencePhase {
 struct LeaseRenewState {
     rpc_seq: u64,
     fence: Ballot,
+    rf: usize,
     t_send: Instant,
-    needed_total: usize,
     ok_nodes: BTreeSet<ClusterNodeId>,
     deadline: Instant,
 }
@@ -356,6 +500,7 @@ struct InflightSlotWrite {
     epoch: u64,
     fence: Ballot,
     seq: u64,
+    rf: usize,
     key: Vec<u8>,
     t_send: Instant,
     needed_majority: usize,
@@ -425,6 +570,8 @@ pub struct ShardDurableState {
     committed_seq: u64,
     /// Per-key linearizable slot metadata.
     lin_keys: BTreeMap<Vec<u8>, LinearizableKeyState>,
+    /// Optional dynamic joint-quorum membership reconfiguration state.
+    reconfig_state: Option<ShardReconfigState>,
     persisted_event_count: u64,
 }
 
@@ -446,6 +593,7 @@ impl ShardDurableState {
             next_slot_seq: 0,
             committed_seq: 0,
             lin_keys: BTreeMap::new(),
+            reconfig_state: None,
             persisted_event_count: 0,
         }
     }
@@ -460,6 +608,10 @@ impl ShardDurableState {
 
     pub fn committed_seq(&self) -> u64 {
         self.committed_seq
+    }
+
+    pub fn reconfig_state(&self) -> Option<&ShardReconfigState> {
+        self.reconfig_state.as_ref()
     }
 
     pub(crate) fn epoch(&self) -> u64 {
@@ -493,7 +645,7 @@ impl ShardDurableState {
     /// Canonical deterministic XXH3-64 digest over durable replica state
     /// (excluding `persisted_event_count` so snapshot+tail parity matches full replay).
     pub fn state_digest(&self) -> u64 {
-        let payload = bincode::serialize(&(
+        let mut payload = bincode::serialize(&(
             self.data.logical_clock_ms,
             &self.data.entries,
             &self.data.dedup,
@@ -511,6 +663,10 @@ impl ShardDurableState {
                 .collect::<Vec<_>>(),
         ))
         .expect("ShardDurableState digest serialization");
+        if let Some(rc) = &self.reconfig_state {
+            payload.extend_from_slice(RECONFIG_ENVELOPE_MAGIC);
+            payload.extend_from_slice(&rc.encode_bincode());
+        }
         xxh3_64(&payload)
     }
 
@@ -544,16 +700,18 @@ impl ShardDurableState {
             committed_seq: self.committed_seq,
             promised_fence: self.promised_fence,
             persisted_event_count: self.persisted_event_count,
-            replica_snapshot_bincode: bincode::serialize(&self.build_snapshot())
-                .expect("ShardReplicaSnapshot serializes"),
+            replica_snapshot_bincode: encode_snapshot_with_optional_reconfig(
+                &self.build_snapshot(),
+                self.reconfig_state.as_ref(),
+            ),
         }
     }
 
     pub(crate) fn from_durable_snapshot(
         snap: ShardDurableSnapshot,
     ) -> Result<Self, ShardActorFault> {
-        let replica_snap: ShardReplicaSnapshot =
-            bincode::deserialize(&snap.replica_snapshot_bincode)
+        let (reconfig_opt, replica_snap_opt) =
+            decode_snapshot_envelope(&snap.replica_snapshot_bincode)
                 .map_err(|e| ShardActorFault(format!("decode ShardDurableSnapshot: {e}")))?;
         let mut state = Self::new();
         state.epoch = snap.epoch;
@@ -562,7 +720,10 @@ impl ShardDurableState {
         state.committed_seq = snap.committed_seq;
         state.promised_fence = snap.promised_fence;
         state.persisted_event_count = snap.persisted_event_count;
-        state.install_snapshot_data(replica_snap);
+        state.reconfig_state = reconfig_opt;
+        if let Some(replica_snap) = replica_snap_opt {
+            state.install_snapshot_data(replica_snap);
+        }
         state.epoch = state.epoch.max(snap.epoch);
         state.origin_seq = state.origin_seq.max(snap.origin_seq);
         state.next_slot_seq = state.next_slot_seq.max(snap.next_slot_seq);
@@ -828,8 +989,21 @@ impl ShardDurableState {
                 snapshot_bincode,
             } => {
                 self.epoch = self.epoch.max(epoch);
-                if let Ok(snap) = bincode::deserialize::<ShardReplicaSnapshot>(&snapshot_bincode) {
-                    self.install_snapshot_data(snap);
+                if let Ok((reconfig_opt, snap_opt)) = decode_snapshot_envelope(&snapshot_bincode) {
+                    if let Some(rc) = reconfig_opt {
+                        let should_apply = self.reconfig_state.as_ref().is_none_or(|cur| {
+                            rc.config_epoch() > cur.config_epoch()
+                                || (rc.config_epoch() == cur.config_epoch()
+                                    && rc.is_joint()
+                                    && !cur.is_joint())
+                        });
+                        if should_apply {
+                            self.reconfig_state = Some(rc);
+                        }
+                    }
+                    if let Some(snap) = snap_opt {
+                        self.install_snapshot_data(snap);
+                    }
                 }
             }
         }
@@ -846,6 +1020,9 @@ struct ShardEphemeralRuntime {
     read_seq: u64,
     rpc_seq: u64,
     fence_guard_until: Option<Instant>,
+    reconfig_guard_until: Option<Instant>,
+    learner_progress: BTreeMap<ClusterNodeId, u64>,
+    pending_fence_reply: Option<ReplyTo<ReplicaAckWire>>,
     primary_fence: Option<Ballot>,
     primary_placement_epoch: u64,
     primary_lease_until: Option<Instant>,
@@ -877,6 +1054,9 @@ impl ShardEphemeralRuntime {
             read_seq: 0,
             rpc_seq: 0,
             fence_guard_until: post_recovery_guard,
+            reconfig_guard_until: None,
+            learner_progress: BTreeMap::new(),
+            pending_fence_reply: None,
             primary_fence: None,
             primary_placement_epoch: 0,
             primary_lease_until: None,
@@ -926,6 +1106,9 @@ impl ShardEphemeralRuntime {
         if self.fence_guard_until.is_some_and(|u| u <= now) {
             self.fence_guard_until = None;
         }
+        if self.reconfig_guard_until.is_some_and(|u| u <= now) {
+            self.reconfig_guard_until = None;
+        }
         if self.primary_lease_until.is_some_and(|u| u <= now) {
             self.primary_lease_until = None;
         }
@@ -956,6 +1139,14 @@ impl ShardEphemeralRuntime {
         for (_, slot) in inflight {
             slot.reply_to.reply(ClusterWireReply::quorum_timeout());
         }
+        if let Some(rt_reply) = self.pending_fence_reply.take() {
+            rt_reply.reply(ReplicaAckWire {
+                shard_id: 0,
+                epoch: self.primary_placement_epoch,
+                from_node_id: 0,
+                ok: false,
+            });
+        }
         self.primary_dirty_keys.clear();
         let queued = std::mem::take(&mut self.per_key_write_queue);
         for (_, mut q) in queued {
@@ -980,6 +1171,7 @@ impl ShardEphemeralRuntime {
             && self.held_reads.is_empty()
             && self.backup_dirty_slots.is_empty()
             && self.fence_guard_until.is_none_or(|u| u <= now)
+            && self.reconfig_guard_until.is_none_or(|u| u <= now)
             && self.primary_lease_until.is_none_or(|u| u <= now)
             && self.roster_lease_until.is_none_or(|u| u <= now)
             && self.roster_guards.values().all(|&u| u <= now)
@@ -1027,6 +1219,9 @@ impl ShardEphemeralRuntime {
         }
         if self.passivate_requested {
             if let Some(u) = self.fence_guard_until {
+                consider(u);
+            }
+            if let Some(u) = self.reconfig_guard_until {
                 consider(u);
             }
             if let Some(u) = self.primary_lease_until {
@@ -1245,12 +1440,17 @@ impl ShardReplicaActor {
         )
         .ok_or_else(|| ShardActorFault("ballot round overflow".into()))?;
         // Audit bug #1 & #4: capture self guard wait (ceil ms) BEFORE extending fence_guard_until.
-        let self_guard_wait_ms = if !state.promised_fence.is_zero() && fence > state.promised_fence
-        {
-            rt.fence_guard_until
-                .map_or(0, |u| ceil_duration_ms(u.saturating_duration_since(now)))
-        } else {
-            0
+        let self_guard_wait_ms = {
+            let mut wait_ms = if !state.promised_fence.is_zero() && fence > state.promised_fence {
+                rt.fence_guard_until
+                    .map_or(0, |u| ceil_duration_ms(u.saturating_duration_since(now)))
+            } else {
+                0
+            };
+            if let Some(u) = rt.reconfig_guard_until {
+                wait_ms = wait_ms.max(ceil_duration_ms(u.saturating_duration_since(now)));
+            }
+            wait_ms
         };
         let ts_ms = rt
             .hlc
@@ -1294,6 +1494,7 @@ impl ShardReplicaActor {
                         rpc_seq,
                         fence,
                         epoch,
+                        rf,
                         t_send: send_now,
                         needed_total: majority_quorum(rf),
                         replies,
@@ -1369,8 +1570,8 @@ impl ShardReplicaActor {
                     rt.lease_renew = Some(LeaseRenewState {
                         rpc_seq,
                         fence,
+                        rf,
                         t_send: send_now,
-                        needed_total: majority_quorum(rf),
                         ok_nodes,
                         deadline,
                     });
@@ -1402,6 +1603,14 @@ impl ShardReplicaActor {
     ) -> Result<Effect<Self>, ShardActorFault> {
         rt.primary_fence = Some(fence);
         rt.primary_placement_epoch = epoch;
+        if let Some(reply_to) = rt.pending_fence_reply.take() {
+            reply_to.reply(ReplicaAckWire {
+                shard_id: self.shard_id,
+                epoch,
+                from_node_id: self.node_id,
+                ok: true,
+            });
+        }
         let lease_until = t_send + DEFAULT_LEASE_DURATION;
         if lease_until > Instant::now() + DEFAULT_CLOCK_DRIFT_GUARD {
             rt.primary_lease_until = Some(lease_until);
@@ -1597,7 +1806,7 @@ impl ShardReplicaActor {
     ) -> Result<Effect<Self>, ShardActorFault> {
         let rf = replication.replication_factor.max(1);
         let needed_majority = majority_quorum(rf);
-        if 1 + siblings.len() < needed_majority {
+        if !has_quorum_capacity(state.reconfig_state.as_ref(), rf, self.node_id, &siblings) {
             rt.primary_lease_until = None;
             self.metrics
                 .quorum_timeouts_total
@@ -1657,7 +1866,11 @@ impl ShardReplicaActor {
         );
         let state_bincode = proposed_state.encode_bincode();
 
-        if needed_majority == 1 {
+        let is_joint = state
+            .reconfig_state
+            .as_ref()
+            .is_some_and(ShardReconfigState::is_joint);
+        if needed_majority == 1 && !is_joint {
             let now = Instant::now();
             let mut events = Vec::with_capacity(2);
             if state.promised_fence < fence {
@@ -1750,6 +1963,7 @@ impl ShardReplicaActor {
                             epoch,
                             fence,
                             seq,
+                            rf,
                             key: key.clone(),
                             t_send: send_now,
                             needed_majority,
@@ -1931,12 +2145,14 @@ impl ShardReplicaActor {
     ) -> Effect<Self> {
         let now = Instant::now();
         rt.prune_expired(now);
+        let active_roster: BTreeSet<ClusterNodeId> = rt.roster_guards.keys().copied().collect();
         let ready = rt.inflight_slots.get(&seq).is_some_and(|slot| {
-            slot.acked_nodes.len() >= slot.needed_majority
-                && rt
-                    .roster_guards
-                    .keys()
-                    .all(|rid| slot.acked_nodes.contains(rid))
+            quorum_and_roster_satisfied(
+                state.reconfig_state.as_ref(),
+                slot.rf,
+                &slot.acked_nodes,
+                &active_roster,
+            )
         });
         if !ready {
             return Effect::none();
@@ -2511,7 +2727,12 @@ impl EventSourced for ShardReplicaActor {
                         }
                         let rf = replication.replication_factor.max(1);
                         let deadline = Instant::now() + timeout;
-                        if 1 + siblings.len() < majority_quorum(rf) {
+                        if !has_quorum_capacity(
+                            state.reconfig_state.as_ref(),
+                            rf,
+                            self.node_id,
+                            &siblings,
+                        ) {
                             rt.primary_lease_until = None;
                             self.metrics
                                 .quorum_timeouts_total
@@ -2523,7 +2744,12 @@ impl EventSourced for ShardReplicaActor {
                                 Effect::none(),
                             ));
                         }
-                        if rf == 1 {
+                        if rf == 1
+                            && !state
+                                .reconfig_state
+                                .as_ref()
+                                .is_some_and(ShardReconfigState::is_joint)
+                        {
                             if rt.primary_fence.is_none() || rt.primary_placement_epoch < epoch {
                                 let fence = Ballot::try_next_fence_above(
                                     state.promised_fence,
@@ -2614,7 +2840,12 @@ impl EventSourced for ShardReplicaActor {
                         .stamp(self.clock.as_ref(), state.data.logical_clock_ms);
 
                     if is_primary {
-                        if 1 + siblings.len() < majority_quorum(rf) {
+                        if !has_quorum_capacity(
+                            state.reconfig_state.as_ref(),
+                            rf,
+                            self.node_id,
+                            &siblings,
+                        ) {
                             rt.primary_lease_until = None;
                             self.metrics
                                 .quorum_timeouts_total
@@ -2626,7 +2857,12 @@ impl EventSourced for ShardReplicaActor {
                                 Effect::none(),
                             ));
                         }
-                        if rf == 1 {
+                        if rf == 1
+                            && !state
+                                .reconfig_state
+                                .as_ref()
+                                .is_some_and(ShardReconfigState::is_joint)
+                        {
                             rt.primary_lease_until = Some(Instant::now() + DEFAULT_LEASE_DURATION);
                             self.execute_primary_local_read(
                                 context, state, &mut rt, epoch, op, deadline, reply_to,
@@ -3137,7 +3373,11 @@ impl EventSourced for ShardReplicaActor {
                 reply_to,
             } => {
                 let _ = rt.hlc.observe_floor(as_of_ts_ms);
-                if fence < state.promised_fence {
+                let reconfig_rejected = state.reconfig_state.as_ref().is_some_and(|rc| {
+                    (rc.is_joint() && epoch < rc.config_epoch())
+                        || (!rc.is_voter(self.node_id) && !rc.is_learner(self.node_id))
+                });
+                if fence < state.promised_fence || reconfig_rejected {
                     reply_to.reply(ShardFenceReplyWire {
                         shard_id: self.shard_id,
                         from_node_id: self.node_id,
@@ -3155,12 +3395,19 @@ impl EventSourced for ShardReplicaActor {
                 }
                 let pre_promised = state.promised_fence;
                 // Audit bug #1 & #4: wait full ceil_duration_ms whenever advancing
-                // past ANY non-zero promised fence, including same-node_id restarts!
-                let guard_wait_ms = if !pre_promised.is_zero() && fence > pre_promised {
-                    rt.fence_guard_until
-                        .map_or(0, |u| ceil_duration_ms(u.saturating_duration_since(now)))
-                } else {
-                    0
+                // past ANY non-zero promised fence, including same-node_id restarts,
+                // or any active reconfiguration lease guard.
+                let guard_wait_ms = {
+                    let mut wait_ms = if !pre_promised.is_zero() && fence > pre_promised {
+                        rt.fence_guard_until
+                            .map_or(0, |u| ceil_duration_ms(u.saturating_duration_since(now)))
+                    } else {
+                        0
+                    };
+                    if let Some(u) = rt.reconfig_guard_until {
+                        wait_ms = wait_ms.max(ceil_duration_ms(u.saturating_duration_since(now)));
+                    }
+                    wait_ms
                 };
                 let runtime = self.runtime.clone();
                 let shard_id = self.shard_id;
@@ -3208,7 +3455,11 @@ impl EventSourced for ShardReplicaActor {
                 reply_to,
             } => {
                 let _ = rt.hlc.observe_floor(as_of_ts_ms);
-                if fence < state.promised_fence {
+                let reconfig_rejected = state.reconfig_state.as_ref().is_some_and(|rc| {
+                    (rc.is_joint() && epoch < rc.config_epoch())
+                        || (!rc.is_voter(self.node_id) && !rc.is_learner(self.node_id))
+                });
+                if fence < state.promised_fence || reconfig_rejected {
                     reply_to.reply(LeaseRenewReplyWire {
                         shard_id: self.shard_id,
                         from_node_id: self.node_id,
@@ -3261,7 +3512,11 @@ impl EventSourced for ShardReplicaActor {
                 reply_to,
             } => {
                 let _ = rt.hlc.observe_floor(as_of_ts_ms);
-                if fence < state.promised_fence {
+                let reconfig_rejected = state.reconfig_state.as_ref().is_some_and(|rc| {
+                    (rc.is_joint() && epoch < rc.config_epoch())
+                        || (!rc.is_voter(self.node_id) && !rc.is_learner(self.node_id))
+                });
+                if fence < state.promised_fence || reconfig_rejected {
                     reply_to.reply(SlotAcceptReplyWire {
                         shard_id: self.shard_id,
                         from_node_id: self.node_id,
@@ -3430,7 +3685,8 @@ impl EventSourced for ShardReplicaActor {
                     .timeout()
                     .unwrap_or(Duration::from_secs(2));
                 let deadline = Instant::now() + timeout;
-                if 1 + siblings.len() < majority_quorum(rf) {
+                if !has_quorum_capacity(state.reconfig_state.as_ref(), rf, self.node_id, &siblings)
+                {
                     rt.primary_lease_until = None;
                     reply_to.reply(PrimaryReadLeaseReplyWire {
                         shard_id: self.shard_id,
@@ -3596,6 +3852,7 @@ impl EventSourced for ShardReplicaActor {
                     rpc_seq,
                     fence,
                     epoch,
+                    rf,
                     t_send,
                     needed_total,
                     mut replies,
@@ -3611,10 +3868,7 @@ impl EventSourced for ShardReplicaActor {
                 if !reply.ok {
                     let higher = reply.promised_fence.max(fence);
                     if Instant::now() < deadline {
-                        let rf = rt
-                            .pending_primary_actions
-                            .front()
-                            .map_or(1 + siblings.len(), |a| a.rf(1 + siblings.len()));
+                        let rf = rt.pending_primary_actions.front().map_or(rf, |a| a.rf(rf));
                         let eff = self.start_fence(
                             context, state, &mut rt, epoch, higher, siblings, rf, deadline,
                         )?;
@@ -3625,6 +3879,14 @@ impl EventSourced for ShardReplicaActor {
                             .fetch_add(1, Ordering::Relaxed);
                         while let Some(act) = rt.pending_primary_actions.pop_front() {
                             act.fail_timeout();
+                        }
+                        if let Some(rt_reply) = rt.pending_fence_reply.take() {
+                            rt_reply.reply(ReplicaAckWire {
+                                shard_id: self.shard_id,
+                                epoch,
+                                from_node_id: self.node_id,
+                                ok: false,
+                            });
                         }
                         return Ok(self.maybe_finish_with_passivation(
                             context,
@@ -3642,11 +3904,13 @@ impl EventSourced for ShardReplicaActor {
                     replies.insert(reply.from_node_id, snap);
                 }
 
-                if replies.len() < needed_total {
+                let replied_ids: BTreeSet<ClusterNodeId> = replies.keys().copied().collect();
+                if !quorum_satisfied(state.reconfig_state.as_ref(), rf, &replied_ids) {
                     rt.fence_phase = Some(FencePhase::Collecting {
                         rpc_seq,
                         fence,
                         epoch,
+                        rf,
                         t_send,
                         needed_total,
                         replies,
@@ -3662,8 +3926,8 @@ impl EventSourced for ShardReplicaActor {
                     ));
                 }
 
-                // Majority fenced: construct merged recovery snapshot (including DedupTable)
-                // and seal SlotId{fence, seq: 0} across a majority (audit bug #7).
+                // Majority (or joint C_old && C_new) fenced: construct merged recovery snapshot
+                // (including DedupTable) and seal SlotId{fence, seq: 0} across a quorum (audit bug #7).
                 let mut merged = state.clone();
                 let mut lin_snaps = Vec::with_capacity(replies.len());
                 for snap in replies.values() {
@@ -3692,9 +3956,13 @@ impl EventSourced for ShardReplicaActor {
                 let guard_activate_at = Instant::now() + Duration::from_millis(max_guard_wait_ms);
                 let _ = rt.hlc.observe_floor(merged.data.logical_clock_ms);
 
+                let is_joint = state
+                    .reconfig_state
+                    .as_ref()
+                    .is_some_and(ShardReconfigState::is_joint);
                 let seal_rpc_seq = rt.next_rpc_seq()?;
                 let mut seal_sends = Vec::new();
-                if needed_total > 1 {
+                if needed_total > 1 || is_joint {
                     for sib in &siblings {
                         let ack_to = context.reply_to(move |ack: ReplicaAckWire| {
                             Hosted::Message(ShardReplicaCommand::FenceRecoveryAcked {
@@ -3722,7 +3990,7 @@ impl EventSourced for ShardReplicaActor {
                         rt.roster_guards.clear();
                         rt.primary_dirty_keys.clear();
                         rt.inflight_slots.clear();
-                        if needed_total <= 1 {
+                        if needed_total <= 1 && !is_joint {
                             if max_guard_wait_ms > 0 {
                                 rt.fence_phase = Some(FencePhase::WaitingGuard {
                                     fence,
@@ -3736,6 +4004,14 @@ impl EventSourced for ShardReplicaActor {
                                 rt.primary_fence = Some(fence);
                                 rt.primary_placement_epoch = epoch;
                                 rt.primary_lease_until = Some(t_send + DEFAULT_LEASE_DURATION);
+                                if let Some(rt_reply) = rt.pending_fence_reply.take() {
+                                    rt_reply.reply(ReplicaAckWire {
+                                        shard_id,
+                                        epoch,
+                                        from_node_id: self_node_id,
+                                        ok: true,
+                                    });
+                                }
                             }
                         } else {
                             let mut acked_nodes = BTreeSet::new();
@@ -3744,6 +4020,7 @@ impl EventSourced for ShardReplicaActor {
                                 rpc_seq: seal_rpc_seq,
                                 fence,
                                 epoch,
+                                rf,
                                 t_send,
                                 needed_total,
                                 acked_nodes,
@@ -3789,6 +4066,7 @@ impl EventSourced for ShardReplicaActor {
                     rpc_seq,
                     fence,
                     epoch,
+                    rf,
                     t_send,
                     needed_total,
                     mut acked_nodes,
@@ -3800,11 +4078,12 @@ impl EventSourced for ShardReplicaActor {
                     unreachable!("matched Sealing")
                 };
                 acked_nodes.insert(ack.from_node_id);
-                if acked_nodes.len() < needed_total {
+                if !quorum_satisfied(state.reconfig_state.as_ref(), rf, &acked_nodes) {
                     rt.fence_phase = Some(FencePhase::Sealing {
                         rpc_seq,
                         fence,
                         epoch,
+                        rf,
                         t_send,
                         needed_total,
                         acked_nodes,
@@ -3856,7 +4135,7 @@ impl EventSourced for ShardReplicaActor {
                 }
                 let _ = rt.hlc.observe_floor(reply.logical_clock_ms);
                 renew.ok_nodes.insert(reply.from_node_id);
-                if renew.ok_nodes.len() < renew.needed_total {
+                if !quorum_satisfied(state.reconfig_state.as_ref(), renew.rf, &renew.ok_nodes) {
                     rt.lease_renew = Some(renew);
                     Effect::none()
                 } else {
@@ -4110,8 +4389,350 @@ impl EventSourced for ShardReplicaActor {
                     }
                 })
             }
+
+            ShardReplicaCommand::BeginReconfig {
+                config_epoch,
+                old_voters,
+                new_voters,
+                learner_refs,
+                reply_to,
+            } => {
+                let base = match &state.reconfig_state {
+                    Some(cur) => cur.clone(),
+                    None => ShardReconfigState::stable(config_epoch.saturating_sub(1), old_voters),
+                };
+                let joint = match base.begin_joint(config_epoch, new_voters) {
+                    Ok(j) => j,
+                    Err(_) => {
+                        if let Some(rt_reply) = reply_to {
+                            rt_reply.reply(ReplicaAckWire {
+                                shard_id: self.shard_id,
+                                epoch: state.epoch,
+                                from_node_id: self.node_id,
+                                ok: false,
+                            });
+                        }
+                        return Ok(self.maybe_finish_with_passivation(
+                            context,
+                            &mut rt,
+                            Effect::none(),
+                        ));
+                    }
+                };
+                let retiring = match &joint {
+                    ShardReconfigState::Joint {
+                        old_voters,
+                        new_voters,
+                        ..
+                    } => old_voters.difference(new_voters).next().is_some(),
+                    ShardReconfigState::Stable { .. } => false,
+                };
+                let learners = joint.learners().cloned().unwrap_or_default();
+                let pushed_seq = state.committed_seq;
+                let mut learner_sends = Vec::new();
+                for (learner_id, learner_ref) in learner_refs {
+                    if learners.contains(&learner_id) {
+                        let ack_to = context.reply_to(move |ack: ReplicaAckWire| {
+                            Hosted::Message(ShardReplicaCommand::LearnerCatchUpAcked {
+                                config_epoch,
+                                pushed_seq,
+                                ack,
+                            })
+                        });
+                        learner_sends.push((learner_ref, ack_to));
+                    }
+                }
+                let snap_bytes = bincode::serialize(&state.build_snapshot())
+                    .expect("ShardReplicaSnapshot serializes");
+                let event = ShardWalEvent::SnapshotMerged {
+                    epoch: state.epoch.max(config_epoch),
+                    snapshot_bincode: encode_reconfig_only_envelope(&joint),
+                };
+                let runtime = self.runtime.clone();
+                let shard_id = self.shard_id;
+                let from_node_id = self.node_id;
+                Effect::persist(event).then(move |new_state: &ShardDurableState| {
+                    {
+                        let mut rt = runtime.lock().expect("shard runtime lock poisoned");
+                        rt.learner_progress.clear();
+                        if retiring {
+                            let guard = reconfig_guard_until(Instant::now());
+                            rt.reconfig_guard_until =
+                                Some(rt.reconfig_guard_until.map_or(guard, |cur| cur.max(guard)));
+                        }
+                    }
+                    for (learner_ref, ack_to) in learner_sends {
+                        learner_ref.tell(ClusterWireMessage::InstallShardSnapshot {
+                            shard_id,
+                            epoch: new_state.epoch,
+                            snapshot_bincode: snap_bytes.clone(),
+                            ack_to: Some(ack_to),
+                        });
+                    }
+                    if let Some(rt_reply) = reply_to {
+                        rt_reply.reply(ReplicaAckWire {
+                            shard_id,
+                            epoch: new_state.epoch,
+                            from_node_id,
+                            ok: true,
+                        });
+                    }
+                })
+            }
+
+            ShardReplicaCommand::LearnerCatchUpAcked {
+                config_epoch,
+                pushed_seq,
+                ack,
+            } => {
+                if ack.ok
+                    && state
+                        .reconfig_state
+                        .as_ref()
+                        .is_some_and(|rc| rc.is_joint() && rc.config_epoch() == config_epoch)
+                {
+                    rt.learner_progress
+                        .entry(ack.from_node_id)
+                        .and_modify(|cur| *cur = (*cur).max(pushed_seq))
+                        .or_insert(pushed_seq);
+                }
+                Effect::none()
+            }
+
+            ShardReplicaCommand::RecordLearnerProgress {
+                learner_id,
+                caught_up_seq,
+            } => {
+                rt.learner_progress
+                    .entry(learner_id)
+                    .and_modify(|cur| *cur = (*cur).max(caught_up_seq))
+                    .or_insert(caught_up_seq);
+                Effect::none()
+            }
+
+            ShardReplicaCommand::FinalizeReconfig {
+                config_epoch,
+                reply_to,
+            } => {
+                let Some(current) = &state.reconfig_state else {
+                    if let Some(rt_reply) = reply_to {
+                        rt_reply.reply(ReplicaAckWire {
+                            shard_id: self.shard_id,
+                            epoch: state.epoch,
+                            from_node_id: self.node_id,
+                            ok: false,
+                        });
+                    }
+                    return Ok(self.maybe_finish_with_passivation(
+                        context,
+                        &mut rt,
+                        Effect::none(),
+                    ));
+                };
+                let finalized =
+                    match current.finalize(config_epoch, &rt.learner_progress, state.committed_seq)
+                    {
+                        Ok(st) => st,
+                        Err(_) => {
+                            if let Some(rt_reply) = reply_to {
+                                rt_reply.reply(ReplicaAckWire {
+                                    shard_id: self.shard_id,
+                                    epoch: state.epoch,
+                                    from_node_id: self.node_id,
+                                    ok: false,
+                                });
+                            }
+                            return Ok(self.maybe_finish_with_passivation(
+                                context,
+                                &mut rt,
+                                Effect::none(),
+                            ));
+                        }
+                    };
+                let still_member = finalized.is_voter(self.node_id);
+                let event = ShardWalEvent::SnapshotMerged {
+                    epoch: state.epoch.max(finalized.config_epoch()),
+                    snapshot_bincode: encode_reconfig_only_envelope(&finalized),
+                };
+                let runtime = self.runtime.clone();
+                let shard_id = self.shard_id;
+                let from_node_id = self.node_id;
+                Effect::persist(event).then(move |new_state: &ShardDurableState| {
+                    {
+                        let mut rt = runtime.lock().expect("shard runtime lock poisoned");
+                        rt.learner_progress.clear();
+                        if !still_member {
+                            rt.step_down_primary();
+                            rt.roster_lease_until = None;
+                        }
+                    }
+                    if let Some(rt_reply) = reply_to {
+                        rt_reply.reply(ReplicaAckWire {
+                            shard_id,
+                            epoch: new_state.epoch,
+                            from_node_id,
+                            ok: true,
+                        });
+                    }
+                })
+            }
+
+            ShardReplicaCommand::StepDownPrimary { reply_to } => {
+                rt.step_down_primary();
+                if let Some(rt_reply) = reply_to {
+                    rt_reply.reply(ReplicaAckWire {
+                        shard_id: self.shard_id,
+                        epoch: state.epoch,
+                        from_node_id: self.node_id,
+                        ok: true,
+                    });
+                }
+                Effect::none()
+            }
+
+            ShardReplicaCommand::TriggerPrimaryFence {
+                epoch,
+                siblings,
+                rf,
+                timeout,
+                reply_to,
+            } => {
+                if let Some(prev) = rt.pending_fence_reply.take() {
+                    prev.reply(ReplicaAckWire {
+                        shard_id: self.shard_id,
+                        epoch: state.epoch,
+                        from_node_id: self.node_id,
+                        ok: false,
+                    });
+                }
+                if !has_quorum_capacity(
+                    state.reconfig_state.as_ref(),
+                    rf.max(1),
+                    self.node_id,
+                    &siblings,
+                ) {
+                    if let Some(rt_reply) = reply_to {
+                        rt_reply.reply(ReplicaAckWire {
+                            shard_id: self.shard_id,
+                            epoch,
+                            from_node_id: self.node_id,
+                            ok: false,
+                        });
+                    }
+                    return Ok(self.maybe_finish_with_passivation(
+                        context,
+                        &mut rt,
+                        Effect::none(),
+                    ));
+                }
+                rt.pending_fence_reply = reply_to;
+                let deadline = Instant::now() + timeout;
+                self.start_fence(
+                    context,
+                    state,
+                    &mut rt,
+                    epoch,
+                    Ballot::ZERO,
+                    siblings,
+                    rf.max(1),
+                    deadline,
+                )?
+            }
         };
 
         Ok(self.maybe_finish_with_passivation(context, &mut rt, effect))
+    }
+}
+
+#[cfg(test)]
+mod reconfig_tests {
+    use super::*;
+
+    #[test]
+    fn reconfig_state_persists_and_recovers_with_backward_compatible_snapshot_envelope() {
+        // Legacy snapshot without reconfig_state stays raw bincode compatible.
+        let mut legacy = ShardDurableState::new();
+        legacy = legacy.apply_event(ShardWalEvent::FencePromised {
+            epoch: 1,
+            fence: Ballot {
+                round: 2,
+                node_id: 1,
+            },
+            as_of_ts_ms: 500,
+        });
+        let legacy_snap = legacy.to_durable_snapshot();
+        let raw_decoded: ShardReplicaSnapshot =
+            bincode::deserialize(&legacy_snap.replica_snapshot_bincode)
+                .expect("legacy snapshot stays raw ShardReplicaSnapshot");
+        assert_eq!(raw_decoded.fence_ballot.round, 2);
+        let legacy_recovered =
+            ShardDurableState::from_durable_snapshot(legacy_snap).expect("recover legacy");
+        assert_eq!(legacy_recovered.reconfig_state(), None);
+        assert_eq!(legacy_recovered.state_digest(), legacy.state_digest());
+
+        // Joint reconfiguration persists via SnapshotMerged WAL and ShardDurableSnapshot envelope.
+        let joint = ShardReconfigState::stable(1, [1, 2, 3].into_iter().collect())
+            .begin_joint(2, [3, 4, 5].into_iter().collect())
+            .expect("begin joint");
+        let after_wal = legacy.apply_event(ShardWalEvent::SnapshotMerged {
+            epoch: 2,
+            snapshot_bincode: encode_reconfig_only_envelope(&joint),
+        });
+        assert_eq!(after_wal.reconfig_state(), Some(&joint));
+        assert_eq!(after_wal.promised_fence().round, 2);
+
+        let snap = after_wal.to_durable_snapshot();
+        let recovered =
+            ShardDurableState::from_durable_snapshot(snap).expect("recover joint snapshot");
+        assert_eq!(recovered.reconfig_state(), Some(&joint));
+        assert_eq!(recovered.promised_fence().round, 2);
+        assert_eq!(recovered.state_digest(), after_wal.state_digest());
+        assert_ne!(recovered.state_digest(), legacy_recovered.state_digest());
+
+        // Finalized Stable(epoch=3) replaces Joint(epoch=2).
+        let mut progress = BTreeMap::new();
+        progress.insert(4, 0);
+        progress.insert(5, 0);
+        let stable3 = joint.finalize(2, &progress, 0).expect("finalize");
+        let after_fin = recovered.apply_event(ShardWalEvent::SnapshotMerged {
+            epoch: 3,
+            snapshot_bincode: encode_reconfig_only_envelope(&stable3),
+        });
+        assert_eq!(after_fin.reconfig_state(), Some(&stable3));
+    }
+
+    #[test]
+    fn joint_quorum_and_roster_helpers_reject_disjoint_majorities() {
+        let joint = ShardReconfigState::stable(1, [1, 2, 3].into_iter().collect())
+            .begin_joint(2, [3, 4, 5].into_iter().collect())
+            .expect("begin joint");
+        assert!(!quorum_satisfied(
+            Some(&joint),
+            3,
+            &[1, 2].into_iter().collect()
+        ));
+        assert!(!quorum_satisfied(
+            Some(&joint),
+            3,
+            &[4, 5].into_iter().collect()
+        ));
+        assert!(quorum_satisfied(
+            Some(&joint),
+            3,
+            &[1, 3, 4].into_iter().collect()
+        ));
+        let roster: BTreeSet<ClusterNodeId> = [2, 5].into_iter().collect();
+        assert!(!quorum_and_roster_satisfied(
+            Some(&joint),
+            3,
+            &[1, 3, 4].into_iter().collect(),
+            &roster
+        ));
+        assert!(quorum_and_roster_satisfied(
+            Some(&joint),
+            3,
+            &[1, 2, 3, 4, 5].into_iter().collect(),
+            &roster
+        ));
     }
 }
