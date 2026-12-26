@@ -1,56 +1,770 @@
 syntax = "proto3";
 
-import "google/protobuf/empty.proto";
-package homekv_service;
+package homekv.v1;
 
-message Record {
-    string key = 1;
+// Public HomeKV v1 gRPC service.
+// All keys and values are opaque binary bytes; zero UTF-8 coercion.
+service HomeKvService {
+    // Key-Value & Metadata
+    rpc Get(GetRequest) returns (GetResponse);
+    rpc Set(SetRequest) returns (SetResponse);
+    rpc Delete(DeleteRequest) returns (DeleteResponse);
+    rpc Exists(ExistsRequest) returns (ExistsResponse);
+    rpc Type(TypeRequest) returns (TypeResponse);
+
+    // Int64 Counters
+    rpc IncrBy(IncrByRequest) returns (IncrByResponse);
+
+    // Hash
+    rpc HSet(HSetRequest) returns (HSetResponse);
+    rpc HGet(HGetRequest) returns (HGetResponse);
+    rpc HDel(HDelRequest) returns (HDelResponse);
+    rpc HGetAll(HGetAllRequest) returns (HGetAllResponse);
+
+    // List
+    rpc LPush(LPushRequest) returns (LPushResponse);
+    rpc RPush(RPushRequest) returns (RPushResponse);
+    rpc LPop(LPopRequest) returns (LPopResponse);
+    rpc RPop(RPopRequest) returns (RPopResponse);
+    rpc LRange(LRangeRequest) returns (LRangeResponse);
+
+    // Set
+    rpc SAdd(SAddRequest) returns (SAddResponse);
+    rpc SRem(SRemRequest) returns (SRemResponse);
+    rpc SMembers(SMembersRequest) returns (SMembersResponse);
+
+    // Sorted Set
+    rpc ZAdd(ZAddRequest) returns (ZAddResponse);
+    rpc ZRange(ZRangeRequest) returns (ZRangeResponse);
+    rpc ZRem(ZRemRequest) returns (ZRemResponse);
+
+    // Unified Command & Batch Execution
+    rpc ExecuteCommand(ExecuteCommandRequest) returns (ExecuteCommandResponse);
+    rpc ExecuteBatch(ExecuteBatchRequest) returns (ExecuteBatchResponse);
+
+    // Discovery & Telemetry
+    rpc GetTopology(GetTopologyRequest) returns (GetTopologyResponse);
+    rpc GetMetrics(GetMetricsRequest) returns (GetMetricsResponse);
+
+    // Online Administration (requires Admin role when auth is enabled)
+    rpc AdminStatus(AdminStatusRequest) returns (AdminStatusResponse);
+    rpc AdminShard(AdminShardRequest) returns (AdminShardResponse);
+    rpc AdminDrain(AdminDrainRequest) returns (AdminDrainResponse);
+    rpc AdminTransferLeader(AdminTransferLeaderRequest) returns (AdminTransferLeaderResponse);
+    rpc AdminReloadTls(AdminReloadTlsRequest) returns (AdminReloadTlsResponse);
+}
+
+// ---------- Shared Types ----------
+
+message IdempotencyToken {
+    uint64 client_id = 1;
+    uint64 seq_no = 2;
+}
+
+enum SetConditionKind {
+    SET_CONDITION_ALWAYS = 0;
+    SET_CONDITION_IF_ABSENT = 1;
+    SET_CONDITION_IF_PRESENT = 2;
+    SET_CONDITION_IF_VERSION = 3;
+    SET_CONDITION_IF_VALUE_EQ = 4;
+}
+
+message SetCondition {
+    SetConditionKind kind = 1;
+    uint64 version = 2;
+    bytes value = 3;
+}
+
+enum DeleteConditionKind {
+    DELETE_CONDITION_ALWAYS = 0;
+    DELETE_CONDITION_IF_VERSION = 1;
+    DELETE_CONDITION_IF_VALUE_EQ = 2;
+}
+
+message DeleteCondition {
+    DeleteConditionKind kind = 1;
+    uint64 version = 2;
+    bytes value = 3;
+}
+
+enum TtlKind {
+    TTL_KEEP = 0;
+    TTL_CLEAR = 1;
+    TTL_RELATIVE_MS = 2;
+    TTL_AT_MS = 3;
+}
+
+message TtlSpec {
+    TtlKind kind = 1;
+    uint64 value_ms = 2;
+}
+
+enum ValueType {
+    VALUE_TYPE_UNSPECIFIED = 0;
+    VALUE_TYPE_BYTES = 1;
+    VALUE_TYPE_INT64 = 2;
+    VALUE_TYPE_HASH = 3;
+    VALUE_TYPE_LIST = 4;
+    VALUE_TYPE_SET = 5;
+    VALUE_TYPE_ZSET = 6;
+}
+
+message BytesEntry {
+    bytes key = 1;
     optional bytes value = 2;
 }
 
-message Metrics {
-    uint32 keys_count = 1;
-    uint64 values_size_in_bytes = 2;
-    uint64 cmds_count = 3;
+message FieldValue {
+    bytes field = 1;
+    bytes value = 2;
 }
 
-service HomeKvService {
-    rpc Get(GetRequest) returns (GetResponse) {};
-    rpc Set(SetRequest) returns (SetResponse) {};
-    rpc Del(DelRequest) returns (DelResponse) {};
-    rpc Metrics(google.protobuf.Empty) returns (MetricsResponse) {};
+message ScoredMember {
+    bytes member = 1;
+    double score = 2;
 }
 
-// GET Req/Res
+message ZAddOptions {
+    bool nx = 1;
+    bool xx = 2;
+    bool gt = 3;
+    bool lt = 4;
+    bool ch = 5;
+}
+
+enum ScoreBoundKind {
+    SCORE_BOUND_UNBOUNDED = 0;
+    SCORE_BOUND_INCLUSIVE = 1;
+    SCORE_BOUND_EXCLUSIVE = 2;
+}
+
+message ScoreBound {
+    ScoreBoundKind kind = 1;
+    double score = 2;
+}
+
+message HashValue {
+    repeated FieldValue entries = 1;
+}
+
+message ListValue {
+    repeated bytes items = 1;
+}
+
+message SetValue {
+    repeated bytes members = 1;
+}
+
+message ZSetValue {
+    repeated ScoredMember items = 1;
+}
+
+message DataValue {
+    oneof value {
+        bytes bytes_value = 1;
+        int64 int64_value = 2;
+        HashValue hash_value = 3;
+        ListValue list_value = 4;
+        SetValue set_value = 5;
+        ZSetValue zset_value = 6;
+    }
+}
+
+message BytesMetaView {
+    bytes value = 1;
+    uint64 version = 2;
+    optional uint64 expires_at_ms = 3;
+}
+
+message EntryRecord {
+    DataValue value = 1;
+    uint64 version = 2;
+    optional uint64 expires_at_ms = 3;
+}
+
+message MutationResult {
+    bool applied = 1;
+    uint64 version = 2;
+    DataValue prev_value = 3;
+}
+
+message RouteRedirect {
+    uint64 route_epoch = 1;
+    optional uint64 leader_hint = 2;
+    optional string endpoint_hint = 3;
+}
+
+enum DataErrorKind {
+    DATA_ERROR_UNSPECIFIED = 0;
+    DATA_ERROR_WRONG_TYPE = 1;
+    DATA_ERROR_INTEGER_OVERFLOW = 2;
+    DATA_ERROR_LIMIT_EXCEEDED = 3;
+    DATA_ERROR_INVALID_ARGUMENT = 4;
+    DATA_ERROR_IDEMPOTENCY_CONFLICT = 5;
+    DATA_ERROR_IDEMPOTENCY_WINDOW_EXPIRED = 6;
+    DATA_ERROR_STRUCTURAL_CORRUPTION = 7;
+}
+
+message DataError {
+    DataErrorKind kind = 1;
+    string message = 2;
+}
+
+message OptBytesList {
+    repeated OptionalBytes items = 1;
+}
+
+message OptionalBytes {
+    optional bytes value = 1;
+}
+
+message BytesList {
+    repeated bytes items = 1;
+}
+
+message FieldValues {
+    repeated FieldValue entries = 1;
+}
+
+message ScoredMembers {
+    repeated ScoredMember items = 1;
+}
+
+// ---------- Generic Command Envelope ----------
+
+message GetCmd { bytes key = 1; }
+message GetWithMetaCmd { bytes key = 1; }
+message InspectCmd { bytes key = 1; }
+message SetCmd {
+    bytes key = 1;
+    bytes value = 2;
+    SetCondition condition = 3;
+    TtlSpec ttl = 4;
+    bool return_prev = 5;
+}
+message GetSetCmd { bytes key = 1; bytes value = 2; }
+message AppendCmd { bytes key = 1; bytes suffix = 2; }
+message StrLenCmd { bytes key = 1; }
+message DelCmd {
+    bytes key = 1;
+    DeleteCondition condition = 2;
+    bool return_prev = 3;
+}
+message ExistsCmd { bytes key = 1; }
+message TypeCmd { bytes key = 1; }
+message GetIntCmd { bytes key = 1; }
+message IncrCmd { bytes key = 1; }
+message DecrCmd { bytes key = 1; }
+message IncrByCmd { bytes key = 1; int64 delta = 2; }
+message DecrByCmd { bytes key = 1; int64 delta = 2; }
+message HSetCmd { bytes key = 1; repeated FieldValue entries = 2; }
+message HGetCmd { bytes key = 1; bytes field = 2; }
+message HmGetCmd { bytes key = 1; repeated bytes fields = 2; }
+message HDelCmd { bytes key = 1; repeated bytes fields = 2; }
+message HGetAllCmd { bytes key = 1; }
+message HLenCmd { bytes key = 1; }
+message HExistsCmd { bytes key = 1; bytes field = 2; }
+message HIncrByCmd { bytes key = 1; bytes field = 2; int64 delta = 3; }
+message LPushCmd { bytes key = 1; repeated bytes values = 2; }
+message RPushCmd { bytes key = 1; repeated bytes values = 2; }
+message LPopCmd { bytes key = 1; uint64 count = 2; }
+message RPopCmd { bytes key = 1; uint64 count = 2; }
+message LIndexCmd { bytes key = 1; int64 index = 2; }
+message LRangeCmd { bytes key = 1; int64 start = 2; int64 stop = 3; }
+message LLenCmd { bytes key = 1; }
+message SAddCmd { bytes key = 1; repeated bytes members = 2; }
+message SRemCmd { bytes key = 1; repeated bytes members = 2; }
+message SIsMemberCmd { bytes key = 1; bytes member = 2; }
+message SMembersCmd { bytes key = 1; }
+message SCardCmd { bytes key = 1; }
+message ZAddCmd { bytes key = 1; ZAddOptions options = 2; repeated ScoredMember items = 3; }
+message ZIncrByCmd { bytes key = 1; double delta = 2; bytes member = 3; }
+message ZRemCmd { bytes key = 1; repeated bytes members = 2; }
+message ZScoreCmd { bytes key = 1; bytes member = 2; }
+message ZRankCmd { bytes key = 1; bytes member = 2; }
+message ZRevRankCmd { bytes key = 1; bytes member = 2; }
+message ZRangeCmd { bytes key = 1; int64 start = 2; int64 stop = 3; }
+message ZRevRangeCmd { bytes key = 1; int64 start = 2; int64 stop = 3; }
+message ZRangeByScoreCmd {
+    bytes key = 1;
+    ScoreBound min = 2;
+    ScoreBound max = 3;
+    uint64 offset = 4;
+    optional uint64 count = 5;
+}
+message ZRevRangeByScoreCmd {
+    bytes key = 1;
+    ScoreBound max = 2;
+    ScoreBound min = 3;
+    uint64 offset = 4;
+    optional uint64 count = 5;
+}
+message ZCardCmd { bytes key = 1; }
+message ExpireCmd { bytes key = 1; int64 seconds = 2; }
+message PExpireCmd { bytes key = 1; int64 milliseconds = 2; }
+message ExpireAtCmd { bytes key = 1; int64 unix_seconds = 2; }
+message PExpireAtCmd { bytes key = 1; int64 unix_ms = 2; }
+message PersistCmd { bytes key = 1; }
+message TtlCmd { bytes key = 1; }
+message PTtlCmd { bytes key = 1; }
+
+message Command {
+    oneof op {
+        GetCmd get = 1;
+        GetWithMetaCmd get_with_meta = 2;
+        InspectCmd inspect = 3;
+        SetCmd set = 4;
+        GetSetCmd get_set = 5;
+        AppendCmd append = 6;
+        StrLenCmd str_len = 7;
+        DelCmd del = 8;
+        ExistsCmd exists = 9;
+        TypeCmd type = 10;
+        GetIntCmd get_int = 11;
+        IncrCmd incr = 12;
+        DecrCmd decr = 13;
+        IncrByCmd incr_by = 14;
+        DecrByCmd decr_by = 15;
+        HSetCmd hset = 16;
+        HGetCmd hget = 17;
+        HmGetCmd hmget = 18;
+        HDelCmd hdel = 19;
+        HGetAllCmd hgetall = 20;
+        HLenCmd hlen = 21;
+        HExistsCmd hexists = 22;
+        HIncrByCmd hincrby = 23;
+        LPushCmd lpush = 24;
+        RPushCmd rpush = 25;
+        LPopCmd lpop = 26;
+        RPopCmd rpop = 27;
+        LIndexCmd lindex = 28;
+        LRangeCmd lrange = 29;
+        LLenCmd llen = 30;
+        SAddCmd sadd = 31;
+        SRemCmd srem = 32;
+        SIsMemberCmd sismember = 33;
+        SMembersCmd smembers = 34;
+        SCardCmd scard = 35;
+        ZAddCmd zadd = 36;
+        ZIncrByCmd zincrby = 37;
+        ZRemCmd zrem = 38;
+        ZScoreCmd zscore = 39;
+        ZRankCmd zrank = 40;
+        ZRevRankCmd zrevrank = 41;
+        ZRangeCmd zrange = 42;
+        ZRevRangeCmd zrevrange = 43;
+        ZRangeByScoreCmd zrange_by_score = 44;
+        ZRevRangeByScoreCmd zrevrange_by_score = 45;
+        ZCardCmd zcard = 46;
+        ExpireCmd expire = 47;
+        PExpireCmd pexpire = 48;
+        ExpireAtCmd expire_at = 49;
+        PExpireAtCmd pexpire_at = 50;
+        PersistCmd persist = 51;
+        TtlCmd ttl = 52;
+        PTtlCmd pttl = 53;
+    }
+}
+
+message CommandResponse {
+    oneof outcome {
+        OptionalBytes opt_bytes = 1;
+        BytesMetaView bytes_with_meta = 2;
+        EntryRecord entry = 3;
+        MutationResult mutation = 4;
+        DataValue prev_value = 5;
+        uint64 uint_value = 6;
+        uint64 opt_uint_value = 7;
+        int64 int_value = 8;
+        int64 opt_int_value = 9;
+        bool bool_value = 10;
+        ValueType opt_type = 11;
+        OptBytesList opt_bytes_list = 12;
+        BytesList bytes_list = 13;
+        FieldValues field_values = 14;
+        double score = 15;
+        double opt_score = 16;
+        ScoredMembers scored_members = 17;
+        DataError error = 18;
+        RouteRedirect redirect = 19;
+    }
+    bool is_present = 20;
+}
+
+// ---------- Typed RPC Messages ----------
+
 message GetRequest {
-    repeated string keys = 1;
+    repeated bytes keys = 1;
 }
 
 message GetResponse {
-    repeated Record records = 1;
+    repeated BytesEntry entries = 1;
 }
 
-
-// SET Req/Res
 message SetRequest {
-    repeated Record records = 1;
+    bytes key = 1;
+    bytes value = 2;
+    SetCondition condition = 3;
+    TtlSpec ttl = 4;
+    bool return_prev = 5;
+    IdempotencyToken token = 6;
 }
 
 message SetResponse {
-    bool succ = 1;
+    bool applied = 1;
+    uint64 version = 2;
+    DataValue prev_value = 3;
+    DataError error = 4;
+    RouteRedirect redirect = 5;
 }
 
-
-// DEL Req/Res
-message DelRequest {
-    repeated string keys = 1;
+message DeleteRequest {
+    bytes key = 1;
+    DeleteCondition condition = 2;
+    bool return_prev = 3;
+    IdempotencyToken token = 4;
 }
 
-message DelResponse {
-    bool succ = 1;
+message DeleteResponse {
+    bool applied = 1;
+    uint64 version = 2;
+    DataValue prev_value = 3;
+    DataError error = 4;
+    RouteRedirect redirect = 5;
 }
 
-// Metrics Res
-message MetricsResponse {
-    Metrics metrics = 1;
+message ExistsRequest {
+    bytes key = 1;
+}
+
+message ExistsResponse {
+    bool exists = 1;
+}
+
+message TypeRequest {
+    bytes key = 1;
+}
+
+message TypeResponse {
+    ValueType value_type = 1;
+    bool exists = 2;
+}
+
+message IncrByRequest {
+    bytes key = 1;
+    int64 delta = 2;
+    IdempotencyToken token = 3;
+}
+
+message IncrByResponse {
+    int64 value = 1;
+    DataError error = 2;
+    RouteRedirect redirect = 3;
+}
+
+message HSetRequest {
+    bytes key = 1;
+    repeated FieldValue entries = 2;
+    IdempotencyToken token = 3;
+}
+
+message HSetResponse {
+    uint64 added = 1;
+    DataError error = 2;
+    RouteRedirect redirect = 3;
+}
+
+message HGetRequest {
+    bytes key = 1;
+    bytes field = 2;
+}
+
+message HGetResponse {
+    optional bytes value = 1;
+    DataError error = 2;
+    RouteRedirect redirect = 3;
+}
+
+message HDelRequest {
+    bytes key = 1;
+    repeated bytes fields = 2;
+    IdempotencyToken token = 3;
+}
+
+message HDelResponse {
+    uint64 removed = 1;
+    DataError error = 2;
+    RouteRedirect redirect = 3;
+}
+
+message HGetAllRequest {
+    bytes key = 1;
+}
+
+message HGetAllResponse {
+    repeated FieldValue entries = 1;
+    DataError error = 2;
+    RouteRedirect redirect = 3;
+}
+
+message LPushRequest {
+    bytes key = 1;
+    repeated bytes values = 2;
+    IdempotencyToken token = 3;
+}
+
+message LPushResponse {
+    uint64 len = 1;
+    DataError error = 2;
+    RouteRedirect redirect = 3;
+}
+
+message RPushRequest {
+    bytes key = 1;
+    repeated bytes values = 2;
+    IdempotencyToken token = 3;
+}
+
+message RPushResponse {
+    uint64 len = 1;
+    DataError error = 2;
+    RouteRedirect redirect = 3;
+}
+
+message LPopRequest {
+    bytes key = 1;
+    uint64 count = 2;
+    IdempotencyToken token = 3;
+}
+
+message LPopResponse {
+    repeated bytes items = 1;
+    DataError error = 2;
+    RouteRedirect redirect = 3;
+}
+
+message RPopRequest {
+    bytes key = 1;
+    uint64 count = 2;
+    IdempotencyToken token = 3;
+}
+
+message RPopResponse {
+    repeated bytes items = 1;
+    DataError error = 2;
+    RouteRedirect redirect = 3;
+}
+
+message LRangeRequest {
+    bytes key = 1;
+    int64 start = 2;
+    int64 stop = 3;
+}
+
+message LRangeResponse {
+    repeated bytes items = 1;
+    DataError error = 2;
+    RouteRedirect redirect = 3;
+}
+
+message SAddRequest {
+    bytes key = 1;
+    repeated bytes members = 2;
+    IdempotencyToken token = 3;
+}
+
+message SAddResponse {
+    uint64 added = 1;
+    DataError error = 2;
+    RouteRedirect redirect = 3;
+}
+
+message SRemRequest {
+    bytes key = 1;
+    repeated bytes members = 2;
+    IdempotencyToken token = 3;
+}
+
+message SRemResponse {
+    uint64 removed = 1;
+    DataError error = 2;
+    RouteRedirect redirect = 3;
+}
+
+message SMembersRequest {
+    bytes key = 1;
+}
+
+message SMembersResponse {
+    repeated bytes members = 1;
+    DataError error = 2;
+    RouteRedirect redirect = 3;
+}
+
+message ZAddRequest {
+    bytes key = 1;
+    ZAddOptions options = 2;
+    repeated ScoredMember items = 3;
+    IdempotencyToken token = 4;
+}
+
+message ZAddResponse {
+    uint64 added = 1;
+    DataError error = 2;
+    RouteRedirect redirect = 3;
+}
+
+message ZRangeRequest {
+    bytes key = 1;
+    int64 start = 2;
+    int64 stop = 3;
+}
+
+message ZRangeResponse {
+    repeated ScoredMember items = 1;
+    DataError error = 2;
+    RouteRedirect redirect = 3;
+}
+
+message ZRemRequest {
+    bytes key = 1;
+    repeated bytes members = 2;
+    IdempotencyToken token = 3;
+}
+
+message ZRemResponse {
+    uint64 removed = 1;
+    DataError error = 2;
+    RouteRedirect redirect = 3;
+}
+
+message ExecuteCommandRequest {
+    IdempotencyToken token = 1;
+    Command command = 2;
+}
+
+message ExecuteCommandResponse {
+    CommandResponse response = 1;
+}
+
+message BatchItem {
+    IdempotencyToken token = 1;
+    Command command = 2;
+}
+
+message ExecuteBatchRequest {
+    repeated BatchItem items = 1;
+}
+
+message ExecuteBatchResponse {
+    repeated CommandResponse responses = 1;
+}
+
+// ---------- Discovery & Telemetry ----------
+
+message TopologyNodeInfo {
+    uint64 node_id = 1;
+    string data_endpoint = 2;
+    string failure_domain = 3;
+}
+
+message TopologyShardInfo {
+    uint32 shard_id = 1;
+    repeated uint64 voters = 2;
+    uint64 desired_leader = 3;
+    optional uint64 leader_hint = 4;
+    uint64 epoch = 5;
+}
+
+message GetTopologyRequest {
+    optional uint64 min_epoch = 1;
+}
+
+message GetTopologyResponse {
+    bytes cluster_id = 1;
+    uint64 placement_epoch = 2;
+    repeated TopologyNodeInfo nodes = 3;
+    repeated TopologyShardInfo shards = 4;
+}
+
+message GetMetricsRequest {}
+
+message GetMetricsResponse {
+    string mode = 1;
+    string version = 2;
+    bool ready = 3;
+    bool draining = 4;
+    uint64 keys_count = 5;
+    uint64 logical_bytes = 6;
+    uint64 applied_mutations = 7;
+    uint64 overload_rejections = 8;
+    uint64 grpc_commands_total = 9;
+    uint64 dp_frames_accepted = 10;
+    uint64 dp_frames_rejected = 11;
+    uint64 dp_requests_completed = 12;
+    uint64 actor_wal_streams = 13;
+    uint64 actor_wal_events_appended = 14;
+    uint64 raft_hosted_shards = 15;
+    uint64 raft_leader_shards = 16;
+}
+
+// ---------- Online Administration ----------
+
+message AdminStatusRequest {}
+
+message AdminStatusResponse {
+    string mode = 1;
+    string version = 2;
+    bool ready = 3;
+    bool draining = 4;
+    uint64 uptime_ms = 5;
+    bool tls_enabled = 6;
+    string tls_client_auth = 7;
+    bool require_auth = 8;
+    GetMetricsResponse metrics = 9;
+}
+
+message AdminShardRequest {
+    uint32 shard_id = 1;
+}
+
+message AdminShardResponse {
+    uint32 shard_id = 1;
+    uint64 epoch = 2;
+    repeated uint64 voters = 3;
+    uint64 desired_leader = 4;
+    optional uint64 leader_hint = 5;
+    string mode = 6;
+    uint64 key_count = 7;
+    uint64 logical_bytes = 8;
+}
+
+message AdminDrainRequest {}
+
+message AdminDrainResponse {
+    bool draining = 1;
+    bool handoff_performed = 2;
+    string message = 3;
+}
+
+message AdminTransferLeaderRequest {
+    uint32 shard_id = 1;
+    uint64 target_node_id = 2;
+}
+
+message AdminTransferLeaderResponse {
+    bool transferred = 1;
+    uint32 shard_id = 2;
+    uint64 target_node_id = 3;
+    string message = 4;
+}
+
+message AdminReloadTlsRequest {}
+
+message AdminReloadTlsResponse {
+    bool ok = 1;
+    uint32 reloaded = 2;
+    uint32 total = 3;
+    uint32 failures = 4;
+    repeated string details = 5;
 }

@@ -247,6 +247,13 @@ impl HandlerResponseV2 {
 pub trait RequestHandlerV2: Send + Sync + 'static {
     async fn handle_v2(&self, request: RequestV2) -> HandlerResponseV2;
     async fn handle_v1(&self, request: Request) -> HandlerResponse;
+
+    /// Optional synchronous zero-spawn fast path for local handlers.
+    /// Returning `Err(request)` hands ownership back without cloning so the
+    /// caller can fall back to [`Self::handle_v2`].
+    fn try_handle_v2_fast(&self, request: RequestV2) -> Result<HandlerResponseV2, RequestV2> {
+        Err(request)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -1208,6 +1215,468 @@ where
     read_result
 }
 
+const PIPELINE_IO_BUF_BYTES: usize = 64 * 1024;
+const LOCAL_ACTIVE_IDS_INLINE_CAP: usize = 32;
+
+struct LocalActiveIds {
+    inline: Vec<u64>,
+    overflow: Option<HashSet<u64>>,
+}
+
+impl LocalActiveIds {
+    fn new(max_in_flight: usize) -> Self {
+        Self {
+            inline: Vec::with_capacity(max_in_flight.min(LOCAL_ACTIVE_IDS_INLINE_CAP)),
+            overflow: None,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match &self.overflow {
+            Some(set) => set.len(),
+            None => self.inline.len(),
+        }
+    }
+
+    fn insert(&mut self, request_id: u64) -> bool {
+        if let Some(set) = &mut self.overflow {
+            return set.insert(request_id);
+        }
+        if self.inline.contains(&request_id) {
+            return false;
+        }
+        if self.inline.len() < LOCAL_ACTIVE_IDS_INLINE_CAP {
+            self.inline.push(request_id);
+            return true;
+        }
+        let mut set = HashSet::with_capacity(self.inline.len() * 2);
+        for id in self.inline.drain(..) {
+            set.insert(id);
+        }
+        set.insert(request_id);
+        self.overflow = Some(set);
+        true
+    }
+
+    fn remove(&mut self, request_id: u64) {
+        if let Some(set) = &mut self.overflow {
+            set.remove(&request_id);
+            return;
+        }
+        if let Some(pos) = self.inline.iter().position(|&id| id == request_id) {
+            self.inline.swap_remove(pos);
+        }
+    }
+}
+
+struct AsyncV2Completion {
+    request_id: u64,
+    is_topology: bool,
+    status: Status,
+    encoded: Option<Vec<u8>>,
+    elapsed_ns: u64,
+}
+
+fn encode_v2_response_into(
+    response: &ResponseV2,
+    codec_limits: CodecLimitsV2,
+    out: &mut Vec<u8>,
+) -> Status {
+    match encode_response_v2(response, codec_limits) {
+        Ok(encoded) => {
+            out.extend_from_slice(&encoded);
+            response.status
+        }
+        Err(_) => {
+            if let Ok(encoded) = encode_response_v2(
+                &ResponseV2 {
+                    request_id: response.request_id,
+                    status: Status::InternalError,
+                    payload: ResponsePayloadV2::Empty,
+                },
+                codec_limits,
+            ) {
+                out.extend_from_slice(&encoded);
+            }
+            Status::InternalError
+        }
+    }
+}
+
+async fn flush_write_buf_v2<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    write_buf: &mut Vec<u8>,
+    writer_open: &mut bool,
+    metrics: &DataPlaneV2Metrics,
+) {
+    if write_buf.is_empty() {
+        return;
+    }
+    if *writer_open {
+        if write_all_counted_v2(stream, write_buf, metrics)
+            .await
+            .is_err()
+            || stream.flush().await.is_err()
+        {
+            *writer_open = false;
+        }
+    }
+    write_buf.clear();
+}
+
+fn apply_async_v2_completion(
+    done: AsyncV2Completion,
+    active_ids: &mut LocalActiveIds,
+    write_buf: &mut Vec<u8>,
+    writer_open: bool,
+    metrics: &DataPlaneV2Metrics,
+) {
+    active_ids.remove(done.request_id);
+    if writer_open {
+        if let Some(encoded) = done.encoded {
+            write_buf.extend_from_slice(&encoded);
+        }
+    }
+    metrics.record_v2_completion(done.is_topology, done.status, done.elapsed_ns);
+}
+
+pub async fn serve_listener_v2_only_with_metrics<H: RequestHandlerV2>(
+    listener: TcpListener,
+    handler: Arc<H>,
+    codec_limits: CodecLimitsV2,
+    runtime_limits: RuntimeLimits,
+    metrics: Arc<DataPlaneV2Metrics>,
+) -> Result<(), RuntimeError> {
+    let runtime_limits = runtime_limits.validate()?;
+    loop {
+        let (stream, _) = listener.accept().await?;
+        stream.set_nodelay(true)?;
+        let handler = handler.clone();
+        let metrics = metrics.clone();
+        tokio::spawn(async move {
+            let _ = serve_connection_v2_only_with_metrics(
+                stream,
+                handler,
+                codec_limits,
+                runtime_limits,
+                metrics,
+            )
+            .await;
+        });
+    }
+}
+
+pub async fn serve_connection_v2_only_with_metrics<H: RequestHandlerV2>(
+    stream: TcpStream,
+    handler: Arc<H>,
+    codec_limits: CodecLimitsV2,
+    runtime_limits: RuntimeLimits,
+    metrics: Arc<DataPlaneV2Metrics>,
+) -> Result<(), RuntimeError> {
+    stream.set_nodelay(true)?;
+    serve_stream_v2_only_with_metrics(stream, handler, codec_limits, runtime_limits, metrics).await
+}
+
+pub async fn serve_stream_v2_only_with_metrics<S, H>(
+    mut stream: S,
+    handler: Arc<H>,
+    codec_limits: CodecLimitsV2,
+    runtime_limits: RuntimeLimits,
+    metrics: Arc<DataPlaneV2Metrics>,
+) -> Result<(), RuntimeError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    H: RequestHandlerV2,
+{
+    let runtime_limits = runtime_limits.validate()?;
+    let _connection_guard = V2ConnectionGuard::new(metrics.clone());
+    let mut read_buf = vec![0u8; PIPELINE_IO_BUF_BYTES];
+    let mut read_pos: usize = 0;
+    let mut read_end: usize = 0;
+    let mut write_buf = Vec::with_capacity(PIPELINE_IO_BUF_BYTES);
+    let mut writer_open = true;
+    let mut active_ids = LocalActiveIds::new(runtime_limits.max_in_flight);
+    let mut batch_fast_ids = Vec::with_capacity(runtime_limits.max_in_flight.min(64));
+    let mut async_inflight: tokio::task::JoinSet<AsyncV2Completion> = tokio::task::JoinSet::new();
+    let mut eof = false;
+    let mut exit_result: Result<(), RuntimeError> = Ok(());
+
+    'conn: loop {
+        let mut hit_inflight_limit = false;
+        let mut need_more_bytes = false;
+
+        while !eof {
+            if active_ids.len() >= runtime_limits.max_in_flight {
+                hit_inflight_limit = true;
+                break;
+            }
+            let available = read_end - read_pos;
+            if available < FRAME_PREFIX_LEN {
+                need_more_bytes = true;
+                break;
+            }
+            let mut prefix = [0u8; FRAME_PREFIX_LEN];
+            prefix.copy_from_slice(&read_buf[read_pos..read_pos + FRAME_PREFIX_LEN]);
+            let decoded = match decode_prefix_versioned(&prefix, codec_limits.base) {
+                Ok(decoded) => decoded,
+                Err(error) => {
+                    metrics.record_frame_rejected_version(prefix_version_hint(&prefix));
+                    metrics.record_codec_error(&error);
+                    exit_result = Err(RuntimeError::Codec(error));
+                    break 'conn;
+                }
+            };
+            if decoded.version != VERSION_V2 {
+                metrics.record_frame_rejected_version(Some(decoded.version));
+                metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
+                metrics
+                    .unsupported_version_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                exit_result = Err(RuntimeError::Codec(CodecError::UnsupportedVersion(
+                    decoded.version,
+                )));
+                break 'conn;
+            }
+            if decoded.kind != FrameKind::Request {
+                metrics.record_frame_rejected_version(Some(VERSION_V2));
+                metrics.malformed_errors.fetch_add(1, Ordering::Relaxed);
+                exit_result = Err(RuntimeError::UnexpectedFrameKind(decoded.kind));
+                break 'conn;
+            }
+            let total = match FRAME_PREFIX_LEN.checked_add(decoded.payload_len as usize) {
+                Some(total) => total,
+                None => {
+                    metrics.record_frame_rejected_version(Some(VERSION_V2));
+                    metrics.malformed_errors.fetch_add(1, Ordering::Relaxed);
+                    exit_result = Err(RuntimeError::Codec(CodecError::LengthOverflow));
+                    break 'conn;
+                }
+            };
+            if available < total {
+                if total > read_buf.len() {
+                    if read_pos > 0 {
+                        read_buf.copy_within(read_pos..read_end, 0);
+                        read_end -= read_pos;
+                        read_pos = 0;
+                    }
+                    read_buf.resize(total, 0);
+                }
+                need_more_bytes = true;
+                break;
+            }
+
+            let frame_slice = &read_buf[read_pos..read_pos + total];
+            read_pos += total;
+            let request = match decode_request_v2(frame_slice, codec_limits) {
+                Ok(request) => {
+                    metrics.v2_frames_accepted.fetch_add(1, Ordering::Relaxed);
+                    request
+                }
+                Err(error) => {
+                    metrics.record_frame_rejected_version(Some(VERSION_V2));
+                    metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
+                    metrics.record_codec_error(&error);
+                    if let Some(request_id) = correlated_request_id(frame_slice) {
+                        let response = ResponseV2 {
+                            request_id,
+                            status: match error {
+                                CodecError::UnsupportedVersion(_) => Status::UnsupportedVersion,
+                                _ => Status::MalformedRequest,
+                            },
+                            payload: ResponsePayloadV2::Empty,
+                        };
+                        encode_v2_response_into(&response, codec_limits, &mut write_buf);
+                        if write_buf.len() >= PIPELINE_IO_BUF_BYTES {
+                            flush_write_buf_v2(
+                                &mut stream,
+                                &mut write_buf,
+                                &mut writer_open,
+                                &metrics,
+                            )
+                            .await;
+                        }
+                        continue;
+                    }
+                    exit_result = Err(RuntimeError::Codec(error));
+                    break 'conn;
+                }
+            };
+
+            let request_id = request.request_id;
+            if !active_ids.insert(request_id) {
+                metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
+                metrics
+                    .duplicate_inflight_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                let duplicate = ResponseV2 {
+                    request_id,
+                    status: Status::DuplicateInflightRequestId,
+                    payload: ResponsePayloadV2::Empty,
+                };
+                encode_v2_response_into(&duplicate, codec_limits, &mut write_buf);
+                if write_buf.len() >= PIPELINE_IO_BUF_BYTES {
+                    flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics)
+                        .await;
+                }
+                continue;
+            }
+
+            let is_topology = matches!(request.payload, RequestPayloadV2::TopologyQuery { .. });
+            metrics.request_started();
+            let started = Instant::now();
+            match handler.try_handle_v2_fast(request) {
+                Ok(handler_response) => {
+                    batch_fast_ids.push(request_id);
+                    let response = ResponseV2 {
+                        request_id,
+                        status: handler_response.status,
+                        payload: handler_response.payload,
+                    };
+                    let status = encode_v2_response_into(&response, codec_limits, &mut write_buf);
+                    let elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    metrics.record_v2_completion(is_topology, status, elapsed_ns);
+                    if write_buf.len() >= PIPELINE_IO_BUF_BYTES {
+                        flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics)
+                            .await;
+                    }
+                }
+                Err(request) => {
+                    let handler = handler.clone();
+                    async_inflight.spawn(async move {
+                        let handler_response = handler.handle_v2(request).await;
+                        let mut status = handler_response.status;
+                        let response = ResponseV2 {
+                            request_id,
+                            status,
+                            payload: handler_response.payload,
+                        };
+                        let encoded = encode_response_v2(&response, codec_limits).or_else(|_| {
+                            status = Status::InternalError;
+                            encode_response_v2(
+                                &ResponseV2 {
+                                    request_id,
+                                    status: Status::InternalError,
+                                    payload: ResponsePayloadV2::Empty,
+                                },
+                                codec_limits,
+                            )
+                        });
+                        let elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                        AsyncV2Completion {
+                            request_id,
+                            is_topology,
+                            status,
+                            encoded: encoded.ok(),
+                            elapsed_ns,
+                        }
+                    });
+                }
+            }
+        }
+
+        // Release completed inline fast-path request IDs only after the batch
+        // parse window finishes so duplicate IDs within the same batch are
+        // rejected fail-closed.
+        let released_fast = !batch_fast_ids.is_empty();
+        for id in batch_fast_ids.drain(..) {
+            active_ids.remove(id);
+        }
+        flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics).await;
+
+        if eof {
+            break 'conn;
+        }
+        if hit_inflight_limit && released_fast {
+            continue 'conn;
+        }
+        if hit_inflight_limit && !async_inflight.is_empty() {
+            if let Some(Ok(done)) = async_inflight.join_next().await {
+                apply_async_v2_completion(done, &mut active_ids, &mut write_buf, writer_open, &metrics);
+            }
+            while let Some(Ok(done)) = async_inflight.try_join_next() {
+                apply_async_v2_completion(done, &mut active_ids, &mut write_buf, writer_open, &metrics);
+            }
+            flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics).await;
+            continue 'conn;
+        }
+
+        if !need_more_bytes {
+            continue 'conn;
+        }
+
+        if read_pos == read_end {
+            read_pos = 0;
+            read_end = 0;
+        } else if read_pos >= read_buf.len() / 2 || read_end == read_buf.len() {
+            read_buf.copy_within(read_pos..read_end, 0);
+            read_end -= read_pos;
+            read_pos = 0;
+        }
+
+        let read_outcome = if !async_inflight.is_empty() {
+            tokio::select! {
+                joined = async_inflight.join_next() => {
+                    if let Some(Ok(done)) = joined {
+                        apply_async_v2_completion(done, &mut active_ids, &mut write_buf, writer_open, &metrics);
+                    }
+                    while let Some(Ok(done)) = async_inflight.try_join_next() {
+                        apply_async_v2_completion(done, &mut active_ids, &mut write_buf, writer_open, &metrics);
+                    }
+                    flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics).await;
+                    continue 'conn;
+                }
+                read_res = stream.read(&mut read_buf[read_end..]) => read_res,
+            }
+        } else {
+            stream.read(&mut read_buf[read_end..]).await
+        };
+
+        match read_outcome {
+            Ok(0) => {
+                if read_end > read_pos {
+                    let available = read_end - read_pos;
+                    let version_hint = if available >= FRAME_PREFIX_LEN {
+                        let mut prefix = [0u8; FRAME_PREFIX_LEN];
+                        prefix.copy_from_slice(&read_buf[read_pos..read_pos + FRAME_PREFIX_LEN]);
+                        prefix_version_hint(&prefix)
+                    } else {
+                        None
+                    };
+                    metrics.record_frame_rejected_version(version_hint);
+                    exit_result = Err(RuntimeError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "compact frame ended before declared length",
+                    )));
+                }
+                eof = true;
+            }
+            Ok(n) => {
+                metrics.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
+                read_end += n;
+            }
+            Err(error) => {
+                exit_result = Err(RuntimeError::Io(error));
+                break 'conn;
+            }
+        }
+    }
+
+    for id in batch_fast_ids.drain(..) {
+        active_ids.remove(id);
+    }
+    flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics).await;
+    while let Some(joined) = async_inflight.join_next().await {
+        if let Ok(done) = joined {
+            apply_async_v2_completion(done, &mut active_ids, &mut write_buf, writer_open, &metrics);
+            flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics).await;
+        }
+    }
+    if writer_open {
+        let _ = stream.shutdown().await;
+    }
+    exit_result
+}
+
 fn prefix_version_hint(prefix: &[u8; FRAME_PREFIX_LEN]) -> Option<u8> {
     if u16::from_be_bytes([prefix[0], prefix[1]]) == MAGIC {
         Some(prefix[2])
@@ -1998,5 +2467,356 @@ mod tests {
                 VERSION_V2
             )))
         ));
+    }
+
+    struct HybridV2Handler {
+        fast_hits: AtomicUsize,
+        async_hits: AtomicUsize,
+        slow_id: u64,
+        started: Option<mpsc::Sender<u64>>,
+        release: Option<Arc<Semaphore>>,
+    }
+
+    #[async_trait]
+    impl RequestHandlerV2 for HybridV2Handler {
+        async fn handle_v2(&self, request: RequestV2) -> HandlerResponseV2 {
+            self.async_hits.fetch_add(1, Ordering::Relaxed);
+            if request.request_id == self.slow_id {
+                if let Some(tx) = &self.started {
+                    let _ = tx.send(request.request_id).await;
+                }
+                if let Some(sem) = &self.release {
+                    let permit = sem.acquire().await.unwrap();
+                    permit.forget();
+                }
+            }
+            match request.payload {
+                RequestPayloadV2::Data(cmd) => {
+                    HandlerResponseV2::ok_data(DataResponse::OptBytes(Some(cmd.key().to_vec())))
+                }
+                RequestPayloadV2::TopologyQuery { .. } => {
+                    HandlerResponseV2::ok_topology(TopologySnapshot {
+                        cluster_id: [0x22; 16],
+                        placement_epoch: 1,
+                        nodes: Vec::new(),
+                        shards: Vec::new(),
+                    })
+                }
+            }
+        }
+
+        async fn handle_v1(&self, _request: Request) -> HandlerResponse {
+            panic!("v1 must never be invoked on v2-only stream");
+        }
+
+        fn try_handle_v2_fast(&self, request: RequestV2) -> Result<HandlerResponseV2, RequestV2> {
+            if request.request_id == self.slow_id {
+                return Err(request);
+            }
+            match request.payload {
+                RequestPayloadV2::Data(cmd) => {
+                    self.fast_hits.fetch_add(1, Ordering::Relaxed);
+                    Ok(HandlerResponseV2::ok_data(DataResponse::OptBytes(Some(
+                        cmd.key().to_vec(),
+                    ))))
+                }
+                RequestPayloadV2::TopologyQuery { .. } => Err(request),
+            }
+        }
+    }
+
+    async fn read_v2_response<R: AsyncRead + Unpin>(
+        reader: &mut R,
+        limits: CodecLimitsV2,
+    ) -> ResponseV2 {
+        use crate::data_plane::decode_response_v2;
+        let mut prefix = [0u8; FRAME_PREFIX_LEN];
+        reader.read_exact(&mut prefix).await.unwrap();
+        let decoded = decode_prefix_versioned(&prefix, limits.base).unwrap();
+        assert_eq!(decoded.version, VERSION_V2);
+        let mut frame = prefix.to_vec();
+        frame.resize(FRAME_PREFIX_LEN + decoded.payload_len as usize, 0);
+        reader
+            .read_exact(&mut frame[FRAME_PREFIX_LEN..])
+            .await
+            .unwrap();
+        decode_response_v2(&frame, limits).unwrap()
+    }
+
+    #[tokio::test]
+    async fn v2_only_rejects_v1_frames_fail_closed_and_tracks_metrics() {
+        use crate::data_model::DataCommand;
+        use crate::data_plane::encode_request_v2;
+        use std::collections::BTreeSet;
+
+        let metrics = Arc::new(DataPlaneV2Metrics::default());
+        let handler = Arc::new(HybridV2Handler {
+            fast_hits: AtomicUsize::new(0),
+            async_hits: AtomicUsize::new(0),
+            slow_id: u64::MAX,
+            started: None,
+            release: None,
+        });
+        let (server, mut client) = duplex(16 * 1024);
+        let limits = CodecLimitsV2::from(test_codec_limits());
+        let server_task = tokio::spawn(serve_stream_v2_only_with_metrics(
+            server,
+            handler.clone(),
+            limits,
+            RuntimeLimits {
+                max_in_flight: 8,
+                response_queue_capacity: 8,
+            },
+            metrics.clone(),
+        ));
+
+        let v2_frame = encode_request_v2(
+            &RequestV2 {
+                request_id: 300,
+                shard_id: 0,
+                token: None,
+                payload: RequestPayloadV2::Data(DataCommand::Get { key: b"ok".to_vec() }),
+            },
+            limits,
+        )
+        .unwrap();
+        let v1_frame = encode_request(&request(301), limits.base).unwrap();
+        let mut combined = Vec::with_capacity(v2_frame.len() + v1_frame.len());
+        combined.extend_from_slice(&v2_frame);
+        combined.extend_from_slice(&v1_frame);
+        client.write_all(&combined).await.unwrap();
+
+        let resp = read_v2_response(&mut client, limits).await;
+        assert_eq!(resp.request_id, 300);
+        assert_eq!(resp.status, Status::Ok);
+
+        let result = timeout(Duration::from_secs(1), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(RuntimeError::Codec(CodecError::UnsupportedVersion(
+                VERSION_V1
+            )))
+        ));
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.v1_frames_accepted, 0);
+        assert_eq!(snap.v1_frames_rejected, 1);
+        assert_eq!(snap.unsupported_version_errors, 1);
+        assert_eq!(snap.v1_completed, 0);
+        assert_eq!(snap.v2_frames_accepted, 1);
+        assert_eq!(snap.v2_data_completed, 1);
+        assert_eq!(snap.active_connections, 0);
+        assert_eq!(snap.in_flight_requests, 0);
+        assert_eq!(handler.fast_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(handler.async_hits.load(Ordering::Relaxed), 0);
+
+        let series = snap.series();
+        assert_eq!(series.len(), DataPlaneV2MetricsSnapshot::SERIES_COUNT);
+        let names: BTreeSet<&str> = series.iter().map(|(k, _)| *k).collect();
+        assert_eq!(names.len(), DataPlaneV2MetricsSnapshot::SERIES_COUNT);
+    }
+
+    #[tokio::test]
+    async fn v2_only_pipelined_batch_and_duplicate_inflight_rejection() {
+        use crate::data_model::DataCommand;
+        use crate::data_plane::encode_request_v2;
+
+        let metrics = Arc::new(DataPlaneV2Metrics::default());
+        let (started_tx, mut started_rx) = mpsc::channel(4);
+        let release = Arc::new(Semaphore::new(0));
+        let handler = Arc::new(HybridV2Handler {
+            fast_hits: AtomicUsize::new(0),
+            async_hits: AtomicUsize::new(0),
+            slow_id: 900,
+            started: Some(started_tx),
+            release: Some(release.clone()),
+        });
+        let (server, mut client) = duplex(64 * 1024);
+        let limits = CodecLimitsV2::from(test_codec_limits());
+        let server_task = tokio::spawn(serve_stream_v2_only_with_metrics(
+            server,
+            handler.clone(),
+            limits,
+            RuntimeLimits {
+                max_in_flight: 64,
+                response_queue_capacity: 64,
+            },
+            metrics.clone(),
+        ));
+
+        // Burst 40 pipelined fast-path frames (exceeds inline cap 32) plus one
+        // duplicate request_id in the same read batch.
+        let mut burst = Vec::new();
+        for id in 1..=40u64 {
+            let frame = encode_request_v2(
+                &RequestV2 {
+                    request_id: id,
+                    shard_id: 0,
+                    token: None,
+                    payload: RequestPayloadV2::Data(DataCommand::Get {
+                        key: format!("k-{id}").into_bytes(),
+                    }),
+                },
+                limits,
+            )
+            .unwrap();
+            burst.extend_from_slice(&frame);
+        }
+        let dup_batch = encode_request_v2(
+            &RequestV2 {
+                request_id: 17,
+                shard_id: 0,
+                token: None,
+                payload: RequestPayloadV2::Data(DataCommand::Get {
+                    key: b"dup".to_vec(),
+                }),
+            },
+            limits,
+        )
+        .unwrap();
+        burst.extend_from_slice(&dup_batch);
+        client.write_all(&burst).await.unwrap();
+
+        let mut ok_count = 0usize;
+        let mut dup_count = 0usize;
+        for _ in 0..41 {
+            let resp = read_v2_response(&mut client, limits).await;
+            match resp.status {
+                Status::Ok => ok_count += 1,
+                Status::DuplicateInflightRequestId => {
+                    assert_eq!(resp.request_id, 17);
+                    dup_count += 1;
+                }
+                other => panic!("unexpected status {other:?}"),
+            }
+        }
+        assert_eq!(ok_count, 40);
+        assert_eq!(dup_count, 1);
+        assert_eq!(handler.fast_hits.load(Ordering::Relaxed), 40);
+        assert_eq!(handler.async_hits.load(Ordering::Relaxed), 0);
+
+        // Slow-path fallback + concurrent duplicate rejection must not deadlock.
+        let slow_frame = encode_request_v2(
+            &RequestV2 {
+                request_id: 900,
+                shard_id: 0,
+                token: None,
+                payload: RequestPayloadV2::Data(DataCommand::Get {
+                    key: b"slow".to_vec(),
+                }),
+            },
+            limits,
+        )
+        .unwrap();
+        client.write_all(&slow_frame).await.unwrap();
+        assert_eq!(started_rx.recv().await, Some(900));
+        client.write_all(&slow_frame).await.unwrap();
+
+        let dup_slow = read_v2_response(&mut client, limits).await;
+        assert_eq!(dup_slow.request_id, 900);
+        assert_eq!(dup_slow.status, Status::DuplicateInflightRequestId);
+
+        release.add_permits(1);
+        let slow_ok = read_v2_response(&mut client, limits).await;
+        assert_eq!(slow_ok.request_id, 900);
+        assert_eq!(slow_ok.status, Status::Ok);
+
+        drop(client);
+        timeout(Duration::from_secs(1), server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.v2_data_completed, 41);
+        assert_eq!(snap.duplicate_inflight_rejections, 2);
+        assert_eq!(snap.requests_rejected, 2);
+        assert_eq!(snap.active_connections, 0);
+        assert_eq!(snap.in_flight_requests, 0);
+        assert_eq!(snap.series().len(), DataPlaneV2MetricsSnapshot::SERIES_COUNT);
+    }
+
+    #[tokio::test]
+    async fn v2_only_tcp_listener_serves_pipelined_shard_store_requests() {
+        use crate::data_model::{DataCommand, DataResponse, SetCondition, TtlSpec};
+        use crate::data_plane::encode_request_v2;
+        use crate::data_plane_adapter::ShardRequestHandler;
+        use crate::storage::{shard_for_key, ShardStore};
+
+        let store = ShardStore::spawn(8);
+        let handler = Arc::new(ShardRequestHandler::local(store.clone()));
+        let metrics = Arc::new(DataPlaneV2Metrics::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let limits = CodecLimitsV2::from(test_codec_limits());
+
+        let server = tokio::spawn(serve_listener_v2_only_with_metrics(
+            listener,
+            handler,
+            limits,
+            RuntimeLimits {
+                max_in_flight: 16,
+                response_queue_capacity: 16,
+            },
+            metrics.clone(),
+        ));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let key = b"pipe-tcp-key".to_vec();
+        let shard = shard_for_key(&key).as_u16();
+        let set_frame = encode_request_v2(
+            &RequestV2 {
+                request_id: 1,
+                shard_id: shard,
+                token: None,
+                payload: RequestPayloadV2::Data(DataCommand::Set {
+                    key: key.clone(),
+                    value: b"fast-val".to_vec(),
+                    condition: SetCondition::Always,
+                    ttl: TtlSpec::Clear,
+                    return_prev: false,
+                }),
+            },
+            limits,
+        )
+        .unwrap();
+        let get_frame = encode_request_v2(
+            &RequestV2 {
+                request_id: 2,
+                shard_id: shard,
+                token: None,
+                payload: RequestPayloadV2::Data(DataCommand::Get { key }),
+            },
+            limits,
+        )
+        .unwrap();
+        let mut payload = Vec::with_capacity(set_frame.len() + get_frame.len());
+        payload.extend_from_slice(&set_frame);
+        payload.extend_from_slice(&get_frame);
+        client.write_all(&payload).await.unwrap();
+
+        let r1 = read_v2_response(&mut client, limits).await;
+        let r2 = read_v2_response(&mut client, limits).await;
+        assert_eq!(r1.request_id, 1);
+        assert_eq!(r1.status, Status::Ok);
+        assert_eq!(r2.request_id, 2);
+        assert_eq!(
+            r2.payload,
+            ResponsePayloadV2::Data(DataResponse::OptBytes(Some(b"fast-val".to_vec())))
+        );
+
+        drop(client);
+        server.abort();
+        let _ = server.await;
+        store.shutdown().await.unwrap();
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.v2_data_completed, 2);
+        assert!(snap.bytes_read > 0);
+        assert!(snap.bytes_written > 0);
     }
 }

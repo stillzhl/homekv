@@ -11,16 +11,17 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tellus::{
-    ActorConfig, ActorRef, ActorSystem, Host, InMemoryStore, MailboxCapacity, Persistence,
-    RestartPolicy, SupervisionStrategy,
+    ActorConfig, ActorRef, ActorSystem, AskError, Host, HostEnvelope, InMemoryStore,
+    MailboxCapacity, Persistence, RestartPolicy, SupervisionStrategy,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::cluster::actor::consensus::reconfig_guard_wait_ms;
 use crate::cluster::actor::coordinator_actor::{
-    ClusterNodeActor, ClusterNodeActorConfig, ShardHostSpawner,
+    ClusterNodeActor, ClusterNodeActorConfig, NodeShardDirectory, ShardHostSpawner,
+    TouchedShardBitmap,
 };
 use crate::cluster::actor::messages::{
     ActorClusterMetrics, ActorClusterMetricsSnapshot, ActorNodeError, ActorRoutingPolicy,
@@ -29,8 +30,13 @@ use crate::cluster::actor::messages::{
 use crate::cluster::actor::persistence::{
     ActorPersistenceConfig, ActorWalStatsSnapshot, ActorWalStore, MeteredStore,
 };
-use crate::cluster::actor::replication::ReplicationConfig;
-use crate::cluster::actor::shard_actor::ShardReplicaActor;
+use crate::cluster::actor::replication::{
+    ReadConsistency, ReadLeaseScope, ReplicationConfig, WriteConsistency,
+};
+use crate::cluster::actor::shard_actor::{
+    allocate_shard_read_views, ShardReadFastView, ShardReplicaActor, ShardReplicaCommand,
+    SiblingReplica,
+};
 use crate::cluster::actor::sharding::{ActorMemberInfo, ShardPlacementTable, TopologyLocation};
 use crate::cluster::actor::transport::{ActorQuicRemotingConfig, TellusQuicCluster};
 use crate::cluster::traits::{ClusterIngressNode, ShardRouteJudge};
@@ -145,25 +151,36 @@ impl ActorDataPlaneServerHandle {
 }
 
 /// Compact Data Plane v1+v2 handler backed by a leaderless [`ActorClusterNode`].
+///
+/// Uses the lock-free [`NodeShardDirectory`] published via `watch` to bypass
+/// `ClusterNodeActor`'s single mailbox, eliminate double-`bincode` serialization
+/// on local shard commands, and execute 0-RTT Bodega leased reads directly in
+/// memory via [`ShardReadFastView`].
 #[derive(Clone)]
 pub struct ActorDataPlaneHandler {
     node_id: ClusterNodeId,
     location: TopologyLocation,
     node_ref: ActorRef<ClusterWireMessage>,
     placement_rx: watch::Receiver<Arc<ShardPlacementTable>>,
+    directory_rx: watch::Receiver<Option<Arc<NodeShardDirectory>>>,
     ask_timeout: Duration,
 }
 
 impl ActorDataPlaneHandler {
-    async fn dispatch_command(
+    fn map_ask_error(err: AskError) -> ShardOutcome {
+        match err {
+            AskError::MailboxFull => ShardOutcome::Overloaded,
+            AskError::Timeout(_) => ShardOutcome::QuorumTimeout,
+            other => ShardOutcome::InternalError(other.to_string()),
+        }
+    }
+
+    async fn dispatch_via_coordinator(
         &self,
         shard_id: u16,
         token: Option<IdempotencyToken>,
         op: DataCommand,
     ) -> ShardOutcome {
-        if shard_for_key(op.key()).as_u16() != shard_id {
-            return ShardOutcome::WrongShard;
-        }
         let command_bincode = match bincode::serialize(&op) {
             Ok(bytes) => bytes,
             Err(e) => return ShardOutcome::InternalError(e.to_string()),
@@ -188,8 +205,229 @@ impl ActorDataPlaneHandler {
             .await
         {
             Ok(reply) => reply.into_shard_outcome(),
-            Err(err) => ShardOutcome::InternalError(err.to_string()),
+            Err(err) => Self::map_ask_error(err),
         }
+    }
+
+    fn build_siblings(&self, dir: &NodeShardDirectory, shard_id: u16) -> Vec<SiblingReplica> {
+        let self_id = self.node_id;
+        let self_region = &self.location.cloud_region;
+        dir.placement
+            .replicas_ordered_by_locality(shard_id, self_id, &self.location)
+            .into_iter()
+            .filter(|&id| id != self_id)
+            .filter_map(|node_id| {
+                dir.peers.get(&node_id).map(|peer| SiblingReplica {
+                    node_id,
+                    same_region: peer.info.location.cloud_region == *self_region,
+                    node_ref: peer.node_ref.clone(),
+                })
+            })
+            .collect()
+    }
+
+    fn build_primary_peer(
+        &self,
+        dir: &NodeShardDirectory,
+        primary_id: Option<ClusterNodeId>,
+    ) -> Option<SiblingReplica> {
+        let self_id = self.node_id;
+        let self_region = &self.location.cloud_region;
+        primary_id.filter(|&pid| pid != self_id).and_then(|pid| {
+            dir.peers.get(&pid).map(|peer| SiblingReplica {
+                node_id: pid,
+                same_region: peer.info.location.cloud_region == *self_region,
+                node_ref: peer.node_ref.clone(),
+            })
+        })
+    }
+
+    fn try_fast_linearizable_read(
+        &self,
+        dir: &NodeShardDirectory,
+        shard_id: u16,
+        primary_id: Option<ClusterNodeId>,
+        is_primary: bool,
+        op: &DataCommand,
+    ) -> Option<Result<DataResponse, DataError>> {
+        let ReadConsistency::Linearizable { lease_scope, .. } = dir.replication.read_consistency
+        else {
+            return None;
+        };
+        let primary_same_region = primary_id
+            .and_then(|pid| dir.peers.get(&pid))
+            .is_some_and(|p| p.info.location.cloud_region == self.location.cloud_region);
+        let want_lease = is_primary
+            || matches!(lease_scope, ReadLeaseScope::AllReplicas)
+            || primary_same_region;
+        if !want_lease {
+            return None;
+        }
+        let outcome = dir.read_views[shard_id as usize].try_read(
+            dir.placement.epoch(),
+            dir.clock.as_ref(),
+            op,
+        )?;
+        dir.metrics
+            .coordinated_reads_total
+            .fetch_add(1, Ordering::Relaxed);
+        dir.metrics
+            .local_lease_reads_total
+            .fetch_add(1, Ordering::Relaxed);
+        dir.metrics
+            .quorum_reads_completed
+            .fetch_add(1, Ordering::Relaxed);
+        Some(outcome)
+    }
+
+    async fn dispatch_command(
+        &self,
+        shard_id: u16,
+        token: Option<IdempotencyToken>,
+        op: DataCommand,
+    ) -> ShardOutcome {
+        if shard_id >= LOGICAL_SHARD_COUNT || shard_for_key(op.key()).as_u16() != shard_id {
+            return ShardOutcome::WrongShard;
+        }
+        let dir_opt = self.directory_rx.borrow().clone();
+        let Some(dir) = dir_opt else {
+            return self.dispatch_via_coordinator(shard_id, token, op).await;
+        };
+
+        let self_id = self.node_id;
+        let primary_id = dir.placement.primary_replica_for(shard_id);
+        let is_primary = primary_id == Some(self_id);
+        let is_lin_write = !op.is_read_only()
+            && matches!(
+                dir.replication.write_consistency,
+                WriteConsistency::Linearizable { .. }
+            );
+        let is_local = if is_lin_write {
+            is_primary
+        } else {
+            is_primary || dir.placement.is_replica(shard_id, self_id)
+        };
+
+        if is_local {
+            // 0-RTT Bodega leased read fast-view: execute directly in memory
+            // without entering the shard actor mailbox when lease is valid,
+            // epoch matches, and shard is completely clean.
+            if op.is_read_only() && token.is_none() {
+                if let Some(outcome) =
+                    self.try_fast_linearizable_read(&dir, shard_id, primary_id, is_primary, &op)
+                {
+                    return ShardOutcome::Applied(outcome);
+                }
+            }
+
+            dir.touched_bitmap.mark(shard_id);
+            let siblings = self.build_siblings(&dir, shard_id);
+            let primary_peer = if is_lin_write {
+                None
+            } else {
+                self.build_primary_peer(&dir, primary_id)
+            };
+            let local_region_replicas = dir
+                .placement
+                .replicas_in_region(shard_id, &self.location.cloud_region);
+            let epoch = dir.placement.epoch();
+            let replication = dir.replication;
+
+            return match dir
+                .host
+                .ask(self.ask_timeout, |reply_to| HostEnvelope {
+                    key: shard_id,
+                    message: ShardReplicaCommand::Coordinate {
+                        epoch,
+                        token,
+                        op,
+                        is_primary,
+                        primary_peer,
+                        siblings,
+                        local_region_replicas,
+                        replication,
+                        reply_to,
+                    },
+                })
+                .await
+            {
+                Ok(reply) => reply.into_shard_outcome(),
+                Err(err) => Self::map_ask_error(err),
+            };
+        }
+
+        // Non-local shard: forward directly to target peer or return redirect
+        // without passing through ClusterNodeActor's mailbox.
+        let (target_id, redirect) = if is_lin_write {
+            let endpoint_hint = primary_id
+                .and_then(|id| dir.placement.replica_endpoint(id))
+                .map(ToOwned::to_owned);
+            (
+                primary_id,
+                RouteRedirect {
+                    format_version: ROUTE_REDIRECT_FORMAT_VERSION,
+                    route_epoch: dir.placement.epoch(),
+                    leader_hint: primary_id,
+                    endpoint_hint,
+                },
+            )
+        } else {
+            let nearest = dir
+                .placement
+                .nearest_replica_for(shard_id, self_id, &self.location);
+            let endpoint_hint = nearest
+                .and_then(|id| dir.placement.replica_endpoint(id))
+                .map(ToOwned::to_owned);
+            (
+                nearest,
+                RouteRedirect {
+                    format_version: ROUTE_REDIRECT_FORMAT_VERSION,
+                    route_epoch: dir.placement.epoch(),
+                    leader_hint: nearest,
+                    endpoint_hint,
+                },
+            )
+        };
+
+        if let ActorRoutingPolicy::TransparentForward { max_hops } = dir.routing_policy {
+            if max_hops > 0 {
+                if let Some(tid) = target_id {
+                    if let Some(peer) = dir.peers.get(&tid) {
+                        let command_bincode = match bincode::serialize(&op) {
+                            Ok(bytes) => bytes,
+                            Err(e) => return ShardOutcome::InternalError(e.to_string()),
+                        };
+                        let (has_token, token_client_id, token_seq_no) = match token {
+                            Some(t) => (true, t.client_id, t.seq_no),
+                            None => (false, 0, 0),
+                        };
+                        dir.metrics
+                            .locality_forwards_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        return match peer
+                            .node_ref
+                            .ask(self.ask_timeout, |reply_to| {
+                                ClusterWireMessage::CoordinateCommand {
+                                    shard_id,
+                                    hops: 1,
+                                    has_token,
+                                    token_client_id,
+                                    token_seq_no,
+                                    command_bincode,
+                                    reply_to,
+                                }
+                            })
+                            .await
+                        {
+                            Ok(reply) => reply.into_shard_outcome(),
+                            Err(err) => Self::map_ask_error(err),
+                        };
+                    }
+                }
+            }
+        }
+        dir.metrics.redirects_total.fetch_add(1, Ordering::Relaxed);
+        ShardOutcome::Redirect(redirect)
     }
 }
 
@@ -329,6 +567,36 @@ impl RequestHandler for ActorDataPlaneHandler {
 
 #[async_trait]
 impl RequestHandlerV2 for ActorDataPlaneHandler {
+    fn try_handle_v2_fast(&self, request: RequestV2) -> Result<HandlerResponseV2, RequestV2> {
+        if request.token.is_some() || request.shard_id >= LOGICAL_SHARD_COUNT {
+            return Err(request);
+        }
+        let RequestPayloadV2::Data(ref op) = request.payload else {
+            return Err(request);
+        };
+        if !op.is_read_only() || shard_for_key(op.key()).as_u16() != request.shard_id {
+            return Err(request);
+        }
+        let outcome_opt = {
+            let borrowed = self.directory_rx.borrow();
+            let Some(ref dir) = *borrowed else {
+                return Err(request);
+            };
+            let primary_id = dir.placement.primary_replica_for(request.shard_id);
+            let is_primary = primary_id == Some(self.node_id);
+            if !is_primary && !dir.placement.is_replica(request.shard_id, self.node_id) {
+                None
+            } else {
+                self.try_fast_linearizable_read(dir, request.shard_id, primary_id, is_primary, op)
+            }
+        };
+        match outcome_opt {
+            Some(Ok(data)) => Ok(HandlerResponseV2::ok_data(data)),
+            Some(Err(err)) => Ok(HandlerResponseV2::domain_error(err)),
+            None => Err(request),
+        }
+    }
+
     async fn handle_v1(&self, request: Request) -> HandlerResponse {
         <Self as RequestHandler>::handle(self, request).await
     }
@@ -384,6 +652,8 @@ pub struct ActorClusterNode {
     node_ref: ActorRef<ClusterWireMessage>,
     placement_rx: watch::Receiver<Arc<ShardPlacementTable>>,
     peers_rx: watch::Receiver<BTreeMap<ClusterNodeId, ActorRef<ClusterWireMessage>>>,
+    directory_rx: watch::Receiver<Option<Arc<NodeShardDirectory>>>,
+    read_views: Arc<[Arc<ShardReadFastView>]>,
     next_config_epoch: AtomicU64,
     metrics: Arc<ActorClusterMetrics>,
     wal_store: Option<ActorWalStore>,
@@ -411,6 +681,9 @@ impl ActorClusterNode {
         ));
         let (placement_tx, placement_rx) = watch::channel(initial_placement);
         let (peers_tx, peers_rx) = watch::channel(BTreeMap::new());
+        let (directory_tx, directory_rx) = watch::channel(None);
+        let touched_bitmap = Arc::new(TouchedShardBitmap::new());
+        let read_views = allocate_shard_read_views();
         let metrics = Arc::new(ActorClusterMetrics::default());
 
         let node_id = config.node_id;
@@ -436,23 +709,27 @@ impl ActorClusterNode {
             ActorPersistenceConfig::Memory { .. } => {
                 let store = MeteredStore::new(InMemoryStore::default(), metrics.clone());
                 let metrics_cb = metrics.clone();
+                let views_cb = read_views.clone();
                 let spawner: ShardHostSpawner = Arc::new(move |root_ctx, host_config| {
                     let store = store.clone();
                     let clock = clock.clone();
                     let metrics_cb = metrics_cb.clone();
+                    let views_cb = views_cb.clone();
                     let host_actor = Host::new(host_config, move |&shard_id: &u16, host_ctx| {
                         let persistence = Persistence::new(store.clone())
                             .with_snapshot_store(store.clone())
                             .with_timeout(store_timeout)
                             .expect("validated non-zero store_timeout");
+                        let fast_view = views_cb[shard_id as usize].clone();
                         host_ctx.spawn_event_sourced_with_config(
-                            ShardReplicaActor::new(
+                            ShardReplicaActor::new_with_fast_view(
                                 node_id,
                                 shard_id,
                                 clock.clone(),
                                 passivation_enabled,
                                 snapshot_every_n_events,
                                 metrics_cb.clone(),
+                                fast_view,
                             ),
                             persistence,
                             shard_config,
@@ -468,23 +745,27 @@ impl ActorClusterNode {
                 let initial_shards = wal.persisted_shards_for_node(node_id);
                 let store = MeteredStore::new(wal.clone(), metrics.clone());
                 let metrics_cb = metrics.clone();
+                let views_cb = read_views.clone();
                 let spawner: ShardHostSpawner = Arc::new(move |root_ctx, host_config| {
                     let store = store.clone();
                     let clock = clock.clone();
                     let metrics_cb = metrics_cb.clone();
+                    let views_cb = views_cb.clone();
                     let host_actor = Host::new(host_config, move |&shard_id: &u16, host_ctx| {
                         let persistence = Persistence::new(store.clone())
                             .with_snapshot_store(store.clone())
                             .with_timeout(store_timeout)
                             .expect("validated non-zero store_timeout");
+                        let fast_view = views_cb[shard_id as usize].clone();
                         host_ctx.spawn_event_sourced_with_config(
-                            ShardReplicaActor::new(
+                            ShardReplicaActor::new_with_fast_view(
                                 node_id,
                                 shard_id,
                                 clock.clone(),
                                 passivation_enabled,
                                 snapshot_every_n_events,
                                 metrics_cb.clone(),
+                                fast_view,
                             ),
                             persistence,
                             shard_config,
@@ -506,6 +787,9 @@ impl ActorClusterNode {
             clock: config.clock,
             placement_tx,
             peers_tx,
+            directory_tx,
+            touched_bitmap,
+            read_views: read_views.clone(),
             metrics: metrics.clone(),
             initial_touched_shards,
             spawn_shard_host,
@@ -535,6 +819,8 @@ impl ActorClusterNode {
             node_ref,
             placement_rx,
             peers_rx,
+            directory_rx,
+            read_views,
             next_config_epoch: AtomicU64::new(2),
             metrics,
             wal_store,
@@ -557,6 +843,11 @@ impl ActorClusterNode {
 
     pub fn node_ref(&self) -> &ActorRef<ClusterWireMessage> {
         &self.node_ref
+    }
+
+    /// Return the atomic-fenced 0-RTT read fast-view for `shard_id` (if valid).
+    pub fn shard_read_fast_view(&self, shard_id: u16) -> Option<&Arc<ShardReadFastView>> {
+        self.read_views.get(shard_id as usize)
     }
 
     pub async fn quic_addr(&self) -> Option<SocketAddr> {
@@ -597,6 +888,7 @@ impl ActorClusterNode {
             location: self.location.clone(),
             node_ref: self.node_ref.clone(),
             placement_rx: self.placement_rx.clone(),
+            directory_rx: self.directory_rx.clone(),
             ask_timeout: self.ask_timeout,
         })
     }
@@ -910,11 +1202,19 @@ impl ActorClusterNode {
         // Wait out unacked old Bodega Roster Leases across ceil(L + DELTA).
         tokio::time::sleep(Duration::from_millis(reconfig_guard_wait_ms())).await;
 
+        // Re-snapshot live peers after the catch-up and guard wait so newly joined
+        // spectators receive the handoff and departed targets fail closed.
+        let peers = self.peers_rx.borrow().clone();
+        if target_node_id != self.node_id && !peers.contains_key(&target_node_id) {
+            return Err(ActorNodeError::Unavailable);
+        }
+
         let handoff_epoch = self.placement().epoch().saturating_add(1);
         let voter_vec: Vec<u64> = handoff_voters.into_iter().collect();
 
-        // Step down local primary first (when transferring away), update all peers,
-        // and trigger fenced takeover on the target.
+        // Step down local primary first (when transferring away), then ask ALL
+        // live peers (including spectators and target) concurrently so no peer
+        // observes a stale pre-transfer primary when transfer_shard_primary returns.
         if target_node_id != self.node_id {
             let step_ack = self
                 .node_ref
@@ -928,58 +1228,136 @@ impl ActorClusterNode {
                     }
                 })
                 .await
-                .map_err(|e| ActorNodeError::Ask(e.to_string()))?;
+                .map_err(|e| {
+                    ActorNodeError::Ask(format!(
+                        "local step-down ShardPrimaryHandoff failed for shard {shard_id}: {e}"
+                    ))
+                })?;
             if !step_ack.ok {
                 return Err(ActorNodeError::Internal(format!(
                     "local step-down failed for shard {shard_id}"
                 )));
             }
+
+            let mut join_set = JoinSet::new();
+            let timeout = self.ask_timeout;
             for (&pid, pref) in &peers {
-                if pid != target_node_id {
-                    pref.tell(ClusterWireMessage::ShardPrimaryHandoff {
-                        shard_id,
-                        epoch: handoff_epoch,
-                        new_primary_id: target_node_id,
-                        voters: voter_vec.clone(),
-                        reply_to: None,
-                    });
+                let peer_ref = pref.clone();
+                let voters = voter_vec.clone();
+                join_set.spawn(async move {
+                    let res = peer_ref
+                        .ask(timeout, |reply_to| {
+                            ClusterWireMessage::ShardPrimaryHandoff {
+                                shard_id,
+                                epoch: handoff_epoch,
+                                new_primary_id: target_node_id,
+                                voters,
+                                reply_to: Some(reply_to),
+                            }
+                        })
+                        .await;
+                    (pid, res)
+                });
+            }
+
+            let mut target_rejected = false;
+            let mut failures = Vec::new();
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok((pid, Ok(ack))) if ack.ok => {
+                        let _ = pid;
+                    }
+                    Ok((pid, Ok(_))) => {
+                        if pid == target_node_id {
+                            target_rejected = true;
+                        }
+                        failures.push(format!("peer {pid} rejected handoff"));
+                    }
+                    Ok((pid, Err(err))) => {
+                        failures.push(format!("peer {pid} ask failed/timed out: {err}"));
+                    }
+                    Err(join_err) => {
+                        failures.push(format!("handoff task join failed: {join_err}"));
+                    }
                 }
             }
-            let target_ref = peers
-                .get(&target_node_id)
-                .cloned()
-                .ok_or(ActorNodeError::Unavailable)?;
-            let fence_ack = target_ref
-                .ask(self.ask_timeout, |reply_to| {
-                    ClusterWireMessage::ShardPrimaryHandoff {
-                        shard_id,
-                        epoch: handoff_epoch,
-                        new_primary_id: target_node_id,
-                        voters: voter_vec,
-                        reply_to: Some(reply_to),
-                    }
-                })
-                .await
-                .map_err(|e| ActorNodeError::Ask(e.to_string()))?;
-            if !fence_ack.ok {
-                return Err(ActorNodeError::QuorumTimeout);
+            if !failures.is_empty() {
+                if target_rejected && failures.len() == 1 {
+                    return Err(ActorNodeError::QuorumTimeout);
+                }
+                return Err(ActorNodeError::Ask(format!(
+                    "ShardPrimaryHandoff for shard {shard_id} -> node {target_node_id} epoch {handoff_epoch} did not receive ack from all live peers (partial handoff may be retried idempotently): {}",
+                    failures.join("; ")
+                )));
             }
         } else {
-            let fence_ack = self
-                .node_ref
-                .ask(self.ask_timeout, |reply_to| {
-                    ClusterWireMessage::ShardPrimaryHandoff {
-                        shard_id,
-                        epoch: handoff_epoch,
-                        new_primary_id: self.node_id,
-                        voters: voter_vec,
-                        reply_to: Some(reply_to),
+            let mut join_set = JoinSet::new();
+            let timeout = self.ask_timeout;
+            let self_id = self.node_id;
+            let self_ref = self.node_ref.clone();
+            let self_voters = voter_vec.clone();
+            join_set.spawn(async move {
+                let res = self_ref
+                    .ask(timeout, |reply_to| {
+                        ClusterWireMessage::ShardPrimaryHandoff {
+                            shard_id,
+                            epoch: handoff_epoch,
+                            new_primary_id: self_id,
+                            voters: self_voters,
+                            reply_to: Some(reply_to),
+                        }
+                    })
+                    .await;
+                (self_id, res)
+            });
+            for (&pid, pref) in &peers {
+                let peer_ref = pref.clone();
+                let voters = voter_vec.clone();
+                join_set.spawn(async move {
+                    let res = peer_ref
+                        .ask(timeout, |reply_to| {
+                            ClusterWireMessage::ShardPrimaryHandoff {
+                                shard_id,
+                                epoch: handoff_epoch,
+                                new_primary_id: self_id,
+                                voters,
+                                reply_to: Some(reply_to),
+                            }
+                        })
+                        .await;
+                    (pid, res)
+                });
+            }
+
+            let mut self_rejected = false;
+            let mut failures = Vec::new();
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok((pid, Ok(ack))) if ack.ok => {
+                        let _ = pid;
                     }
-                })
-                .await
-                .map_err(|e| ActorNodeError::Ask(e.to_string()))?;
-            if !fence_ack.ok {
-                return Err(ActorNodeError::QuorumTimeout);
+                    Ok((pid, Ok(_))) => {
+                        if pid == self_id {
+                            self_rejected = true;
+                        }
+                        failures.push(format!("peer {pid} rejected handoff"));
+                    }
+                    Ok((pid, Err(err))) => {
+                        failures.push(format!("peer {pid} ask failed/timed out: {err}"));
+                    }
+                    Err(join_err) => {
+                        failures.push(format!("handoff task join failed: {join_err}"));
+                    }
+                }
+            }
+            if !failures.is_empty() {
+                if self_rejected && failures.len() == 1 {
+                    return Err(ActorNodeError::QuorumTimeout);
+                }
+                return Err(ActorNodeError::Ask(format!(
+                    "self-transfer ShardPrimaryHandoff for shard {shard_id} -> node {self_id} epoch {handoff_epoch} did not receive ack from all live peers (partial handoff may be retried idempotently): {}",
+                    failures.join("; ")
+                )));
             }
         }
         Ok(())
@@ -1212,16 +1590,15 @@ mod reconfig_tests {
             started.elapsed() >= Duration::from_millis(reconfig_guard_wait_ms()),
             "transfer_shard_primary must wait out ceil(L + DELTA)"
         );
-        assert_eq!(
-            nodes[0].placement().primary_replica_for(shard_id),
-            Some(target_node_id)
-        );
-        assert_eq!(
-            nodes[(target_node_id - 1) as usize]
-                .placement()
-                .primary_replica_for(shard_id),
-            Some(target_node_id)
-        );
+        // Every live node — including non-target spectators — MUST agree immediately.
+        for n in &nodes {
+            assert_eq!(
+                n.placement().primary_replica_for(shard_id),
+                Some(target_node_id),
+                "node {} observed stale primary after transfer_shard_primary",
+                n.node_id()
+            );
+        }
 
         // New primary serves read of pre-handoff value and accepts a fresh write.
         let target = &nodes[(target_node_id - 1) as usize];
@@ -1233,6 +1610,25 @@ mod reconfig_tests {
                 .unwrap(),
             DataResponse::OptBytes(Some(b"before-handoff".to_vec()))
         );
+        // Fast-view synchronous 0-RTT read hits directly without entering mailbox.
+        let handler = target.data_plane_handler();
+        let before_fast = target.metrics().local_lease_reads_total;
+        let fast_req = RequestV2 {
+            request_id: 42,
+            shard_id,
+            token: None,
+            payload: RequestPayloadV2::Data(DataCommand::Get { key: key.clone() }),
+        };
+        let fast_state = target
+            .shard_read_fast_view(shard_id)
+            .unwrap()
+            .snapshot_fence_state();
+        assert!(
+            handler.try_handle_v2_fast(fast_req).is_ok(),
+            "leased clean primary shard should serve 0-RTT read via try_handle_v2_fast (placement_epoch={}, fast_state={fast_state:?})",
+            target.placement().epoch()
+        );
+        assert_eq!(target.metrics().local_lease_reads_total, before_fast + 1);
         target
             .execute(
                 None,
@@ -1270,6 +1666,98 @@ mod reconfig_tests {
             DataResponse::OptBytes(Some(b"after-handoff".to_vec()))
         );
         assert_eq!(ActorClusterMetricsSnapshot::SERIES_COUNT, 24);
+
+        for n in nodes {
+            n.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn self_transfer_updates_all_peers_and_dead_peer_times_out_cleanly() {
+        let cluster_id = *b"homekv-selfxfer3";
+        let mut nodes = Vec::new();
+        for id in 1u64..=3 {
+            let node = Arc::new(
+                ActorClusterNode::start(ActorNodeConfig {
+                    node_id: id,
+                    cluster_id,
+                    data_endpoint: format!("127.0.0.1:{}", 21200 + id),
+                    location: TopologyLocation::new("us-east-1", format!("z-{id}")),
+                    replication: ReplicationConfig::linearizable(3, Duration::from_secs(2)),
+                    ask_timeout: Duration::from_millis(400),
+                    ..ActorNodeConfig::default()
+                })
+                .await
+                .expect("start node"),
+            );
+            nodes.push(node);
+        }
+        ActorClusterMesh::form(&nodes, Duration::from_secs(5))
+            .await
+            .expect("form RF=3 mesh");
+
+        let placement = nodes[0].placement();
+        let (shard_id, key) = find_key_for_primary(&placement, 2);
+        nodes[1]
+            .execute(
+                None,
+                DataCommand::Set {
+                    key: key.clone(),
+                    value: b"v1".to_vec(),
+                    condition: SetCondition::Always,
+                    ttl: TtlSpec::Clear,
+                    return_prev: false,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Self-transfer on node 1 must notify nodes 2 and 3 synchronously before returning.
+        nodes[0]
+            .transfer_shard_primary(shard_id, 1)
+            .await
+            .expect("self-transfer succeeds");
+        for n in &nodes {
+            assert_eq!(
+                n.placement().primary_replica_for(shard_id),
+                Some(1),
+                "node {} missed self-transfer primary override",
+                n.node_id()
+            );
+        }
+
+        // Verify fast-view epoch mismatch falls back cleanly.
+        let fast_view = nodes[0].shard_read_fast_view(shard_id).unwrap();
+        let wrong_epoch = nodes[0].placement().epoch().saturating_add(99);
+        assert!(
+            fast_view
+                .try_read(
+                    wrong_epoch,
+                    &SystemClock,
+                    &DataCommand::Get { key: key.clone() }
+                )
+                .is_none(),
+            "fast-view must reject mismatched placement epoch"
+        );
+
+        // Shut down node 3 so peer 3 is unreachable; transfer_shard_primary must return Err without deadlock.
+        let node3 = nodes.pop().unwrap();
+        node3.shutdown().await.unwrap();
+        // Immediately attempt self-transfer before death watch might remove node 3 (or succeed if already removed).
+        let _ = nodes[0].transfer_shard_primary(shard_id, 1).await;
+        // Wait for surviving pair to converge and retry idempotently.
+        nodes[0]
+            .wait_for_max_members(2, Duration::from_secs(5))
+            .await
+            .expect("survivors converge after node 3 shutdown");
+        nodes[0]
+            .transfer_shard_primary(shard_id, 2)
+            .await
+            .expect("idempotent retry succeeds on live peers");
+        for n in &nodes {
+            assert_eq!(n.placement().primary_replica_for(shard_id), Some(2));
+        }
 
         for n in nodes {
             n.shutdown().await.unwrap();

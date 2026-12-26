@@ -10,11 +10,13 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tonic::transport::Channel;
 
-use homekv_service::home_kv_service_client::HomeKvServiceClient;
-use homekv_service::{Record, SetRequest};
+use homekv_v1::command::Op as CommandOp;
+use homekv_v1::home_kv_service_client::HomeKvServiceClient;
+use homekv_v1::{BatchItem, Command as ProtoCommand, ExecuteBatchRequest, SetCmd};
 
-mod homekv_service {
-    tonic::include_proto!("homekv_service");
+#[allow(dead_code, clippy::all)]
+mod homekv_v1 {
+    tonic::include_proto!("homekv.v1");
 }
 
 #[derive(Debug, Parser)]
@@ -416,23 +418,40 @@ async fn preload_server_dataset(
 ) -> Result<()> {
     for start in (0..dataset_cardinality).step_by(batch_size) {
         let end = (start + batch_size).min(dataset_cardinality);
-        let records = (start..end)
-            .map(|idx| Record {
-                key: deterministic_key(seed, idx as u64, key_size),
-                value: Some(deterministic_bytes(
-                    seed ^ 0xa5a5_a5a5_a5a5_a5a5,
-                    idx as u64,
-                    value_size,
-                )),
+        let items = (start..end)
+            .map(|idx| BatchItem {
+                token: None,
+                command: Some(ProtoCommand {
+                    op: Some(CommandOp::Set(SetCmd {
+                        key: deterministic_key(seed, idx as u64, key_size).into_bytes(),
+                        value: deterministic_bytes(
+                            seed ^ 0xa5a5_a5a5_a5a5_a5a5,
+                            idx as u64,
+                            value_size,
+                        ),
+                        condition: None,
+                        ttl: None,
+                        return_prev: false,
+                    })),
+                }),
             })
             .collect();
         let response = client
-            .set(SetRequest { records })
+            .execute_batch(ExecuteBatchRequest { items })
             .await
-            .context("server memory preload SET RPC failed")?
+            .context("server memory preload ExecuteBatch RPC failed")?
             .into_inner();
-        if !response.succ {
-            bail!("server memory preload SET returned succ=false");
+        if response.responses.len() != (end - start) {
+            bail!("server memory preload ExecuteBatch returned unexpected response count");
+        }
+        if response.responses.iter().any(|r| {
+            matches!(
+                r.outcome,
+                Some(homekv_v1::command_response::Outcome::Error(_))
+                    | Some(homekv_v1::command_response::Outcome::Redirect(_))
+            )
+        }) {
+            bail!("server memory preload ExecuteBatch returned error or redirect");
         }
     }
     Ok(())

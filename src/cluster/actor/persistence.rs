@@ -28,7 +28,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use md5::{Digest, Md5};
@@ -48,24 +48,24 @@ use crate::cluster::types::ClusterNodeId;
 /// Entity type prefix for per-shard `tellus::PersistenceId` streams.
 pub const SHARD_PERSISTENCE_ENTITY_TYPE: &str = "homekv.actor.shard";
 
-const ID_MAGIC: &[u8; 8] = b"HKVAID01";
-const WAL_MAGIC: &[u8; 8] = b"HKVAWL01";
-const META_MAGIC: &[u8; 8] = b"HKVAMT01";
-const SNAP_MAGIC: &[u8; 8] = b"HKVASN01";
-const HEADER_LEN: usize = 8 + 4 + 8;
-const MAX_FRAME_BODY_BYTES: usize = 256 * 1024 * 1024;
-const ID_FILE_NAME: &str = "id.bin";
-const META_FILE_NAME: &str = "meta.bin";
-const SNAP_FILE_NAME: &str = "snapshot.dat";
-const STREAMS_DIR_NAME: &str = "streams";
+pub(crate) const ID_MAGIC: &[u8; 8] = b"HKVAID01";
+pub(crate) const WAL_MAGIC: &[u8; 8] = b"HKVAWL01";
+pub(crate) const META_MAGIC: &[u8; 8] = b"HKVAMT01";
+pub(crate) const SNAP_MAGIC: &[u8; 8] = b"HKVASN01";
+pub(crate) const HEADER_LEN: usize = 8 + 4 + 8;
+pub(crate) const MAX_FRAME_BODY_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const ID_FILE_NAME: &str = "id.bin";
+pub(crate) const META_FILE_NAME: &str = "meta.bin";
+pub(crate) const SNAP_FILE_NAME: &str = "snapshot.dat";
+pub(crate) const STREAMS_DIR_NAME: &str = "streams";
 const DEFAULT_SNAPSHOT_INTERVAL: u64 = 128;
 const DEFAULT_SEGMENT_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-fn wal_segment_file_name(seg_seq: u64) -> String {
+pub(crate) fn wal_segment_file_name(seg_seq: u64) -> String {
     format!("wal_{seg_seq:016x}.log")
 }
 
-fn parse_wal_segment_file_name(name: &str) -> Option<u64> {
+pub(crate) fn parse_wal_segment_file_name(name: &str) -> Option<u64> {
     let hex = name.strip_prefix("wal_")?.strip_suffix(".log")?;
     if hex.len() != 16
         || !hex
@@ -268,10 +268,198 @@ struct StreamEntry {
     next_seq_no: SeqNo,
     active_segment: u64,
     active_wal_len: u64,
+    active_file: Option<(u64, File)>,
     compacted_up_to_seq_no: u64,
     has_meta: bool,
     has_snapshot: bool,
     batches: Vec<WalBatchIndex>,
+}
+
+struct PendingGroupCommit {
+    dir: PathBuf,
+    wal_file: File,
+    created_wal: bool,
+    meta_frame: Vec<u8>,
+    reply: mpsc::SyncSender<Result<(), ActorPersistenceError>>,
+}
+
+struct GroupCommitState {
+    flushing: bool,
+    pending: Vec<PendingGroupCommit>,
+}
+
+#[derive(Default)]
+struct GroupCommitter {
+    state: Mutex<GroupCommitState>,
+}
+
+impl Default for GroupCommitState {
+    fn default() -> Self {
+        Self {
+            flushing: false,
+            pending: Vec::new(),
+        }
+    }
+}
+
+struct FlushingResetGuard<'a> {
+    committer: &'a GroupCommitter,
+    active: bool,
+}
+
+impl Drop for FlushingResetGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut st = self
+            .committer
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.flushing = false;
+        // Fail-closed: if a leader panicked mid-batch, release any remaining
+        // waiters instead of deadlocking them indefinitely.
+        for ticket in st.pending.drain(..) {
+            let _ = ticket.reply.send(Err(ActorPersistenceError::Io(
+                "group-commit leader panicked".into(),
+            )));
+        }
+    }
+}
+
+impl GroupCommitter {
+    fn submit_and_wait(
+        &self,
+        dir: PathBuf,
+        wal_file: File,
+        created_wal: bool,
+        meta_frame: Vec<u8>,
+    ) -> Result<(), ActorPersistenceError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let ticket = PendingGroupCommit {
+            dir,
+            wal_file,
+            created_wal,
+            meta_frame,
+            reply: tx,
+        };
+        let become_leader = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending.push(ticket);
+            if st.flushing {
+                false
+            } else {
+                st.flushing = true;
+                true
+            }
+        };
+        if become_leader {
+            let mut reset = FlushingResetGuard {
+                committer: self,
+                active: true,
+            };
+            loop {
+                let batch = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.pending.is_empty() {
+                        st.flushing = false;
+                        reset.active = false;
+                        break;
+                    }
+                    std::mem::take(&mut st.pending)
+                };
+                flush_group_commit_batch(batch);
+            }
+        }
+        rx.recv()
+            .unwrap_or_else(|_| Err(ActorPersistenceError::Io("group-commit channel closed".into())))
+    }
+}
+
+fn flush_group_commit_batch(batch: Vec<PendingGroupCommit>) {
+    let n = batch.len();
+    let mut errors: Vec<Option<ActorPersistenceError>> = (0..n).map(|_| None).collect();
+
+    // 1. Ensure every WAL frame in the batch is durable before advancing any meta.bin.
+    let mut created_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for (i, ticket) in batch.iter().enumerate() {
+        if let Err(err) = ticket.wal_file.sync_data() {
+            errors[i] = Some(err.into());
+            continue;
+        }
+        if ticket.created_wal {
+            created_dirs.insert(ticket.dir.clone());
+        }
+    }
+
+    // 2. Sync newly created segment parent directories once per directory.
+    let mut failed_created_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for dir in created_dirs {
+        if let Err(err) = sync_dir_if(&dir, true) {
+            failed_created_dirs.insert(dir);
+            for (i, ticket) in batch.iter().enumerate() {
+                if errors[i].is_none()
+                    && ticket.created_wal
+                    && failed_created_dirs.contains(&ticket.dir)
+                {
+                    errors[i] = Some(ActorPersistenceError::Io(err.to_string()));
+                }
+            }
+        }
+    }
+
+    // 3. Stage and fsync all meta.bin.tmp files before renaming any meta.bin.
+    for (i, ticket) in batch.iter().enumerate() {
+        if errors[i].is_some() {
+            continue;
+        }
+        let tmp = ticket.dir.join(format!("{META_FILE_NAME}.tmp"));
+        let res = (|| -> Result<(), ActorPersistenceError> {
+            let mut f = File::create(&tmp)?;
+            f.write_all(&ticket.meta_frame)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = res {
+            errors[i] = Some(err);
+        }
+    }
+
+    // 4. Atomically rename staged meta.bin.tmp -> meta.bin and collect unique dirs to sync.
+    let mut meta_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for (i, ticket) in batch.iter().enumerate() {
+        if errors[i].is_some() {
+            continue;
+        }
+        let tmp = ticket.dir.join(format!("{META_FILE_NAME}.tmp"));
+        let dest = ticket.dir.join(META_FILE_NAME);
+        if let Err(err) = fs::rename(&tmp, &dest) {
+            errors[i] = Some(err.into());
+        } else {
+            meta_dirs.insert(ticket.dir.clone());
+        }
+    }
+
+    // 5. Sync each stream directory once per batch so renames survive power loss.
+    for dir in meta_dirs {
+        if let Err(err) = sync_dir_if(&dir, true) {
+            for (i, ticket) in batch.iter().enumerate() {
+                if errors[i].is_none() && ticket.dir == dir {
+                    errors[i] = Some(ActorPersistenceError::Io(err.to_string()));
+                }
+            }
+        }
+    }
+
+    // 6. Deliver per-ticket completion results.
+    for (ticket, err_opt) in batch.into_iter().zip(errors.into_iter()) {
+        let outcome = match err_opt {
+            None => Ok(()),
+            Some(err) => Err(err),
+        };
+        let _ = ticket.reply.send(outcome);
+    }
 }
 
 struct WalInner {
@@ -279,6 +467,7 @@ struct WalInner {
     fsync: bool,
     segment_max_bytes: u64,
     streams: Mutex<HashMap<PersistenceId, Arc<Mutex<StreamEntry>>>>,
+    group_commit: GroupCommitter,
     stats: ActorWalStats,
 }
 
@@ -329,6 +518,7 @@ impl ActorWalStore {
                 fsync: config.fsync,
                 segment_max_bytes: config.segment_max_bytes.max(64),
                 streams: Mutex::new(streams),
+                group_commit: GroupCommitter::default(),
                 stats,
             }),
         })
@@ -447,6 +637,13 @@ impl ActorWalStore {
         write_meta_atomic(&entry.dir, &meta, self.inner.fsync)?;
 
         for seg in &drop_segs {
+            if entry
+                .active_file
+                .as_ref()
+                .is_some_and(|(active_seg, _)| *active_seg == *seg)
+            {
+                entry.active_file = None;
+            }
             let seg_path = entry.dir.join(wal_segment_file_name(*seg));
             if seg_path.exists() {
                 fs::remove_file(&seg_path)?;
@@ -477,6 +674,7 @@ impl ActorWalStore {
             next_seq_no: SeqNo::ZERO,
             active_segment: 0,
             active_wal_len: 0,
+            active_file: None,
             compacted_up_to_seq_no: 0,
             has_meta: false,
             has_snapshot: false,
@@ -562,22 +760,30 @@ impl EventStore for ActorWalStore {
                 (entry.active_segment, entry.active_wal_len)
             };
 
-            let wal_path = entry.dir.join(wal_segment_file_name(target_segment));
-            let created_wal = !wal_path.exists();
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&wal_path)
-                .map_err(|e| AppendError::Store(e.into()))?;
-            file.write_all(&frame)
-                .map_err(|e| AppendError::Store(e.into()))?;
-            if store.inner.fsync {
-                file.sync_data().map_err(|e| AppendError::Store(e.into()))?;
-                if created_wal {
-                    sync_dir_if(&entry.dir, true).map_err(AppendError::Store)?;
-                }
+            let need_open = entry
+                .active_file
+                .as_ref()
+                .is_none_or(|(seg, _)| *seg != target_segment);
+            let mut created_wal = false;
+            if need_open {
+                let wal_path = entry.dir.join(wal_segment_file_name(target_segment));
+                created_wal = !wal_path.exists();
+                let file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&wal_path)
+                    .map_err(|e| AppendError::Store(e.into()))?;
+                entry.active_file = Some((target_segment, file));
             }
-            drop(file);
+            let write_res = {
+                let (_, file) = entry.active_file.as_mut().expect("active_file cached");
+                file.write_all(&frame)
+            };
+            if let Err(err) = write_res {
+                // Drop cached handle so the next attempt re-opens cleanly after error recovery.
+                entry.active_file = None;
+                return Err(AppendError::Store(err.into()));
+            }
 
             let new_wal_len = file_offset.checked_add(frame.len() as u64).ok_or_else(|| {
                 AppendError::Store(ActorPersistenceError::Overflow(
@@ -590,7 +796,32 @@ impl EventStore for ActorWalStore {
                 active_segment: target_segment,
                 compacted_up_to_seq_no: entry.compacted_up_to_seq_no,
             };
-            write_meta_atomic(&entry.dir, &meta, store.inner.fsync).map_err(AppendError::Store)?;
+
+            if store.inner.fsync {
+                let wal_clone = entry
+                    .active_file
+                    .as_ref()
+                    .expect("active_file cached")
+                    .1
+                    .try_clone()
+                    .map_err(|e| {
+                        entry.active_file = None;
+                        AppendError::Store(e.into())
+                    })?;
+                let meta_frame = encode_meta_frame(&meta).map_err(AppendError::Store)?;
+                let commit_res = store.inner.group_commit.submit_and_wait(
+                    entry.dir.clone(),
+                    wal_clone,
+                    created_wal,
+                    meta_frame,
+                );
+                if let Err(err) = commit_res {
+                    entry.active_file = None;
+                    return Err(AppendError::Store(err));
+                }
+            } else {
+                write_meta_atomic(&entry.dir, &meta, false).map_err(AppendError::Store)?;
+            }
 
             entry.batches.push(WalBatchIndex {
                 segment_seq: target_segment,
@@ -1150,6 +1381,7 @@ fn recover_stream_dir(
             next_seq_no: SeqNo::new(recovered_head),
             active_segment,
             active_wal_len,
+            active_file: None,
             compacted_up_to_seq_no: meta.compacted_up_to_seq_no,
             has_meta: has_meta || recovered_head > 0,
             has_snapshot,
@@ -1860,6 +2092,49 @@ mod tests {
             1
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn actor_wal_store_concurrent_group_commit_and_fd_cache_integrity() {
+        let dir = temp_wal_dir("group-commit");
+        let cfg = ActorWalConfig::new(&dir)
+            .with_fsync(true)
+            .with_segment_max_bytes(256);
+        let store = ActorWalStore::open(cfg.clone()).unwrap();
+
+        let mut handles = Vec::new();
+        for shard in 0u16..8 {
+            let s = store.clone();
+            handles.push(tokio::spawn(async move {
+                let id = shard_persistence_id(1, shard);
+                for seq in 0u64..12 {
+                    let ev = EncodedEvent {
+                        manifest: ShardWalEvent::MANIFEST.into(),
+                        schema_version: SchemaVersion::new(1),
+                        payload: vec![shard as u8; 40],
+                    };
+                    s.append(&id, SeqNo::new(seq), vec![ev]).await.unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(store.stats().wal_appends, 8 * 12);
+        assert_eq!(store.stats().wal_events_appended, 8 * 12);
+        drop(store);
+
+        let reopened = ActorWalStore::open(cfg).unwrap();
+        for shard in 0u16..8 {
+            let id = shard_persistence_id(1, shard);
+            let events = reopened
+                .read(&id, SeqNo::ZERO, NonZeroUsize::new(32).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(events.len(), 12);
+            assert!(events.iter().all(|e| e.event.payload == vec![shard as u8; 40]));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

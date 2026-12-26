@@ -1,0 +1,1024 @@
+;;; HomeKV Spec 0015 (Pure /v1/* APIs, homekv.v1 gRPC, SIMD RESP2/RESP3, Actor Fast-Path & hkvwal Parity)
+;;; Stage 2: Adversarial counterexample harness expecting :deny (exit 2).
+;;; Supplies concrete violating traces falsifying all 5 safety invariants plus
+;;; conflicting duplicate IDs so `axiom query` produces proof trees for every
+;;; violation predicate.
+
+(defmacro defgateway-admin-harness [project-id cfg events]
+  (let [expected-pipeline-buffer-bytes (get cfg :expected-pipeline-buffer-bytes 65536)
+        expected-cache-line-align-bytes (get cfg :expected-cache-line-align-bytes 64)
+        expected-tcp-nodelay (get cfg :expected-tcp-nodelay true)
+        expected-per-cmd-spawns (get cfg :expected-per-cmd-spawns 0)
+        expected-per-cmd-mutex-locks (get cfg :expected-per-cmd-mutex-locks 0)
+        expected-zero-println (get cfg :expected-zero-println 0)
+        expected-split-brain-count (get cfg :expected-split-brain-count 0)
+        expected-legacy-v1-accepted (get cfg :expected-legacy-v1-accepted 0)
+        expected-legacy-m0-shims (get cfg :expected-legacy-m0-shims 0)
+        expected-v2-route-status (get cfg :expected-v2-route-status 404)
+        expected-single-series (get cfg :expected-single-series 33)
+        expected-actor-series (get cfg :expected-actor-series 61)
+        expected-raft-series (get cfg :expected-raft-series 31)
+        expected-dp-v2-series (get cfg :expected-dp-v2-series 24)
+        expected-actor-metrics-series (get cfg :expected-actor-metrics-series 24)
+        expected-wal-mutations (get cfg :expected-wal-mutations 0)
+        expected-protected-module-count (get cfg :expected-protected-module-count 16)
+        expected-pinned-requirements-count (get cfg :expected-pinned-requirements-count 4)
+        expected-bounded-model-count (get cfg :expected-bounded-model-count 23)
+        expected-z3-obligation-count (get cfg :expected-z3-obligation-count 72)
+        expected-protected-diff-bytes (get cfg :expected-protected-diff-bytes 0)
+        expected-failures (get cfg :expected-failures 0)
+        api-surfaces #{:http-json-v1 :grpc-homekv-v1 :live-dp-v2-only}
+        engine-paths #{:shard-engine-sync-fast-path :dp-v2-only-pipeline :cargo-release-profile}
+        resp-modes #{:direct :proxy :cluster}
+        actor-wal-modes #{:single-node :cluster-actor :cluster-raft :all-features}
+        boundary-items #{:protected-rust-modules
+                          :pinned-requirements-blobs
+                          :bounded-axiom-models
+                          :formal-z3-suite}
+        static-rules
+        (quote [
+        ;; --- M3: Derived catalogs gated on observation domain headers ---
+        {:id :req-ap-http
+          :head [:expected-api-surface "ap-http-v1" :http-json-v1]
+          :body [[:gw-admin/v1-api-and-dp-check :?_]]}
+        {:id :req-ap-grpc
+          :head [:expected-api-surface "ap-grpc-v1" :grpc-homekv-v1]
+          :body [[:gw-admin/v1-api-and-dp-check :?_]]}
+        {:id :req-ap-dp
+          :head [:expected-api-surface "ap-dp-v2" :live-dp-v2-only]
+          :body [[:gw-admin/v1-api-and-dp-check :?_]]}
+        {:id :req-ap-id
+          :head [:expected-api-surface-id :?id]
+          :body [[:expected-api-surface :?id :?_]]}
+        {:id :req-ep-shard
+          :head [:expected-engine-path "ep-shard-sync" :shard-engine-sync-fast-path]
+          :body [[:gw-admin/engine-perf-check :?_]]}
+        {:id :req-ep-dp
+          :head [:expected-engine-path "ep-dp-pipeline" :dp-v2-only-pipeline]
+          :body [[:gw-admin/engine-perf-check :?_]]}
+        {:id :req-ep-release
+          :head [:expected-engine-path "ep-release-profile" :cargo-release-profile]
+          :body [[:gw-admin/engine-perf-check :?_]]}
+        {:id :req-ep-id
+          :head [:expected-engine-path-id :?id]
+          :body [[:expected-engine-path :?id :?_]]}
+        {:id :req-rg-direct
+          :head [:expected-resp-mode "rg-direct" :direct]
+          :body [[:gw-admin/resp-gateway-check :?_]]}
+        {:id :req-rg-proxy
+          :head [:expected-resp-mode "rg-proxy" :proxy]
+          :body [[:gw-admin/resp-gateway-check :?_]]}
+        {:id :req-rg-cluster
+          :head [:expected-resp-mode "rg-cluster" :cluster]
+          :body [[:gw-admin/resp-gateway-check :?_]]}
+        {:id :req-rg-id
+          :head [:expected-resp-mode-id :?id]
+          :body [[:expected-resp-mode :?id :?_]]}
+        {:id :req-aw-single
+          :head [:expected-actor-wal-mode "aw-single" :single-node]
+          :body [[:gw-admin/actor-fastpath-and-wal-check :?_]]}
+        {:id :req-aw-actor
+          :head [:expected-actor-wal-mode "aw-actor" :cluster-actor]
+          :body [[:gw-admin/actor-fastpath-and-wal-check :?_]]}
+        {:id :req-aw-raft
+          :head [:expected-actor-wal-mode "aw-raft" :cluster-raft]
+          :body [[:gw-admin/actor-fastpath-and-wal-check :?_]]}
+        {:id :req-aw-all
+          :head [:expected-actor-wal-mode "aw-all" :all-features]
+          :body [[:gw-admin/actor-fastpath-and-wal-check :?_]]}
+        {:id :req-aw-id
+          :head [:expected-actor-wal-mode-id :?id]
+          :body [[:expected-actor-wal-mode :?id :?_]]}
+        {:id :req-ba-modules
+          :head [:expected-boundary-item "ba-modules" :protected-rust-modules]
+          :body [[:gw-admin/boundary-and-axiom-check :?_]]}
+        {:id :req-ba-reqs
+          :head [:expected-boundary-item "ba-reqs" :pinned-requirements-blobs]
+          :body [[:gw-admin/boundary-and-axiom-check :?_]]}
+        {:id :req-ba-models
+          :head [:expected-boundary-item "ba-models" :bounded-axiom-models]
+          :body [[:gw-admin/boundary-and-axiom-check :?_]]}
+        {:id :req-ba-z3
+          :head [:expected-boundary-item "ba-z3" :formal-z3-suite]
+          :body [[:gw-admin/boundary-and-axiom-check :?_]]}
+        {:id :req-ba-id
+          :head [:expected-boundary-item-id :?id]
+          :body [[:expected-boundary-item :?id :?_]]}
+
+        ;; --- M5: Derived subject sets ---
+        {:id :subj-ap
+          :head [:v1-api-dp-subject :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-ep
+          :head [:engine-perf-subject :?id]
+          :body [[:engine-perf-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-rg
+          :head [:resp-gateway-subject :?id]
+          :body [[:resp-gateway-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-aw
+          :head [:actor-wal-subject :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-ba
+          :head [:boundary-axiom-subject :?id]
+          :body [[:boundary-and-axiom-check :?id :?_ :?_ :?_ :?_ :?_ :?_]]}
+
+        ;; --- Domain 1: :gw-admin/v1-api-and-dp-check (arity 13) ---
+        {:id :ap-rec-not-ok
+          :head [:v1-api-dp-violation :record-not-ok :?id]
+          :body [[:v1-api-dp-subject :?id] [:not [:v1-api-dp-record-ok :?id]]]}
+        {:id :ap-disallowed-surface
+          :head [:v1-api-dp-violation :disallowed-api-surface :?id]
+          :body [[:v1-api-and-dp-check :?id :?s :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not [:expected-api-surface :?_ :?s]]]}
+        {:id :ap-http-policy
+          :head [:v1-api-dp-violation :http-prefix-policy-invalid :?id]
+          :body [[:v1-api-and-dp-check :?id :http-json-v1 :?p :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?p :v1-only-strict]]}
+        {:id :ap-grpc-policy
+          :head [:v1-api-dp-violation :grpc-package-policy-invalid :?id]
+          :body [[:v1-api-and-dp-check :?id :grpc-homekv-v1 :?p :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?p :homekv-v1-only]]}
+        {:id :ap-dp-policy
+          :head [:v1-api-dp-violation :dp-protocol-policy-invalid :?id]
+          :body [[:v1-api-and-dp-check :?id :live-dp-v2-only :?p :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?p :v2-only-fail-closed]]}
+        {:id :ap-http-auth
+          :head [:v1-api-dp-violation :http-auth-guard-invalid :?id]
+          :body [[:v1-api-and-dp-check :?id :http-json-v1 :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :bounded-acl-enforced]]}
+        {:id :ap-grpc-auth
+          :head [:v1-api-dp-violation :grpc-auth-guard-invalid :?id]
+          :body [[:v1-api-and-dp-check :?id :grpc-homekv-v1 :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :rbac-enforced]]}
+        {:id :ap-dp-auth
+          :head [:v1-api-dp-violation :dp-probe-compat-invalid :?id]
+          :body [[:v1-api-and-dp-check :?id :live-dp-v2-only :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :internal-v2-probe-kept]]}
+        {:id :ap-release-stage
+          :head [:v1-api-dp-violation :release-stage-not-v100-staged :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?rs]
+                 [:not= :?rs :v100-staged]]}
+        {:id :ap-ok
+          :head [:api-surface-ok :?s]
+          :body [[:v1-api-and-dp-check :?id :?s :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:v1-api-dp-record-ok :?id]]}
+        {:id :ap-dup-c1
+          :head [:v1-api-dp-violation :duplicate-conflicting-id :?id]
+          :body [[:v1-api-and-dp-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:v1-api-and-dp-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ap-dup-c2
+          :head [:v1-api-dp-violation :duplicate-conflicting-id :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:v1-api-and-dp-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ap-dup-c3
+          :head [:v1-api-dp-violation :duplicate-conflicting-id :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:v1-api-and-dp-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ap-dup-c4
+          :head [:v1-api-dp-violation :duplicate-conflicting-id :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:v1-api-and-dp-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ap-dup-c5
+          :head [:v1-api-dp-violation :duplicate-conflicting-id :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ap-dup-c6
+          :head [:v1-api-dp-violation :duplicate-conflicting-id :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ap-dup-c7
+          :head [:v1-api-dp-violation :duplicate-conflicting-id :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+                 [:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ap-dup-c8
+          :head [:v1-api-dp-violation :duplicate-conflicting-id :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+                 [:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ap-dup-c9
+          :head [:v1-api-dp-violation :duplicate-conflicting-id :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+                 [:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ap-dup-c10
+          :head [:v1-api-dp-violation :duplicate-conflicting-id :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+                 [:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ap-dup-c11
+          :head [:v1-api-dp-violation :duplicate-conflicting-id :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+                 [:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+                 [:not= :?a :?b]]}
+        {:id :ap-dup-c12
+          :head [:v1-api-dp-violation :duplicate-conflicting-id :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+                 [:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+                 [:not= :?a :?b]]}
+        {:id :ap-missing-surface
+          :head [:v1-api-dp-violation :missing-api-surface :?eid]
+          :body [[:expected-api-surface :?eid :?s]
+                 [:not [:api-surface-ok :?s]]]}
+
+        ;; --- Domain 2: :gw-admin/engine-perf-check (arity 10) ---
+        {:id :ep-rec-not-ok
+          :head [:engine-perf-violation :record-not-ok :?id]
+          :body [[:engine-perf-subject :?id] [:not [:engine-perf-record-ok :?id]]]}
+        {:id :ep-disallowed-path
+          :head [:engine-perf-violation :disallowed-engine-path :?id]
+          :body [[:engine-perf-check :?id :?p :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not [:expected-engine-path :?_ :?p]]]}
+        {:id :ep-async-compat
+          :head [:engine-perf-violation :async-api-broken :?id]
+          :body [[:engine-perf-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?ac :?_ :?_]
+                 [:not= :?ac :async-api-preserved]]}
+        {:id :ep-release-lto
+          :head [:engine-perf-violation :release-lto-invalid :?id]
+          :body [[:engine-perf-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?lto :?_]
+                 [:not= :?lto :thin-cgu1]]}
+        {:id :ep-pause-hook
+          :head [:engine-perf-violation :pause-hook-broken :?id]
+          :body [[:engine-perf-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?ph]
+                 [:not= :?ph :pause-and-errors-preserved]]}
+        {:id :ep-ok
+          :head [:engine-path-ok :?p]
+          :body [[:engine-perf-check :?id :?p :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:engine-perf-record-ok :?id]]}
+        {:id :ep-dup-c1
+          :head [:engine-perf-violation :duplicate-conflicting-id :?id]
+          :body [[:engine-perf-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:engine-perf-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ep-dup-c2
+          :head [:engine-perf-violation :duplicate-conflicting-id :?id]
+          :body [[:engine-perf-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:engine-perf-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ep-dup-c3
+          :head [:engine-perf-violation :duplicate-conflicting-id :?id]
+          :body [[:engine-perf-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:engine-perf-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ep-dup-c4
+          :head [:engine-perf-violation :duplicate-conflicting-id :?id]
+          :body [[:engine-perf-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+                 [:engine-perf-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ep-dup-c5
+          :head [:engine-perf-violation :duplicate-conflicting-id :?id]
+          :body [[:engine-perf-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+                 [:engine-perf-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ep-dup-c6
+          :head [:engine-perf-violation :duplicate-conflicting-id :?id]
+          :body [[:engine-perf-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+                 [:engine-perf-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ep-dup-c7
+          :head [:engine-perf-violation :duplicate-conflicting-id :?id]
+          :body [[:engine-perf-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+                 [:engine-perf-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ep-dup-c8
+          :head [:engine-perf-violation :duplicate-conflicting-id :?id]
+          :body [[:engine-perf-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+                 [:engine-perf-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+                 [:not= :?a :?b]]}
+        {:id :ep-dup-c9
+          :head [:engine-perf-violation :duplicate-conflicting-id :?id]
+          :body [[:engine-perf-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+                 [:engine-perf-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+                 [:not= :?a :?b]]}
+        {:id :ep-missing-path
+          :head [:engine-perf-violation :missing-engine-path :?eid]
+          :body [[:expected-engine-path :?eid :?p]
+                 [:not [:engine-path-ok :?p]]]}
+
+        ;; --- Domain 3: :gw-admin/resp-gateway-check (arity 9) ---
+        {:id :rg-rec-not-ok
+          :head [:resp-gateway-violation :record-not-ok :?id]
+          :body [[:resp-gateway-subject :?id] [:not [:resp-gateway-record-ok :?id]]]}
+        {:id :rg-disallowed-mode
+          :head [:resp-gateway-violation :disallowed-resp-mode :?id]
+          :body [[:resp-gateway-check :?id :?m :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not [:expected-resp-mode :?_ :?m]]]}
+        {:id :rg-framing
+          :head [:resp-gateway-violation :simd-framing-invalid :?id]
+          :body [[:resp-gateway-check :?id :?_ :?_ :?f :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?f :simd-memchr-itoa]]}
+        {:id :rg-auth
+          :head [:resp-gateway-violation :resp-auth-not-enforced :?id]
+          :body [[:resp-gateway-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+                 [:not= :?a :auth-enforced]]}
+        {:id :rg-cmds
+          :head [:resp-gateway-violation :resp-commands-incomplete :?id]
+          :body [[:resp-gateway-check :?id :?_ :?_ :?_ :?_ :?c :?_ :?_ :?_]
+                 [:not= :?c :hello23-kv-coll-cluster-role]]}
+        {:id :rg-direct-moved
+          :head [:resp-gateway-violation :direct-route-mode-invalid :?id]
+          :body [[:resp-gateway-check :?id :direct :?_ :?_ :?_ :?_ :?mv :?_ :?_]
+                 [:not= :?mv :local-in-process]]}
+        {:id :rg-proxy-moved
+          :head [:resp-gateway-violation :proxy-route-mode-invalid :?id]
+          :body [[:resp-gateway-check :?id :proxy :?_ :?_ :?_ :?_ :?mv :?_ :?_]
+                 [:not= :?mv :proxied-via-client]]}
+        {:id :rg-cluster-moved
+          :head [:resp-gateway-violation :cluster-moved-not-emitted :?id]
+          :body [[:resp-gateway-check :?id :cluster :?_ :?_ :?_ :?_ :?mv :?_ :?_]
+                 [:not= :?mv :moved-emitted]]}
+        {:id :rg-ok
+          :head [:resp-mode-ok :?m]
+          :body [[:resp-gateway-check :?id :?m :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:resp-gateway-record-ok :?id]]}
+        {:id :rg-dup-c1
+          :head [:resp-gateway-violation :duplicate-conflicting-id :?id]
+          :body [[:resp-gateway-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:resp-gateway-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :rg-dup-c2
+          :head [:resp-gateway-violation :duplicate-conflicting-id :?id]
+          :body [[:resp-gateway-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:resp-gateway-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :rg-dup-c3
+          :head [:resp-gateway-violation :duplicate-conflicting-id :?id]
+          :body [[:resp-gateway-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+                 [:resp-gateway-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :rg-dup-c4
+          :head [:resp-gateway-violation :duplicate-conflicting-id :?id]
+          :body [[:resp-gateway-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+                 [:resp-gateway-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :rg-dup-c5
+          :head [:resp-gateway-violation :duplicate-conflicting-id :?id]
+          :body [[:resp-gateway-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+                 [:resp-gateway-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :rg-dup-c6
+          :head [:resp-gateway-violation :duplicate-conflicting-id :?id]
+          :body [[:resp-gateway-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+                 [:resp-gateway-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :rg-dup-c7
+          :head [:resp-gateway-violation :duplicate-conflicting-id :?id]
+          :body [[:resp-gateway-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+                 [:resp-gateway-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+                 [:not= :?a :?b]]}
+        {:id :rg-dup-c8
+          :head [:resp-gateway-violation :duplicate-conflicting-id :?id]
+          :body [[:resp-gateway-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+                 [:resp-gateway-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+                 [:not= :?a :?b]]}
+        {:id :rg-missing-mode
+          :head [:resp-gateway-violation :missing-resp-mode :?eid]
+          :body [[:expected-resp-mode :?eid :?m]
+                 [:not [:resp-mode-ok :?m]]]}
+
+        ;; --- Domain 4: :gw-admin/actor-fastpath-and-wal-check (arity 10) ---
+        {:id :aw-rec-not-ok
+          :head [:actor-wal-violation :record-not-ok :?id]
+          :body [[:actor-wal-subject :?id] [:not [:actor-wal-record-ok :?id]]]}
+        {:id :aw-disallowed-mode
+          :head [:actor-wal-violation :disallowed-feature-mode :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :?fm :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not [:expected-actor-wal-mode :?_ :?fm]]]}
+        {:id :aw-peer-ack
+          :head [:actor-wal-violation :transfer-peer-ack-incomplete :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :?_ :?_ :?pa :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?pa :all-live-peers-acked]]}
+        {:id :aw-dir
+          :head [:actor-wal-violation :directory-fastpath-invalid :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :?_ :?_ :?_ :?df :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?df :watch-no-double-bincode]]}
+        {:id :aw-lease
+          :head [:actor-wal-violation :lease-fastview-unsafe :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :?_ :?_ :?_ :?_ :?lf :?_ :?_ :?_ :?_]
+                 [:not= :?lf :atomic-fenced-dirty-fallback]]}
+        {:id :aw-wal-opt
+          :head [:actor-wal-violation :wal-opt-invalid :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :?_ :?_ :?_ :?_ :?_ :?wo :?_ :?_ :?_]
+                 [:not= :?wo :fd-cached-group-commit]]}
+        {:id :aw-r3-single
+          :head [:actor-wal-violation :single-hkvwal-parity-invalid :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :single-node :?_ :?_ :?_ :?_ :?_ :?_ :?r3 :?_]
+                 [:not= :?r3 :portable-fail-closed]]}
+        {:id :aw-r3-actor
+          :head [:actor-wal-violation :actor-r3-parity-invalid :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :cluster-actor :?_ :?_ :?_ :?_ :?_ :?_ :?r3 :?_]
+                 [:not= :?r3 :actor-r3-torn-vs-corrupt-ok]]}
+        {:id :aw-r3-raft
+          :head [:actor-wal-violation :raft-r3-parity-invalid :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :cluster-raft :?_ :?_ :?_ :?_ :?_ :?_ :?r3 :?_]
+                 [:not= :?r3 :raft-r3-torn-vs-corrupt-ok]]}
+        {:id :aw-r3-all
+          :head [:actor-wal-violation :dual-r3-parity-invalid :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :all-features :?_ :?_ :?_ :?_ :?_ :?_ :?r3 :?_]
+                 [:not= :?r3 :dual-r3-torn-vs-corrupt-ok]]}
+        {:id :aw-cli-flags
+          :head [:actor-wal-violation :hkvwal-cli-flags-invalid :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?cf]
+                 [:not= :?cf :engine-and-json]]}
+        {:id :aw-ok
+          :head [:actor-wal-mode-ok :?fm]
+          :body [[:actor-fastpath-and-wal-check :?id :?fm :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:actor-wal-record-ok :?id]]}
+        {:id :aw-dup-c1
+          :head [:actor-wal-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:actor-fastpath-and-wal-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :aw-dup-c2
+          :head [:actor-wal-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:actor-fastpath-and-wal-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :aw-dup-c3
+          :head [:actor-wal-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:actor-fastpath-and-wal-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :aw-dup-c4
+          :head [:actor-wal-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+                 [:actor-fastpath-and-wal-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :aw-dup-c5
+          :head [:actor-wal-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+                 [:actor-fastpath-and-wal-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :aw-dup-c6
+          :head [:actor-wal-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+                 [:actor-fastpath-and-wal-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :aw-dup-c7
+          :head [:actor-wal-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+                 [:actor-fastpath-and-wal-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :aw-dup-c8
+          :head [:actor-wal-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+                 [:actor-fastpath-and-wal-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+                 [:not= :?a :?b]]}
+        {:id :aw-dup-c9
+          :head [:actor-wal-violation :duplicate-conflicting-id :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+                 [:actor-fastpath-and-wal-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+                 [:not= :?a :?b]]}
+        {:id :aw-missing-mode
+          :head [:actor-wal-violation :missing-feature-mode :?eid]
+          :body [[:expected-actor-wal-mode :?eid :?fm]
+                 [:not [:actor-wal-mode-ok :?fm]]]}
+
+        ;; --- Domain 5: :gw-admin/boundary-and-axiom-check (arity 7) ---
+        {:id :ba-rec-not-ok
+          :head [:boundary-axiom-violation :record-not-ok :?id]
+          :body [[:boundary-axiom-subject :?id] [:not [:boundary-axiom-record-ok :?id]]]}
+        {:id :ba-disallowed-item
+          :head [:boundary-axiom-violation :disallowed-boundary-item :?id]
+          :body [[:boundary-and-axiom-check :?id :?item :?_ :?_ :?_ :?_ :?_]
+                 [:not [:expected-boundary-item :?_ :?item]]]}
+        {:id :ba-untouched-status
+          :head [:boundary-axiom-violation :boundary-status-not-untouched :?id]
+          :body [[:boundary-and-axiom-check :?id :?item :?_ :?_ :?_ :?_ :?st]
+                 [:in :?item #{:protected-rust-modules :pinned-requirements-blobs}]
+                 [:not= :?st :untouched]]}
+        {:id :ba-allow-status
+          :head [:boundary-axiom-violation :axiom-verdict-not-allow :?id]
+          :body [[:boundary-and-axiom-check :?id :?item :?_ :?_ :?_ :?_ :?st]
+                 [:in :?item #{:bounded-axiom-models :formal-z3-suite}]
+                 [:not= :?st :allow]]}
+        {:id :ba-ok
+          :head [:boundary-axiom-item-ok :?item]
+          :body [[:boundary-and-axiom-check :?id :?item :?_ :?_ :?_ :?_ :?_]
+                 [:boundary-axiom-record-ok :?id]]}
+        {:id :ba-dup-c1
+          :head [:boundary-axiom-violation :duplicate-conflicting-id :?id]
+          :body [[:boundary-and-axiom-check :?id :?a :?_ :?_ :?_ :?_ :?_]
+                 [:boundary-and-axiom-check :?id :?b :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ba-dup-c2
+          :head [:boundary-axiom-violation :duplicate-conflicting-id :?id]
+          :body [[:boundary-and-axiom-check :?id :?_ :?a :?_ :?_ :?_ :?_]
+                 [:boundary-and-axiom-check :?id :?_ :?b :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ba-dup-c3
+          :head [:boundary-axiom-violation :duplicate-conflicting-id :?id]
+          :body [[:boundary-and-axiom-check :?id :?_ :?_ :?a :?_ :?_ :?_]
+                 [:boundary-and-axiom-check :?id :?_ :?_ :?b :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ba-dup-c4
+          :head [:boundary-axiom-violation :duplicate-conflicting-id :?id]
+          :body [[:boundary-and-axiom-check :?id :?_ :?_ :?_ :?a :?_ :?_]
+                 [:boundary-and-axiom-check :?id :?_ :?_ :?_ :?b :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :ba-dup-c5
+          :head [:boundary-axiom-violation :duplicate-conflicting-id :?id]
+          :body [[:boundary-and-axiom-check :?id :?_ :?_ :?_ :?_ :?a :?_]
+                 [:boundary-and-axiom-check :?id :?_ :?_ :?_ :?_ :?b :?_]
+                 [:not= :?a :?b]]}
+        {:id :ba-dup-c6
+          :head [:boundary-axiom-violation :duplicate-conflicting-id :?id]
+          :body [[:boundary-and-axiom-check :?id :?_ :?_ :?_ :?_ :?_ :?a]
+                 [:boundary-and-axiom-check :?id :?_ :?_ :?_ :?_ :?_ :?b]
+                 [:not= :?a :?b]]}
+        {:id :ba-missing-item
+          :head [:boundary-axiom-violation :missing-boundary-item :?eid]
+          :body [[:expected-boundary-item :?eid :?item]
+                 [:not [:boundary-axiom-item-ok :?item]]]}
+
+        ;; --- Aggregate violations & Horn Goal ---
+        {:id :av-ap
+          :head [:any-gw-admin-violation :v1-api-and-dp :?spec]
+          :body [[:gw-admin/v1-api-and-dp-check :?spec] [:v1-api-dp-violation :?_ :?_]]}
+        {:id :av-ep
+          :head [:any-gw-admin-violation :engine-perf :?spec]
+          :body [[:gw-admin/engine-perf-check :?spec] [:engine-perf-violation :?_ :?_]]}
+        {:id :av-rg
+          :head [:any-gw-admin-violation :resp-gateway :?spec]
+          :body [[:gw-admin/resp-gateway-check :?spec] [:resp-gateway-violation :?_ :?_]]}
+        {:id :av-aw
+          :head [:any-gw-admin-violation :actor-fastpath-and-wal :?spec]
+          :body [[:gw-admin/actor-fastpath-and-wal-check :?spec] [:actor-wal-violation :?_ :?_]]}
+        {:id :av-ba
+          :head [:any-gw-admin-violation :boundary-and-axiom :?spec]
+          :body [[:gw-admin/boundary-and-axiom-check :?spec] [:boundary-axiom-violation :?_ :?_]]}
+        {:id :gw-admin-complete
+          :head [:gateway-admin-verification-complete :?spec]
+          :body [[:gw-admin/v1-api-and-dp-check :?spec]
+                 [:gw-admin/engine-perf-check :?spec]
+                 [:gw-admin/resp-gateway-check :?spec]
+                 [:gw-admin/actor-fastpath-and-wal-check :?spec]
+                 [:gw-admin/boundary-and-axiom-check :?spec]
+                 [:api-surface-ok :http-json-v1]
+                 [:api-surface-ok :grpc-homekv-v1]
+                 [:api-surface-ok :live-dp-v2-only]
+                 [:engine-path-ok :shard-engine-sync-fast-path]
+                 [:engine-path-ok :dp-v2-only-pipeline]
+                 [:engine-path-ok :cargo-release-profile]
+                 [:resp-mode-ok :direct]
+                 [:resp-mode-ok :proxy]
+                 [:resp-mode-ok :cluster]
+                 [:actor-wal-mode-ok :single-node]
+                 [:actor-wal-mode-ok :cluster-actor]
+                 [:actor-wal-mode-ok :cluster-raft]
+                 [:actor-wal-mode-ok :all-features]
+                 [:boundary-axiom-item-ok :protected-rust-modules]
+                 [:boundary-axiom-item-ok :pinned-requirements-blobs]
+                 [:boundary-axiom-item-ok :bounded-axiom-models]
+                 [:boundary-axiom-item-ok :formal-z3-suite]
+                 [:not [:any-gw-admin-violation :?_ :?spec]]]}
+        ])
+        dyn-rules
+        [
+        ;; --- M1 + M2 bound-pinned positive & negative rules ---
+        {:id :ap-rec-ok-http
+          :head [:v1-api-dp-record-ok :?id]
+          :body [[:v1-api-and-dp-check :?id :http-json-v1
+                  :v1-only-strict expected-v2-route-status expected-legacy-m0-shims expected-legacy-v1-accepted
+                  :bounded-acl-enforced expected-single-series expected-actor-series expected-raft-series
+                  expected-dp-v2-series expected-actor-metrics-series :v100-staged]]}
+        {:id :ap-rec-ok-grpc
+          :head [:v1-api-dp-record-ok :?id]
+          :body [[:v1-api-and-dp-check :?id :grpc-homekv-v1
+                  :homekv-v1-only expected-v2-route-status expected-legacy-m0-shims expected-legacy-v1-accepted
+                  :rbac-enforced expected-single-series expected-actor-series expected-raft-series
+                  expected-dp-v2-series expected-actor-metrics-series :v100-staged]]}
+        {:id :ap-rec-ok-dp
+          :head [:v1-api-dp-record-ok :?id]
+          :body [[:v1-api-and-dp-check :?id :live-dp-v2-only
+                  :v2-only-fail-closed expected-v2-route-status expected-legacy-m0-shims expected-legacy-v1-accepted
+                  :internal-v2-probe-kept expected-single-series expected-actor-series expected-raft-series
+                  expected-dp-v2-series expected-actor-metrics-series :v100-staged]]}
+        {:id :ap-v2-status
+          :head [:v1-api-dp-violation :v2-route-not-404 :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?st :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?st expected-v2-route-status]]}
+        {:id :ap-legacy-shims
+          :head [:v1-api-dp-violation :legacy-m0-shim-present :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?_ :?sh :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?sh expected-legacy-m0-shims]]}
+        {:id :ap-legacy-v1
+          :head [:v1-api-dp-violation :legacy-v1-frame-accepted :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?v1 :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?v1 expected-legacy-v1-accepted]]}
+        {:id :ap-single-s
+          :head [:v1-api-dp-violation :single-series-count-mismatch :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?s :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?s expected-single-series]]}
+        {:id :ap-actor-s
+          :head [:v1-api-dp-violation :actor-series-count-mismatch :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?s :?_ :?_ :?_ :?_]
+                 [:not= :?s expected-actor-series]]}
+        {:id :ap-raft-s
+          :head [:v1-api-dp-violation :raft-series-count-mismatch :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?s :?_ :?_ :?_]
+                 [:not= :?s expected-raft-series]]}
+        {:id :ap-dp-s
+          :head [:v1-api-dp-violation :dp-v2-series-count-mismatch :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?s :?_ :?_]
+                 [:not= :?s expected-dp-v2-series]]}
+        {:id :ap-am-s
+          :head [:v1-api-dp-violation :actor-metrics-series-count-mismatch :?id]
+          :body [[:v1-api-and-dp-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?s :?_]
+                 [:not= :?s expected-actor-metrics-series]]}
+
+        {:id :ep-rec-ok
+          :head [:engine-perf-record-ok :?id]
+          :body [[:engine-perf-check :?id :?p
+                  expected-cache-line-align-bytes expected-pipeline-buffer-bytes expected-tcp-nodelay
+                  expected-per-cmd-spawns expected-per-cmd-mutex-locks
+                  :async-api-preserved :thin-cgu1 :pause-and-errors-preserved]
+                 [:in :?p engine-paths]]}
+        {:id :ep-align
+          :head [:engine-perf-violation :cache-line-align-mismatch :?id]
+          :body [[:engine-perf-check :?id :?_ :?al :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?al expected-cache-line-align-bytes]]}
+        {:id :ep-buf
+          :head [:engine-perf-violation :pipeline-buffer-mismatch :?id]
+          :body [[:engine-perf-check :?id :?_ :?_ :?bf :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?bf expected-pipeline-buffer-bytes]]}
+        {:id :ep-nodelay
+          :head [:engine-perf-violation :tcp-nodelay-disabled :?id]
+          :body [[:engine-perf-check :?id :?_ :?_ :?_ :?nd :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?nd expected-tcp-nodelay]]}
+        {:id :ep-spawns
+          :head [:engine-perf-violation :per-cmd-spawn-nonzero :?id]
+          :body [[:engine-perf-check :?id :?_ :?_ :?_ :?_ :?sp :?_ :?_ :?_ :?_]
+                 [:not= :?sp expected-per-cmd-spawns]]}
+        {:id :ep-mutex
+          :head [:engine-perf-violation :per-cmd-mutex-lock-nonzero :?id]
+          :body [[:engine-perf-check :?id :?_ :?_ :?_ :?_ :?_ :?ml :?_ :?_ :?_]
+                 [:not= :?ml expected-per-cmd-mutex-locks]]}
+
+        {:id :rg-rec-ok-direct
+          :head [:resp-gateway-record-ok :?id]
+          :body [[:resp-gateway-check :?id :direct
+                  expected-pipeline-buffer-bytes :simd-memchr-itoa :auth-enforced
+                  :hello23-kv-coll-cluster-role :local-in-process expected-tcp-nodelay expected-zero-println]]}
+        {:id :rg-rec-ok-proxy
+          :head [:resp-gateway-record-ok :?id]
+          :body [[:resp-gateway-check :?id :proxy
+                  expected-pipeline-buffer-bytes :simd-memchr-itoa :auth-enforced
+                  :hello23-kv-coll-cluster-role :proxied-via-client expected-tcp-nodelay expected-zero-println]]}
+        {:id :rg-rec-ok-cluster
+          :head [:resp-gateway-record-ok :?id]
+          :body [[:resp-gateway-check :?id :cluster
+                  expected-pipeline-buffer-bytes :simd-memchr-itoa :auth-enforced
+                  :hello23-kv-coll-cluster-role :moved-emitted expected-tcp-nodelay expected-zero-println]]}
+        {:id :rg-buf
+          :head [:resp-gateway-violation :pipeline-buffer-mismatch :?id]
+          :body [[:resp-gateway-check :?id :?_ :?bf :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?bf expected-pipeline-buffer-bytes]]}
+        {:id :rg-nodelay
+          :head [:resp-gateway-violation :tcp-nodelay-disabled :?id]
+          :body [[:resp-gateway-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?nd :?_]
+                 [:not= :?nd expected-tcp-nodelay]]}
+        {:id :rg-println
+          :head [:resp-gateway-violation :stdout-println-nonzero :?id]
+          :body [[:resp-gateway-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?pr]
+                 [:not= :?pr expected-zero-println]]}
+
+        {:id :aw-rec-ok-single
+          :head [:actor-wal-record-ok :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :single-node
+                  expected-split-brain-count :all-live-peers-acked :watch-no-double-bincode
+                  :atomic-fenced-dirty-fallback :fd-cached-group-commit expected-wal-mutations
+                  :portable-fail-closed :engine-and-json]]}
+        {:id :aw-rec-ok-actor
+          :head [:actor-wal-record-ok :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :cluster-actor
+                  expected-split-brain-count :all-live-peers-acked :watch-no-double-bincode
+                  :atomic-fenced-dirty-fallback :fd-cached-group-commit expected-wal-mutations
+                  :actor-r3-torn-vs-corrupt-ok :engine-and-json]]}
+        {:id :aw-rec-ok-raft
+          :head [:actor-wal-record-ok :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :cluster-raft
+                  expected-split-brain-count :all-live-peers-acked :watch-no-double-bincode
+                  :atomic-fenced-dirty-fallback :fd-cached-group-commit expected-wal-mutations
+                  :raft-r3-torn-vs-corrupt-ok :engine-and-json]]}
+        {:id :aw-rec-ok-all
+          :head [:actor-wal-record-ok :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :all-features
+                  expected-split-brain-count :all-live-peers-acked :watch-no-double-bincode
+                  :atomic-fenced-dirty-fallback :fd-cached-group-commit expected-wal-mutations
+                  :dual-r3-torn-vs-corrupt-ok :engine-and-json]]}
+        {:id :aw-split-brain
+          :head [:actor-wal-violation :split-brain-nonzero :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :?_ :?sb :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?sb expected-split-brain-count]]}
+        {:id :aw-wal-mut
+          :head [:actor-wal-violation :wal-mutation-nonzero :?id]
+          :body [[:actor-fastpath-and-wal-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?wm :?_ :?_]
+                 [:not= :?wm expected-wal-mutations]]}
+
+        {:id :ba-rec-ok-modules
+          :head [:boundary-axiom-record-ok :?id]
+          :body [[:boundary-and-axiom-check :?id :protected-rust-modules
+                  expected-protected-module-count expected-protected-diff-bytes expected-wal-mutations expected-failures :untouched]]}
+        {:id :ba-rec-ok-reqs
+          :head [:boundary-axiom-record-ok :?id]
+          :body [[:boundary-and-axiom-check :?id :pinned-requirements-blobs
+                  expected-pinned-requirements-count expected-protected-diff-bytes expected-wal-mutations expected-failures :untouched]]}
+        {:id :ba-rec-ok-models
+          :head [:boundary-axiom-record-ok :?id]
+          :body [[:boundary-and-axiom-check :?id :bounded-axiom-models
+                  expected-bounded-model-count expected-protected-diff-bytes expected-wal-mutations expected-failures :allow]]}
+        {:id :ba-rec-ok-z3
+          :head [:boundary-axiom-record-ok :?id]
+          :body [[:boundary-and-axiom-check :?id :formal-z3-suite
+                  expected-z3-obligation-count expected-protected-diff-bytes expected-wal-mutations expected-failures :allow]]}
+        {:id :ba-modules-count
+          :head [:boundary-axiom-violation :protected-module-count-mismatch :?id]
+          :body [[:boundary-and-axiom-check :?id :protected-rust-modules :?cnt :?_ :?_ :?_ :?_]
+                 [:not= :?cnt expected-protected-module-count]]}
+        {:id :ba-reqs-count
+          :head [:boundary-axiom-violation :pinned-requirements-count-mismatch :?id]
+          :body [[:boundary-and-axiom-check :?id :pinned-requirements-blobs :?cnt :?_ :?_ :?_ :?_]
+                 [:not= :?cnt expected-pinned-requirements-count]]}
+        {:id :ba-models-count
+          :head [:boundary-axiom-violation :bounded-model-count-mismatch :?id]
+          :body [[:boundary-and-axiom-check :?id :bounded-axiom-models :?cnt :?_ :?_ :?_ :?_]
+                 [:not= :?cnt expected-bounded-model-count]]}
+        {:id :ba-z3-count
+          :head [:boundary-axiom-violation :z3-obligation-count-mismatch :?id]
+          :body [[:boundary-and-axiom-check :?id :formal-z3-suite :?cnt :?_ :?_ :?_ :?_]
+                 [:not= :?cnt expected-z3-obligation-count]]}
+        {:id :ba-prot-diff
+          :head [:boundary-axiom-violation :protected-diff-nonzero :?id]
+          :body [[:boundary-and-axiom-check :?id :?_ :?_ :?pd :?_ :?_ :?_]
+                 [:not= :?pd expected-protected-diff-bytes]]}
+        {:id :ba-wal-mut
+          :head [:boundary-axiom-violation :wal-mutation-nonzero :?id]
+          :body [[:boundary-and-axiom-check :?id :?_ :?_ :?_ :?wm :?_ :?_]
+                 [:not= :?wm expected-wal-mutations]]}
+        {:id :ba-failures
+          :head [:boundary-axiom-violation :nonzero-axiom-or-z3-failures :?id]
+          :body [[:boundary-and-axiom-check :?id :?_ :?_ :?_ :?_ :?fail :?_]
+                 [:not= :?fail expected-failures]]}
+        ]
+        all-rules (into static-rules dyn-rules)
+        all-invs
+        (quote [
+        {:id :v1-api-and-dp-safe
+          :severity :deny
+          :expr [:and
+            [:forall [:?id :v1-api-dp-subject] [:not [:v1-api-dp-violation :?_ :?id]]]
+            [:forall [:?eid :expected-api-surface-id] [:not [:v1-api-dp-violation :missing-api-surface :?eid]]]]}
+        {:id :engine-perf-safe
+          :severity :deny
+          :expr [:and
+            [:forall [:?id :engine-perf-subject] [:not [:engine-perf-violation :?_ :?id]]]
+            [:forall [:?eid :expected-engine-path-id] [:not [:engine-perf-violation :missing-engine-path :?eid]]]]}
+        {:id :resp-gateway-safe
+          :severity :deny
+          :expr [:and
+            [:forall [:?id :resp-gateway-subject] [:not [:resp-gateway-violation :?_ :?id]]]
+            [:forall [:?eid :expected-resp-mode-id] [:not [:resp-gateway-violation :missing-resp-mode :?eid]]]]}
+        {:id :actor-fastpath-and-wal-safe
+          :severity :deny
+          :expr [:and
+            [:forall [:?id :actor-wal-subject] [:not [:actor-wal-violation :?_ :?id]]]
+            [:forall [:?eid :expected-actor-wal-mode-id] [:not [:actor-wal-violation :missing-feature-mode :?eid]]]]}
+        {:id :boundary-and-axiom-valid
+          :severity :deny
+          :expr [:and
+            [:forall [:?id :boundary-axiom-subject] [:not [:boundary-axiom-violation :?_ :?id]]]
+            [:forall [:?eid :expected-boundary-item-id] [:not [:boundary-axiom-violation :missing-boundary-item :?eid]]]]}
+        ])]
+    (if (or (not (integer? expected-pipeline-buffer-bytes))
+            (not (= expected-pipeline-buffer-bytes 65536))
+            (not (integer? expected-cache-line-align-bytes))
+            (not (= expected-cache-line-align-bytes 64))
+            (not (= expected-tcp-nodelay true))
+            (not (integer? expected-per-cmd-spawns))
+            (not (= expected-per-cmd-spawns 0))
+            (not (integer? expected-per-cmd-mutex-locks))
+            (not (= expected-per-cmd-mutex-locks 0))
+            (not (integer? expected-zero-println))
+            (not (= expected-zero-println 0))
+            (not (integer? expected-split-brain-count))
+            (not (= expected-split-brain-count 0))
+            (not (integer? expected-legacy-v1-accepted))
+            (not (= expected-legacy-v1-accepted 0))
+            (not (integer? expected-legacy-m0-shims))
+            (not (= expected-legacy-m0-shims 0))
+            (not (integer? expected-v2-route-status))
+            (not (= expected-v2-route-status 404))
+            (not (integer? expected-single-series))
+            (not (= expected-single-series 33))
+            (not (integer? expected-actor-series))
+            (not (= expected-actor-series 61))
+            (not (integer? expected-raft-series))
+            (not (= expected-raft-series 31))
+            (not (integer? expected-dp-v2-series))
+            (not (= expected-dp-v2-series 24))
+            (not (integer? expected-actor-metrics-series))
+            (not (= expected-actor-metrics-series 24))
+            (not (integer? expected-wal-mutations))
+            (not (= expected-wal-mutations 0))
+            (not (integer? expected-protected-module-count))
+            (not (= expected-protected-module-count 16))
+            (not (integer? expected-pinned-requirements-count))
+            (not (= expected-pinned-requirements-count 4))
+            (not (integer? expected-bounded-model-count))
+            (not (= expected-bounded-model-count 23))
+            (not (integer? expected-z3-obligation-count))
+            (not (= expected-z3-obligation-count 72))
+            (not (integer? expected-protected-diff-bytes))
+            (not (= expected-protected-diff-bytes 0))
+            (not (integer? expected-failures))
+            (not (= expected-failures 0)))
+        (error "invalid gateway admin harness config bounds")
+        nil)
+    `(defharness ~project-id
+       ;; Models the post-approval :accepted target contract for Spec 0015 (Checkpoint 3);
+       ;; Spec 0015 docs remain Status: Review until Claude Opus 5.5 approves.
+       :specs [(defspec "spec-0015-v1-apis-resp3-wal-admin" "r1" :accepted)]
+       :required-observations #{:gw-admin/v1-api-and-dp-check
+                                :gw-admin/engine-perf-check
+                                :gw-admin/resp-gateway-check
+                                :gw-admin/actor-fastpath-and-wal-check
+                                :gw-admin/boundary-and-axiom-check}
+       :obligations
+       (into [(defobligation "ob-cargo-profile-and-bins" :test-suite
+                :suite "homekv-gw-admin-cargo"
+                :profile "offline-locked")
+              (defobligation "ob-v1-api-and-dp-safe" :trace-invariant
+                :invariant :v1-api-and-dp-safe)
+              (defobligation "ob-engine-perf-safe" :trace-invariant
+                :invariant :engine-perf-safe)
+              (defobligation "ob-resp-gateway-safe" :trace-invariant
+                :invariant :resp-gateway-safe)
+              (defobligation "ob-actor-fastpath-and-wal-safe" :trace-invariant
+                :invariant :actor-fastpath-and-wal-safe)
+              (defobligation "ob-boundary-and-axiom-valid" :trace-invariant
+                :invariant :boundary-and-axiom-valid)
+              (defobligation "ob-gateway-admin-verification-complete" :horn-goal
+                :goal [:gateway-admin-verification-complete "spec-0015"])]
+             (deffault-matrix "fm-gw-admin"
+               {:faults [:legacy-v1-and-v2-route-probe
+                          :torn-tail-and-peer-handoff]
+                 :topologies [:single-and-resp
+                              :actor-and-raft]
+                 :durations [5000]
+                 :suite "homekv-gw-admin"
+                 :profile "gw-admin-matrix"}))
+       :rules (quote ~all-rules)
+       :invariants (quote ~all-invs)
+       :tasks
+       (quote [{:id "T1-engine-and-live-v2-perf"
+                 :spec "spec-0015-v1-apis-resp3-wal-admin"
+                 :depends-on #{}
+                 :scope #{"Cargo.toml"
+                           "src/storage/shard_engine.rs"
+                           "src/storage/shard_store.rs"
+                           "src/data_plane_runtime.rs"}
+                 :obligations #{"ob-cargo-profile-and-bins"
+                                 "ob-engine-perf-safe"}}
+               {:id "T2-actor-fastpath-and-hkvwal"
+                 :spec "spec-0015-v1-apis-resp3-wal-admin"
+                 :depends-on #{"T1-engine-and-live-v2-perf"}
+                 :scope #{"src/cluster/actor/node.rs"
+                           "src/cluster/actor/coordinator_actor.rs"
+                           "src/cluster/actor/shard_actor.rs"
+                           "src/cluster/actor/persistence.rs"
+                           "src/cluster/actor/messages.rs"
+                           "src/cluster/actor/mod.rs"
+                           "src/cluster/actor/wal_inspect.rs"
+                           "src/bin/hkvwal.rs"}
+                 :obligations #{"ob-actor-fastpath-and-wal-safe"}}
+               {:id "T3-v1-apis-resp3-and-admin"
+                 :spec "spec-0015-v1-apis-resp3-wal-admin"
+                 :depends-on #{"T1-engine-and-live-v2-perf"}
+                 :scope #{"api/proto/homekv_service.proto"
+                           "build.rs"
+                           "src/lib.rs"
+                           "src/resp_gateway.rs"
+                           "src/bin/homekv.rs"
+                           "src/bin/hkvctl.rs"
+                           "src/bin/hkvbench.rs"
+                           "src/bin/hkvm2bench.rs"
+                           "src/bin/hkvmem.rs"
+                           "tests/v040_release_readiness.rs"
+                           "tests/v100_tls_mtls_and_auth.rs"
+                           "symbolics/probes/release_readiness.rs"}
+                 :obligations #{"ob-v1-api-and-dp-safe"
+                                 "ob-resp-gateway-safe"}}
+               {:id "T4-gateway-admin-axiom-gate"
+                 :spec "spec-0015-v1-apis-resp3-wal-admin"
+                 :depends-on #{"T2-actor-fastpath-and-hkvwal"
+                                "T3-v1-apis-resp3-and-admin"}
+                 :scope #{"tests/v100_gateways_wal_and_admin.rs"
+                           "symbolics/models/gateway_and_admin_ops.axl"
+                           "symbolics/probes/gateway_and_admin_ops.rs"
+                           "symbolics/models.lisp"
+                           "symbolics/probe"
+                           "symbolics/README.md"
+                           "symbolics/tests/relation_test.lisp"
+                           "specs/0015-v1-apis-resp3-wal-admin/"}
+                 :obligations #{"ob-boundary-and-axiom-valid"
+                                 "ob-gateway-admin-verification-complete"
+                                 "fm-gw-admin-0"
+                                 "fm-gw-admin-1"
+                                 "fm-gw-admin-2"
+                                 "fm-gw-admin-3"}}])
+       :events ~events)))
+
+(defgateway-admin-harness "homekv-gateway-admin-deny"
+  {:expected-pipeline-buffer-bytes 65536
+   :expected-cache-line-align-bytes 64
+   :expected-tcp-nodelay true
+   :expected-per-cmd-spawns 0
+   :expected-per-cmd-mutex-locks 0
+   :expected-zero-println 0
+   :expected-split-brain-count 0
+   :expected-legacy-v1-accepted 0
+   :expected-legacy-m0-shims 0
+   :expected-v2-route-status 404
+   :expected-single-series 33
+   :expected-actor-series 61
+   :expected-raft-series 31
+   :expected-dp-v2-series 24
+   :expected-actor-metrics-series 24
+   :expected-wal-mutations 0
+   :expected-protected-module-count 16
+   :expected-pinned-requirements-count 4
+   :expected-bounded-model-count 23
+   :expected-z3-obligation-count 72
+   :expected-protected-diff-bytes 0
+   :expected-failures 0}
+  [{:id "ev-cargo-profile-and-bins"
+    :type :evidence-recorded
+    :payload {:obligation "ob-cargo-profile-and-bins"
+              :passed? true
+              :fresh? true
+              :contract-digest :auto}}
+   {:id "ev-obs-ap-bad"
+    :type :observation-recorded
+    :payload {:kind :gw-admin/v1-api-and-dp-check
+              :complete? true
+              :facts [[:gw-admin/v1-api-and-dp-check "spec-0015"]
+                      [:v1-api-and-dp-check "ap-ok-http" :http-json-v1 :v1-only-strict 404 0 0 :bounded-acl-enforced 33 61 31 24 24 :v100-staged]
+                      [:v1-api-and-dp-check "ap-ok-grpc" :grpc-homekv-v1 :homekv-v1-only 404 0 0 :rbac-enforced 33 61 31 24 24 :v100-staged]
+                      [:v1-api-and-dp-check "ap-ok-dp" :live-dp-v2-only :v2-only-fail-closed 404 0 0 :internal-v2-probe-kept 33 61 31 24 24 :v100-staged]
+                      [:v1-api-and-dp-check "ap-bad-v2-and-legacy" :http-json-v1 :v2-leaked 200 2 1 :unbounded 34 62 32 25 25 :v040-only]
+                      [:v1-api-and-dp-check "ap-dup-conflict" :grpc-homekv-v1 :homekv-v1-only 404 0 0 :rbac-enforced 33 61 31 24 24 :v100-staged]
+                      [:v1-api-and-dp-check "ap-dup-conflict" :grpc-homekv-v1 :homekv-v1-only 404 1 0 :rbac-enforced 33 61 31 24 24 :v100-staged]]}}
+   {:id "ev-obs-ep-bad"
+    :type :observation-recorded
+    :payload {:kind :gw-admin/engine-perf-check
+              :complete? true
+              :facts [[:gw-admin/engine-perf-check "spec-0015"]
+                      [:engine-perf-check "ep-ok-shard" :shard-engine-sync-fast-path 64 65536 true 0 0 :async-api-preserved :thin-cgu1 :pause-and-errors-preserved]
+                      [:engine-perf-check "ep-ok-dp" :dp-v2-only-pipeline 64 65536 true 0 0 :async-api-preserved :thin-cgu1 :pause-and-errors-preserved]
+                      [:engine-perf-check "ep-ok-release" :cargo-release-profile 64 65536 true 0 0 :async-api-preserved :thin-cgu1 :pause-and-errors-preserved]
+                      [:engine-perf-check "ep-bad-unaligned-spawn" :dp-v2-only-pipeline 8 4096 false 2 1 :broken :off-cgu256 :removed]
+                      [:engine-perf-check "ep-dup-conflict" :shard-engine-sync-fast-path 64 65536 true 0 0 :async-api-preserved :thin-cgu1 :pause-and-errors-preserved]
+                      [:engine-perf-check "ep-dup-conflict" :shard-engine-sync-fast-path 32 65536 true 0 0 :async-api-preserved :thin-cgu1 :pause-and-errors-preserved]]}}
+   {:id "ev-obs-rg-bad"
+    :type :observation-recorded
+    :payload {:kind :gw-admin/resp-gateway-check
+              :complete? true
+              :facts [[:gw-admin/resp-gateway-check "spec-0015"]
+                      [:resp-gateway-check "rg-ok-direct" :direct 65536 :simd-memchr-itoa :auth-enforced :hello23-kv-coll-cluster-role :local-in-process true 0]
+                      [:resp-gateway-check "rg-ok-proxy" :proxy 65536 :simd-memchr-itoa :auth-enforced :hello23-kv-coll-cluster-role :proxied-via-client true 0]
+                      [:resp-gateway-check "rg-ok-cluster" :cluster 65536 :simd-memchr-itoa :auth-enforced :hello23-kv-coll-cluster-role :moved-emitted true 0]
+                      [:resp-gateway-check "rg-bad-no-moved-no-auth" :cluster 4096 :naive-scan :bypassed :subset-only :dropped false 3]
+                      [:resp-gateway-check "rg-dup-conflict" :proxy 65536 :simd-memchr-itoa :auth-enforced :hello23-kv-coll-cluster-role :proxied-via-client true 0]
+                      [:resp-gateway-check "rg-dup-conflict" :proxy 65536 :simd-memchr-itoa :bypassed :hello23-kv-coll-cluster-role :proxied-via-client true 0]]}}
+   {:id "ev-obs-aw-bad"
+    :type :observation-recorded
+    :payload {:kind :gw-admin/actor-fastpath-and-wal-check
+              :complete? true
+              :facts [[:gw-admin/actor-fastpath-and-wal-check "spec-0015"]
+                      [:actor-fastpath-and-wal-check "aw-ok-single" :single-node 0 :all-live-peers-acked :watch-no-double-bincode :atomic-fenced-dirty-fallback :fd-cached-group-commit 0 :portable-fail-closed :engine-and-json]
+                      [:actor-fastpath-and-wal-check "aw-ok-actor" :cluster-actor 0 :all-live-peers-acked :watch-no-double-bincode :atomic-fenced-dirty-fallback :fd-cached-group-commit 0 :actor-r3-torn-vs-corrupt-ok :engine-and-json]
+                      [:actor-fastpath-and-wal-check "aw-ok-raft" :cluster-raft 0 :all-live-peers-acked :watch-no-double-bincode :atomic-fenced-dirty-fallback :fd-cached-group-commit 0 :raft-r3-torn-vs-corrupt-ok :engine-and-json]
+                      [:actor-fastpath-and-wal-check "aw-ok-all" :all-features 0 :all-live-peers-acked :watch-no-double-bincode :atomic-fenced-dirty-fallback :fd-cached-group-commit 0 :dual-r3-torn-vs-corrupt-ok :engine-and-json]
+                      [:actor-fastpath-and-wal-check "aw-bad-split-brain-wal-mut" :cluster-actor 1 :fire-and-forget-tell :mailbox-double-bincode :unbounded-stale-read :reopen-per-append 2 :corrupt-truncated :missing-flags]
+                      [:actor-fastpath-and-wal-check "aw-dup-conflict" :all-features 0 :all-live-peers-acked :watch-no-double-bincode :atomic-fenced-dirty-fallback :fd-cached-group-commit 0 :dual-r3-torn-vs-corrupt-ok :engine-and-json]
+                      [:actor-fastpath-and-wal-check "aw-dup-conflict" :all-features 1 :all-live-peers-acked :watch-no-double-bincode :atomic-fenced-dirty-fallback :fd-cached-group-commit 0 :dual-r3-torn-vs-corrupt-ok :engine-and-json]]}}
+   {:id "ev-obs-ba-bad"
+    :type :observation-recorded
+    :payload {:kind :gw-admin/boundary-and-axiom-check
+              :complete? true
+              :facts [[:gw-admin/boundary-and-axiom-check "spec-0015"]
+                      [:boundary-and-axiom-check "ba-ok-modules" :protected-rust-modules 16 0 0 0 :untouched]
+                      [:boundary-and-axiom-check "ba-ok-reqs" :pinned-requirements-blobs 4 0 0 0 :untouched]
+                      [:boundary-and-axiom-check "ba-ok-models" :bounded-axiom-models 23 0 0 0 :allow]
+                      [:boundary-and-axiom-check "ba-ok-z3" :formal-z3-suite 72 0 0 0 :allow]
+                      [:boundary-and-axiom-check "ba-bad-protected-diff" :protected-rust-modules 15 32 1 2 :modified]
+                      [:boundary-and-axiom-check "ba-bad-models-deny" :bounded-axiom-models 22 0 0 1 :deny]
+                      [:boundary-and-axiom-check "ba-dup-conflict" :pinned-requirements-blobs 4 0 0 0 :untouched]
+                      [:boundary-and-axiom-check "ba-dup-conflict" :pinned-requirements-blobs 4 8 0 0 :untouched]]}}])

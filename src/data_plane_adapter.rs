@@ -201,6 +201,35 @@ impl<R: RouteHintProvider> ShardRequestHandler<R> {
             Err(error) => HandlerResponseV2::empty(status_for_engine_error(&error)),
         }
     }
+
+    fn try_execute_v2_fast(&self, request: RequestV2) -> Result<HandlerResponseV2, RequestV2> {
+        if self.route_judge.is_some()
+            || matches!(request.payload, RequestPayloadV2::TopologyQuery { .. })
+        {
+            return Err(request);
+        }
+        let RequestPayloadV2::Data(op) = request.payload else {
+            unreachable!("topology query handled above");
+        };
+
+        // Recompute shard identity from the key before consulting any routing
+        // state (REQ-M4-ROUTE-001, REQ-P2-INGRESS-001).
+        if shard_for_key(op.key()).as_u16() != request.shard_id {
+            return Ok(HandlerResponseV2::empty(Status::WrongShard));
+        }
+
+        if self.route_hints.disposition(request.shard_id) == RouteDisposition::AdvisoryNotOwner {
+            return Ok(HandlerResponseV2::empty(Status::StaleRouteOrNotOwner));
+        }
+
+        let now_ms = self.clock.now_ms();
+        let response = match self.store.try_execute_fast_at(now_ms, request.token, op) {
+            Ok(Ok(response)) => HandlerResponseV2::ok_data(response),
+            Ok(Err(error)) => HandlerResponseV2::domain_error(error),
+            Err(error) => HandlerResponseV2::empty(status_for_engine_error(&error)),
+        };
+        Ok(response)
+    }
 }
 
 #[async_trait]
@@ -218,6 +247,10 @@ impl<R: RouteHintProvider> RequestHandlerV2 for ShardRequestHandler<R> {
 
     async fn handle_v1(&self, request: Request) -> HandlerResponse {
         self.handle(request).await
+    }
+
+    fn try_handle_v2_fast(&self, request: RequestV2) -> Result<HandlerResponseV2, RequestV2> {
+        self.try_execute_v2_fast(request)
     }
 }
 
@@ -501,6 +534,88 @@ mod tests {
             .await;
         assert_eq!(redirected.status, Status::StaleRouteOrNotOwner);
         assert_eq!(RouteRedirect::decode(&redirected.body), Some(redirect));
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_fast_path_matches_local_semantics_and_falls_back_cleanly() {
+        use crate::data_model::{DataCommand, DataResponse, SetCondition, TtlSpec};
+        use crate::data_plane::{RequestPayloadV2, RequestV2};
+
+        let store = ShardStore::spawn(8);
+        let handler = ShardRequestHandler::local(store.clone());
+        let key = b"adapter-fast-key".to_vec();
+        let shard = shard_for_key(&key).as_u16();
+        let wrong = (shard + 1) % LOGICAL_SHARD_COUNT;
+
+        let wrong_resp = handler
+            .try_handle_v2_fast(RequestV2 {
+                request_id: 1,
+                shard_id: wrong,
+                token: None,
+                payload: RequestPayloadV2::Data(DataCommand::Get { key: key.clone() }),
+            })
+            .unwrap();
+        assert_eq!(wrong_resp.status, Status::WrongShard);
+
+        let set_resp = handler
+            .try_handle_v2_fast(RequestV2 {
+                request_id: 2,
+                shard_id: shard,
+                token: None,
+                payload: RequestPayloadV2::Data(DataCommand::Set {
+                    key: key.clone(),
+                    value: b"val".to_vec(),
+                    condition: SetCondition::Always,
+                    ttl: TtlSpec::Clear,
+                    return_prev: false,
+                }),
+            })
+            .unwrap();
+        assert_eq!(set_resp.status, Status::Ok);
+
+        let get_resp = handler
+            .try_handle_v2_fast(RequestV2 {
+                request_id: 3,
+                shard_id: shard,
+                token: None,
+                payload: RequestPayloadV2::Data(DataCommand::Get { key: key.clone() }),
+            })
+            .unwrap();
+        assert_eq!(
+            get_resp,
+            HandlerResponseV2::ok_data(DataResponse::OptBytes(Some(b"val".to_vec())))
+        );
+
+        let topo_fallback = handler.try_handle_v2_fast(RequestV2 {
+            request_id: 4,
+            shard_id: 0,
+            token: None,
+            payload: RequestPayloadV2::TopologyQuery { min_epoch: None },
+        });
+        assert!(topo_fallback.is_err());
+
+        let judged = ShardRequestHandler::local(store.clone())
+            .with_route_judge(Arc::new(StaticJudge(RouteDecision::Unavailable)));
+        let judged_fallback = judged.try_handle_v2_fast(RequestV2 {
+            request_id: 5,
+            shard_id: shard,
+            token: None,
+            payload: RequestPayloadV2::Data(DataCommand::Get { key: key.clone() }),
+        });
+        assert!(judged_fallback.is_err());
+
+        let not_owner = ShardRequestHandler::new(store.clone(), Arc::new(NotOwner));
+        let redirect_resp = not_owner
+            .try_handle_v2_fast(RequestV2 {
+                request_id: 6,
+                shard_id: shard,
+                token: None,
+                payload: RequestPayloadV2::Data(DataCommand::Get { key }),
+            })
+            .unwrap();
+        assert_eq!(redirect_resp.status, Status::StaleRouteOrNotOwner);
 
         store.shutdown().await.unwrap();
     }

@@ -1,6 +1,8 @@
 use std::fmt;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tokio::task::JoinHandle;
@@ -142,13 +144,47 @@ impl fmt::Display for ShardEngineError {
 
 impl std::error::Error for ShardEngineError {}
 
+#[repr(align(64))]
+struct AlignedShardState {
+    state: StdMutex<OwnerState>,
+    overload_rejections: AtomicU64,
+    lifecycle: AtomicU8,
+    inflight_fast: AtomicUsize,
+    #[cfg(test)]
+    paused: AtomicBool,
+}
+
+impl AlignedShardState {
+    fn new(limits: DataModelLimits, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            state: StdMutex::new(OwnerState::new(limits, clock)),
+            overload_rejections: AtomicU64::new(0),
+            lifecycle: AtomicU8::new(LIFE_OPEN),
+            inflight_fast: AtomicUsize::new(0),
+            #[cfg(test)]
+            paused: AtomicBool::new(false),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, OwnerState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+struct FastPermit<'a>(&'a AtomicUsize);
+
+impl Drop for FastPermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 #[derive(Clone)]
 pub struct ShardEngine {
     shard_id: ShardId,
     queue_capacity: usize,
     tx: mpsc::Sender<Request>,
-    overload_rejections: Arc<AtomicU64>,
-    lifecycle: Arc<AtomicU8>,
+    shared: Arc<AlignedShardState>,
     admission: Arc<RwLock<()>>,
     owner_task: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
@@ -262,6 +298,18 @@ impl OwnerState {
         self.data.get_bytes(key).map(|bytes| bytes.to_vec())
     }
 
+    fn get_into(&mut self, key: &[u8], out: &mut Vec<u8>) -> bool {
+        out.clear();
+        self.purge_expired_at_clock(key);
+        match self.data.get_bytes(key) {
+            Some(bytes) => {
+                out.extend_from_slice(bytes);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
         self.purge_expired_at_clock(&key);
         self.data.put_bytes_raw(key, value);
@@ -366,14 +414,14 @@ impl ShardEngine {
         clock: Arc<dyn Clock>,
     ) -> Self {
         assert!(queue_capacity > 0, "shard queue capacity must be positive");
+        let shared = Arc::new(AlignedShardState::new(limits, clock));
         let (tx, rx) = mpsc::channel(queue_capacity);
-        let owner_task = tokio::spawn(owner_loop(rx, limits, clock));
+        let owner_task = tokio::spawn(owner_loop(rx, Arc::clone(&shared)));
         Self {
             shard_id,
             queue_capacity,
             tx,
-            overload_rejections: Arc::new(AtomicU64::new(0)),
-            lifecycle: Arc::new(AtomicU8::new(LIFE_OPEN)),
+            shared,
             admission: Arc::new(RwLock::new(())),
             owner_task: Arc::new(Mutex::new(Some(owner_task))),
         }
@@ -400,17 +448,52 @@ impl ShardEngine {
     }
 
     fn ensure_open(&self) -> ShardEngineResult<()> {
-        if self.lifecycle.load(Ordering::Acquire) == LIFE_OPEN {
+        if self.shared.lifecycle.load(Ordering::Acquire) == LIFE_OPEN {
             Ok(())
         } else {
             Err(ShardEngineError::Closed)
         }
     }
 
+    #[cfg(test)]
+    fn check_not_paused(&self) -> ShardEngineResult<()> {
+        if self.shared.paused.load(Ordering::Acquire) {
+            self.shared
+                .overload_rejections
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(ShardEngineError::QueueFull);
+        }
+        Ok(())
+    }
+
+    fn try_acquire_fast_permit(&self) -> ShardEngineResult<FastPermit<'_>> {
+        let mut current = self.shared.inflight_fast.load(Ordering::Relaxed);
+        loop {
+            let queued_async = self.queue_capacity.saturating_sub(self.tx.capacity());
+            if current.saturating_add(queued_async) >= self.queue_capacity {
+                self.shared
+                    .overload_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(ShardEngineError::QueueFull);
+            }
+            match self.shared.inflight_fast.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(FastPermit(&self.shared.inflight_fast)),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
     fn map_try_send_error(&self, error: mpsc::error::TrySendError<Request>) -> ShardEngineError {
         match error {
             mpsc::error::TrySendError::Full(_) => {
-                self.overload_rejections.fetch_add(1, Ordering::Relaxed);
+                self.shared
+                    .overload_rejections
+                    .fetch_add(1, Ordering::Relaxed);
                 ShardEngineError::QueueFull
             }
             mpsc::error::TrySendError::Closed(_) => ShardEngineError::Closed,
@@ -655,6 +738,117 @@ impl ShardEngine {
         reply_rx.await.map_err(|_| ShardEngineError::OwnerStopped)?
     }
 
+    pub fn try_execute_fast_at(
+        &self,
+        now_ms: u64,
+        token: Option<IdempotencyToken>,
+        op: DataCommand,
+    ) -> ShardEngineResult<Result<DataResponse, DataError>> {
+        self.validate_key(op.key())?;
+        self.ensure_open()?;
+        #[cfg(test)]
+        self.check_not_paused()?;
+        let _permit = self.try_acquire_fast_permit()?;
+        let mut state = self.shared.lock_state();
+        self.ensure_open()?;
+        Ok(state.execute_at(now_ms, token, op))
+    }
+
+    pub fn get_fast_into(&self, key: &[u8], out: &mut Vec<u8>) -> ShardEngineResult<bool> {
+        self.validate_key(key)?;
+        self.ensure_open()?;
+        #[cfg(test)]
+        self.check_not_paused()?;
+        let _permit = self.try_acquire_fast_permit()?;
+        let mut state = self.shared.lock_state();
+        self.ensure_open()?;
+        Ok(state.get_into(key, out))
+    }
+
+    pub fn execute_batch_fast_at(
+        &self,
+        now_ms: u64,
+        ops: Vec<(Option<IdempotencyToken>, DataCommand)>,
+    ) -> Vec<ShardEngineResult<Result<DataResponse, DataError>>> {
+        if ops.is_empty() {
+            return Vec::new();
+        }
+        let mut results = Vec::with_capacity(ops.len());
+        let mut valid_indices = Vec::with_capacity(ops.len());
+        let mut valid_ops = Vec::with_capacity(ops.len());
+        for (idx, (token, op)) in ops.into_iter().enumerate() {
+            let actual = shard_for_key(op.key());
+            if actual != self.shard_id {
+                results.push(Some(Err(ShardEngineError::WrongShard {
+                    expected: self.shard_id,
+                    actual,
+                })));
+            } else {
+                results.push(None);
+                valid_indices.push(idx);
+                valid_ops.push((token, op));
+            }
+        }
+        if valid_ops.is_empty() {
+            return results
+                .into_iter()
+                .map(|r| r.expect("wrong shard populated"))
+                .collect();
+        }
+
+        let fill_err = |results: &mut Vec<Option<ShardEngineResult<Result<DataResponse, DataError>>>>,
+                        valid_indices: &[usize],
+                        err: ShardEngineError| {
+            for &idx in valid_indices {
+                results[idx] = Some(Err(err.clone()));
+            }
+        };
+
+        if let Err(err) = self.ensure_open() {
+            fill_err(&mut results, &valid_indices, err);
+            return results
+                .into_iter()
+                .map(|r| r.expect("batch error populated"))
+                .collect();
+        }
+        #[cfg(test)]
+        if let Err(err) = self.check_not_paused() {
+            fill_err(&mut results, &valid_indices, err);
+            return results
+                .into_iter()
+                .map(|r| r.expect("batch error populated"))
+                .collect();
+        }
+        let _permit = match self.try_acquire_fast_permit() {
+            Ok(permit) => permit,
+            Err(err) => {
+                fill_err(&mut results, &valid_indices, err);
+                return results
+                    .into_iter()
+                    .map(|r| r.expect("batch error populated"))
+                    .collect();
+            }
+        };
+
+        let mut state = self.shared.lock_state();
+        if let Err(err) = self.ensure_open() {
+            drop(state);
+            fill_err(&mut results, &valid_indices, err);
+            return results
+                .into_iter()
+                .map(|r| r.expect("batch error populated"))
+                .collect();
+        }
+        for (idx, (token, op)) in valid_indices.into_iter().zip(valid_ops) {
+            results[idx] = Some(Ok(state.execute_at(now_ms, token, op)));
+        }
+        drop(state);
+        results
+            .into_iter()
+            .map(|r| r.expect("every batch slot populated"))
+            .collect()
+    }
+
     pub async fn expire_batch(
         &self,
         as_of_ts_ms: u64,
@@ -719,13 +913,15 @@ impl ShardEngine {
         let owner = reply_rx
             .await
             .map_err(|_| ShardEngineError::OwnerStopped)??;
+        let async_depth = self.queue_capacity.saturating_sub(self.tx.capacity());
+        let fast_depth = self.shared.inflight_fast.load(Ordering::Relaxed);
         Ok(ShardMetrics {
             shard_id: self.shard_id,
             key_count: owner.key_count,
             logical_bytes: owner.logical_bytes,
             queue_capacity: self.queue_capacity,
-            queue_depth: self.queue_capacity.saturating_sub(self.tx.capacity()),
-            overload_rejections: self.overload_rejections.load(Ordering::Relaxed),
+            queue_depth: async_depth.saturating_add(fast_depth),
+            overload_rejections: self.shared.overload_rejections.load(Ordering::Relaxed),
             applied_mutations: owner.applied_mutations,
         })
     }
@@ -758,12 +954,12 @@ impl ShardEngine {
 
     pub async fn shutdown(&self) -> ShardEngineResult<()> {
         let admission = self.admission.write().await;
-        match self.lifecycle.load(Ordering::Acquire) {
+        match self.shared.lifecycle.load(Ordering::Acquire) {
             LIFE_CLOSED => return Ok(()),
             LIFE_CLOSING => {
                 drop(admission);
                 let result = self.join_owner().await;
-                self.lifecycle.store(LIFE_CLOSED, Ordering::Release);
+                self.shared.lifecycle.store(LIFE_CLOSED, Ordering::Release);
                 return result;
             }
             LIFE_OPEN => {}
@@ -775,12 +971,12 @@ impl ShardEngine {
             .send(Request::Shutdown { reply: reply_tx })
             .await
             .map_err(|_| ShardEngineError::Closed)?;
-        self.lifecycle.store(LIFE_CLOSING, Ordering::Release);
+        self.shared.lifecycle.store(LIFE_CLOSING, Ordering::Release);
         drop(admission);
 
         let reply_result = reply_rx.await.map_err(|_| ShardEngineError::OwnerStopped)?;
         let join_result = self.join_owner().await;
-        self.lifecycle.store(LIFE_CLOSED, Ordering::Release);
+        self.shared.lifecycle.store(LIFE_CLOSED, Ordering::Release);
         reply_result?;
         join_result
     }
@@ -827,31 +1023,28 @@ impl ShardEngine {
     }
 }
 
-async fn owner_loop(
-    mut rx: mpsc::Receiver<Request>,
-    limits: DataModelLimits,
-    clock: Arc<dyn Clock>,
-) {
-    let mut state = OwnerState::new(limits, clock);
+async fn owner_loop(mut rx: mpsc::Receiver<Request>, shared: Arc<AlignedShardState>) {
     while let Some(request) = rx.recv().await {
         match request {
             Request::Get { key, reply } => {
-                let _ = reply.send(Ok(state.get(&key)));
+                let value = shared.lock_state().get(&key);
+                let _ = reply.send(Ok(value));
             }
             Request::Put { key, value, reply } => {
-                state.put(key, value);
+                shared.lock_state().put(key, value);
                 let _ = reply.send(Ok(()));
             }
             Request::Delete { key, reply } => {
-                state.delete(key);
+                shared.lock_state().delete(key);
                 let _ = reply.send(Ok(()));
             }
             Request::Batch { batch, reply } => {
-                state.apply_batch(batch);
+                shared.lock_state().apply_batch(batch);
                 let _ = reply.send(Ok(()));
             }
             Request::Execute { op, reply } => {
-                let _ = reply.send(Ok(state.execute(op)));
+                let outcome = shared.lock_state().execute(op);
+                let _ = reply.send(Ok(outcome));
             }
             Request::ExecuteAt {
                 now_ms,
@@ -859,14 +1052,16 @@ async fn owner_loop(
                 op,
                 reply,
             } => {
-                let _ = reply.send(Ok(state.execute_at(now_ms, token, op)));
+                let outcome = shared.lock_state().execute_at(now_ms, token, op);
+                let _ = reply.send(Ok(outcome));
             }
             Request::ExpireBatch {
                 as_of_ts_ms,
                 keys,
                 reply,
             } => {
-                let _ = reply.send(Ok(state.expire_batch(as_of_ts_ms, &keys)));
+                let expired = shared.lock_state().expire_batch(as_of_ts_ms, &keys);
+                let _ = reply.send(Ok(expired));
             }
             Request::CollectExpired {
                 as_of_ts_ms,
@@ -874,32 +1069,48 @@ async fn owner_loop(
                 mut rng,
                 reply,
             } => {
-                let keys = state.collect_expired(as_of_ts_ms, max_batch, &mut rng);
+                let keys = shared
+                    .lock_state()
+                    .collect_expired(as_of_ts_ms, max_batch, &mut rng);
                 let _ = reply.send(Ok((keys, rng)));
             }
             Request::Metrics { reply } => {
-                let _ = reply.send(Ok(state.metrics()));
+                let metrics = shared.lock_state().metrics();
+                let _ = reply.send(Ok(metrics));
             }
             Request::MetricsV2 { reply } => {
-                let _ = reply.send(Ok(state.metrics_v2()));
+                let metrics = shared.lock_state().metrics_v2();
+                let _ = reply.send(Ok(metrics));
             }
             Request::StateDigest { reply } => {
-                let _ = reply.send(Ok(state.state_digest()));
+                let digest = shared.lock_state().state_digest();
+                let _ = reply.send(Ok(digest));
             }
             Request::Shutdown { reply } => {
+                shared.lifecycle.store(LIFE_CLOSING, Ordering::Release);
+                // Synchronize with any in-flight fast-path op before acknowledging shutdown.
+                drop(shared.lock_state());
                 rx.close();
                 let _ = reply.send(Ok(()));
                 break;
             }
             #[cfg(test)]
             Request::Snapshot { keys, reply } => {
-                let values = keys.iter().map(|key| state.get(key)).collect();
+                let values = {
+                    let mut state = shared.lock_state();
+                    keys.iter().map(|key| state.get(key)).collect()
+                };
                 let _ = reply.send(Ok(values));
             }
             #[cfg(test)]
             Request::Pause { entered, release } => {
+                shared.paused.store(true, Ordering::Release);
+                // Barrier: wait for any fast-path op that passed check_not_paused()
+                // without holding the mutex guard across release.await.
+                drop(shared.lock_state());
                 let _ = entered.send(());
                 let _ = release.await;
+                shared.paused.store(false, Ordering::Release);
             }
         }
     }
@@ -1240,5 +1451,142 @@ mod tests {
             value: b"v".to_vec(),
         };
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn aligned_shard_state_is_cache_line_aligned() {
+        assert!(std::mem::align_of::<AlignedShardState>() >= 64);
+    }
+
+    #[tokio::test]
+    async fn fast_path_execute_get_into_batch_and_parity_with_async() {
+        use crate::data_model::{SetCondition, TtlSpec};
+
+        let seed = b"fast-parity-seed".to_vec();
+        let shard = shard_for_key(&seed);
+        let keys = keys_for_shard(shard, 2);
+        let other = key_for_different_shard(shard);
+        let engine = ShardEngine::spawn(shard, 8);
+
+        let set_cmd = |k: Vec<u8>, v: Vec<u8>| DataCommand::Set {
+            key: k,
+            value: v,
+            condition: SetCondition::Always,
+            ttl: TtlSpec::Clear,
+            return_prev: false,
+        };
+        let token = Some(IdempotencyToken {
+            client_id: 7,
+            seq_no: 1,
+        });
+
+        let first = engine
+            .try_execute_fast_at(100, token, set_cmd(keys[0].clone(), b"fast".to_vec()))
+            .unwrap()
+            .unwrap();
+        let replay = engine
+            .try_execute_fast_at(101, token, set_cmd(keys[0].clone(), b"fast".to_vec()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, replay);
+        assert_eq!(engine.metrics().await.unwrap().applied_mutations, 1);
+
+        // Async read sees fast write.
+        assert_eq!(engine.get(&keys[0]).await.unwrap(), Some(b"fast".to_vec()));
+
+        // Fast read reuses caller scratch buffer and clears on miss.
+        let mut scratch = Vec::with_capacity(64);
+        scratch.extend_from_slice(b"junk");
+        assert!(engine.get_fast_into(&keys[0], &mut scratch).unwrap());
+        assert_eq!(scratch, b"fast");
+        assert!(!engine.get_fast_into(&keys[1], &mut scratch).unwrap());
+        assert!(scratch.is_empty());
+
+        // Async write visible to fast read.
+        engine.put(keys[1].clone(), b"async".to_vec()).await.unwrap();
+        assert!(engine.get_fast_into(&keys[1], &mut scratch).unwrap());
+        assert_eq!(scratch, b"async");
+
+        // Batch executes valid ops under a single lock and flags wrong-shard slots.
+        let batch_out = engine.execute_batch_fast_at(
+            200,
+            vec![
+                (None, set_cmd(other, b"nope".to_vec())),
+                (None, set_cmd(keys[0].clone(), b"updated".to_vec())),
+                (None, DataCommand::Get { key: keys[0].clone() }),
+            ],
+        );
+        assert!(matches!(batch_out[0], Err(ShardEngineError::WrongShard { .. })));
+        assert!(matches!(batch_out[1], Ok(Ok(DataResponse::Mutation(_)))));
+        assert_eq!(
+            batch_out[2],
+            Ok(Ok(DataResponse::OptBytes(Some(b"updated".to_vec()))))
+        );
+        engine.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fast_path_respects_pause_queue_full_and_closed() {
+        use crate::data_model::{SetCondition, TtlSpec};
+
+        let seed = b"fast-gates-seed".to_vec();
+        let shard = shard_for_key(&seed);
+        let key = keys_for_shard(shard, 1).remove(0);
+        let engine = ShardEngine::spawn(shard, 1);
+        let mut scratch = Vec::new();
+        let set_op = || DataCommand::Set {
+            key: key.clone(),
+            value: b"v".to_vec(),
+            condition: SetCondition::Always,
+            ttl: TtlSpec::Clear,
+            return_prev: false,
+        };
+
+        // Pause gate blocks fast path without mutating state.
+        let release = engine.pause_owner().await.unwrap();
+        assert_eq!(
+            engine.try_execute_fast_at(10, None, set_op()),
+            Err(ShardEngineError::QueueFull)
+        );
+        assert_eq!(
+            engine.get_fast_into(&key, &mut scratch),
+            Err(ShardEngineError::QueueFull)
+        );
+        let paused_batch = engine.execute_batch_fast_at(10, vec![(None, set_op())]);
+        assert_eq!(paused_batch, vec![Err(ShardEngineError::QueueFull)]);
+        release.send(()).unwrap();
+        for _ in 0..1000 {
+            if !engine.shared.paused.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!engine.shared.paused.load(Ordering::Acquire));
+        assert_eq!(engine.get(&key).await.unwrap(), None);
+        assert_eq!(engine.metrics().await.unwrap().overload_rejections, 3);
+
+        // Saturated fast-path inflight counter reports QueueFull atomically.
+        let held = engine.try_acquire_fast_permit().unwrap();
+        assert_eq!(
+            engine.try_execute_fast_at(20, None, set_op()),
+            Err(ShardEngineError::QueueFull)
+        );
+        drop(held);
+        assert!(engine.try_execute_fast_at(20, None, set_op()).is_ok());
+
+        // Shutdown closes fast-path methods cleanly.
+        engine.shutdown().await.unwrap();
+        assert_eq!(
+            engine.try_execute_fast_at(30, None, set_op()),
+            Err(ShardEngineError::Closed)
+        );
+        assert_eq!(
+            engine.get_fast_into(&key, &mut scratch),
+            Err(ShardEngineError::Closed)
+        );
+        assert_eq!(
+            engine.execute_batch_fast_at(30, vec![(None, set_op())]),
+            vec![Err(ShardEngineError::Closed)]
+        );
     }
 }

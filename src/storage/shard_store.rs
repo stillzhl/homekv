@@ -103,6 +103,65 @@ impl ShardStore {
         self.shard(op.key()).try_execute_at(now_ms, token, op).await
     }
 
+    pub fn try_execute_fast_at(
+        &self,
+        now_ms: u64,
+        token: Option<IdempotencyToken>,
+        op: DataCommand,
+    ) -> ShardEngineResult<Result<DataResponse, DataError>> {
+        self.shard(op.key()).try_execute_fast_at(now_ms, token, op)
+    }
+
+    pub fn get_fast_into(&self, key: &[u8], out: &mut Vec<u8>) -> ShardEngineResult<bool> {
+        self.shard(key).get_fast_into(key, out)
+    }
+
+    pub fn execute_batch_fast_at(
+        &self,
+        now_ms: u64,
+        ops: Vec<(Option<IdempotencyToken>, DataCommand)>,
+    ) -> Vec<ShardEngineResult<Result<DataResponse, DataError>>> {
+        if ops.is_empty() {
+            return Vec::new();
+        }
+        if ops.len() == 1 {
+            let (token, op) = ops.into_iter().next().expect("single op");
+            return vec![self.try_execute_fast_at(now_ms, token, op)];
+        }
+
+        let first_shard = shard_for_key(ops[0].1.key()).as_u16();
+        let all_same_shard = ops[1..]
+            .iter()
+            .all(|(_, op)| shard_for_key(op.key()).as_u16() == first_shard);
+        if all_same_shard {
+            return self.shards[first_shard as usize].execute_batch_fast_at(now_ms, ops);
+        }
+
+        let total = ops.len();
+        let mut by_shard: BTreeMap<u16, (Vec<usize>, Vec<(Option<IdempotencyToken>, DataCommand)>)> =
+            BTreeMap::new();
+        for (idx, (token, op)) in ops.into_iter().enumerate() {
+            let shard_id = shard_for_key(op.key()).as_u16();
+            let entry = by_shard.entry(shard_id).or_default();
+            entry.0.push(idx);
+            entry.1.push((token, op));
+        }
+
+        let mut results: Vec<Option<ShardEngineResult<Result<DataResponse, DataError>>>> =
+            vec![None; total];
+        for (shard_id, (indices, shard_ops)) in by_shard {
+            let shard_results =
+                self.shards[shard_id as usize].execute_batch_fast_at(now_ms, shard_ops);
+            for (idx, result) in indices.into_iter().zip(shard_results) {
+                results[idx] = Some(result);
+            }
+        }
+        results
+            .into_iter()
+            .map(|item| item.expect("every batch index populated"))
+            .collect()
+    }
+
     pub async fn execute_on_shard(
         &self,
         shard_id: u16,
@@ -360,5 +419,75 @@ mod tests {
         assert_eq!(metrics.key_count, 2);
         assert_eq!(metrics.logical_bytes, 1 + 3 + 2 + 2);
         store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fast_path_store_single_same_shard_and_cross_shard_batch() {
+        use crate::data_model::{SetCondition, TtlSpec};
+
+        let store = ShardStore::spawn(8);
+        let (same_a, same_b) = two_keys_same_shard();
+        let other_shard_key = (0..100_000u32)
+            .map(|i| format!("cross-shard-{i}").into_bytes())
+            .find(|k| shard_for_key(k) != shard_for_key(&same_a))
+            .unwrap();
+
+        let set_cmd = |k: Vec<u8>, v: Vec<u8>| DataCommand::Set {
+            key: k,
+            value: v,
+            condition: SetCondition::Always,
+            ttl: TtlSpec::Clear,
+            return_prev: false,
+        };
+
+        assert!(matches!(
+            store
+                .try_execute_fast_at(10, None, set_cmd(same_a.clone(), b"v1".to_vec()))
+                .unwrap(),
+            Ok(DataResponse::Mutation(_))
+        ));
+        let mut scratch = Vec::from(b"stale".as_slice());
+        assert!(store.get_fast_into(&same_a, &mut scratch).unwrap());
+        assert_eq!(scratch, b"v1");
+        assert!(!store.get_fast_into(&same_b, &mut scratch).unwrap());
+        assert!(scratch.is_empty());
+
+        let same_results = store.execute_batch_fast_at(
+            20,
+            vec![
+                (None, set_cmd(same_a.clone(), b"v2".to_vec())),
+                (None, set_cmd(same_b.clone(), b"v3".to_vec())),
+                (None, DataCommand::Get { key: same_a.clone() }),
+            ],
+        );
+        assert_eq!(same_results.len(), 3);
+        assert_eq!(
+            same_results[2].as_ref().unwrap().as_ref().unwrap(),
+            &DataResponse::OptBytes(Some(b"v2".to_vec()))
+        );
+
+        let cross_results = store.execute_batch_fast_at(
+            30,
+            vec![
+                (None, set_cmd(other_shard_key.clone(), b"x".to_vec())),
+                (None, DataCommand::Get { key: same_b.clone() }),
+                (None, DataCommand::Get { key: other_shard_key.clone() }),
+            ],
+        );
+        assert_eq!(cross_results.len(), 3);
+        assert_eq!(
+            cross_results[1].as_ref().unwrap().as_ref().unwrap(),
+            &DataResponse::OptBytes(Some(b"v3".to_vec()))
+        );
+        assert_eq!(
+            cross_results[2].as_ref().unwrap().as_ref().unwrap(),
+            &DataResponse::OptBytes(Some(b"x".to_vec()))
+        );
+
+        store.shutdown().await.unwrap();
+        assert_eq!(
+            store.get_fast_into(&same_a, &mut scratch),
+            Err(ShardEngineError::Closed)
+        );
     }
 }

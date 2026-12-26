@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,7 +36,7 @@ use crate::cluster::actor::messages::{
 use crate::cluster::actor::replication::{
     ReplicationConfig, ShardReplicaSnapshot, WriteConsistency,
 };
-use crate::cluster::actor::shard_actor::{ShardReplicaCommand, SiblingReplica};
+use crate::cluster::actor::shard_actor::{ShardReadFastView, ShardReplicaCommand, SiblingReplica};
 use crate::cluster::actor::sharding::{ActorMemberInfo, ShardPlacementTable, TopologyLocation};
 use crate::cluster::types::{ClusterNodeId, RouteRedirect, ROUTE_REDIRECT_FORMAT_VERSION};
 use crate::data_model::{Clock, DataCommand, DataResponse, EntryRecord, IdempotencyToken};
@@ -51,6 +51,80 @@ pub type ShardHostSpawner = Arc<
         + Send
         + Sync,
 >;
+
+const TOUCHED_BITMAP_WORDS: usize = (LOGICAL_SHARD_COUNT as usize).div_ceil(64);
+
+/// Lock-free 1,024-bit touched-shard set shared between `ActorDataPlaneHandler`
+/// (fast-path bypass) and `ClusterNodeActor` (snapshot push & graceful drain).
+#[derive(Debug)]
+pub struct TouchedShardBitmap {
+    words: [AtomicU64; TOUCHED_BITMAP_WORDS],
+}
+
+impl Default for TouchedShardBitmap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TouchedShardBitmap {
+    pub fn new() -> Self {
+        Self {
+            words: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    #[inline]
+    pub fn mark(&self, shard_id: u16) {
+        if shard_id < LOGICAL_SHARD_COUNT {
+            let word = (shard_id / 64) as usize;
+            let bit = 1u64 << (shard_id % 64);
+            if self.words[word].load(Ordering::Relaxed) & bit == 0 {
+                self.words[word].fetch_or(bit, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn merge_into(&self, out: &mut BTreeSet<u16>) {
+        for (word_idx, word) in self.words.iter().enumerate() {
+            let mut bits = word.load(Ordering::Acquire);
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                let shard_id = word_idx * 64 + tz;
+                if shard_id < LOGICAL_SHARD_COUNT as usize {
+                    out.insert(shard_id as u16);
+                }
+                bits &= bits - 1;
+            }
+        }
+    }
+}
+
+/// Immutable peer descriptor stored inside [`NodeShardDirectory`].
+#[derive(Clone)]
+pub struct DirectoryPeer {
+    pub info: ActorMemberInfo,
+    pub node_ref: ActorRef<ClusterWireMessage>,
+}
+
+/// Lock-free routing and fast-read snapshot published by [`ClusterNodeActor`]
+/// via `tokio::sync::watch` whenever placement, overrides, or peers change.
+///
+/// Lets `ActorDataPlaneHandler` bypass `ClusterNodeActor`'s single mailbox,
+/// eliminate double-`bincode` serialization for local shard dispatch, and run
+/// atomic-fenced 0-RTT Bodega reads directly against [`ShardReadFastView`].
+#[derive(Clone)]
+pub struct NodeShardDirectory {
+    pub placement: Arc<ShardPlacementTable>,
+    pub host: ActorRef<HostEnvelope<u16, ShardReplicaCommand>>,
+    pub peers: Arc<BTreeMap<ClusterNodeId, DirectoryPeer>>,
+    pub replication: ReplicationConfig,
+    pub routing_policy: ActorRoutingPolicy,
+    pub clock: Arc<dyn Clock>,
+    pub metrics: Arc<ActorClusterMetrics>,
+    pub touched_bitmap: Arc<TouchedShardBitmap>,
+    pub read_views: Arc<[Arc<ShardReadFastView>]>,
+}
 
 struct PeerEntry {
     info: ActorMemberInfo,
@@ -83,6 +157,9 @@ pub struct ClusterNodeActorConfig {
     pub clock: Arc<dyn Clock>,
     pub placement_tx: watch::Sender<Arc<ShardPlacementTable>>,
     pub peers_tx: watch::Sender<BTreeMap<ClusterNodeId, ActorRef<ClusterWireMessage>>>,
+    pub directory_tx: watch::Sender<Option<Arc<NodeShardDirectory>>>,
+    pub touched_bitmap: Arc<TouchedShardBitmap>,
+    pub read_views: Arc<[Arc<ShardReadFastView>]>,
     pub metrics: Arc<ActorClusterMetrics>,
     pub initial_touched_shards: BTreeSet<u16>,
     pub spawn_shard_host: ShardHostSpawner,
@@ -96,6 +173,39 @@ pub struct ClusterNodeActor {
 impl ClusterNodeActor {
     pub fn new(cfg: ClusterNodeActorConfig) -> Self {
         Self { cfg }
+    }
+
+    fn build_directory(
+        &self,
+        state: &ClusterNodeState,
+        placement: Arc<ShardPlacementTable>,
+    ) -> Arc<NodeShardDirectory> {
+        let mut peers = BTreeMap::new();
+        for (&id, entry) in &state.peers {
+            peers.insert(
+                id,
+                DirectoryPeer {
+                    info: entry.info.clone(),
+                    node_ref: entry.node_ref.clone(),
+                },
+            );
+        }
+        Arc::new(NodeShardDirectory {
+            placement,
+            host: state.host.clone(),
+            peers: Arc::new(peers),
+            replication: self.cfg.replication,
+            routing_policy: self.cfg.routing_policy,
+            clock: self.cfg.clock.clone(),
+            metrics: self.cfg.metrics.clone(),
+            touched_bitmap: self.cfg.touched_bitmap.clone(),
+            read_views: self.cfg.read_views.clone(),
+        })
+    }
+
+    fn all_touched_shards(&self, state: &mut ClusterNodeState) -> BTreeSet<u16> {
+        self.cfg.touched_bitmap.merge_into(&mut state.touched_shards);
+        state.touched_shards.clone()
     }
 
     fn publish_placement(
@@ -124,6 +234,8 @@ impl ClusterNodeActor {
             state.primary_overrides.clone(),
         ));
         state.placement = next.clone();
+        let dir = self.build_directory(state, next.clone());
+        let _ = self.cfg.directory_tx.send(Some(dir));
         let _ = self.cfg.placement_tx.send(next.clone());
         next
     }
@@ -278,15 +390,22 @@ impl Actor for ClusterNodeActor {
         }
         let host = (self.cfg.spawn_shard_host)(context, host_config);
         let initial_placement = self.cfg.placement_tx.borrow().clone();
+        for &shard_id in &self.cfg.initial_touched_shards {
+            self.cfg.touched_bitmap.mark(shard_id);
+        }
 
-        Ok(ClusterNodeState {
+        let state = ClusterNodeState {
             host,
             peers: BTreeMap::new(),
             actor_id_to_node: BTreeMap::new(),
-            placement: initial_placement,
+            placement: initial_placement.clone(),
             touched_shards: self.cfg.initial_touched_shards.clone(),
             primary_overrides: BTreeMap::new(),
-        })
+        };
+        let initial_dir = self.build_directory(&state, initial_placement);
+        let _ = self.cfg.directory_tx.send(Some(initial_dir));
+
+        Ok(state)
     }
 
     fn receive(
@@ -312,7 +431,8 @@ impl Actor for ClusterNodeActor {
                         let new_placement = self.publish_placement(&mut state, next_epoch);
 
                         let self_id = self.cfg.self_info.node_id;
-                        for &shard_id in &state.touched_shards {
+                        let touched = self.all_touched_shards(&mut state);
+                        for shard_id in touched {
                             if new_placement.is_replica(shard_id, self_id) {
                                 for &replica_id in new_placement.replicas_for(shard_id) {
                                     if replica_id != self_id {
@@ -398,7 +518,8 @@ impl Actor for ClusterNodeActor {
                     let new_placement = self.publish_placement(&mut state, target_epoch);
 
                     let self_id = self.cfg.self_info.node_id;
-                    for &shard_id in &state.touched_shards {
+                    let touched = self.all_touched_shards(&mut state);
+                    for shard_id in touched {
                         if old_placement.is_replica(shard_id, self_id)
                             && new_placement.is_replica(shard_id, node_id)
                         {
@@ -517,7 +638,9 @@ impl Actor for ClusterNodeActor {
                             reply_to,
                         );
                     }
-                } else if state.placement.is_replica(shard_id, self_id) {
+                } else if primary_id == Some(self_id)
+                    || state.placement.is_replica(shard_id, self_id)
+                {
                     state.touched_shards.insert(shard_id);
                     let token = has_token.then_some(IdempotencyToken {
                         client_id: token_client_id,
@@ -984,52 +1107,11 @@ impl Actor for ClusterNodeActor {
                 }
             }
 
-            Incoming::Message(ClusterWireMessage::TransferShardPrimary {
-                shard_id,
-                target_node_id,
-                reply_to,
-            }) => {
-                if shard_id >= LOGICAL_SHARD_COUNT {
-                    reply_to.reply(ClusterWireReply::wrong_shard());
-                    return Ok(Control::Continue(state));
-                }
-                let self_id = self.cfg.self_info.node_id;
-                if target_node_id == 0
-                    || (target_node_id != self_id && !state.peers.contains_key(&target_node_id))
-                {
-                    reply_to.reply(ClusterWireReply::unavailable());
-                    return Ok(Control::Continue(state));
-                }
-                let voters = state.placement.replicas_for(shard_id).to_vec();
-                state.primary_overrides.insert(shard_id, target_node_id);
-                let next_epoch = state.placement.epoch().saturating_add(1);
-                let next_placement = self.publish_placement(&mut state, next_epoch);
-                if target_node_id != self_id {
-                    state.host.tell(HostEnvelope {
-                        key: shard_id,
-                        message: ShardReplicaCommand::StepDownPrimary { reply_to: None },
-                    });
-                    if let Some(peer) = state.peers.get(&target_node_id) {
-                        peer.node_ref.tell(ClusterWireMessage::ShardPrimaryHandoff {
-                            shard_id,
-                            epoch: next_placement.epoch(),
-                            new_primary_id: target_node_id,
-                            voters,
-                            reply_to: None,
-                        });
-                    }
-                }
-                let encoded = bincode::serialize(&(shard_id, target_node_id))
-                    .expect("transfer ack serializes");
-                reply_to.reply(ClusterWireReply::ok_data(&DataResponse::OptBytes(Some(
-                    encoded,
-                ))));
-            }
-
             Incoming::Message(ClusterWireMessage::DrainNodeShards { reply_to }) => {
                 let self_id = self.cfg.self_info.node_id;
+                let touched = self.all_touched_shards(&mut state);
                 let mut handoffs: Vec<(u16, ClusterNodeId)> = Vec::new();
-                for &shard_id in &state.touched_shards {
+                for shard_id in touched {
                     if state.placement.primary_replica_for(shard_id) == Some(self_id) {
                         let target = state
                             .placement

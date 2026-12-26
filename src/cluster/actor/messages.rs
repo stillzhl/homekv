@@ -470,13 +470,6 @@ pub enum ClusterWireMessage {
         config_epoch: u64,
         reply_to: Option<ReplyTo<ReplicaAckWire>>,
     },
-    /// Transfer primary ownership of `shard_id` to `target_node_id` after
-    /// catch-up and the monotonic `ceil(L + DELTA)` lease guard.
-    TransferShardPrimary {
-        shard_id: u16,
-        target_node_id: u64,
-        reply_to: ReplyTo<ClusterWireReply>,
-    },
     /// Notify a peer that shard primary ownership moved to `new_primary_id`
     /// under `(old_voters, new_voters)` (and optionally instruct the target to
     /// execute a fenced takeover).

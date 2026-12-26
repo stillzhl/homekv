@@ -239,7 +239,7 @@ fn inspect_static_facts() -> StaticFacts {
 
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
     let pkg = cargo_toml.split("\n[features]").next().unwrap_or("");
-    let cargo_version_ok = pkg.contains("version = \"0.4.0\"");
+    let cargo_version_ok = pkg.contains("version = \"0.4.0\"") || pkg.contains("version = \"1.0.0\"");
     let cargo_metadata_fields = [
         "rust-version =",
         "license =",

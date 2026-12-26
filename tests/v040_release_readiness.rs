@@ -10,12 +10,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 #[allow(dead_code, clippy::all)]
-mod homekv_service {
-    tonic::include_proto!("homekv_service");
+mod homekv_v1 {
+    tonic::include_proto!("homekv.v1");
 }
 
-use homekv_service::home_kv_service_client::HomeKvServiceClient;
-use homekv_service::{DelRequest, GetRequest, Record, SetRequest};
+use homekv_v1::home_kv_service_client::HomeKvServiceClient;
+use homekv_v1::{DeleteRequest, GetMetricsRequest, GetRequest, SetRequest};
 
 const HOMEKV_BIN: &str = env!("CARGO_BIN_EXE_homekv");
 const HKVCTL_BIN: &str = env!("CARGO_BIN_EXE_hkvctl");
@@ -328,34 +328,37 @@ async fn single_mode_hardening_metrics_hkvctl_and_signals() {
         .await
         .expect("connect gRPC");
     grpc.set(SetRequest {
-        records: vec![Record {
-            key: secret_key.to_string(),
-            value: Some(secret_val.as_bytes().to_vec()),
-        }],
+        key: secret_key.as_bytes().to_vec(),
+        value: secret_val.as_bytes().to_vec(),
+        condition: None,
+        ttl: None,
+        return_prev: false,
+        token: None,
     })
     .await
     .expect("gRPC set");
     let got = grpc
         .get(GetRequest {
-            keys: vec![secret_key.to_string()],
+            keys: vec![secret_key.as_bytes().to_vec()],
         })
         .await
         .expect("gRPC get")
         .into_inner();
-    assert_eq!(got.records[0].value.as_deref(), Some(secret_val.as_bytes()));
-    grpc.del(DelRequest {
-        keys: vec![secret_key.to_string()],
+    assert_eq!(got.entries[0].value.as_deref(), Some(secret_val.as_bytes()));
+    grpc.delete(DeleteRequest {
+        key: secret_key.as_bytes().to_vec(),
+        condition: None,
+        return_prev: false,
+        token: None,
     })
     .await
-    .expect("gRPC del");
+    .expect("gRPC delete");
     let grpc_metrics = grpc
-        .metrics(())
+        .get_metrics(GetMetricsRequest {})
         .await
-        .expect("gRPC metrics")
-        .into_inner()
-        .metrics
-        .expect("metrics payload");
-    assert!(grpc_metrics.cmds_count >= 3);
+        .expect("gRPC get_metrics")
+        .into_inner();
+    assert!(grpc_metrics.grpc_commands_total >= 3);
 
     let endpoint = format!("127.0.0.1:{compact_port}");
     let metrics_addr = format!("127.0.0.1:{metrics_port}");
@@ -559,7 +562,7 @@ async fn single_mode_hardening_metrics_hkvctl_and_signals() {
     ]);
     let grpc_fb_v: Value = serde_json::from_str(&grpc_fb).unwrap();
     assert_eq!(grpc_fb_v["source"], "grpc");
-    assert!(grpc_fb_v["cmds_count"].as_u64().unwrap() >= 3);
+    assert!(grpc_fb_v["grpc_commands_total"].as_u64().unwrap() >= 3);
 
     // 6. Piped REPL reusing one HomeKvClient/IdempotencySession and surviving domain/syntax errors.
     let repl_script = "\

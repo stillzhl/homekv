@@ -2458,6 +2458,18 @@ impl<H> AuthorizedDataPlaneHandler<H> {
 
 #[async_trait]
 impl<H: RequestHandlerV2> RequestHandlerV2 for AuthorizedDataPlaneHandler<H> {
+    fn try_handle_v2_fast(&self, request: RequestV2) -> Result<HandlerResponseV2, RequestV2> {
+        if !self
+            .role
+            .allows(AuthConfig::role_for_v2_payload(&request.payload))
+        {
+            return Ok(HandlerResponseV2::domain_error(DataError::InvalidArgument(
+                "permission denied".to_string(),
+            )));
+        }
+        self.inner.try_handle_v2_fast(request)
+    }
+
     async fn handle_v2(&self, request: RequestV2) -> HandlerResponseV2 {
         if !self
             .role

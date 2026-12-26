@@ -1,9 +1,10 @@
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use homekv::data_plane::{
-    decode_prefix, decode_response, encode_request, CodecLimits, FrameKind,
-    Request as CompactRequest, RequestBody, Status as CompactStatus, FRAME_PREFIX_LEN,
+    decode_prefix_versioned, decode_response_v2, encode_request_v2, CodecLimitsV2, FrameKind,
+    RequestPayloadV2, RequestV2, ResponseV2, Status as CompactStatus, FRAME_PREFIX_LEN,
 };
+use homekv::data_model::{DataCommand, DeleteCondition, SetCondition, TtlSpec};
 use homekv::storage::shard_for_key;
 use serde_derive::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -15,11 +16,16 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tonic::transport::Channel;
 
-use homekv_service::home_kv_service_client::HomeKvServiceClient;
-use homekv_service::{DelRequest, GetRequest, Record, SetRequest};
+use homekv_v1::command::Op as CommandOp;
+use homekv_v1::home_kv_service_client::HomeKvServiceClient;
+use homekv_v1::{
+    BatchItem, Command as ProtoCommand, DeleteRequest, ExecuteBatchRequest, GetRequest, SetCmd,
+    SetRequest,
+};
 
-mod homekv_service {
-    tonic::include_proto!("homekv_service");
+#[allow(dead_code, clippy::all)]
+mod homekv_v1 {
+    tonic::include_proto!("homekv.v1");
 }
 
 #[derive(Debug, Parser)]
@@ -216,15 +222,35 @@ async fn preload_grpc(
     const BATCH: usize = 1024;
     for start in (0..keys.len()).step_by(BATCH) {
         let end = (start + BATCH).min(keys.len());
-        let records = (start..end)
-            .map(|i| Record {
-                key: keys[i].clone(),
-                value: Some(values[i].clone()),
+        let items = (start..end)
+            .map(|i| BatchItem {
+                token: None,
+                command: Some(ProtoCommand {
+                    op: Some(CommandOp::Set(SetCmd {
+                        key: keys[i].as_bytes().to_vec(),
+                        value: values[i].clone(),
+                        condition: None,
+                        ttl: None,
+                        return_prev: false,
+                    })),
+                }),
             })
             .collect();
-        let response = client.set(SetRequest { records }).await?.into_inner();
-        if !response.succ {
-            bail!("preload SET returned succ=false");
+        let response = client
+            .execute_batch(ExecuteBatchRequest { items })
+            .await?
+            .into_inner();
+        if response.responses.len() != (end - start) {
+            bail!("preload ExecuteBatch returned unexpected response count");
+        }
+        if response.responses.iter().any(|r| {
+            matches!(
+                r.outcome,
+                Some(homekv_v1::command_response::Outcome::Error(_))
+                    | Some(homekv_v1::command_response::Outcome::Redirect(_))
+            )
+        }) {
+            bail!("preload ExecuteBatch returned error or redirect");
         }
     }
     Ok(())
@@ -328,37 +354,42 @@ async fn execute_grpc(
         OpKind::Get => {
             let response = client
                 .get(GetRequest {
-                    keys: vec![plan.key],
+                    keys: vec![plan.key.into_bytes()],
                 })
                 .await?
                 .into_inner();
-            if response.records.len() != 1 || response.records[0].value.is_none() {
-                bail!("GET did not return one populated record");
+            if response.entries.len() != 1 || response.entries[0].value.is_none() {
+                bail!("GET did not return one populated entry");
             }
         }
         OpKind::Set => {
             let response = client
                 .set(SetRequest {
-                    records: vec![Record {
-                        key: plan.key,
-                        value: Some(plan.value),
-                    }],
+                    key: plan.key.into_bytes(),
+                    value: plan.value,
+                    condition: None,
+                    ttl: None,
+                    return_prev: false,
+                    token: None,
                 })
                 .await?
                 .into_inner();
-            if !response.succ {
-                bail!("SET returned succ=false");
+            if response.error.is_some() || response.redirect.is_some() {
+                bail!("SET returned error or redirect");
             }
         }
         OpKind::Delete => {
             let response = client
-                .del(DelRequest {
-                    keys: vec![plan.key],
+                .delete(DeleteRequest {
+                    key: plan.key.into_bytes(),
+                    condition: None,
+                    return_prev: false,
+                    token: None,
                 })
                 .await?
                 .into_inner();
-            if !response.succ {
-                bail!("DELETE returned succ=false");
+            if response.error.is_some() || response.redirect.is_some() {
+                bail!("DELETE returned error or redirect");
             }
         }
     }
@@ -379,7 +410,7 @@ async fn run_compact_case(
     stream
         .set_nodelay(true)
         .context("failed to enable TCP_NODELAY for compact benchmark connection")?;
-    let limits = CodecLimits::default();
+    let limits = CodecLimitsV2::default();
     let mut request_id = 1u64;
     run_compact_operations(
         &mut stream,
@@ -421,14 +452,14 @@ async fn run_compact_case(
         elapsed.as_nanos().min(u64::MAX as u128) as u64,
         config.compact_endpoint.clone(),
         environment,
-        "compact uses one TCP_NODELAY connection with true request pipelining and request-id response correlation",
+        "compact uses one TCP_NODELAY connection with v2 request pipelining and request-id response correlation",
     ))
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_compact_operations(
     stream: &mut TcpStream,
-    limits: CodecLimits,
+    limits: CodecLimitsV2,
     config: &BenchConfig,
     depth: usize,
     workload: &str,
@@ -449,20 +480,29 @@ async fn run_compact_operations(
             let id = *next_request_id;
             *next_request_id = next_request_id.wrapping_add(1).max(1);
             let key = plan.key.into_bytes();
-            let body = match plan.kind {
-                OpKind::Get => RequestBody::Get { key: key.clone() },
-                OpKind::Set => RequestBody::Set {
-                    key: key.clone(),
+            let shard_id = shard_for_key(&key).as_u16();
+            let cmd = match plan.kind {
+                OpKind::Get => DataCommand::Get { key },
+                OpKind::Set => DataCommand::Set {
+                    key,
                     value: plan.value,
+                    condition: SetCondition::Always,
+                    ttl: TtlSpec::Clear,
+                    return_prev: false,
                 },
-                OpKind::Delete => RequestBody::Delete { key: key.clone() },
+                OpKind::Delete => DataCommand::Del {
+                    key,
+                    condition: DeleteCondition::Always,
+                    return_prev: false,
+                },
             };
-            let request = CompactRequest {
+            let request = RequestV2 {
                 request_id: id,
-                shard_id: shard_for_key(&key).as_u16(),
-                body,
+                shard_id,
+                token: None,
+                payload: RequestPayloadV2::Data(cmd),
             };
-            let frame = encode_request(&request, limits)?;
+            let frame = encode_request_v2(&request, limits)?;
             let started = Instant::now();
             stream.write_all(&frame).await?;
             starts.insert(id, started);
@@ -491,11 +531,11 @@ async fn run_compact_operations(
 
 async fn read_compact_response(
     stream: &mut TcpStream,
-    limits: CodecLimits,
-) -> Result<homekv::data_plane::Response> {
+    limits: CodecLimitsV2,
+) -> Result<ResponseV2> {
     let mut prefix_bytes = [0u8; FRAME_PREFIX_LEN];
     stream.read_exact(&mut prefix_bytes).await?;
-    let prefix = decode_prefix(&prefix_bytes, limits)?;
+    let prefix = decode_prefix_versioned(&prefix_bytes, limits.base)?;
     if prefix.kind != FrameKind::Response {
         bail!(
             "compact server returned unexpected frame kind {:?}",
@@ -507,7 +547,7 @@ async fn read_compact_response(
     let mut payload = vec![0u8; prefix.payload_len as usize];
     stream.read_exact(&mut payload).await?;
     frame.extend_from_slice(&payload);
-    Ok(decode_response(&frame, limits)?)
+    Ok(decode_response_v2(&frame, limits)?)
 }
 
 fn operation_plan(

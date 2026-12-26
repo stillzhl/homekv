@@ -25,11 +25,13 @@ pub mod shard_actor;
 pub mod sharding;
 pub use crate::cluster::sim;
 pub mod transport;
+pub mod wal_inspect;
 
 pub use consensus::{
     majority_quorum, Ballot, CommittedKeyState, CommittedTokenRecord, LinearizableKeySnapshot,
     SlotId,
 };
+pub use coordinator_actor::{NodeShardDirectory, TouchedShardBitmap};
 pub use messages::{
     ActorClusterMetrics, ActorClusterMetricsSnapshot, ActorNodeError, ActorRoutingPolicy,
     ClusterWireMessage, ClusterWireReply, LeaseRenewReplyWire, PrimaryReadLeaseReplyWire,
@@ -49,9 +51,16 @@ pub use replication::{
     read_quorum_target, write_quorum_target, ReadConsistency, ReadLeaseScope, ReplicaStamp,
     ReplicationConfig, ShardReplicaSnapshot, WriteConsistency,
 };
+pub use shard_actor::{allocate_shard_read_views, ShardReadFastView};
 pub use sharding::{
     ActorMemberInfo, LocalityTier, ReplicaSpreadPolicy, ShardPlacementTable, TopologyLocation,
 };
 pub use transport::{
     ActorFormationMode, ActorQuicRemotingConfig, ActorQuicTlsMode, TellusQuicCluster,
+};
+pub use wal_inspect::{
+    inspect_actor_stream_dir, inspect_actor_wal_dir, looks_like_actor_wal_dir,
+    ActorWalIdentitySummary, ActorWalInspectionReport, ActorWalMetaSummary,
+    ActorWalSegmentChecksumStatus, ActorWalSegmentReport, ActorWalSnapshotSummary,
+    ActorWalStreamReport, ActorWalVerifyStatus,
 };

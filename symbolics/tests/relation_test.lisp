@@ -871,7 +871,7 @@
          (mem-cor (funcall t-find-row (axv:make-ax-str "memory") (axv:make-ax-str "corruption-and-torn-tail-matrix")))
          (disk-pass (funcall t-find-row (axv:make-ax-str "disk-fsync") (axv:make-ax-str "passivation-guard-and-fixed-metrics"))))
     (is (clj-= (axv:make-ax-int 10) (clj-count t-rows)))
-    (is (clj-= (axv:make-ax-int 22) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:make-ax-int 23) (clj-count hkv-models:*models*)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
     (is (clj-= (axv:make-ax-str "REQ-ACT-004/bodega-0rtt-and-dirty-hold") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "zero-rtt-backup-reads") (axv:make-ax-int 0)))))
     (is (clj-= (axv:make-ax-str "REQ-ACT-004/bodega-0rtt-and-dirty-hold") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "stale-read-observed") axv:+true+))))
@@ -1319,3 +1319,132 @@
                (violated (axv:make-ax-str "transport_security") (clj-assoc r-dp (axv:kw "client-rs-present") (axv:make-ax-int 0)))))
     (is (clj-= (axv:make-ax-str "control/transport-security-surface-separation")
                (violated (axv:make-ax-str "transport_security") (clj-assoc r-dp (axv:kw "raft-mtls-rpcs-ok") (axv:make-ax-int 3)))))))
+
+(deftest gateway-and-admin-ops-contracts
+  (let* ((t-spec (hkv-models:model "gateway_and_admin_ops"))
+         (r-gw (axv:ax-map-of
+                (axv:kw "surface") (axv:make-ax-str "gateway-apis-and-resp")
+                (axv:kw "http-v1-crud-ok") axv:+true+
+                (axv:kw "http-v2-status") (axv:make-ax-int 404)
+                (axv:kw "http-framing-guards-ok") axv:+true+
+                (axv:kw "http-rbac-ok") axv:+true+
+                (axv:kw "grpc-homekv-v1-ok") axv:+true+
+                (axv:kw "legacy-m0-shims") (axv:make-ax-int 0)
+                (axv:kw "live-v1-rejected-fail-closed") axv:+true+
+                (axv:kw "live-v1-frames-rejected-pos") axv:+true+
+                (axv:kw "live-v2-pipelined-ok") axv:+true+
+                (axv:kw "zero-println-in-servers") axv:+true+
+                (axv:kw "single-series-count") (axv:make-ax-int 33)
+                (axv:kw "actor-http-series-count") (axv:make-ax-int 61)
+                (axv:kw "raft-series-count") (axv:make-ax-int 31)
+                (axv:kw "release-v100-staged") axv:+true+
+                (axv:kw "shard-align-bytes") (axv:make-ax-int 64)
+                (axv:kw "pipeline-buffer-bytes") (axv:make-ax-int 65536)
+                (axv:kw "sync-fast-path-ok") axv:+true+
+                (axv:kw "release-lto-thin") axv:+true+
+                (axv:kw "release-cgu-one") axv:+true+
+                (axv:kw "hkvwal-unrestricted-bin") axv:+true+
+                (axv:kw "resp-hello23-ok") axv:+true+
+                (axv:kw "resp-auth-enforced") axv:+true+
+                (axv:kw "resp-collections-ok") axv:+true+
+                (axv:kw "resp-cluster-and-role-ok") axv:+true+
+                (axv:kw "resp-moved-emitted") axv:+true+
+                (axv:kw "resp-crossslot-rejected") axv:+true+
+                (axv:kw "transfer-peer-ack-ok") axv:+false+
+                (axv:kw "split-brain-count") (axv:make-ax-int 0)
+                (axv:kw "fast-view-0rtt-ok") axv:+false+
+                (axv:kw "fast-view-dirty-fallback-ok") axv:+false+
+                (axv:kw "wal-torn-tail-status-ok") axv:+false+
+                (axv:kw "wal-sealed-corrupt-detected") axv:+false+
+                (axv:kw "wal-mutations") (axv:make-ax-int 0)
+                (axv:kw "wal-orphan-tmp-preserved") axv:+false+
+                (axv:kw "dp-series-count") (axv:make-ax-int 24)
+                (axv:kw "actor-series-count") (axv:make-ax-int 24)
+                (axv:kw "vopr-base-mutations-len") (axv:make-ax-int 6)
+                (axv:kw "formal-proofs") (axv:make-ax-int 55)
+                (axv:kw "formal-witnesses") (axv:make-ax-int 6)
+                (axv:kw "formal-mutants") (axv:make-ax-int 11)
+                (axv:kw "formal-total") (axv:make-ax-int 72)
+                (axv:kw "protected-modules-present") (axv:make-ax-int 16)
+                (axv:kw "client-rs-present") (axv:make-ax-int 1)
+                (axv:kw "pinned-requirements-matched") (axv:make-ax-int 4)))
+         (r-aw (axv:ax-map-of
+                (axv:kw "surface") (axv:make-ax-str "actor-fastpath-and-wal")
+                (axv:kw "http-v1-crud-ok") axv:+false+
+                (axv:kw "http-v2-status") (axv:make-ax-int 0)
+                (axv:kw "http-framing-guards-ok") axv:+false+
+                (axv:kw "http-rbac-ok") axv:+false+
+                (axv:kw "grpc-homekv-v1-ok") axv:+false+
+                (axv:kw "legacy-m0-shims") (axv:make-ax-int 0)
+                (axv:kw "live-v1-rejected-fail-closed") axv:+false+
+                (axv:kw "live-v1-frames-rejected-pos") axv:+false+
+                (axv:kw "live-v2-pipelined-ok") axv:+false+
+                (axv:kw "zero-println-in-servers") axv:+false+
+                (axv:kw "single-series-count") (axv:make-ax-int 0)
+                (axv:kw "actor-http-series-count") (axv:make-ax-int 0)
+                (axv:kw "raft-series-count") (axv:make-ax-int 0)
+                (axv:kw "release-v100-staged") axv:+false+
+                (axv:kw "shard-align-bytes") (axv:make-ax-int 0)
+                (axv:kw "pipeline-buffer-bytes") (axv:make-ax-int 0)
+                (axv:kw "sync-fast-path-ok") axv:+false+
+                (axv:kw "release-lto-thin") axv:+false+
+                (axv:kw "release-cgu-one") axv:+false+
+                (axv:kw "hkvwal-unrestricted-bin") axv:+false+
+                (axv:kw "resp-hello23-ok") axv:+false+
+                (axv:kw "resp-auth-enforced") axv:+false+
+                (axv:kw "resp-collections-ok") axv:+false+
+                (axv:kw "resp-cluster-and-role-ok") axv:+false+
+                (axv:kw "resp-moved-emitted") axv:+false+
+                (axv:kw "resp-crossslot-rejected") axv:+false+
+                (axv:kw "transfer-peer-ack-ok") axv:+true+
+                (axv:kw "split-brain-count") (axv:make-ax-int 0)
+                (axv:kw "fast-view-0rtt-ok") axv:+true+
+                (axv:kw "fast-view-dirty-fallback-ok") axv:+true+
+                (axv:kw "wal-torn-tail-status-ok") axv:+true+
+                (axv:kw "wal-sealed-corrupt-detected") axv:+true+
+                (axv:kw "wal-mutations") (axv:make-ax-int 0)
+                (axv:kw "wal-orphan-tmp-preserved") axv:+true+
+                (axv:kw "dp-series-count") (axv:make-ax-int 24)
+                (axv:kw "actor-series-count") (axv:make-ax-int 24)
+                (axv:kw "vopr-base-mutations-len") (axv:make-ax-int 6)
+                (axv:kw "formal-proofs") (axv:make-ax-int 55)
+                (axv:kw "formal-witnesses") (axv:make-ax-int 6)
+                (axv:kw "formal-mutants") (axv:make-ax-int 11)
+                (axv:kw "formal-total") (axv:make-ax-int 72)
+                (axv:kw "protected-modules-present") (axv:make-ax-int 16)
+                (axv:kw "client-rs-present") (axv:make-ax-int 1)
+                (axv:kw "pinned-requirements-matched") (axv:make-ax-int 4)))
+         (t-rows (axv:ax-vec-of r-gw r-aw)))
+    (is (clj-= (axv:make-ax-int 2) (clj-count t-rows)))
+    (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
+    (is (clj-= (axv:kw "defer") (clj-kw-get (axv:kw "result") (axrel:check t-spec (axv:ax-vec-of r-gw)))))
+    (is (clj-= (axv:make-ax-str "REQ-C3-001-002/v1-http-grpc-and-live-v2-only")
+               (violated (axv:make-ax-str "gateway_and_admin_ops") (clj-assoc r-gw (axv:kw "http-v2-status") (axv:make-ax-int 200)))))
+    (is (clj-= (axv:make-ax-str "REQ-C3-001-002/v1-http-grpc-and-live-v2-only")
+               (violated (axv:make-ax-str "gateway_and_admin_ops") (clj-assoc r-gw (axv:kw "legacy-m0-shims") (axv:make-ax-int 1)))))
+    (is (clj-= (axv:make-ax-str "REQ-C3-001-002/v1-http-grpc-and-live-v2-only")
+               (violated (axv:make-ax-str "gateway_and_admin_ops") (clj-assoc r-gw (axv:kw "live-v1-rejected-fail-closed") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C3-001-002/v1-http-grpc-and-live-v2-only")
+               (violated (axv:make-ax-str "gateway_and_admin_ops") (clj-assoc r-gw (axv:kw "release-v100-staged") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C3-003-004/engine-align-pipeline-and-release-lto")
+               (violated (axv:make-ax-str "gateway_and_admin_ops") (clj-assoc r-gw (axv:kw "shard-align-bytes") (axv:make-ax-int 32)))))
+    (is (clj-= (axv:make-ax-str "REQ-C3-003-004/engine-align-pipeline-and-release-lto")
+               (violated (axv:make-ax-str "gateway_and_admin_ops") (clj-assoc r-gw (axv:kw "pipeline-buffer-bytes") (axv:make-ax-int 32768)))))
+    (is (clj-= (axv:make-ax-str "REQ-C3-003-004/engine-align-pipeline-and-release-lto")
+               (violated (axv:make-ax-str "gateway_and_admin_ops") (clj-assoc r-gw (axv:kw "release-lto-thin") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C3-007/resp23-auth-moved-and-crossslot")
+               (violated (axv:make-ax-str "gateway_and_admin_ops") (clj-assoc r-gw (axv:kw "resp-moved-emitted") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C3-007/resp23-auth-moved-and-crossslot")
+               (violated (axv:make-ax-str "gateway_and_admin_ops") (clj-assoc r-gw (axv:kw "resp-crossslot-rejected") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C3-005-006/actor-peer-ack-fastview-and-hkvwal-readonly")
+               (violated (axv:make-ax-str "gateway_and_admin_ops") (clj-assoc r-aw (axv:kw "split-brain-count") (axv:make-ax-int 1)))))
+    (is (clj-= (axv:make-ax-str "REQ-C3-005-006/actor-peer-ack-fastview-and-hkvwal-readonly")
+               (violated (axv:make-ax-str "gateway_and_admin_ops") (clj-assoc r-aw (axv:kw "wal-mutations") (axv:make-ax-int 1)))))
+    (is (clj-= (axv:make-ax-str "REQ-C3-005-006/actor-peer-ack-fastview-and-hkvwal-readonly")
+               (violated (axv:make-ax-str "gateway_and_admin_ops") (clj-assoc r-aw (axv:kw "wal-sealed-corrupt-detected") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C3-009/series-formal-and-boundaries")
+               (violated (axv:make-ax-str "gateway_and_admin_ops") (clj-assoc r-gw (axv:kw "dp-series-count") (axv:make-ax-int 23)))))
+    (is (clj-= (axv:make-ax-str "REQ-C3-009/series-formal-and-boundaries")
+               (violated (axv:make-ax-str "gateway_and_admin_ops") (clj-assoc r-aw (axv:kw "pinned-requirements-matched") (axv:make-ax-int 3)))))
+    (is (clj-= (axv:make-ax-str "control/gateway-admin-surface-separation")
+               (violated (axv:make-ax-str "gateway_and_admin_ops") (clj-assoc r-gw (axv:kw "wal-torn-tail-status-ok") axv:+true+))))))

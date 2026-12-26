@@ -1,0 +1,132 @@
+;;; Spec 0015 — Bounded v1 public APIs (HTTP /v1/* + gRPC homekv.v1), live
+;;; v2-only data plane, cache-line-aligned sync shard fast path, RESP2/RESP3
+;;; gateway, actor transfer peer-ack + 0-RTT fast view, zero-mutation hkvwal
+;;; parity, and v1.0.0 release staging contracts. Evaluated inside Axiom's
+;;; trusted AXL VM via `axrel:check`; observations emitted by
+;;; `symbolics/probes/gateway_and_admin_ops.rs` are parsed as strict bounded EDN.
+
+(def expected-align-bytes 64)
+(def expected-buffer-bytes 65536)
+(def expected-v2-status 404)
+(def expected-single-series 33)
+(def expected-actor-http-series 61)
+(def expected-raft-series 31)
+(def expected-dp-series-count 24)
+(def expected-actor-series-count 24)
+(def expected-base-mutations 6)
+(def expected-formal-proofs 55)
+(def expected-formal-witnesses 6)
+(def expected-formal-mutants 11)
+(def expected-formal-total 72)
+(def expected-protected-modules 16)
+(def expected-client-rs-count 1)
+(def expected-pinned-requirements 4)
+
+(def surfaces ["gateway-apis-and-resp" "actor-fastpath-and-wal"])
+
+(def invariants
+  [{:id "REQ-C3-001-002/v1-http-grpc-and-live-v2-only"
+    :assert [:implies [:= :surface "gateway-apis-and-resp"]
+             [:and [:= :http-v1-crud-ok true]
+                   [:= :http-v2-status expected-v2-status]
+                   [:= :http-framing-guards-ok true]
+                   [:= :http-rbac-ok true]
+                   [:= :grpc-homekv-v1-ok true]
+                   [:= :legacy-m0-shims 0]
+                   [:= :live-v1-rejected-fail-closed true]
+                   [:= :live-v1-frames-rejected-pos true]
+                   [:= :live-v2-pipelined-ok true]
+                   [:= :zero-println-in-servers true]
+                   [:= :single-series-count expected-single-series]
+                   [:= :actor-http-series-count expected-actor-http-series]
+                   [:= :raft-series-count expected-raft-series]
+                   [:= :release-v100-staged true]]]}
+   {:id "REQ-C3-003-004/engine-align-pipeline-and-release-lto"
+    :assert [:implies [:= :surface "gateway-apis-and-resp"]
+             [:and [:= :shard-align-bytes expected-align-bytes]
+                   [:= :pipeline-buffer-bytes expected-buffer-bytes]
+                   [:= :sync-fast-path-ok true]
+                   [:= :release-lto-thin true]
+                   [:= :release-cgu-one true]
+                   [:= :hkvwal-unrestricted-bin true]]]}
+   {:id "REQ-C3-007/resp23-auth-moved-and-crossslot"
+    :assert [:implies [:= :surface "gateway-apis-and-resp"]
+             [:and [:= :resp-hello23-ok true]
+                   [:= :resp-auth-enforced true]
+                   [:= :resp-collections-ok true]
+                   [:= :resp-cluster-and-role-ok true]
+                   [:= :resp-moved-emitted true]
+                   [:= :resp-crossslot-rejected true]]]}
+   {:id "REQ-C3-005-006/actor-peer-ack-fastview-and-hkvwal-readonly"
+    :assert [:implies [:= :surface "actor-fastpath-and-wal"]
+             [:and [:= :transfer-peer-ack-ok true]
+                   [:= :split-brain-count 0]
+                   [:= :fast-view-0rtt-ok true]
+                   [:= :fast-view-dirty-fallback-ok true]
+                   [:= :wal-torn-tail-status-ok true]
+                   [:= :wal-sealed-corrupt-detected true]
+                   [:= :wal-mutations 0]
+                   [:= :wal-orphan-tmp-preserved true]]]}
+   {:id "REQ-C3-009/series-formal-and-boundaries"
+    :assert [:and [:= :dp-series-count expected-dp-series-count]
+                  [:= :actor-series-count expected-actor-series-count]
+                  [:= :vopr-base-mutations-len expected-base-mutations]
+                  [:= :formal-proofs expected-formal-proofs]
+                  [:= :formal-witnesses expected-formal-witnesses]
+                  [:= :formal-mutants expected-formal-mutants]
+                  [:= :formal-total expected-formal-total]
+                  [:= :protected-modules-present expected-protected-modules]
+                  [:= :client-rs-present expected-client-rs-count]
+                  [:= :pinned-requirements-matched expected-pinned-requirements]]}
+   {:id "control/gateway-admin-surface-separation"
+    :assert [:implies [:= :surface "gateway-apis-and-resp"]
+             [:= :wal-torn-tail-status-ok false]]}])
+
+{:schema/version 1
+ :id "homekv/gateway-and-admin-ops-contracts"
+ :domains {:surface surfaces}
+ :observations {:http-v1-crud-ok :bool
+                :http-v2-status :nat
+                :http-framing-guards-ok :bool
+                :http-rbac-ok :bool
+                :grpc-homekv-v1-ok :bool
+                :legacy-m0-shims :nat
+                :live-v1-rejected-fail-closed :bool
+                :live-v1-frames-rejected-pos :bool
+                :live-v2-pipelined-ok :bool
+                :zero-println-in-servers :bool
+                :single-series-count :nat
+                :actor-http-series-count :nat
+                :raft-series-count :nat
+                :release-v100-staged :bool
+                :shard-align-bytes :nat
+                :pipeline-buffer-bytes :nat
+                :sync-fast-path-ok :bool
+                :release-lto-thin :bool
+                :release-cgu-one :bool
+                :hkvwal-unrestricted-bin :bool
+                :resp-hello23-ok :bool
+                :resp-auth-enforced :bool
+                :resp-collections-ok :bool
+                :resp-cluster-and-role-ok :bool
+                :resp-moved-emitted :bool
+                :resp-crossslot-rejected :bool
+                :transfer-peer-ack-ok :bool
+                :split-brain-count :nat
+                :fast-view-0rtt-ok :bool
+                :fast-view-dirty-fallback-ok :bool
+                :wal-torn-tail-status-ok :bool
+                :wal-sealed-corrupt-detected :bool
+                :wal-mutations :nat
+                :wal-orphan-tmp-preserved :bool
+                :dp-series-count :nat
+                :actor-series-count :nat
+                :vopr-base-mutations-len :nat
+                :formal-proofs :nat
+                :formal-witnesses :nat
+                :formal-mutants :nat
+                :formal-total :nat
+                :protected-modules-present :nat
+                :client-rs-present :nat
+                :pinned-requirements-matched :nat}
+ :invariants invariants}
