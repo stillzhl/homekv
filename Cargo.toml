@@ -1,8 +1,16 @@
 [package]
 name = "homekv"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 authors = ["hailizhang <zhanghighly@gmail.com>"]
+rust-version = "1.100.0"
+license = "MIT"
+description = "Memory-first linearizable distributed key-value database supporting OpenRaft Multi-Raft and Tellus 0-RTT Bodega Actor clusters"
+repository = "https://github.com/stillzhl/homekv"
+readme = "README.md"
+keywords = ["database", "key-value", "distributed-systems", "raft", "actor"]
+categories = ["database-implementations", "concurrency", "network-programming"]
+exclude = ["benches/results/**", "benchmarks/**", "symbolics/**", "specs/**", ".github/**"]
 
 [features]
 default = ["cluster-raft", "cluster-actor", "gossip"]
@@ -11,9 +19,9 @@ single-node = []
 # Traditional Raft consistency-core distributed mode (OpenRaft Multi-Raft + Placement).
 cluster-raft = ["dep:openraft"]
 # Actor-model distributed mode powered by tellus-rs (supervision, Host sharding, QUIC cluster).
-cluster-actor = ["dep:tellus"]
+cluster-actor = ["dep:tellus", "dep:md-5"]
 # Legacy advisory UDP gossip & consistent-hash utilities.
-gossip = ["dep:cool-id-generator"]
+gossip = ["dep:cool-id-generator", "dep:config", "dep:md-5"]
 
 [dependencies]
 tonic = "0.12.1"
@@ -24,7 +32,7 @@ serde_derive = "1.0.204"
 serde_json = "1.0"
 log = "0.4.22"
 simplelog = "0.12.2"
-config = "0.14.0"
+config = { version = "0.14.0", optional = true }
 clap = { version = "4.5.13", features = ["derive"] }
 atomic-counter = "1.0.1"
 tokio = { version = "1.41.1", features = [
@@ -40,7 +48,7 @@ tracing = "0.1"
 async-trait = "0.1"
 anyhow = "1.0.86"
 rand = { version = "0.8", features = ["small_rng"] }
-md-5 = "0.10.6"
+md-5 = { version = "0.10.6", optional = true }
 cool-id-generator = { version = "1.0.1", optional = true }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 openraft = { version = "=0.9.25", features = ["serde", "storage-v2"], optional = true }
@@ -52,6 +60,9 @@ tellus = { version = "0.6.0", default-features = false, features = [
     "serde",
     "test-util",
 ], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.192"
 
 [build-dependencies]
 tonic-build = "0.12.1"

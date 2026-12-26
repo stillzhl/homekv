@@ -21,7 +21,7 @@ pub trait HBSerializable: Sized {
 
 impl HBSerializable for u16 {
     fn serialize(&self, buf: &mut Vec<u8>) {
-        let _ = self.to_le_bytes().serialize(buf);
+        self.to_le_bytes().serialize(buf);
     }
 
     fn deserialize(buf: &mut &[u8]) -> anyhow::Result<Self> {
@@ -36,7 +36,7 @@ impl HBSerializable for u16 {
 
 impl HBSerializable for u64 {
     fn serialize(&self, buf: &mut Vec<u8>) {
-        let _ = self.to_le_bytes().serialize(buf);
+        self.to_le_bytes().serialize(buf);
     }
 
     fn deserialize(buf: &mut &[u8]) -> anyhow::Result<Self> {
@@ -112,14 +112,14 @@ impl HBSerializable for IpAddr {
 
 impl HBSerializable for String {
     fn serialize(&self, buf: &mut Vec<u8>) {
-        let _ = (self.len() as u16).serialize(buf);
+        (self.len() as u16).serialize(buf);
         buf.extend(self.as_bytes())
     }
 
     fn deserialize(buf: &mut &[u8]) -> anyhow::Result<Self> {
         let len: usize = u16::deserialize(buf)? as usize;
         let s = std::str::from_utf8(&buf[..len])?.to_string();
-        buf.consume(len as usize);
+        buf.consume(len);
         Ok(s)
     }
 
@@ -149,8 +149,8 @@ impl<const N: usize> HBSerializable for [u8; N] {
 
 impl HBSerializable for SocketAddr {
     fn serialize(&self, buf: &mut Vec<u8>) {
-        let _ = self.ip().serialize(buf);
-        let _ = self.port().serialize(buf);
+        self.ip().serialize(buf);
+        self.port().serialize(buf);
     }
 
     fn deserialize(buf: &mut &[u8]) -> anyhow::Result<Self> {
@@ -160,6 +160,6 @@ impl HBSerializable for SocketAddr {
     }
 
     fn serialized_len(&self) -> usize {
-        todo!()
+        self.ip().serialized_len() + self.port().serialized_len()
     }
 }

@@ -1,0 +1,158 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-package:
+    name: Verify version and package manifest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install protoc
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
+      - name: Read Cargo.toml version and validate tag
+        id: meta
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          echo "Cargo.toml version: ${VERSION}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            if [[ "${TAG_VERSION}" != "${VERSION}" ]]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${VERSION}"
+              exit 1
+            fi
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+      - name: Verify toolchain and package file list
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          cargo package --list --locked
+
+  build:
+    name: Build release (${{ matrix.name }})
+    needs: verify-package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: single-node
+            cargo_flags: --no-default-features
+            bin_flags: --bin homekv --bin hkvctl
+            bins: homekv hkvctl
+          - name: cluster-actor
+            cargo_flags: --no-default-features --features cluster-actor
+            bin_flags: --bin homekv --bin hkvctl --bin hkvsim
+            bins: homekv hkvctl hkvsim
+          - name: cluster-raft
+            cargo_flags: --no-default-features --features cluster-raft
+            bin_flags: --bin homekv --bin hkvctl --bin hkvsim --bin hkvwal
+            bins: homekv hkvctl hkvsim hkvwal
+          - name: combined
+            cargo_flags: --all-features
+            bin_flags: --bin homekv --bin hkvctl --bin hkvsim --bin hkvwal
+            bins: homekv hkvctl hkvsim hkvwal
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install protoc
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
+      - name: Build release binaries
+        run: |
+          set -euo pipefail
+          cargo build --release --locked ${{ matrix.cargo_flags }} ${{ matrix.bin_flags }}
+      - name: Smoke-check release binaries
+        run: |
+          set -euo pipefail
+          for bin in ${{ matrix.bins }}; do
+            echo "Smoke-checking ${bin} --help"
+            "./target/release/${bin}" --help > /dev/null
+          done
+      - name: Package archive and checksum
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.verify-package.outputs.version }}"
+          TARGET="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          STAGE_NAME="homekv-${VERSION}-${TARGET}-${{ matrix.name }}"
+          STAGE_DIR="dist/${STAGE_NAME}"
+          mkdir -p "${STAGE_DIR}"
+          for bin in ${{ matrix.bins }}; do
+            cp "target/release/${bin}" "${STAGE_DIR}/${bin}"
+          done
+          cp LICENSE README.md CHANGELOG.md "${STAGE_DIR}/"
+          mkdir -p artifacts
+          tar -C dist -czf "artifacts/${STAGE_NAME}.tar.gz" "${STAGE_NAME}"
+          (cd artifacts && sha256sum "${STAGE_NAME}.tar.gz" > "${STAGE_NAME}.tar.gz.sha256")
+          ls -lh artifacts/
+      - name: Upload release archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: homekv-release-${{ matrix.name }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: [verify-package, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download build archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Assemble and verify SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f ./*.sha256
+          LC_ALL=C sha256sum *.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" > /dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+          else
+            gh release create "${TAG}" release-assets/* \
+              --verify-tag \
+              --title "HomeKV ${TAG}" \
+              --generate-notes
+          fi

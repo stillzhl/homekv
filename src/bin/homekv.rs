@@ -1,15 +1,14 @@
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-#[cfg(any(
-    feature = "cluster-actor",
-    feature = "cluster-raft",
-    feature = "gossip"
-))]
 use std::time::Duration;
 
 use atomic_counter::{AtomicCounter, RelaxedCounter};
 use clap::{Parser, ValueEnum};
-use tokio::net::TcpListener;
+use simplelog::{ColorChoice, Config as LogConfig, LevelFilter, TermLogger, TerminalMode};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Semaphore};
 use tonic::transport::Server;
 use tonic::{Code, Request, Response, Status};
 
@@ -17,9 +16,9 @@ use homekv::cluster::ClusterBackendKind;
 #[cfg(feature = "cluster-actor")]
 use homekv::data_model::{DataCommand, DataResponse, DeleteCondition, SetCondition, TtlSpec};
 use homekv::data_plane::{CodecLimits, CodecLimitsV2};
-use homekv::data_plane_runtime::{serve_listener_v2, RuntimeLimits};
+use homekv::data_plane_runtime::{DataPlaneV2Metrics, DataPlaneV2MetricsSnapshot, RuntimeLimits};
 use homekv::single_node::{SingleNodeConfig, SingleNodeEngine};
-use homekv::storage::ShardStore;
+use homekv::storage::{ShardStore, ShardStoreMetrics};
 
 #[cfg(feature = "gossip")]
 use homekv::honey_bees::failure_detector::FailureDetectorConfig;
@@ -38,6 +37,70 @@ use homekv_service::*;
 
 mod homekv_service {
     tonic::include_proto!("homekv_service");
+}
+
+const HOMEKV_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_HTTP_HEADER_BYTES: usize = 8192;
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HTTP_CONNECTIONS: usize = 32;
+
+/// Fixed Prometheus sample-line counts per mode (no dynamic key/client/shard labels).
+/// Common (5) + DataPlaneV2 (24) + ShardStore (4) = 33.
+#[cfg(test)]
+const SINGLE_METRICS_SERIES_COUNT: usize = 33;
+/// Common (5) + DataPlaneV2 (24) + ActorCluster (24) + ActorWalStats (8) = 61.
+#[cfg(all(test, feature = "cluster-actor"))]
+const ACTOR_METRICS_SERIES_COUNT: usize = 61;
+/// Common (5) + DataPlaneV2 (24) + Raft shard/leader gauges (2) = 31.
+#[cfg(all(test, feature = "cluster-raft"))]
+const RAFT_METRICS_SERIES_COUNT: usize = 31;
+
+#[cfg(unix)]
+mod unix_signal {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+        // Async-signal-safe atomic flag only; no allocations, locks, or logging.
+        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    }
+
+    pub fn install_handlers() -> Result<(), std::io::Error> {
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handle_shutdown_signal as *const () as libc::sighandler_t;
+            sa.sa_flags = libc::SA_RESTART;
+            if libc::sigemptyset(&mut sa.sa_mask) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            for sig in [libc::SIGINT, libc::SIGTERM] {
+                if libc::sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn wait_for_shutdown_signal() {
+        while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod unix_signal {
+    pub fn install_handlers() -> Result<(), std::io::Error> {
+        Ok(())
+    }
+
+    pub async fn wait_for_shutdown_signal() {
+        std::future::pending::<()>().await;
+    }
 }
 
 #[derive(Debug)]
@@ -114,8 +177,8 @@ impl HomeKvService for HomeKvServer {
     ) -> std::result::Result<Response<GetResponse>, Status> {
         self.status.cmds_count.inc();
 
-        println!("Got a request: {:?}", request);
         let keys = request.into_inner().keys;
+        log::trace!("grpc request: cmd=get keys={}", keys.len());
         let records = match &self.backend {
             HomeKvBackend::Single(store) => {
                 let raw_keys: Vec<Vec<u8>> =
@@ -162,8 +225,8 @@ impl HomeKvService for HomeKvServer {
     ) -> std::result::Result<Response<SetResponse>, Status> {
         self.status.cmds_count.inc();
 
-        println!("Got a request: {:?}", request);
         let records = request.into_inner().records;
+        log::trace!("grpc request: cmd=set keys={}", records.len());
         match &self.backend {
             HomeKvBackend::Single(store) => {
                 let mutations = records
@@ -209,8 +272,8 @@ impl HomeKvService for HomeKvServer {
     ) -> std::result::Result<Response<DelResponse>, Status> {
         self.status.cmds_count.inc();
 
-        println!("Got a request: {:?}", request);
         let keys = request.into_inner().keys;
+        log::trace!("grpc request: cmd=del keys={}", keys.len());
         match &self.backend {
             HomeKvBackend::Single(store) => {
                 let raw_keys = keys.into_iter().map(String::into_bytes).collect();
@@ -240,19 +303,18 @@ impl HomeKvService for HomeKvServer {
         Ok(Response::new(DelResponse { succ: true }))
     }
 
-    #[allow(unused_variables)]
     async fn metrics(
         &self,
-        request: Request<()>,
+        _request: Request<()>,
     ) -> std::result::Result<Response<MetricsResponse>, Status> {
-        println!("Got a metrics request");
+        log::trace!("grpc request: cmd=metrics");
         let (keys_count, values_size_in_bytes) = match &self.backend {
             HomeKvBackend::Single(store) => {
                 let storage = store.metrics().await.map_err(|_| Self::storage_error())?;
                 (storage.key_count as u32, storage.logical_bytes as u64)
             }
             #[cfg(feature = "cluster-actor")]
-            HomeKvBackend::Actor(_node) => (0, 0),
+            HomeKvBackend::Actor(node) => (node.persisted_shards().len() as u32, 0),
         };
         Ok(Response::new(MetricsResponse {
             metrics: Some(Metrics {
@@ -261,6 +323,29 @@ impl HomeKvService for HomeKvServer {
                 cmds_count: self.status.cmds_count.get() as u64,
             }),
         }))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum LogLevelArg {
+    Off,
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+impl From<LogLevelArg> for LevelFilter {
+    fn from(level: LogLevelArg) -> Self {
+        match level {
+            LogLevelArg::Off => LevelFilter::Off,
+            LogLevelArg::Error => LevelFilter::Error,
+            LogLevelArg::Warn => LevelFilter::Warn,
+            LogLevelArg::Info => LevelFilter::Info,
+            LogLevelArg::Debug => LevelFilter::Debug,
+            LogLevelArg::Trace => LevelFilter::Trace,
+        }
     }
 }
 
@@ -310,6 +395,9 @@ struct Opt {
     /// Execution / distributed cluster mode (`single`, `actor`, or `raft`).
     #[arg(long = "cluster_mode", value_enum, default_value_t = ClusterModeArg::Single)]
     cluster_mode: ClusterModeArg,
+    /// Structured log level written to stderr (`off`, `error`, `warn`, `info`, `debug`, `trace`).
+    #[arg(long = "log_level", value_enum, default_value_t = LogLevelArg::Info)]
+    log_level: LogLevelArg,
     // Defines the server host
     #[arg(long = "host", default_value = "127.0.0.1")]
     host: String,
@@ -322,6 +410,12 @@ struct Opt {
     // Defines the compact data-plane port.
     #[arg(long = "compact_port", default_value = "20003")]
     compact_port: u32,
+    /// Bind host for the optional HTTP/1.1 observability server (`/healthz`, `/readyz`, `/metrics`).
+    #[arg(long = "metrics_host", default_value = "127.0.0.1")]
+    metrics_host: String,
+    /// Optional port for the HTTP/1.1 observability server (disabled when omitted; `0` binds an ephemeral port).
+    #[arg(long = "metrics_port")]
+    metrics_port: Option<u16>,
     #[arg(long = "compact_max_frame", default_value = "8388608")]
     compact_max_frame: usize,
     #[arg(long = "compact_max_key", default_value = "65536")]
@@ -379,14 +473,14 @@ struct Opt {
     /// Comma-separated seed QUIC addresses for `--cluster_mode actor`.
     #[arg(long = "actor_seeds", value_delimiter = ',')]
     actor_seeds: Vec<SocketAddr>,
-    /// Replication factor for `--cluster_mode actor`.
-    #[arg(long = "actor_rf", default_value = "1")]
-    actor_rf: usize,
+    /// Replication factor for `--cluster_mode actor` (defaults to `3` when `--actor_bind` is set, else `1`).
+    #[arg(long = "actor_rf")]
+    actor_rf: Option<usize>,
     /// Write consistency level for `--cluster_mode actor`.
-    #[arg(long = "actor_write_consistency", value_enum, default_value_t = ActorWriteConsistencyArg::One)]
+    #[arg(long = "actor_write_consistency", value_enum, default_value_t = ActorWriteConsistencyArg::Linearizable)]
     actor_write_consistency: ActorWriteConsistencyArg,
     /// Read consistency level for `--cluster_mode actor`.
-    #[arg(long = "actor_read_consistency", value_enum, default_value_t = ActorReadConsistencyArg::LocalOne)]
+    #[arg(long = "actor_read_consistency", value_enum, default_value_t = ActorReadConsistencyArg::Linearizable)]
     actor_read_consistency: ActorReadConsistencyArg,
     /// Backup read-lease scope for `--actor_read_consistency linearizable`.
     #[arg(long = "actor_read_lease_scope", value_enum, default_value_t = ActorReadLeaseScopeArg::AllReplicas)]
@@ -423,15 +517,77 @@ struct Opt {
     actor_tls_roots: Option<String>,
     #[arg(long = "actor_tls_server_name")]
     actor_tls_server_name: Option<String>,
-    /// Optional durable WAL + snapshot directory for `--cluster_mode actor` (`tellus::persistence`).
+    /// Durable WAL + snapshot directory for `--cluster_mode actor` (mutually exclusive with `--actor_ephemeral_memory`).
     #[arg(long = "actor_data_dir")]
     actor_data_dir: Option<String>,
+    /// Explicitly opt into non-durable in-memory persistence for `--cluster_mode actor`.
+    #[arg(long = "actor_ephemeral_memory", default_value_t = false)]
+    actor_ephemeral_memory: bool,
     /// Snapshot every N persisted WAL events per shard (`0` disables periodic snapshots).
     #[arg(long = "actor_snapshot_interval", default_value = "128")]
     actor_snapshot_interval: u64,
     /// Disable `fsync` on actor WAL/snapshot writes (local testing only).
     #[arg(long = "actor_no_fsync", default_value = "false")]
     actor_no_fsync: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ValidatedActorPersistence {
+    Disk(String),
+    EphemeralMemory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidatedActorCliOptions {
+    replication_factor: usize,
+    persistence: ValidatedActorPersistence,
+}
+
+fn validate_actor_cli_options(
+    actor_bind: Option<SocketAddr>,
+    actor_rf: Option<usize>,
+    actor_data_dir: Option<&str>,
+    actor_ephemeral_memory: bool,
+) -> Result<ValidatedActorCliOptions, String> {
+    let replication_factor = match actor_rf {
+        Some(0) => {
+            return Err("--actor_rf must be at least 1".to_string());
+        }
+        Some(rf) => rf,
+        None => {
+            if actor_bind.is_some() {
+                3
+            } else {
+                1
+            }
+        }
+    };
+
+    let persistence = match (actor_data_dir, actor_ephemeral_memory) {
+        (Some(dir), false) => {
+            if dir.trim().is_empty() {
+                return Err("--actor_data_dir must not be empty".to_string());
+            }
+            ValidatedActorPersistence::Disk(dir.to_string())
+        }
+        (None, true) => ValidatedActorPersistence::EphemeralMemory,
+        (None, false) => {
+            return Err(
+                "--cluster_mode actor requires either --actor_data_dir <DIR> or explicit --actor_ephemeral_memory"
+                    .to_string(),
+            );
+        }
+        (Some(_), true) => {
+            return Err(
+                "--actor_data_dir and --actor_ephemeral_memory are mutually exclusive".to_string(),
+            );
+        }
+    };
+
+    Ok(ValidatedActorCliOptions {
+        replication_factor,
+        persistence,
+    })
 }
 
 fn compact_limits(opt: &Opt) -> Result<(CodecLimitsV2, RuntimeLimits), Box<dyn std::error::Error>> {
@@ -459,6 +615,575 @@ fn compact_limits(opt: &Opt) -> Result<(CodecLimitsV2, RuntimeLimits), Box<dyn s
     }
     .validate()?;
     Ok((codec_limits, runtime_limits))
+}
+
+fn parse_metrics_addr(opt: &Opt) -> Result<Option<SocketAddr>, Box<dyn std::error::Error>> {
+    match opt.metrics_port {
+        Some(port) => Ok(Some(format!("{}:{}", opt.metrics_host, port).parse()?)),
+        None => Ok(None),
+    }
+}
+
+async fn bind_optional_metrics_listener(
+    addr: Option<SocketAddr>,
+) -> Result<Option<TcpListener>, Box<dyn std::error::Error>> {
+    match addr {
+        Some(addr) => Ok(Some(TcpListener::bind(addr).await?)),
+        None => Ok(None),
+    }
+}
+
+#[derive(Clone)]
+enum MetricsBackend {
+    Single(ShardStore),
+    #[cfg(feature = "cluster-actor")]
+    Actor(Arc<homekv::cluster::actor::ActorClusterNode>),
+    #[cfg(feature = "cluster-raft")]
+    Raft {
+        node: Arc<homekv::placement_node::PlacementNode>,
+        shards: Vec<u16>,
+    },
+}
+
+#[derive(Clone)]
+struct MetricsState {
+    mode: &'static str,
+    draining: Arc<AtomicBool>,
+    grpc_cmds_count: Arc<RelaxedCounter>,
+    dp_metrics: Arc<DataPlaneV2Metrics>,
+    backend: MetricsBackend,
+}
+
+impl MetricsState {
+    async fn is_ready(&self) -> bool {
+        if self.draining.load(Ordering::Acquire) {
+            return false;
+        }
+        match &self.backend {
+            MetricsBackend::Single(_) => true,
+            #[cfg(feature = "cluster-actor")]
+            MetricsBackend::Actor(_) => true,
+            #[cfg(feature = "cluster-raft")]
+            MetricsBackend::Raft { node, .. } => node.committed_state().await.is_ok(),
+        }
+    }
+
+    async fn render_metrics(&self) -> String {
+        let ready = self.is_ready().await;
+        let draining = self.draining.load(Ordering::Acquire);
+        let grpc_cmds = self.grpc_cmds_count.get() as u64;
+        let dp_snapshot = self.dp_metrics.snapshot();
+
+        let mut out = String::with_capacity(4096);
+        append_common_and_dp_metrics(
+            &mut out,
+            self.mode,
+            ready,
+            draining,
+            grpc_cmds,
+            &dp_snapshot,
+        );
+
+        match &self.backend {
+            MetricsBackend::Single(store) => {
+                let storage = store.metrics().await.unwrap_or(ShardStoreMetrics {
+                    key_count: 0,
+                    logical_bytes: 0,
+                    applied_mutations: 0,
+                    overload_rejections: 0,
+                });
+                append_single_metrics(&mut out, &storage);
+            }
+            #[cfg(feature = "cluster-actor")]
+            MetricsBackend::Actor(node) => {
+                let actor = node.metrics();
+                let wal = node.wal_stats().unwrap_or_default();
+                append_actor_metrics(&mut out, &actor, &wal);
+            }
+            #[cfg(feature = "cluster-raft")]
+            MetricsBackend::Raft { node, shards } => {
+                let hosted_shards = shards.len() as u64;
+                let leader_shards = shards
+                    .iter()
+                    .filter(|&&shard_id| node.group_leader(shard_id).is_some())
+                    .count() as u64;
+                append_raft_metrics(&mut out, hosted_shards, leader_shards);
+            }
+        }
+
+        out
+    }
+}
+
+fn append_metric(out: &mut String, name: &str, help: &str, metric_type: &str, value: u64) {
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {metric_type}");
+    let _ = writeln!(out, "{name} {value}");
+}
+
+fn append_common_and_dp_metrics(
+    out: &mut String,
+    mode: &str,
+    ready: bool,
+    draining: bool,
+    grpc_cmds: u64,
+    dp_snapshot: &DataPlaneV2MetricsSnapshot,
+) {
+    use std::fmt::Write as _;
+
+    let _ = writeln!(
+        out,
+        "# HELP homekv_build_info Static build metadata for this HomeKV server process."
+    );
+    let _ = writeln!(out, "# TYPE homekv_build_info gauge");
+    let _ = writeln!(
+        out,
+        "homekv_build_info{{version=\"{HOMEKV_VERSION}\",mode=\"{mode}\"}} 1"
+    );
+    append_metric(
+        out,
+        "homekv_up",
+        "Whether the HomeKV process is alive.",
+        "gauge",
+        1,
+    );
+    append_metric(
+        out,
+        "homekv_ready",
+        "Whether the HomeKV server is ready to serve traffic.",
+        "gauge",
+        u64::from(ready),
+    );
+    append_metric(
+        out,
+        "homekv_draining",
+        "Whether the HomeKV server is draining for shutdown.",
+        "gauge",
+        u64::from(draining),
+    );
+    append_metric(
+        out,
+        "homekv_grpc_commands_total",
+        "Total legacy gRPC commands received.",
+        "counter",
+        grpc_cmds,
+    );
+
+    for (name, value) in dp_snapshot.series() {
+        let metric_type = match name {
+            "active_connections"
+            | "peak_connections"
+            | "in_flight_requests"
+            | "peak_in_flight_requests" => "gauge",
+            _ => "counter",
+        };
+        let full_name = format!("homekv_dp_v2_{name}");
+        let _ = writeln!(
+            out,
+            "# HELP {full_name} Compact Data Plane v2 runtime metric `{name}`."
+        );
+        let _ = writeln!(out, "# TYPE {full_name} {metric_type}");
+        let _ = writeln!(out, "{full_name} {value}");
+    }
+}
+
+fn append_single_metrics(out: &mut String, storage: &ShardStoreMetrics) {
+    append_metric(
+        out,
+        "homekv_storage_keys",
+        "Current key count across local shards.",
+        "gauge",
+        storage.key_count as u64,
+    );
+    append_metric(
+        out,
+        "homekv_storage_logical_bytes",
+        "Current logical bytes across local shards.",
+        "gauge",
+        storage.logical_bytes as u64,
+    );
+    append_metric(
+        out,
+        "homekv_storage_applied_mutations_total",
+        "Total mutations applied to local shards.",
+        "counter",
+        storage.applied_mutations,
+    );
+    append_metric(
+        out,
+        "homekv_storage_overload_rejections_total",
+        "Total requests rejected due to shard overload.",
+        "counter",
+        storage.overload_rejections,
+    );
+}
+
+#[cfg(feature = "cluster-actor")]
+fn append_actor_metrics(
+    out: &mut String,
+    actor: &homekv::cluster::actor::ActorClusterMetricsSnapshot,
+    wal: &homekv::cluster::actor::ActorWalStatsSnapshot,
+) {
+    use std::fmt::Write as _;
+
+    for (name, value) in actor.series() {
+        let full_name = format!("homekv_actor_{name}");
+        let _ = writeln!(out, "# HELP {full_name} Actor cluster metric `{name}`.");
+        let _ = writeln!(out, "# TYPE {full_name} counter");
+        let _ = writeln!(out, "{full_name} {value}");
+    }
+
+    append_metric(
+        out,
+        "homekv_actor_wal_streams",
+        "Active persisted shard WAL streams.",
+        "gauge",
+        wal.streams_count as u64,
+    );
+    append_metric(
+        out,
+        "homekv_actor_wal_appends_total",
+        "Total actor WAL append batches.",
+        "counter",
+        wal.wal_appends,
+    );
+    append_metric(
+        out,
+        "homekv_actor_wal_events_appended_total",
+        "Total actor WAL events appended.",
+        "counter",
+        wal.wal_events_appended,
+    );
+    append_metric(
+        out,
+        "homekv_actor_wal_conflicts_total",
+        "Total actor WAL sequence conflicts.",
+        "counter",
+        wal.wal_conflicts,
+    );
+    append_metric(
+        out,
+        "homekv_actor_wal_snapshots_saved_total",
+        "Total actor shard snapshots saved.",
+        "counter",
+        wal.snapshots_saved,
+    );
+    append_metric(
+        out,
+        "homekv_actor_wal_snapshots_loaded_total",
+        "Total actor shard snapshots loaded.",
+        "counter",
+        wal.snapshots_loaded,
+    );
+    append_metric(
+        out,
+        "homekv_actor_wal_torn_tails_truncated_total",
+        "Total torn actor WAL tails truncated during recovery.",
+        "counter",
+        wal.torn_tails_truncated,
+    );
+    append_metric(
+        out,
+        "homekv_actor_wal_orphan_tmps_removed_total",
+        "Total orphan temporary WAL/snapshot files removed during recovery.",
+        "counter",
+        wal.orphan_tmps_removed,
+    );
+}
+
+#[cfg(feature = "cluster-raft")]
+fn append_raft_metrics(out: &mut String, hosted_shards: u64, leader_shards: u64) {
+    append_metric(
+        out,
+        "homekv_raft_hosted_shards",
+        "Total Raft shard groups hosted by this placement node.",
+        "gauge",
+        hosted_shards,
+    );
+    append_metric(
+        out,
+        "homekv_raft_leader_shards",
+        "Total hosted Raft shard groups currently reporting a leader.",
+        "gauge",
+        leader_shards,
+    );
+}
+
+struct MetricsServerHandle {
+    local_addr: SocketAddr,
+    shutdown_tx: watch::Sender<bool>,
+    semaphore: Arc<Semaphore>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MetricsServerHandle {
+    fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.task.await;
+        // Wait for any in-flight handler tasks (bounded by HTTP_IO_TIMEOUT) to release their
+        // permit and drop cloned backend Arcs (such as PlacementNode) before teardown continues.
+        let _ = tokio::time::timeout(
+            HTTP_IO_TIMEOUT,
+            self.semaphore.acquire_many(MAX_HTTP_CONNECTIONS as u32),
+        )
+        .await;
+    }
+}
+
+fn spawn_metrics_server(
+    listener: TcpListener,
+    state: MetricsState,
+) -> Result<MetricsServerHandle, std::io::Error> {
+    let local_addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let semaphore = Arc::new(Semaphore::new(MAX_HTTP_CONNECTIONS));
+    let accept_semaphore = semaphore.clone();
+
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _peer)) => {
+                            let Ok(permit) = accept_semaphore.clone().try_acquire_owned() else {
+                                drop(stream);
+                                continue;
+                            };
+                            let conn_state = state.clone();
+                            tokio::spawn(async move {
+                                let _ = handle_http_connection(stream, &conn_state).await;
+                                drop(conn_state);
+                                drop(permit);
+                            });
+                        }
+                        Err(err) => {
+                            log::warn!("metrics listener accept error: {err}");
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(MetricsServerHandle {
+        local_addr,
+        shutdown_tx,
+        semaphore,
+        task,
+    })
+}
+
+enum HttpHeadResult {
+    Closed,
+    HeaderTooLarge,
+    Complete(Vec<u8>),
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+}
+
+async fn read_http_request_head(stream: &mut TcpStream) -> Result<HttpHeadResult, std::io::Error> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            return Ok(HttpHeadResult::HeaderTooLarge);
+        }
+        let to_read = remaining.min(chunk.len());
+        let n = stream.read(&mut chunk[..to_read]).await?;
+        if n == 0 {
+            return Ok(HttpHeadResult::Closed);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(end) = find_header_end(&buf) {
+            return Ok(HttpHeadResult::Complete(buf[..end].to_vec()));
+        }
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return Ok(HttpHeadResult::HeaderTooLarge);
+        }
+    }
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    extra_header: Option<&str>,
+    body: &str,
+) -> Result<(), std::io::Error> {
+    let extra = extra_header.unwrap_or("");
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra}Connection: close\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    tokio::time::timeout(HTTP_IO_TIMEOUT, async {
+        stream.write_all(header.as_bytes()).await?;
+        stream.write_all(body.as_bytes()).await?;
+        stream.flush().await?;
+        let _ = stream.shutdown().await;
+        Ok(())
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "http write timeout"))?
+}
+
+async fn drain_bounded_after_close(stream: &mut TcpStream) {
+    // Consume a small bounded tail after half-close so Linux does not reset the socket
+    // with unread client bytes before the client finishes reading our 431 response.
+    let mut sink = [0u8; 4096];
+    let _ = tokio::time::timeout(Duration::from_millis(50), async {
+        for _ in 0..16 {
+            match stream.read(&mut sink).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => continue,
+            }
+        }
+    })
+    .await;
+}
+
+async fn handle_http_connection(
+    mut stream: TcpStream,
+    state: &MetricsState,
+) -> Result<(), std::io::Error> {
+    let head =
+        match tokio::time::timeout(HTTP_IO_TIMEOUT, read_http_request_head(&mut stream)).await {
+            Ok(Ok(head)) => head,
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                return write_http_response(
+                    &mut stream,
+                    "408 Request Timeout",
+                    "text/plain; charset=utf-8",
+                    None,
+                    "request timeout\n",
+                )
+                .await;
+            }
+        };
+
+    let raw_head = match head {
+        HttpHeadResult::Closed => return Ok(()),
+        HttpHeadResult::HeaderTooLarge => {
+            let res = write_http_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "text/plain; charset=utf-8",
+                None,
+                "request header fields too large\n",
+            )
+            .await;
+            drain_bounded_after_close(&mut stream).await;
+            return res;
+        }
+        HttpHeadResult::Complete(bytes) => bytes,
+    };
+
+    let Ok(head_str) = std::str::from_utf8(&raw_head) else {
+        return write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            None,
+            "bad request\n",
+        )
+        .await;
+    };
+
+    let request_line = head_str.lines().next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(target), Some(_version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            None,
+            "bad request\n",
+        )
+        .await;
+    };
+
+    if method != "GET" {
+        return write_http_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            "text/plain; charset=utf-8",
+            Some("Allow: GET\r\n"),
+            "method not allowed\n",
+        )
+        .await;
+    }
+
+    let path = target.split_once('?').map_or(target, |(p, _)| p);
+    match path {
+        "/healthz" => {
+            let body = format!(
+                "{{\"status\":\"ok\",\"mode\":\"{}\",\"version\":\"{HOMEKV_VERSION}\"}}",
+                state.mode
+            );
+            write_http_response(&mut stream, "200 OK", "application/json", None, &body).await
+        }
+        "/readyz" => {
+            if state.is_ready().await {
+                let body = format!(
+                    "{{\"status\":\"ready\",\"mode\":\"{}\",\"version\":\"{HOMEKV_VERSION}\"}}",
+                    state.mode
+                );
+                write_http_response(&mut stream, "200 OK", "application/json", None, &body).await
+            } else {
+                let body = format!(
+                    "{{\"status\":\"not_ready\",\"mode\":\"{}\",\"version\":\"{HOMEKV_VERSION}\"}}",
+                    state.mode
+                );
+                write_http_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "application/json",
+                    None,
+                    &body,
+                )
+                .await
+            }
+        }
+        "/metrics" => {
+            let body = state.render_metrics().await;
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                None,
+                &body,
+            )
+            .await
+        }
+        _ => {
+            write_http_response(
+                &mut stream,
+                "404 Not Found",
+                "text/plain; charset=utf-8",
+                None,
+                "not found\n",
+            )
+            .await
+        }
+    }
 }
 
 #[cfg(any(feature = "cluster-raft", feature = "cluster-actor"))]
@@ -517,26 +1242,84 @@ fn parse_node_ids(spec: &str) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
 
 #[cfg(feature = "cluster-raft")]
 async fn run_placement(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
+    use homekv::data_model::SystemClock;
     use homekv::placement_node::{PlacementNode, PlacementNodeConfig};
+    use std::collections::BTreeMap;
 
     let cluster_id = parse_cluster_id(&opt.placement_cluster_id, "placement_cluster_id")?;
     let node_ids = parse_node_ids(&opt.placement_node_ids)?;
+    let shards = parse_shards(&opt.placement_shards)?;
+    let compact_addr: SocketAddr = format!("{}:{}", opt.compact_host, opt.compact_port).parse()?;
+    let (codec_limits, runtime_limits) = compact_limits(&opt)?;
+    let metrics_addr = parse_metrics_addr(&opt)?;
+
     let config = PlacementNodeConfig {
         node_ids: node_ids.clone(),
         catalog_voters: [node_ids[0], node_ids[1], node_ids[2]],
         data_dir: opt.placement_data_dir.into(),
         cluster_id,
-        shards: parse_shards(&opt.placement_shards)?,
+        shards: shards.clone(),
         drive_interval: Duration::from_millis(opt.placement_drive_interval_ms),
         reconcile_interval: Duration::from_millis(opt.placement_reconcile_interval_ms),
         ..PlacementNodeConfig::default()
     };
     config.validate()?;
 
-    let node = PlacementNode::start(config).await?;
-    eprintln!("homekv placement node (cluster-raft) running; press Ctrl-C to stop");
-    std::future::pending::<()>().await;
-    node.shutdown();
+    let compact_listener = TcpListener::bind(compact_addr).await?;
+    let advertised_compact_addr = compact_listener.local_addr()?.to_string();
+    let metrics_listener = bind_optional_metrics_listener(metrics_addr).await?;
+    // Map every locally hosted node identity to the single process compact endpoint.
+    let data_endpoints: BTreeMap<u64, String> = node_ids
+        .iter()
+        .map(|id| (*id, advertised_compact_addr.clone()))
+        .collect();
+
+    let node = Arc::new(PlacementNode::start(config).await?);
+    let compact_handle = node.serve_data_plane_v2_listener(
+        node_ids[0],
+        compact_listener,
+        data_endpoints,
+        codec_limits,
+        runtime_limits,
+        opt.compact_max_in_flight,
+        Arc::new(SystemClock),
+    )?;
+    let dp_metrics = compact_handle.metrics().clone();
+
+    let draining = Arc::new(AtomicBool::new(false));
+    let metrics_state = MetricsState {
+        mode: "raft",
+        draining: draining.clone(),
+        grpc_cmds_count: Arc::new(RelaxedCounter::new(0)),
+        dp_metrics,
+        backend: MetricsBackend::Raft {
+            node: node.clone(),
+            shards,
+        },
+    };
+    let metrics_handle = metrics_listener
+        .map(|listener| spawn_metrics_server(listener, metrics_state))
+        .transpose()?;
+
+    log::info!(
+        "homekv placement node (cluster-raft) running: compact={} metrics={:?}",
+        compact_handle.local_addr(),
+        metrics_handle.as_ref().map(MetricsServerHandle::local_addr),
+    );
+
+    unix_signal::wait_for_shutdown_signal().await;
+    draining.store(true, Ordering::Release);
+    log::info!("shutdown signal received; draining homekv (raft mode)");
+
+    if let Some(handle) = metrics_handle {
+        handle.shutdown().await;
+    }
+    compact_handle.shutdown().await;
+    if let Ok(node) = Arc::try_unwrap(node) {
+        node.shutdown();
+    } else {
+        log::warn!("placement node still referenced during shutdown; skipping explicit shutdown");
+    }
     Ok(())
 }
 
@@ -559,9 +1342,17 @@ async fn run_actor(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
     use std::num::{NonZeroU64, NonZeroUsize};
     use tellus::cluster::transport::QuicConfig;
 
+    let validated = validate_actor_cli_options(
+        opt.actor_bind,
+        opt.actor_rf,
+        opt.actor_data_dir.as_deref(),
+        opt.actor_ephemeral_memory,
+    )?;
+
     let server_addr: SocketAddr = format!("{}:{}", opt.host, opt.port).parse()?;
     let compact_addr: SocketAddr = format!("{}:{}", opt.compact_host, opt.compact_port).parse()?;
     let (codec_limits, runtime_limits) = compact_limits(&opt)?;
+    let metrics_addr = parse_metrics_addr(&opt)?;
     let cluster_id = parse_cluster_id(&opt.actor_cluster_id, "actor_cluster_id")?;
 
     let remoting = if let Some(bind_addr) = opt.actor_bind {
@@ -646,15 +1437,16 @@ async fn run_actor(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
 
     let compact_listener = TcpListener::bind(compact_addr).await?;
     let advertised_compact_addr = compact_listener.local_addr()?;
+    let metrics_listener = bind_optional_metrics_listener(metrics_addr).await?;
 
     let snapshot_every_n_events = NonZeroU64::new(opt.actor_snapshot_interval);
-    let persistence = match opt.actor_data_dir {
-        Some(dir) => ActorPersistenceConfig::Disk(
+    let persistence = match validated.persistence {
+        ValidatedActorPersistence::Disk(dir) => ActorPersistenceConfig::Disk(
             ActorWalConfig::new(dir)
                 .with_fsync(!opt.actor_no_fsync)
                 .with_snapshot_every_n_events(snapshot_every_n_events),
         ),
-        None => ActorPersistenceConfig::Memory {
+        ValidatedActorPersistence::EphemeralMemory => ActorPersistenceConfig::Memory {
             snapshot_every_n_events,
         },
     };
@@ -665,7 +1457,7 @@ async fn run_actor(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
         data_endpoint: advertised_compact_addr.to_string(),
         location,
         replication: ReplicationConfig {
-            replication_factor: opt.actor_rf,
+            replication_factor: validated.replication_factor,
             spread_policy: ReplicaSpreadPolicy::RegionAndZoneSpread,
             write_consistency,
             read_consistency,
@@ -678,13 +1470,44 @@ async fn run_actor(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
     let node = Arc::new(ActorClusterNode::start(actor_cfg).await?);
     let compact_handle =
         node.serve_data_plane_v2_listener(compact_listener, codec_limits, runtime_limits)?;
+    let dp_metrics = compact_handle.metrics().clone();
 
     let homekv = HomeKvServer::with_actor_node(node.clone());
+    let grpc_cmds_count = homekv.status.cmds_count.clone();
+    let draining = Arc::new(AtomicBool::new(false));
+    let metrics_state = MetricsState {
+        mode: "actor",
+        draining: draining.clone(),
+        grpc_cmds_count,
+        dp_metrics,
+        backend: MetricsBackend::Actor(node.clone()),
+    };
+    let metrics_handle = metrics_listener
+        .map(|listener| spawn_metrics_server(listener, metrics_state))
+        .transpose()?;
+
+    log::info!(
+        "homekv actor node running: grpc={server_addr} compact={} rf={} metrics={:?}",
+        compact_handle.local_addr(),
+        validated.replication_factor,
+        metrics_handle.as_ref().map(MetricsServerHandle::local_addr),
+    );
+
+    let shutdown_draining = draining.clone();
+    let shutdown_fut = async move {
+        unix_signal::wait_for_shutdown_signal().await;
+        shutdown_draining.store(true, Ordering::Release);
+        log::info!("shutdown signal received; draining homekv (actor mode)");
+    };
     let grpc_result = Server::builder()
         .add_service(HomeKvServiceServer::new(homekv))
-        .serve(server_addr)
+        .serve_with_shutdown(server_addr, shutdown_fut)
         .await;
 
+    draining.store(true, Ordering::Release);
+    if let Some(handle) = metrics_handle {
+        handle.shutdown().await;
+    }
     compact_handle.shutdown().await;
     let shutdown_result = node.shutdown().await;
 
@@ -702,6 +1525,7 @@ async fn run_single(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
     let server_addr: SocketAddr = format!("{}:{}", opt.host, opt.port).parse()?;
     let compact_addr: SocketAddr = format!("{}:{}", opt.compact_host, opt.compact_port).parse()?;
     let (codec_limits, runtime_limits) = compact_limits(&opt)?;
+    let metrics_addr = parse_metrics_addr(&opt)?;
 
     #[cfg(feature = "gossip")]
     let honey_bees = {
@@ -722,32 +1546,57 @@ async fn run_single(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
 
     let compact_listener = TcpListener::bind(compact_addr).await?;
     let advertised_compact_addr = compact_listener.local_addr()?;
+    let metrics_listener = bind_optional_metrics_listener(metrics_addr).await?;
+
     let engine = SingleNodeEngine::start(SingleNodeConfig {
         data_endpoint: advertised_compact_addr.to_string(),
         ..SingleNodeConfig::default()
     });
     let store = engine.store().clone();
+    let compact_handle =
+        engine.serve_data_plane_v2_listener(compact_listener, codec_limits, runtime_limits)?;
+    let dp_metrics = compact_handle.metrics().clone();
 
     #[cfg(feature = "gossip")]
     let homekv = HomeKvServer::with_store_and_honey_bees(store.clone(), honey_bees);
     #[cfg(not(feature = "gossip"))]
     let homekv = HomeKvServer::with_store(store.clone());
+    let grpc_cmds_count = homekv.status.cmds_count.clone();
 
-    let compact_handler = engine.handler().clone();
-    let compact_task = tokio::spawn(serve_listener_v2(
-        compact_listener,
-        compact_handler,
-        codec_limits,
-        runtime_limits,
-    ));
+    let draining = Arc::new(AtomicBool::new(false));
+    let metrics_state = MetricsState {
+        mode: "single",
+        draining: draining.clone(),
+        grpc_cmds_count,
+        dp_metrics,
+        backend: MetricsBackend::Single(store),
+    };
+    let metrics_handle = metrics_listener
+        .map(|listener| spawn_metrics_server(listener, metrics_state))
+        .transpose()?;
 
+    log::info!(
+        "homekv single node running: grpc={server_addr} compact={} metrics={:?}",
+        compact_handle.local_addr(),
+        metrics_handle.as_ref().map(MetricsServerHandle::local_addr),
+    );
+
+    let shutdown_draining = draining.clone();
+    let shutdown_fut = async move {
+        unix_signal::wait_for_shutdown_signal().await;
+        shutdown_draining.store(true, Ordering::Release);
+        log::info!("shutdown signal received; draining homekv (single mode)");
+    };
     let grpc_result = Server::builder()
         .add_service(HomeKvServiceServer::new(homekv))
-        .serve(server_addr)
+        .serve_with_shutdown(server_addr, shutdown_fut)
         .await;
 
-    compact_task.abort();
-    let _ = compact_task.await;
+    draining.store(true, Ordering::Release);
+    if let Some(handle) = metrics_handle {
+        handle.shutdown().await;
+    }
+    compact_handle.shutdown().await;
     let shutdown_result = engine.shutdown().await;
 
     grpc_result?;
@@ -758,6 +1607,15 @@ async fn run_single(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opt = Opt::parse();
+    let _ = TermLogger::init(
+        opt.log_level.into(),
+        LogConfig::default(),
+        TerminalMode::Stderr,
+        ColorChoice::Auto,
+    );
+    if let Err(err) = unix_signal::install_handlers() {
+        log::warn!("failed to install SIGINT/SIGTERM handlers: {err}");
+    }
     let _compiled = ClusterBackendKind::compiled_backends();
 
     if opt.placement || opt.cluster_mode == ClusterModeArg::Raft {
@@ -778,6 +1636,37 @@ mod tests {
     use homekv::data_plane_adapter::ShardRequestHandler;
     use homekv::data_plane_runtime::RequestHandler;
     use homekv::storage::shard_for_key;
+
+    fn count_prometheus_series(body: &str) -> usize {
+        body.lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .count()
+    }
+
+    async fn send_raw_http(addr: SocketAddr, req: &[u8]) -> String {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        String::from_utf8(resp).unwrap()
+    }
+
+    async fn spawn_test_single_metrics_server() -> (MetricsServerHandle, Arc<AtomicBool>, ShardStore)
+    {
+        let store = ShardStore::spawn(8);
+        let draining = Arc::new(AtomicBool::new(false));
+        let state = MetricsState {
+            mode: "single",
+            draining: draining.clone(),
+            grpc_cmds_count: Arc::new(RelaxedCounter::new(0)),
+            dp_metrics: Arc::new(DataPlaneV2Metrics::default()),
+            backend: MetricsBackend::Single(store.clone()),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let handle = spawn_metrics_server(listener, state).unwrap();
+        (handle, draining, store)
+    }
 
     #[tokio::test]
     async fn grpc_and_compact_handlers_share_one_shard_store() {
@@ -818,5 +1707,195 @@ mod tests {
             response_queue_capacity: 5,
         };
         assert!(limits.validate().is_err());
+    }
+
+    #[test]
+    fn actor_cli_defaults_are_fail_closed_and_hkvmem_compatible() {
+        let actor_opt = Opt::try_parse_from(["homekv", "--cluster_mode", "actor"]).unwrap();
+        assert_eq!(
+            actor_opt.actor_write_consistency,
+            ActorWriteConsistencyArg::Linearizable
+        );
+        assert_eq!(
+            actor_opt.actor_read_consistency,
+            ActorReadConsistencyArg::Linearizable
+        );
+        assert_eq!(actor_opt.actor_rf, None);
+        assert!(!actor_opt.actor_ephemeral_memory);
+        assert_eq!(actor_opt.log_level, LogLevelArg::Info);
+        assert_eq!(actor_opt.metrics_host, "127.0.0.1");
+        assert_eq!(actor_opt.metrics_port, None);
+
+        let hkvmem_opt = Opt::try_parse_from([
+            "homekv",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "20001",
+            "--public_host",
+            "127.0.0.1",
+            "--gossip_port",
+            "20002",
+        ])
+        .unwrap();
+        assert_eq!(hkvmem_opt.cluster_mode, ClusterModeArg::Single);
+        assert_eq!(hkvmem_opt.metrics_port, None);
+    }
+
+    #[test]
+    fn validate_actor_cli_options_enforces_xor_and_rf_defaults() {
+        let bind: SocketAddr = "127.0.0.1:21001".parse().unwrap();
+
+        // Missing both persistence options -> rejected.
+        assert!(validate_actor_cli_options(None, None, None, false).is_err());
+        // Both persistence options set -> rejected.
+        assert!(validate_actor_cli_options(None, None, Some("/tmp/wal"), true).is_err());
+        // Empty data dir -> rejected.
+        assert!(validate_actor_cli_options(None, None, Some("   "), false).is_err());
+        // Zero RF -> rejected.
+        assert!(validate_actor_cli_options(None, Some(0), None, true).is_err());
+        assert!(validate_actor_cli_options(Some(bind), Some(0), Some("/tmp/wal"), false).is_err());
+
+        // Data dir only, un-remoted -> RF defaults to 1.
+        let disk_local = validate_actor_cli_options(None, None, Some("/tmp/wal"), false).unwrap();
+        assert_eq!(disk_local.replication_factor, 1);
+        assert_eq!(
+            disk_local.persistence,
+            ValidatedActorPersistence::Disk("/tmp/wal".to_string())
+        );
+
+        // Ephemeral only, remoted -> RF defaults to 3.
+        let mem_remote = validate_actor_cli_options(Some(bind), None, None, true).unwrap();
+        assert_eq!(mem_remote.replication_factor, 3);
+        assert_eq!(
+            mem_remote.persistence,
+            ValidatedActorPersistence::EphemeralMemory
+        );
+
+        // Explicit RF overrides default.
+        let explicit_rf = validate_actor_cli_options(Some(bind), Some(5), None, true).unwrap();
+        assert_eq!(explicit_rf.replication_factor, 5);
+    }
+
+    #[tokio::test]
+    async fn observability_http_routes_and_bounds() {
+        let (handle, draining, store) = spawn_test_single_metrics_server().await;
+        let addr = handle.local_addr();
+
+        // /healthz -> 200 JSON
+        let resp = send_raw_http(addr, b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.contains("Content-Type: application/json\r\n"));
+        assert!(resp.contains("Connection: close\r\n"));
+        assert!(resp.ends_with(&format!(
+            "{{\"status\":\"ok\",\"mode\":\"single\",\"version\":\"{HOMEKV_VERSION}\"}}"
+        )));
+
+        // /healthz with query string -> 200
+        let resp = send_raw_http(
+            addr,
+            b"GET /healthz?check=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+
+        // /readyz ready -> 200 JSON
+        let resp = send_raw_http(addr, b"GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.contains("\"status\":\"ready\""));
+
+        // /metrics before churn -> 200 Prometheus 0.0.4 with fixed cardinality
+        let before = send_raw_http(addr, b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(before.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(before.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"));
+        let (_, before_body) = before.split_once("\r\n\r\n").unwrap();
+        let before_count = count_prometheus_series(before_body);
+        assert_eq!(before_count, SINGLE_METRICS_SERIES_COUNT);
+        assert!(before_body.contains("homekv_build_info{version=\"0.4.0\",mode=\"single\"} 1"));
+        assert!(before_body.contains("homekv_grpc_commands_total 0"));
+        assert!(before_body.contains("homekv_dp_v2_v2_data_completed 0"));
+        assert!(before_body.contains("homekv_storage_keys 0"));
+
+        // Mutate multiple keys; cardinality must remain identical.
+        let mutations = (0..16)
+            .map(|i| (format!("churn-key-{i}").into_bytes(), Some(vec![b'x'; 32])))
+            .collect();
+        store.set_many(mutations).await.unwrap();
+        let after = send_raw_http(addr, b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        let (_, after_body) = after.split_once("\r\n\r\n").unwrap();
+        assert_eq!(count_prometheus_series(after_body), before_count);
+        assert!(after_body.contains("homekv_storage_keys 16"));
+
+        // Flip draining -> /readyz returns 503 while /healthz stays 200.
+        draining.store(true, Ordering::Release);
+        let ready_draining =
+            send_raw_http(addr, b"GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(ready_draining.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(ready_draining.contains("\"status\":\"not_ready\""));
+        let health_draining =
+            send_raw_http(addr, b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(health_draining.starts_with("HTTP/1.1 200 OK\r\n"));
+
+        // Unknown path -> 404
+        let resp = send_raw_http(addr, b"GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+        // Non-GET -> 405
+        let resp = send_raw_http(addr, b"POST /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+        assert!(resp.contains("Allow: GET\r\n"));
+
+        // Exact 8192-byte header -> 200 OK
+        let prefix = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: ";
+        let exact_pad = MAX_HTTP_HEADER_BYTES - prefix.len() - 4;
+        let exact_req = format!("{prefix}{}\r\n\r\n", "a".repeat(exact_pad));
+        assert_eq!(exact_req.len(), MAX_HTTP_HEADER_BYTES);
+        let resp = send_raw_http(addr, exact_req.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+
+        // Oversized header (> 8192 bytes) -> 431
+        let over_req = format!("{prefix}{}\r\n\r\n", "a".repeat(exact_pad + 1));
+        assert_eq!(over_req.len(), MAX_HTTP_HEADER_BYTES + 1);
+        let resp = send_raw_http(addr, over_req.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"));
+
+        handle.shutdown().await;
+        store.shutdown().await.unwrap();
+    }
+
+    #[cfg(feature = "cluster-actor")]
+    #[test]
+    fn actor_metrics_series_count_is_fixed_at_61() {
+        let mut out = String::new();
+        append_common_and_dp_metrics(
+            &mut out,
+            "actor",
+            true,
+            false,
+            0,
+            &DataPlaneV2MetricsSnapshot::default(),
+        );
+        append_actor_metrics(
+            &mut out,
+            &homekv::cluster::actor::ActorClusterMetricsSnapshot::default(),
+            &homekv::cluster::actor::ActorWalStatsSnapshot::default(),
+        );
+        assert_eq!(count_prometheus_series(&out), ACTOR_METRICS_SERIES_COUNT);
+    }
+
+    #[cfg(feature = "cluster-raft")]
+    #[test]
+    fn raft_metrics_series_count_is_fixed_at_31() {
+        let mut out = String::new();
+        append_common_and_dp_metrics(
+            &mut out,
+            "raft",
+            true,
+            false,
+            0,
+            &DataPlaneV2MetricsSnapshot::default(),
+        );
+        append_raft_metrics(&mut out, 4, 3);
+        assert_eq!(count_prometheus_series(&out), RAFT_METRICS_SERIES_COUNT);
     }
 }

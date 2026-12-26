@@ -1,0 +1,110 @@
+;;; Spec 0012 — Bounded v0.4.0 release-readiness contracts across single, actor, and raft modes.
+;;; Evaluated inside Axiom's trusted AXL VM via `axrel:check`; candidate probe
+;;; observations emitted by `symbolics/probes/release_readiness.rs` are always
+;;; parsed as strict bounded EDN.
+
+(def max-header-bytes 8192)
+(def expected-single-series 33)
+(def expected-actor-series 61)
+(def expected-raft-series 31)
+(def max-metrics-series 128)
+(def expected-cargo-metadata-fields 8)
+(def expected-spec0009-pass-rows 26)
+(def expected-hkvctl-families 6)
+(def expected-release-artifacts 8)
+
+(def modes ["single" "actor" "raft"])
+
+(def invariants
+  [{:id "REQ-REL-001/packaging-and-src-hygiene"
+    :assert [:and
+             [:= :todo-count 0]
+             [:= :homekv-println-count 0]
+             [:= :cargo-version-ok true]
+             [:= :cargo-metadata-fields expected-cargo-metadata-fields]
+             [:= :actor-metrics-const-24 true]
+             [:= :dp-metrics-const-24 true]]}
+   {:id "REQ-REL-002/shutdown-and-stdout-hygiene"
+    :assert [:and
+             [:= :stdout-payload-leaks 0]
+             [:= :sigterm-exit-code 0]
+             [:implies [:= :mode "single"]
+              [:= :sigint-exit-code 0]]]}
+   {:id "REQ-REL-003/actor-fail-closed-and-durability"
+    :assert [:and
+             [:implies [:= :mode "actor"]
+              [:and [:= :actor-xor-missing-rejected true]
+                    [:= :actor-xor-both-rejected true]
+                    [:= :wal-durable-after-restart true]]]
+             [:implies [:= :mode "raft"]
+              [:= :wal-durable-after-restart true]]
+             [:implies [:not [:= :mode "actor"]]
+              [:and [:= :actor-xor-missing-rejected false]
+                    [:= :actor-xor-both-rejected false]]]]}
+   {:id "REQ-REL-004/http-bounds-and-fixed-cardinality"
+    :assert [:and
+             [:= :healthz-status 200]
+             [:= :readyz-status 200]
+             [:= :metrics-status 200]
+             [:= :metrics-content-type-ok true]
+             [:= :not-found-status 404]
+             [:= :method-not-allowed-status 405]
+             [:= :exact-header-status 200]
+             [:< max-header-bytes :oversize-header-bytes]
+             [:= :oversize-header-status 431]
+             [:= :series-base :series-after-churn]
+             [:<= :series-base max-metrics-series]
+             [:implies [:= :mode "single"]
+              [:= :series-base expected-single-series]]
+             [:implies [:= :mode "actor"]
+              [:= :series-base expected-actor-series]]
+             [:implies [:= :mode "raft"]
+              [:= :series-base expected-raft-series]]]}
+   {:id "REQ-REL-005/hkvctl-v2-families"
+    :assert [:and
+             [:implies [:= :mode "single"]
+              [:= :hkvctl-families-passed expected-hkvctl-families]]
+             [:implies [:or [:= :mode "actor"] [:= :mode "raft"]]
+              [:<= 1 :hkvctl-families-passed]]]}
+   {:id "REQ-REL-006/release-artifacts-and-spec0009"
+    :assert [:and
+             [:= :spec0009-verified true]
+             [:= :spec0009-pass-rows expected-spec0009-pass-rows]
+             [:= :spec0009-pending-rows 0]
+             [:= :release-artifacts-present expected-release-artifacts]]}
+   {:id "control/release-mode-matrix-completeness"
+    :assert [:implies [:= :mode "single"]
+             [:= :wal-durable-after-restart false]]}])
+
+{:schema/version 1
+ :id "homekv/release-readiness-contracts"
+ :domains {:mode modes}
+ :observations {:todo-count :nat
+                :homekv-println-count :nat
+                :cargo-version-ok :bool
+                :cargo-metadata-fields :nat
+                :actor-metrics-const-24 :bool
+                :dp-metrics-const-24 :bool
+                :stdout-payload-leaks :nat
+                :sigterm-exit-code :nat
+                :sigint-exit-code :nat
+                :actor-xor-missing-rejected :bool
+                :actor-xor-both-rejected :bool
+                :wal-durable-after-restart :bool
+                :healthz-status :nat
+                :readyz-status :nat
+                :metrics-status :nat
+                :metrics-content-type-ok :bool
+                :not-found-status :nat
+                :method-not-allowed-status :nat
+                :exact-header-status :nat
+                :oversize-header-bytes :nat
+                :oversize-header-status :nat
+                :series-base :nat
+                :series-after-churn :nat
+                :hkvctl-families-passed :nat
+                :spec0009-verified :bool
+                :spec0009-pass-rows :nat
+                :spec0009-pending-rows :nat
+                :release-artifacts-present :nat}
+ :invariants invariants}

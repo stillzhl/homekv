@@ -1,0 +1,832 @@
+;;; HomeKV Spec 0012 (v0.4.0 Release Hardening) — Stage 2: Adversarial harness expecting :deny (exit 2).
+;;; Uses the byte-for-byte identical `defv040-release-harness` macro and mixes
+;;; clean base compliant facts with concrete adversarial counterexample traces so
+;;; ALL 4 violation predicates (:server-hardening-violation, :observability-violation,
+;;; :hkvctl-violation, :release-artifact-violation) fire with non-empty `axiom query` proof trees.
+
+(defmacro defv040-release-harness [project-id cfg events]
+  (let [max-header-bytes (get cfg :max-header-bytes 8192)
+        max-http-timeout-ms (get cfg :max-http-timeout-ms 5000)
+        max-http-conns (get cfg :max-http-conns 32)
+        min-series-single (get cfg :min-metrics-series-single 24)
+        min-series-actor (get cfg :min-metrics-series-actor 48)
+        min-series-raft (get cfg :min-metrics-series-raft 24)
+        max-metrics-series (get cfg :max-metrics-series 128)
+        expected-max-todos (get cfg :expected-max-todos 0)
+        expected-protected-diff-bytes (get cfg :expected-protected-diff-bytes 0)
+        expected-protected-module-count (get cfg :expected-protected-module-count 17)
+        expected-spec0009-rows (get cfg :expected-spec0009-rows 26)
+        expected-cargo-metadata-fields (get cfg :expected-cargo-metadata-fields 8)
+        expected-default-compact-port (get cfg :expected-default-compact-port 20003)
+        expected-actor-remoted-rf (get cfg :expected-actor-remoted-rf 3)
+        expected-actor-local-rf (get cfg :expected-actor-local-rf 1)
+        expected-version (get cfg :expected-version "0.4.0")
+        modes #{:single :actor :raft}
+        hkvctl-families #{:kv-cas-ttl
+                          :binary-equals-safe
+                          :counter
+                          :collections
+                          :topology-metrics
+                          :repl-session}
+        other-artifacts #{:readme-updated
+                          :roadmap-doc
+                          :contributing-doc
+                          :changelog-doc
+                          :release-workflow}
+        static-rules
+        (quote [
+        {:id :req-sh-single
+          :head [:expected-hardening-mode "sh-single" :single]
+          :body [[:release/server-hardening-check :?_]]}
+        {:id :req-sh-actor
+          :head [:expected-hardening-mode "sh-actor" :actor]
+          :body [[:release/server-hardening-check :?_]]}
+        {:id :req-sh-raft
+          :head [:expected-hardening-mode "sh-raft" :raft]
+          :body [[:release/server-hardening-check :?_]]}
+        {:id :req-sh-id
+          :head [:expected-hardening-mode-id :?mid]
+          :body [[:expected-hardening-mode :?mid :?_]]}
+        {:id :req-obs-single
+          :head [:expected-obs-mode "obs-single" :single]
+          :body [[:release/observability-endpoint-check :?_]]}
+        {:id :req-obs-actor
+          :head [:expected-obs-mode "obs-actor" :actor]
+          :body [[:release/observability-endpoint-check :?_]]}
+        {:id :req-obs-raft
+          :head [:expected-obs-mode "obs-raft" :raft]
+          :body [[:release/observability-endpoint-check :?_]]}
+        {:id :req-obs-id
+          :head [:expected-obs-mode-id :?oid]
+          :body [[:expected-obs-mode :?oid :?_]]}
+        {:id :req-hkv-kv
+          :head [:expected-hkvctl-family "hkv-kv-cas-ttl" :kv-cas-ttl]
+          :body [[:release/hkvctl-v2-check :?_]]}
+        {:id :req-hkv-bin
+          :head [:expected-hkvctl-family "hkv-binary-equals-safe" :binary-equals-safe]
+          :body [[:release/hkvctl-v2-check :?_]]}
+        {:id :req-hkv-ctr
+          :head [:expected-hkvctl-family "hkv-counter" :counter]
+          :body [[:release/hkvctl-v2-check :?_]]}
+        {:id :req-hkv-col
+          :head [:expected-hkvctl-family "hkv-collections" :collections]
+          :body [[:release/hkvctl-v2-check :?_]]}
+        {:id :req-hkv-top
+          :head [:expected-hkvctl-family "hkv-topology-metrics" :topology-metrics]
+          :body [[:release/hkvctl-v2-check :?_]]}
+        {:id :req-hkv-repl
+          :head [:expected-hkvctl-family "hkv-repl-session" :repl-session]
+          :body [[:release/hkvctl-v2-check :?_]]}
+        {:id :req-hkv-id
+          :head [:expected-hkvctl-family-id :?fid]
+          :body [[:expected-hkvctl-family :?fid :?_]]}
+        {:id :req-art-cargo
+          :head [:expected-release-artifact "art-cargo-metadata-v040" :cargo-metadata-v040]
+          :body [[:release/release-artifact-check :?_]]}
+        {:id :req-art-spec0009
+          :head [:expected-release-artifact "art-spec0009-verified" :spec0009-verified]
+          :body [[:release/release-artifact-check :?_]]}
+        {:id :req-art-readme
+          :head [:expected-release-artifact "art-readme-updated" :readme-updated]
+          :body [[:release/release-artifact-check :?_]]}
+        {:id :req-art-roadmap
+          :head [:expected-release-artifact "art-roadmap-doc" :roadmap-doc]
+          :body [[:release/release-artifact-check :?_]]}
+        {:id :req-art-contrib
+          :head [:expected-release-artifact "art-contributing-doc" :contributing-doc]
+          :body [[:release/release-artifact-check :?_]]}
+        {:id :req-art-changelog
+          :head [:expected-release-artifact "art-changelog-doc" :changelog-doc]
+          :body [[:release/release-artifact-check :?_]]}
+        {:id :req-art-release-ci
+          :head [:expected-release-artifact "art-release-workflow" :release-workflow]
+          :body [[:release/release-artifact-check :?_]]}
+        {:id :req-art-protected
+          :head [:expected-release-artifact "art-protected-modules-untouched" :protected-modules-untouched]
+          :body [[:release/release-artifact-check :?_]]}
+        {:id :req-art-id
+          :head [:expected-release-artifact-id :?aid]
+          :body [[:expected-release-artifact :?aid :?_]]}
+        {:id :subj-hardening
+          :head [:hardening-subject :?id]
+          :body [[:server-hardening-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-obs
+          :head [:obs-subject :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-hkv
+          :head [:hkvctl-subject :?id]
+          :body [[:hkvctl-v2-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-art
+          :head [:release-artifact-subject :?id]
+          :body [[:release-artifact-check :?id :?_ :?_ :?_ :?_ :?_]]}
+        {:id :sh-rec-not-ok
+          :head [:server-hardening-violation :record-not-ok :?id]
+          :body [[:hardening-subject :?id] [:not [:hardening-record-ok :?id]]]}
+        {:id :sh-disallowed-mode
+          :head [:server-hardening-violation :disallowed-mode :?id]
+          :body [[:server-hardening-check :?id :?mode :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not [:expected-hardening-mode :?_ :?mode]]]}
+        {:id :sh-stdout-leak
+          :head [:server-hardening-violation :stdout-payload-leak :?id]
+          :body [[:server-hardening-check :?id :?_ :?leaks :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?leaks 0]]}
+        {:id :sh-todo-present
+          :head [:server-hardening-violation :todo-present-in-src :?id]
+          :body [[:server-hardening-check :?id :?_ :?_ :?todos :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?todos 0]]}
+        {:id :sh-actor-xor
+          :head [:server-hardening-violation :actor-persistence-xor-not-enforced :?id]
+          :body [[:server-hardening-check :?id :actor :?_ :?_ :?xor :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?xor :enforced]]}
+        {:id :sh-actor-read
+          :head [:server-hardening-violation :actor-weak-default-read :?id]
+          :body [[:server-hardening-check :?id :actor :?_ :?_ :?_ :?def-read :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?def-read :linearizable]]}
+        {:id :sh-actor-write
+          :head [:server-hardening-violation :actor-weak-default-write :?id]
+          :body [[:server-hardening-check :?id :actor :?_ :?_ :?_ :?_ :?def-write :?_ :?_ :?_ :?_ :?_]
+          [:not= :?def-write :linearizable]]}
+        {:id :sh-sigint
+          :head [:server-hardening-violation :nonzero-sigint-exit :?id]
+          :body [[:server-hardening-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?sigint :?_ :?_]
+          [:not= :?sigint 0]]}
+        {:id :sh-sigterm
+          :head [:server-hardening-violation :nonzero-sigterm-exit :?id]
+          :body [[:server-hardening-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?sigterm :?_]
+          [:not= :?sigterm 0]]}
+        {:id :sh-wal-durable
+          :head [:server-hardening-violation :wal-not-durable-restart :?id]
+          :body [[:server-hardening-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?wal]
+          [:not= :?wal :durable]]}
+        {:id :sh-ok
+          :head [:hardening-mode-ok :?mode]
+          :body [[:server-hardening-check :?id :?mode :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:hardening-record-ok :?id]]}
+        {:id :sh-non-actor-xor
+          :head [:server-hardening-violation :non-actor-bad-xor :?id]
+          :body [[:server-hardening-check :?id :?mode :?_ :?_ :?xor :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:in :?mode #{:single :raft}]
+          [:not= :?xor :enforced]
+          [:not= :?xor :not-applicable]]}
+        {:id :sh-non-actor-read
+          :head [:server-hardening-violation :non-actor-bad-read :?id]
+          :body [[:server-hardening-check :?id :?mode :?_ :?_ :?_ :?def-read :?_ :?_ :?_ :?_ :?_ :?_]
+          [:in :?mode #{:single :raft}]
+          [:not= :?def-read :linearizable]
+          [:not= :?def-read :not-applicable]]}
+        {:id :sh-non-actor-write
+          :head [:server-hardening-violation :non-actor-bad-write :?id]
+          :body [[:server-hardening-check :?id :?mode :?_ :?_ :?_ :?_ :?def-write :?_ :?_ :?_ :?_ :?_]
+          [:in :?mode #{:single :raft}]
+          [:not= :?def-write :linearizable]
+          [:not= :?def-write :not-applicable]]}
+        {:id :sh-non-actor-rf-rem
+          :head [:server-hardening-violation :non-actor-nonzero-rf-remoted :?id]
+          :body [[:server-hardening-check :?id :?mode :?_ :?_ :?_ :?_ :?_ :?rf-rem :?_ :?_ :?_ :?_]
+          [:in :?mode #{:single :raft}]
+          [:not= :?rf-rem 0]]}
+        {:id :sh-non-actor-rf-loc
+          :head [:server-hardening-violation :non-actor-nonzero-rf-local :?id]
+          :body [[:server-hardening-check :?id :?mode :?_ :?_ :?_ :?_ :?_ :?_ :?rf-loc :?_ :?_ :?_]
+          [:in :?mode #{:single :raft}]
+          [:not= :?rf-loc 0]]}
+        {:id :sh-dup-c1
+          :head [:server-hardening-violation :duplicate-conflicting-id :?id]
+          :body [[:server-hardening-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:server-hardening-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :sh-dup-c2
+          :head [:server-hardening-violation :duplicate-conflicting-id :?id]
+          :body [[:server-hardening-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:server-hardening-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :sh-dup-c3
+          :head [:server-hardening-violation :duplicate-conflicting-id :?id]
+          :body [[:server-hardening-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:server-hardening-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :sh-dup-c4
+          :head [:server-hardening-violation :duplicate-conflicting-id :?id]
+          :body [[:server-hardening-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:server-hardening-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :sh-dup-c5
+          :head [:server-hardening-violation :duplicate-conflicting-id :?id]
+          :body [[:server-hardening-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+          [:server-hardening-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :sh-dup-c6
+          :head [:server-hardening-violation :duplicate-conflicting-id :?id]
+          :body [[:server-hardening-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+          [:server-hardening-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :sh-dup-c7
+          :head [:server-hardening-violation :duplicate-conflicting-id :?id]
+          :body [[:server-hardening-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+          [:server-hardening-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :sh-dup-c8
+          :head [:server-hardening-violation :duplicate-conflicting-id :?id]
+          :body [[:server-hardening-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+          [:server-hardening-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :sh-dup-c9
+          :head [:server-hardening-violation :duplicate-conflicting-id :?id]
+          :body [[:server-hardening-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+          [:server-hardening-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :sh-dup-c10
+          :head [:server-hardening-violation :duplicate-conflicting-id :?id]
+          :body [[:server-hardening-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+          [:server-hardening-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+          [:not= :?a :?b]]}
+        {:id :sh-dup-c11
+          :head [:server-hardening-violation :duplicate-conflicting-id :?id]
+          :body [[:server-hardening-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+          [:server-hardening-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+          [:not= :?a :?b]]}
+        {:id :sh-missing-mode
+          :head [:server-hardening-violation :missing-hardening-mode :?mid]
+          :body [[:expected-hardening-mode :?mid :?mode]
+          [:not [:hardening-mode-ok :?mode]]]}
+        {:id :obs-rec-not-ok
+          :head [:observability-violation :record-not-ok :?id]
+          :body [[:obs-subject :?id] [:not [:obs-record-ok :?id]]]}
+        {:id :obs-disallowed-mode
+          :head [:observability-violation :disallowed-mode :?id]
+          :body [[:observability-endpoint-check :?id :?mode :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not [:expected-obs-mode :?_ :?mode]]]}
+        {:id :obs-healthz
+          :head [:observability-violation :healthz-not-200 :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?hz :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?hz 200]]}
+        {:id :obs-readyz-ok
+          :head [:observability-violation :readyz-not-200-when-ready :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?rz :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?rz 200]]}
+        {:id :obs-readyz-drain
+          :head [:observability-violation :readyz-not-503-when-draining :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?rzd :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?rzd 503]]}
+        {:id :obs-readyz-uninit
+          :head [:observability-violation :readyz-not-503-when-uninit :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?rzu :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?rzu 503]]}
+        {:id :obs-metrics-st
+          :head [:observability-violation :metrics-not-200 :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?mst :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?mst 200]]}
+        {:id :obs-metrics-fmt
+          :head [:observability-violation :metrics-bad-format :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?fmt :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?fmt :prometheus-0.0.4]]}
+        {:id :obs-cardinality-drift
+          :head [:observability-violation :metrics-cardinality-drift :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?sb :?sc :?_ :?_ :?_ :?_]
+          [:not= :?sb :?sc]]}
+        {:id :obs-oversize-st
+          :head [:observability-violation :oversize-header-not-431 :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?ost :?_ :?_]
+          [:not= :?ost 431]]}
+        {:id :obs-ok
+          :head [:obs-mode-ok :?mode]
+          :body [[:observability-endpoint-check :?id :?mode :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:obs-record-ok :?id]]}
+        {:id :obs-dup-c1
+          :head [:observability-violation :duplicate-conflicting-id :?id]
+          :body [[:observability-endpoint-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:observability-endpoint-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :obs-dup-c2
+          :head [:observability-violation :duplicate-conflicting-id :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:observability-endpoint-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :obs-dup-c3
+          :head [:observability-violation :duplicate-conflicting-id :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:observability-endpoint-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :obs-dup-c4
+          :head [:observability-violation :duplicate-conflicting-id :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:observability-endpoint-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :obs-dup-c5
+          :head [:observability-violation :duplicate-conflicting-id :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :obs-dup-c6
+          :head [:observability-violation :duplicate-conflicting-id :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :obs-dup-c7
+          :head [:observability-violation :duplicate-conflicting-id :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+          [:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :obs-dup-c8
+          :head [:observability-violation :duplicate-conflicting-id :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+          [:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :obs-dup-c9
+          :head [:observability-violation :duplicate-conflicting-id :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+          [:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :obs-dup-c10
+          :head [:observability-violation :duplicate-conflicting-id :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+          [:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :obs-dup-c11
+          :head [:observability-violation :duplicate-conflicting-id :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+          [:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :obs-dup-c12
+          :head [:observability-violation :duplicate-conflicting-id :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+          [:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+          [:not= :?a :?b]]}
+        {:id :obs-dup-c13
+          :head [:observability-violation :duplicate-conflicting-id :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+          [:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+          [:not= :?a :?b]]}
+        {:id :obs-missing-mode
+          :head [:observability-violation :missing-obs-mode :?oid]
+          :body [[:expected-obs-mode :?oid :?mode]
+          [:not [:obs-mode-ok :?mode]]]}
+        {:id :hkv-rec-not-ok
+          :head [:hkvctl-violation :record-not-ok :?id]
+          :body [[:hkvctl-subject :?id] [:not [:hkvctl-record-ok :?id]]]}
+        {:id :hkv-disallowed-family
+          :head [:hkvctl-violation :disallowed-command-family :?id]
+          :body [[:hkvctl-v2-check :?id :?fam :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not [:expected-hkvctl-family :?_ :?fam]]]}
+        {:id :hkv-exit
+          :head [:hkvctl-violation :nonzero-exit-code :?id]
+          :body [[:hkvctl-v2-check :?id :?_ :?_ :?ec :?_ :?_ :?_ :?_]
+          [:not= :?ec 0]]}
+        {:id :hkv-panic
+          :head [:hkvctl-violation :cli-panic-detected :?id]
+          :body [[:hkvctl-v2-check :?id :?_ :?_ :?_ :?pc :?_ :?_ :?_]
+          [:not= :?pc 0]]}
+        {:id :hkv-binary
+          :head [:hkvctl-violation :lossy-binary-output :?id]
+          :body [[:hkvctl-v2-check :?id :?_ :?_ :?_ :?_ :?br :?_ :?_]
+          [:not= :?br :lossless]]}
+        {:id :hkv-equals
+          :head [:hkvctl-violation :equals-value-truncated :?id]
+          :body [[:hkvctl-v2-check :?id :?_ :?_ :?_ :?_ :?_ :?ev :?_]
+          [:not= :?ev :preserved]]}
+        {:id :hkv-session
+          :head [:hkvctl-violation :session-lost :?id]
+          :body [[:hkvctl-v2-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?sp]
+          [:not= :?sp :idempotency-session-preserved]]}
+        {:id :hkv-ok
+          :head [:hkvctl-family-ok :?fam]
+          :body [[:hkvctl-v2-check :?id :?fam :?_ :?_ :?_ :?_ :?_ :?_]
+          [:hkvctl-record-ok :?id]]}
+        {:id :hkv-dup-c1
+          :head [:hkvctl-violation :duplicate-conflicting-id :?id]
+          :body [[:hkvctl-v2-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_]
+          [:hkvctl-v2-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :hkv-dup-c2
+          :head [:hkvctl-violation :duplicate-conflicting-id :?id]
+          :body [[:hkvctl-v2-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_]
+          [:hkvctl-v2-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :hkv-dup-c3
+          :head [:hkvctl-violation :duplicate-conflicting-id :?id]
+          :body [[:hkvctl-v2-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_]
+          [:hkvctl-v2-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :hkv-dup-c4
+          :head [:hkvctl-violation :duplicate-conflicting-id :?id]
+          :body [[:hkvctl-v2-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_]
+          [:hkvctl-v2-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :hkv-dup-c5
+          :head [:hkvctl-violation :duplicate-conflicting-id :?id]
+          :body [[:hkvctl-v2-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_]
+          [:hkvctl-v2-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :hkv-dup-c6
+          :head [:hkvctl-violation :duplicate-conflicting-id :?id]
+          :body [[:hkvctl-v2-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_]
+          [:hkvctl-v2-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_]
+          [:not= :?a :?b]]}
+        {:id :hkv-dup-c7
+          :head [:hkvctl-violation :duplicate-conflicting-id :?id]
+          :body [[:hkvctl-v2-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+          [:hkvctl-v2-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+          [:not= :?a :?b]]}
+        {:id :hkv-missing-family
+          :head [:hkvctl-violation :missing-hkvctl-family :?fid]
+          :body [[:expected-hkvctl-family :?fid :?fam]
+          [:not [:hkvctl-family-ok :?fam]]]}
+        {:id :art-rec-not-ok
+          :head [:release-artifact-violation :record-not-ok :?id]
+          :body [[:release-artifact-subject :?id] [:not [:release-artifact-record-ok :?id]]]}
+        {:id :art-disallowed
+          :head [:release-artifact-violation :disallowed-artifact :?id]
+          :body [[:release-artifact-check :?id :?art :?_ :?_ :?_ :?_]
+          [:not [:expected-release-artifact :?_ :?art]]]}
+        {:id :art-invalid
+          :head [:release-artifact-violation :artifact-invalid :?id]
+          :body [[:release-artifact-check :?id :?_ :?st :?_ :?_ :?_]
+          [:not= :?st :present-and-valid]]}
+        {:id :art-protected-diff
+          :head [:release-artifact-violation :protected-modules-modified :?id]
+          :body [[:release-artifact-check :?id :?_ :?_ :?diff :?_ :?_]
+          [:not= :?diff 0]]}
+        {:id :art-non-pos-count
+          :head [:release-artifact-violation :non-positive-item-count :?id]
+          :body [[:release-artifact-check :?id :?_ :?_ :?_ :?_ :?cnt]
+          [:<= :?cnt 0]]}
+        {:id :art-ok
+          :head [:release-artifact-ok :?art]
+          :body [[:release-artifact-check :?id :?art :?_ :?_ :?_ :?_]
+          [:release-artifact-record-ok :?id]]}
+        {:id :art-dup-c1
+          :head [:release-artifact-violation :duplicate-conflicting-id :?id]
+          :body [[:release-artifact-check :?id :?a :?_ :?_ :?_ :?_]
+          [:release-artifact-check :?id :?b :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :art-dup-c2
+          :head [:release-artifact-violation :duplicate-conflicting-id :?id]
+          :body [[:release-artifact-check :?id :?_ :?a :?_ :?_ :?_]
+          [:release-artifact-check :?id :?_ :?b :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :art-dup-c3
+          :head [:release-artifact-violation :duplicate-conflicting-id :?id]
+          :body [[:release-artifact-check :?id :?_ :?_ :?a :?_ :?_]
+          [:release-artifact-check :?id :?_ :?_ :?b :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :art-dup-c4
+          :head [:release-artifact-violation :duplicate-conflicting-id :?id]
+          :body [[:release-artifact-check :?id :?_ :?_ :?_ :?a :?_]
+          [:release-artifact-check :?id :?_ :?_ :?_ :?b :?_]
+          [:not= :?a :?b]]}
+        {:id :art-dup-c5
+          :head [:release-artifact-violation :duplicate-conflicting-id :?id]
+          :body [[:release-artifact-check :?id :?_ :?_ :?_ :?_ :?a]
+          [:release-artifact-check :?id :?_ :?_ :?_ :?_ :?b]
+          [:not= :?a :?b]]}
+        {:id :art-missing
+          :head [:release-artifact-violation :missing-release-artifact :?aid]
+          :body [[:expected-release-artifact :?aid :?art]
+          [:not [:release-artifact-ok :?art]]]}
+        {:id :av-sh
+          :head [:any-v040-violation :server-hardening :?spec]
+          :body [[:release/server-hardening-check :?spec] [:server-hardening-violation :?_ :?_]]}
+        {:id :av-obs
+          :head [:any-v040-violation :observability :?spec]
+          :body [[:release/observability-endpoint-check :?spec] [:observability-violation :?_ :?_]]}
+        {:id :av-hkv
+          :head [:any-v040-violation :hkvctl :?spec]
+          :body [[:release/hkvctl-v2-check :?spec] [:hkvctl-violation :?_ :?_]]}
+        {:id :av-art
+          :head [:any-v040-violation :release-artifact :?spec]
+          :body [[:release/release-artifact-check :?spec] [:release-artifact-violation :?_ :?_]]}
+        {:id :v040-complete
+          :head [:v040-release-verification-complete :?spec]
+          :body [[:release/server-hardening-check :?spec]
+          [:release/observability-endpoint-check :?spec]
+          [:release/hkvctl-v2-check :?spec]
+          [:release/release-artifact-check :?spec]
+          [:hardening-mode-ok :single]
+          [:hardening-mode-ok :actor]
+          [:hardening-mode-ok :raft]
+          [:obs-mode-ok :single]
+          [:obs-mode-ok :actor]
+          [:obs-mode-ok :raft]
+          [:hkvctl-family-ok :kv-cas-ttl]
+          [:hkvctl-family-ok :binary-equals-safe]
+          [:hkvctl-family-ok :counter]
+          [:hkvctl-family-ok :collections]
+          [:hkvctl-family-ok :topology-metrics]
+          [:hkvctl-family-ok :repl-session]
+          [:release-artifact-ok :cargo-metadata-v040]
+          [:release-artifact-ok :spec0009-verified]
+          [:release-artifact-ok :readme-updated]
+          [:release-artifact-ok :roadmap-doc]
+          [:release-artifact-ok :contributing-doc]
+          [:release-artifact-ok :changelog-doc]
+          [:release-artifact-ok :release-workflow]
+          [:release-artifact-ok :protected-modules-untouched]
+          [:not [:any-v040-violation :?_ :?spec]]]}
+        ])
+        dyn-rules
+        [
+        {:id :sh-rec-ok-actor
+          :head [:hardening-record-ok :?id]
+          :body [[:server-hardening-check :?id :actor 0 expected-max-todos :enforced :linearizable :linearizable expected-actor-remoted-rf expected-actor-local-rf 0 0 :durable]]}
+        {:id :sh-rec-ok-non-actor
+          :head [:hardening-record-ok :?id]
+          :body [[:server-hardening-check :?id :?mode 0 expected-max-todos :?xor :?def-read :?def-write 0 0 0 0 :durable]
+          [:in :?mode #{:single :raft}]
+          [:in :?xor #{:enforced :not-applicable}]
+          [:in :?def-read #{:linearizable :not-applicable}]
+          [:in :?def-write #{:linearizable :not-applicable}]]}
+        {:id :sh-actor-rf-rem
+          :head [:server-hardening-violation :actor-wrong-remoted-rf :?id]
+          :body [[:server-hardening-check :?id :actor :?_ :?_ :?_ :?_ :?_ :?rf-rem :?_ :?_ :?_ :?_]
+          [:not= :?rf-rem expected-actor-remoted-rf]]}
+        {:id :sh-actor-rf-loc
+          :head [:server-hardening-violation :actor-wrong-local-rf :?id]
+          :body [[:server-hardening-check :?id :actor :?_ :?_ :?_ :?_ :?_ :?_ :?rf-loc :?_ :?_ :?_]
+          [:not= :?rf-loc expected-actor-local-rf]]}
+        {:id :obs-rec-ok-single
+          :head [:obs-record-ok :?id]
+          :body [[:observability-endpoint-check :?id :single 200 200 503 503 200 :prometheus-0.0.4 :?sb :?sc :?ovb 431 :?to :?mc]
+          [:>= :?sb min-series-single] [:<= :?sb max-metrics-series] [:= :?sb :?sc]
+          [:> :?ovb max-header-bytes]
+          [:> :?to 0] [:<= :?to max-http-timeout-ms]
+          [:> :?mc 0] [:<= :?mc max-http-conns]]}
+        {:id :obs-rec-ok-actor
+          :head [:obs-record-ok :?id]
+          :body [[:observability-endpoint-check :?id :actor 200 200 503 503 200 :prometheus-0.0.4 :?sb :?sc :?ovb 431 :?to :?mc]
+          [:>= :?sb min-series-actor] [:<= :?sb max-metrics-series] [:= :?sb :?sc]
+          [:> :?ovb max-header-bytes]
+          [:> :?to 0] [:<= :?to max-http-timeout-ms]
+          [:> :?mc 0] [:<= :?mc max-http-conns]]}
+        {:id :obs-rec-ok-raft
+          :head [:obs-record-ok :?id]
+          :body [[:observability-endpoint-check :?id :raft 200 200 503 503 200 :prometheus-0.0.4 :?sb :?sc :?ovb 431 :?to :?mc]
+          [:>= :?sb min-series-raft] [:<= :?sb max-metrics-series] [:= :?sb :?sc]
+          [:> :?ovb max-header-bytes]
+          [:> :?to 0] [:<= :?to max-http-timeout-ms]
+          [:> :?mc 0] [:<= :?mc max-http-conns]]}
+        {:id :obs-series-low-single
+          :head [:observability-violation :metrics-series-below-bound :?id]
+          :body [[:observability-endpoint-check :?id :single :?_ :?_ :?_ :?_ :?_ :?_ :?sb :?_ :?_ :?_ :?_ :?_]
+          [:< :?sb min-series-single]]}
+        {:id :obs-series-low-actor
+          :head [:observability-violation :metrics-series-below-bound :?id]
+          :body [[:observability-endpoint-check :?id :actor :?_ :?_ :?_ :?_ :?_ :?_ :?sb :?_ :?_ :?_ :?_ :?_]
+          [:< :?sb min-series-actor]]}
+        {:id :obs-series-low-raft
+          :head [:observability-violation :metrics-series-below-bound :?id]
+          :body [[:observability-endpoint-check :?id :raft :?_ :?_ :?_ :?_ :?_ :?_ :?sb :?_ :?_ :?_ :?_ :?_]
+          [:< :?sb min-series-raft]]}
+        {:id :obs-series-over-max
+          :head [:observability-violation :metrics-series-above-bound :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?sb :?_ :?_ :?_ :?_ :?_]
+          [:> :?sb max-metrics-series]]}
+        {:id :obs-oversize-not-tested
+          :head [:observability-violation :oversize-header-not-tested :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?ovb :?_ :?_ :?_]
+          [:<= :?ovb max-header-bytes]]}
+        {:id :obs-timeout-hi
+          :head [:observability-violation :http-timeout-out-of-bounds :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?to :?_]
+          [:> :?to max-http-timeout-ms]]}
+        {:id :obs-timeout-lo
+          :head [:observability-violation :http-timeout-out-of-bounds :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?to :?_]
+          [:<= :?to 0]]}
+        {:id :obs-conns-hi
+          :head [:observability-violation :http-max-conns-out-of-bounds :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?mc]
+          [:> :?mc max-http-conns]]}
+        {:id :obs-conns-lo
+          :head [:observability-violation :http-max-conns-out-of-bounds :?id]
+          :body [[:observability-endpoint-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?mc]
+          [:<= :?mc 0]]}
+        {:id :hkv-rec-ok
+          :head [:hkvctl-record-ok :?id]
+          :body [[:hkvctl-v2-check :?id :?fam expected-default-compact-port 0 0 :lossless :preserved :idempotency-session-preserved]
+          [:in :?fam hkvctl-families]]}
+        {:id :hkv-wrong-port
+          :head [:hkvctl-violation :wrong-default-port :?id]
+          :body [[:hkvctl-v2-check :?id :?_ :?port :?_ :?_ :?_ :?_ :?_]
+          [:not= :?port expected-default-compact-port]]}
+        {:id :art-rec-ok-cargo
+          :head [:release-artifact-record-ok :?id]
+          :body [[:release-artifact-check :?id :cargo-metadata-v040 :present-and-valid expected-protected-diff-bytes expected-version expected-cargo-metadata-fields]]}
+        {:id :art-rec-ok-spec0009
+          :head [:release-artifact-record-ok :?id]
+          :body [[:release-artifact-check :?id :spec0009-verified :present-and-valid expected-protected-diff-bytes expected-version expected-spec0009-rows]]}
+        {:id :art-rec-ok-protected
+          :head [:release-artifact-record-ok :?id]
+          :body [[:release-artifact-check :?id :protected-modules-untouched :present-and-valid expected-protected-diff-bytes expected-version expected-protected-module-count]]}
+        {:id :art-rec-ok-other
+          :head [:release-artifact-record-ok :?id]
+          :body [[:release-artifact-check :?id :?art :present-and-valid expected-protected-diff-bytes expected-version :?cnt]
+          [:in :?art other-artifacts]
+          [:>= :?cnt 1]]}
+        {:id :art-version-mismatch
+          :head [:release-artifact-violation :version-mismatch :?id]
+          :body [[:release-artifact-check :?id :?_ :?_ :?_ :?ver :?_]
+          [:not= :?ver expected-version]]}
+        {:id :art-cargo-fields
+          :head [:release-artifact-violation :cargo-metadata-field-count-mismatch :?id]
+          :body [[:release-artifact-check :?id :cargo-metadata-v040 :?_ :?_ :?_ :?cnt]
+          [:not= :?cnt expected-cargo-metadata-fields]]}
+        {:id :art-spec0009-rows
+          :head [:release-artifact-violation :spec0009-row-count-mismatch :?id]
+          :body [[:release-artifact-check :?id :spec0009-verified :?_ :?_ :?_ :?cnt]
+          [:not= :?cnt expected-spec0009-rows]]}
+        {:id :art-protected-count
+          :head [:release-artifact-violation :protected-module-count-mismatch :?id]
+          :body [[:release-artifact-check :?id :protected-modules-untouched :?_ :?_ :?_ :?cnt]
+          [:not= :?cnt expected-protected-module-count]]}
+        ]
+        all-rules (into static-rules dyn-rules)
+        all-invs
+        (quote [
+        {:id :server-hardening-safe
+         :severity :deny
+         :expr [:and
+           [:forall [:?id :hardening-subject] [:not [:server-hardening-violation :?_ :?id]]]
+           [:forall [:?mid :expected-hardening-mode-id] [:not [:server-hardening-violation :missing-hardening-mode :?mid]]]]}
+        {:id :observability-bounded
+         :severity :deny
+         :expr [:and
+           [:forall [:?id :obs-subject] [:not [:observability-violation :?_ :?id]]]
+           [:forall [:?oid :expected-obs-mode-id] [:not [:observability-violation :missing-obs-mode :?oid]]]]}
+        {:id :hkvctl-v2-safe
+         :severity :deny
+         :expr [:and
+           [:forall [:?id :hkvctl-subject] [:not [:hkvctl-violation :?_ :?id]]]
+           [:forall [:?fid :expected-hkvctl-family-id] [:not [:hkvctl-violation :missing-hkvctl-family :?fid]]]]}
+        {:id :release-artifacts-valid
+         :severity :deny
+         :expr [:and
+           [:forall [:?id :release-artifact-subject] [:not [:release-artifact-violation :?_ :?id]]]
+           [:forall [:?aid :expected-release-artifact-id] [:not [:release-artifact-violation :missing-release-artifact :?aid]]]]}
+        ])]
+    (if (or (<= max-header-bytes 0)
+            (> max-header-bytes 8192)
+            (<= max-http-timeout-ms 0)
+            (> max-http-timeout-ms 5000)
+            (<= max-http-conns 0)
+            (> max-http-conns 32)
+            (< min-series-single 24)
+            (< min-series-raft 24)
+            (< min-series-actor 48)
+            (> max-metrics-series 128)
+            (< max-metrics-series min-series-single)
+            (< max-metrics-series min-series-raft)
+            (< max-metrics-series min-series-actor)
+            (not (= expected-max-todos 0))
+            (not (= expected-cargo-metadata-fields 8))
+            (not (= expected-protected-diff-bytes 0))
+            (not (= expected-protected-module-count 17))
+            (not (= expected-spec0009-rows 26))
+            (not (= expected-default-compact-port 20003))
+            (not (= expected-actor-remoted-rf 3))
+            (not (= expected-actor-local-rf 1))
+            (not (= expected-version "0.4.0")))
+        (error "invalid v0.4.0 release harness config bounds")
+        nil)
+    `(defharness ~project-id
+       ;; Models the post-approval :accepted target contract for Spec 0012 (v0.4.0);
+       ;; Spec 0012 docs remain Status: Review until Claude Opus 5.5 approves.
+       :specs [(defspec "spec-0012-v040-release-hardening" "r1" :accepted)]
+       :required-observations #{:release/server-hardening-check
+                                :release/observability-endpoint-check
+                                :release/hkvctl-v2-check
+                                :release/release-artifact-check}
+       :obligations
+       (into [(defobligation "ob-packaging-and-gossip-hygiene" :test-suite
+                :suite "homekv-release-t1"
+                :profile "cargo-hygiene")
+              (defobligation "ob-server-hardening-safe" :trace-invariant
+                :invariant :server-hardening-safe)
+              (defobligation "ob-observability-bounded" :trace-invariant
+                :invariant :observability-bounded)
+              (defobligation "ob-hkvctl-v2-safe" :trace-invariant
+                :invariant :hkvctl-v2-safe)
+              (defobligation "ob-release-artifacts-valid" :trace-invariant
+                :invariant :release-artifacts-valid)
+              (defobligation "ob-v040-release-verification-complete" :horn-goal
+                :goal [:v040-release-verification-complete "spec-0012"])]
+             (deffault-matrix "fm-v040-release"
+               {:faults [:sigterm-restart
+                         :oversize-header-and-churn]
+                :topologies [:single
+                             :actor
+                             :raft]
+                :durations [5000]
+                :suite "homekv-release"
+                :profile "release-matrix"}))
+       :rules (quote ~all-rules)
+       :invariants (quote ~all-invs)
+       :tasks
+       (quote [{:id "T1-packaging-and-gossip-hygiene"
+                 :spec "spec-0012-v040-release-hardening"
+                 :depends-on #{}
+                 :scope #{"Cargo.toml"
+                           "Cargo.lock"
+                           "src/honey_bees/serialize.rs"}
+                 :obligations #{"ob-packaging-and-gossip-hygiene"}}
+               {:id "T2-server-hardening-and-metrics"
+                 :spec "spec-0012-v040-release-hardening"
+                 :depends-on #{"T1-packaging-and-gossip-hygiene"}
+                 :scope #{"src/bin/homekv.rs"}
+                 :obligations #{"ob-server-hardening-safe"
+                                 "ob-observability-bounded"}}
+               {:id "T3-hkvctl-v2-and-repl"
+                 :spec "spec-0012-v040-release-hardening"
+                 :depends-on #{"T1-packaging-and-gossip-hygiene"}
+                 :scope #{"src/bin/hkvctl.rs"}
+                 :obligations #{"ob-hkvctl-v2-safe"}}
+               {:id "T4-spec0009-docs-and-release-ci"
+                 :spec "spec-0012-v040-release-hardening"
+                 :depends-on #{"T1-packaging-and-gossip-hygiene"}
+                 :scope #{"specs/0009-compact-protocol-v2-rust-sdk/verification.md"
+                           "README.md"
+                           "docs/roadmap.md"
+                           "CONTRIBUTING.md"
+                           "CHANGELOG.md"
+                           ".github/workflows/release.yml"}
+                 :obligations #{"ob-release-artifacts-valid"}}
+               {:id "T5-axiom-gate-and-release-tests"
+                 :spec "spec-0012-v040-release-hardening"
+                 :depends-on #{"T2-server-hardening-and-metrics"
+                                "T3-hkvctl-v2-and-repl"
+                                "T4-spec0009-docs-and-release-ci"}
+                 :scope #{"tests/v040_release_readiness.rs"
+                           "symbolics/"
+                           "specs/0012-v040-release-hardening/"}
+                 :obligations #{"ob-v040-release-verification-complete"
+                                 "fm-v040-release-0"
+                                 "fm-v040-release-1"
+                                 "fm-v040-release-2"
+                                 "fm-v040-release-3"
+                                 "fm-v040-release-4"
+                                 "fm-v040-release-5"}}])
+       :events ~events)))
+
+(defv040-release-harness "homekv-v040-release-deny"
+  {:max-header-bytes 8192
+   :max-http-timeout-ms 5000
+   :max-http-conns 32
+   :min-metrics-series-single 24
+   :min-metrics-series-actor 48
+   :min-metrics-series-raft 24
+   :max-metrics-series 128
+   :expected-max-todos 0
+   :expected-protected-diff-bytes 0
+   :expected-protected-module-count 17
+   :expected-spec0009-rows 26
+   :expected-default-compact-port 20003
+   :expected-actor-remoted-rf 3
+   :expected-actor-local-rf 1
+   :expected-version "0.4.0"}
+  [{:id "ev-obs-sh-bad"
+    :type :observation-recorded
+    :payload {:kind :release/server-hardening-check
+              :complete? true
+              :facts [[:release/server-hardening-check "spec-0012"]
+                      [:server-hardening-check "sh-ok-single" :single 0 0 :not-applicable :not-applicable :not-applicable 0 0 0 0 :durable]
+                      [:server-hardening-check "sh-ok-actor" :actor 0 0 :enforced :linearizable :linearizable 3 1 0 0 :durable]
+                      [:server-hardening-check "sh-ok-raft" :raft 0 0 :not-applicable :not-applicable :not-applicable 0 0 0 0 :durable]
+                      [:server-hardening-check "sh-bad-leak" :single 2 0 :not-applicable :not-applicable :not-applicable 0 0 0 0 :durable]
+                      [:server-hardening-check "sh-bad-todo" :raft 0 1 :not-applicable :not-applicable :not-applicable 0 0 0 0 :durable]
+                      [:server-hardening-check "sh-bad-actor-defaults" :actor 0 0 :disabled :local-one :one 1 2 0 0 :durable]
+                      [:server-hardening-check "sh-bad-shutdown" :actor 0 0 :enforced :linearizable :linearizable 3 1 1 143 :lost]]}}
+   {:id "ev-obs-obs-bad"
+    :type :observation-recorded
+    :payload {:kind :release/observability-endpoint-check
+              :complete? true
+              :facts [[:release/observability-endpoint-check "spec-0012"]
+                      [:observability-endpoint-check "obs-ok-single" :single 200 200 503 503 200 :prometheus-0.0.4 30 30 8193 431 5000 32]
+                      [:observability-endpoint-check "obs-ok-actor" :actor 200 200 503 503 200 :prometheus-0.0.4 54 54 8200 431 5000 32]
+                      [:observability-endpoint-check "obs-ok-raft" :raft 200 200 503 503 200 :prometheus-0.0.4 30 30 8193 431 5000 32]
+                      [:observability-endpoint-check "obs-bad-endpoints" :actor 500 503 200 200 500 :json 10 18 4096 200 10000 64]]}}
+   {:id "ev-obs-hkv-bad"
+    :type :observation-recorded
+    :payload {:kind :release/hkvctl-v2-check
+              :complete? true
+              :facts [[:release/hkvctl-v2-check "spec-0012"]
+                      [:hkvctl-v2-check "hkv-ok-kv" :kv-cas-ttl 20003 0 0 :lossless :preserved :idempotency-session-preserved]
+                      [:hkvctl-v2-check "hkv-ok-bin" :binary-equals-safe 20003 0 0 :lossless :preserved :idempotency-session-preserved]
+                      [:hkvctl-v2-check "hkv-ok-ctr" :counter 20003 0 0 :lossless :preserved :idempotency-session-preserved]
+                      [:hkvctl-v2-check "hkv-ok-col" :collections 20003 0 0 :lossless :preserved :idempotency-session-preserved]
+                      [:hkvctl-v2-check "hkv-ok-top" :topology-metrics 20003 0 0 :lossless :preserved :idempotency-session-preserved]
+                      [:hkvctl-v2-check "hkv-ok-repl" :repl-session 20003 0 0 :lossless :preserved :idempotency-session-preserved]
+                      [:hkvctl-v2-check "hkv-bad-cli" :binary-equals-safe 20001 1 2 :lossy-utf8-panic :truncated :session-dropped]]}}
+   {:id "ev-obs-art-bad"
+    :type :observation-recorded
+    :payload {:kind :release/release-artifact-check
+              :complete? true
+              :facts [[:release/release-artifact-check "spec-0012"]
+                      [:release-artifact-check "art-ok-cargo" :cargo-metadata-v040 :present-and-valid 0 "0.4.0" 8]
+                      [:release-artifact-check "art-ok-spec0009" :spec0009-verified :present-and-valid 0 "0.4.0" 26]
+                      [:release-artifact-check "art-ok-readme" :readme-updated :present-and-valid 0 "0.4.0" 1]
+                      [:release-artifact-check "art-ok-roadmap" :roadmap-doc :present-and-valid 0 "0.4.0" 1]
+                      [:release-artifact-check "art-ok-contrib" :contributing-doc :present-and-valid 0 "0.4.0" 1]
+                      [:release-artifact-check "art-ok-changelog" :changelog-doc :present-and-valid 0 "0.4.0" 1]
+                      [:release-artifact-check "art-ok-release-ci" :release-workflow :present-and-valid 0 "0.4.0" 1]
+                      [:release-artifact-check "art-ok-protected" :protected-modules-untouched :present-and-valid 0 "0.4.0" 17]
+                      [:release-artifact-check "art-bad-protected" :protected-modules-untouched :invalid 12 "0.3.0" 16]
+                      [:release-artifact-check "art-bad-spec0009" :spec0009-verified :present-and-valid 0 "0.4.0" 25]]}}])
