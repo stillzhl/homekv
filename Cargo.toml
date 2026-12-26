@@ -60,12 +60,23 @@ tellus = { version = "0.6.0", default-features = false, features = [
     "serde",
     "test-util",
 ], optional = true }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+rustls-webpki = "0.103.17"
+subtle = "2.6.1"
+bytes = "1.7.1"
+memchr = "2.5.0"
+itoa = "1.0.11"
+socket2 = "0.5.7"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.192"
 
 [build-dependencies]
 tonic-build = "0.12.1"
+
+[dev-dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring"] }
 
 [[bin]]
 name = "homekv"

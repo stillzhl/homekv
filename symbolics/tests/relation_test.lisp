@@ -871,7 +871,7 @@
          (mem-cor (funcall t-find-row (axv:make-ax-str "memory") (axv:make-ax-str "corruption-and-torn-tail-matrix")))
          (disk-pass (funcall t-find-row (axv:make-ax-str "disk-fsync") (axv:make-ax-str "passivation-guard-and-fixed-metrics"))))
     (is (clj-= (axv:make-ax-int 10) (clj-count t-rows)))
-    (is (clj-= (axv:make-ax-int 21) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:make-ax-int 22) (clj-count hkv-models:*models*)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
     (is (clj-= (axv:make-ax-str "REQ-ACT-004/bodega-0rtt-and-dirty-hold") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "zero-rtt-backup-reads") (axv:make-ax-int 0)))))
     (is (clj-= (axv:make-ax-str "REQ-ACT-004/bodega-0rtt-and-dirty-hold") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "stale-read-observed") axv:+true+))))
@@ -1190,3 +1190,132 @@
                (violated (axv:make-ax-str "cluster_v1_consensus") (clj-assoc r-wire (axv:kw "pinned-requirements-matched") (axv:make-ax-int 3)))))
     (is (clj-= (axv:make-ax-str "control/consensus-v1-surface-separation")
                (violated (axv:make-ax-str "cluster_v1_consensus") (clj-assoc r-wire (axv:kw "actor-nodes") (axv:make-ax-int 5)))))))
+
+(deftest transport-security-contracts
+  (let* ((t-spec (hkv-models:model "transport_security"))
+         (r-dp (axv:ax-map-of
+                (axv:kw "surface") (axv:make-ax-str "data-grpc-http")
+                (axv:kw "tls13-ok") axv:+true+
+                (axv:kw "tls12-ok") axv:+true+
+                (axv:kw "downgrade-rejected") axv:+true+
+                (axv:kw "plaintext-rejected") axv:+true+
+                (axv:kw "mtls-require-accepted") axv:+true+
+                (axv:kw "mtls-missing-rejected") axv:+true+
+                (axv:kw "mtls-untrusted-rejected") axv:+true+
+                (axv:kw "handshake-timeout-rejected") axv:+true+
+                (axv:kw "handshake-timeout-ms") (axv:make-ax-int 150)
+                (axv:kw "tcp-nodelay-enabled") axv:+true+
+                (axv:kw "buffer-bytes") (axv:make-ax-int 65536)
+                (axv:kw "rotation-zero-downtime") axv:+true+
+                (axv:kw "corrupt-reload-preserved") axv:+true+
+                (axv:kw "hsau-valid-accepted") axv:+true+
+                (axv:kw "hsau-bad-no-fallback") axv:+true+
+                (axv:kw "hk-replay-mtls-ok") axv:+true+
+                (axv:kw "constant-time-token-table") axv:+true+
+                (axv:kw "rbac-commands-checked") (axv:make-ax-int 53)
+                (axv:kw "rbac-readonly-writes-denied") (axv:make-ax-int 25)
+                (axv:kw "hot-path-crypto-ops") (axv:make-ax-int 0)
+                (axv:kw "http-bearer-fail-closed") axv:+true+
+                (axv:kw "grpc-bearer-fail-closed") axv:+true+
+                (axv:kw "startup-matrix-ok") axv:+true+
+                (axv:kw "secret-leaks") (axv:make-ax-int 0)
+                (axv:kw "raft-mtls-rpcs-ok") (axv:make-ax-int 0)
+                (axv:kw "raft-optional-rejected") axv:+false+
+                (axv:kw "raft-plaintext-rejected") axv:+false+
+                (axv:kw "raft-missing-cert-rejected") axv:+false+
+                (axv:kw "raft-untrusted-cert-rejected") axv:+false+
+                (axv:kw "raft-header-len") (axv:make-ax-int 0)
+                (axv:kw "cargo-offline-deps-ok") axv:+true+
+                (axv:kw "formal-proofs") (axv:make-ax-int 55)
+                (axv:kw "formal-witnesses") (axv:make-ax-int 6)
+                (axv:kw "formal-mutants") (axv:make-ax-int 11)
+                (axv:kw "formal-total") (axv:make-ax-int 72)
+                (axv:kw "actor-series-count") (axv:make-ax-int 24)
+                (axv:kw "dp-series-count") (axv:make-ax-int 24)
+                (axv:kw "vopr-base-mutations-len") (axv:make-ax-int 6)
+                (axv:kw "protected-modules-present") (axv:make-ax-int 16)
+                (axv:kw "client-rs-present") (axv:make-ax-int 1)
+                (axv:kw "pinned-requirements-matched") (axv:make-ax-int 4)))
+         (r-raft (axv:ax-map-of
+                  (axv:kw "surface") (axv:make-ax-str "raft-peer-mtls")
+                  (axv:kw "tls13-ok") axv:+true+
+                  (axv:kw "tls12-ok") axv:+false+
+                  (axv:kw "downgrade-rejected") axv:+false+
+                  (axv:kw "plaintext-rejected") axv:+true+
+                  (axv:kw "mtls-require-accepted") axv:+true+
+                  (axv:kw "mtls-missing-rejected") axv:+true+
+                  (axv:kw "mtls-untrusted-rejected") axv:+true+
+                  (axv:kw "handshake-timeout-rejected") axv:+true+
+                  (axv:kw "handshake-timeout-ms") (axv:make-ax-int 200)
+                  (axv:kw "tcp-nodelay-enabled") axv:+true+
+                  (axv:kw "buffer-bytes") (axv:make-ax-int 65536)
+                  (axv:kw "rotation-zero-downtime") axv:+false+
+                  (axv:kw "corrupt-reload-preserved") axv:+false+
+                  (axv:kw "hsau-valid-accepted") axv:+false+
+                  (axv:kw "hsau-bad-no-fallback") axv:+false+
+                  (axv:kw "hk-replay-mtls-ok") axv:+false+
+                  (axv:kw "constant-time-token-table") axv:+false+
+                  (axv:kw "rbac-commands-checked") (axv:make-ax-int 0)
+                  (axv:kw "rbac-readonly-writes-denied") (axv:make-ax-int 0)
+                  (axv:kw "hot-path-crypto-ops") (axv:make-ax-int 0)
+                  (axv:kw "http-bearer-fail-closed") axv:+false+
+                  (axv:kw "grpc-bearer-fail-closed") axv:+false+
+                  (axv:kw "startup-matrix-ok") axv:+false+
+                  (axv:kw "secret-leaks") (axv:make-ax-int 0)
+                  (axv:kw "raft-mtls-rpcs-ok") (axv:make-ax-int 3)
+                  (axv:kw "raft-optional-rejected") axv:+true+
+                  (axv:kw "raft-plaintext-rejected") axv:+true+
+                  (axv:kw "raft-missing-cert-rejected") axv:+true+
+                  (axv:kw "raft-untrusted-cert-rejected") axv:+true+
+                  (axv:kw "raft-header-len") (axv:make-ax-int 60)
+                  (axv:kw "cargo-offline-deps-ok") axv:+true+
+                  (axv:kw "formal-proofs") (axv:make-ax-int 55)
+                  (axv:kw "formal-witnesses") (axv:make-ax-int 6)
+                  (axv:kw "formal-mutants") (axv:make-ax-int 11)
+                  (axv:kw "formal-total") (axv:make-ax-int 72)
+                  (axv:kw "actor-series-count") (axv:make-ax-int 24)
+                  (axv:kw "dp-series-count") (axv:make-ax-int 24)
+                  (axv:kw "vopr-base-mutations-len") (axv:make-ax-int 6)
+                  (axv:kw "protected-modules-present") (axv:make-ax-int 16)
+                  (axv:kw "client-rs-present") (axv:make-ax-int 1)
+                  (axv:kw "pinned-requirements-matched") (axv:make-ax-int 4)))
+         (t-rows (axv:ax-vec-of r-dp r-raft)))
+    (is (clj-= (axv:make-ax-int 2) (clj-count t-rows)))
+    (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
+    (is (clj-= (axv:kw "defer") (clj-kw-get (axv:kw "result") (axrel:check t-spec (axv:ax-vec-of r-dp)))))
+    (is (clj-= (axv:make-ax-str "REQ-C2-002-003/tls-mtls-timeout-and-rotation")
+               (violated (axv:make-ax-str "transport_security") (clj-assoc r-dp (axv:kw "downgrade-rejected") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C2-002-003/tls-mtls-timeout-and-rotation")
+               (violated (axv:make-ax-str "transport_security") (clj-assoc r-dp (axv:kw "rotation-zero-downtime") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C2-002-003/tls-mtls-timeout-and-rotation")
+               (violated (axv:make-ax-str "transport_security") (clj-assoc r-dp (axv:kw "buffer-bytes") (axv:make-ax-int 32768)))))
+    (is (clj-= (axv:make-ax-str "REQ-C2-002-003/tls-mtls-timeout-and-rotation")
+               (violated (axv:make-ax-str "transport_security") (clj-assoc r-dp (axv:kw "handshake-timeout-ms") (axv:make-ax-int 60001)))))
+    (is (clj-= (axv:make-ax-str "REQ-C2-004-006/session-auth-rbac-and-zero-leaks")
+               (violated (axv:make-ax-str "transport_security") (clj-assoc r-dp (axv:kw "hsau-bad-no-fallback") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C2-004-006/session-auth-rbac-and-zero-leaks")
+               (violated (axv:make-ax-str "transport_security") (clj-assoc r-dp (axv:kw "hk-replay-mtls-ok") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C2-004-006/session-auth-rbac-and-zero-leaks")
+               (violated (axv:make-ax-str "transport_security") (clj-assoc r-dp (axv:kw "rbac-commands-checked") (axv:make-ax-int 52)))))
+    (is (clj-= (axv:make-ax-str "REQ-C2-004-006/session-auth-rbac-and-zero-leaks")
+               (violated (axv:make-ax-str "transport_security") (clj-assoc r-dp (axv:kw "hot-path-crypto-ops") (axv:make-ax-int 1)))))
+    (is (clj-= (axv:make-ax-str "REQ-C2-004-006/session-auth-rbac-and-zero-leaks")
+               (violated (axv:make-ax-str "transport_security") (clj-assoc r-dp (axv:kw "secret-leaks") (axv:make-ax-int 1)))))
+    (is (clj-= (axv:make-ax-str "REQ-C2-007/raft-peer-mtls-fail-closed")
+               (violated (axv:make-ax-str "transport_security") (clj-assoc r-raft (axv:kw "raft-mtls-rpcs-ok") (axv:make-ax-int 2)))))
+    (is (clj-= (axv:make-ax-str "REQ-C2-007/raft-peer-mtls-fail-closed")
+               (violated (axv:make-ax-str "transport_security") (clj-assoc r-raft (axv:kw "raft-optional-rejected") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C2-007/raft-peer-mtls-fail-closed")
+               (violated (axv:make-ax-str "transport_security") (clj-assoc r-raft (axv:kw "raft-missing-cert-rejected") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C2-007/raft-peer-mtls-fail-closed")
+               (violated (axv:make-ax-str "transport_security") (clj-assoc r-raft (axv:kw "handshake-timeout-rejected") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C2-001-008/offline-deps-series-and-boundaries")
+               (violated (axv:make-ax-str "transport_security") (clj-assoc r-dp (axv:kw "cargo-offline-deps-ok") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C2-001-008/offline-deps-series-and-boundaries")
+               (violated (axv:make-ax-str "transport_security") (clj-assoc r-raft (axv:kw "formal-total") (axv:make-ax-int 71)))))
+    (is (clj-= (axv:make-ax-str "REQ-C2-001-008/offline-deps-series-and-boundaries")
+               (violated (axv:make-ax-str "transport_security") (clj-assoc r-dp (axv:kw "dp-series-count") (axv:make-ax-int 23)))))
+    (is (clj-= (axv:make-ax-str "REQ-C2-001-008/offline-deps-series-and-boundaries")
+               (violated (axv:make-ax-str "transport_security") (clj-assoc r-dp (axv:kw "client-rs-present") (axv:make-ax-int 0)))))
+    (is (clj-= (axv:make-ax-str "control/transport-security-surface-separation")
+               (violated (axv:make-ax-str "transport_security") (clj-assoc r-dp (axv:kw "raft-mtls-rpcs-ok") (axv:make-ax-int 3)))))))

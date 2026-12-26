@@ -1,12 +1,20 @@
+use std::fmt;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{compiler_fence, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use homekv::client::{ClientConfig, HomeKvClient, IdempotencyMode, RetryPolicy};
 use homekv::data_model::{DataValue, ValueType};
+use homekv::security::{
+    extract_endpoint_host, set_tcp_nodelay, validate_handshake_timeout_ms, RedactedToken,
+    TlsClientConfig, TlsClientConnector, TlsClientTransport, DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS,
+};
 use serde_json::{json, Map, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tonic::transport::Channel;
 
@@ -21,6 +29,7 @@ const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 20003;
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const AUTH_TOKEN_ENV: &str = "HOMEKV_AUTH_TOKEN";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 enum IdempotencyArg {
@@ -40,6 +49,41 @@ impl From<IdempotencyArg> for IdempotencyMode {
     }
 }
 
+#[derive(Clone)]
+struct ClientSecurity {
+    connector: Option<Arc<TlsClientConnector>>,
+    server_name: Option<String>,
+    auth_token: Option<RedactedToken>,
+    handshake_timeout: Duration,
+}
+
+impl fmt::Debug for ClientSecurity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientSecurity")
+            .field("tls_enabled", &self.connector.is_some())
+            .field("server_name", &self.server_name)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
+            .field("handshake_timeout", &self.handshake_timeout)
+            .finish()
+    }
+}
+
+impl ClientSecurity {
+    #[cfg(test)]
+    fn plain(timeout_ms: u64) -> Self {
+        Self {
+            connector: None,
+            server_name: None,
+            auth_token: None,
+            handshake_timeout: Duration::from_millis(timeout_ms.max(1)),
+        }
+    }
+
+    fn uses_custom_transport(&self) -> bool {
+        self.connector.is_some() || self.auth_token.is_some()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct OutputOpts {
     hex: bool,
@@ -47,6 +91,7 @@ struct OutputOpts {
     timeout_ms: u64,
     metrics_addr: Option<String>,
     grpc_addr: Option<String>,
+    security: ClientSecurity,
 }
 
 #[derive(Parser, Debug)]
@@ -89,13 +134,42 @@ struct Args {
     #[arg(long, global = true)]
     json: bool,
 
-    /// Optional HTTP observability address (<host:port>) for /healthz, /readyz, and /metrics.
+    /// Optional HTTP(S) observability address (<host:port>) for /healthz, /readyz, and /metrics.
     #[arg(long = "metrics-addr", global = true)]
     metrics_addr: Option<String>,
 
-    /// Optional legacy gRPC address (<host:port>) fallback for Metrics RPC.
+    /// Optional legacy gRPC address (<host:port>) fallback for Metrics RPC (plaintext only; tonic TLS is not compiled in).
     #[arg(long = "grpc-addr", global = true)]
     grpc_addr: Option<String>,
+
+    /// Client PEM certificate path for mutual TLS (must be paired with --tls-key and --tls-ca-cert).
+    #[arg(long = "tls-cert", alias = "tls_cert", global = true)]
+    tls_cert: Option<PathBuf>,
+
+    /// Client PEM private key path for mutual TLS (must be paired with --tls-cert and --tls-ca-cert).
+    #[arg(long = "tls-key", alias = "tls_key", global = true)]
+    tls_key: Option<PathBuf>,
+
+    /// PEM CA certificate bundle to verify the server TLS certificate.
+    #[arg(long = "tls-ca-cert", alias = "tls_ca_cert", global = true)]
+    tls_ca_cert: Option<PathBuf>,
+
+    /// Handshake timeout in milliseconds for TLS and `"HSAU"` v1 auth preamble (`1..=60000`).
+    #[arg(
+        long = "tls-handshake-timeout-ms",
+        alias = "tls_handshake_timeout_ms",
+        global = true,
+        default_value_t = DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS
+    )]
+    tls_handshake_timeout_ms: u64,
+
+    /// Optional TLS ServerName override for certificate hostname verification.
+    #[arg(long = "tls-server-name", alias = "tls_server_name", global = true)]
+    tls_server_name: Option<String>,
+
+    /// Path to file containing a single bearer token (or set HOMEKV_AUTH_TOKEN env var; never passed on CLI argv).
+    #[arg(long = "auth-token-file", alias = "auth_tokens_file", global = true)]
+    auth_token_file: Option<PathBuf>,
 
     #[command(subcommand)]
     cmd: Cmd,
@@ -685,17 +759,97 @@ fn unescape_char(ch: char) -> char {
     }
 }
 
+fn zeroize_vec(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        // SAFETY: `byte` is a valid aligned mutable reference to initialized memory.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+fn build_client_security(
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    tls_ca_cert: Option<PathBuf>,
+    tls_server_name: Option<String>,
+    tls_handshake_timeout_ms: u64,
+    auth_token_file: Option<PathBuf>,
+    env_token: Option<&str>,
+) -> Result<ClientSecurity, String> {
+    let handshake_timeout =
+        validate_handshake_timeout_ms(tls_handshake_timeout_ms).map_err(|e| e.to_string())?;
+    if tls_cert.is_some() != tls_key.is_some() {
+        return Err("--tls-cert and --tls-key must both be provided together".to_string());
+    }
+    if tls_cert.is_some() && tls_ca_cert.is_none() {
+        return Err("--tls-ca-cert is required when --tls-cert/--tls-key are provided".to_string());
+    }
+    if tls_server_name.is_some() && tls_ca_cert.is_none() {
+        return Err("--tls-ca-cert is required when --tls-server-name is provided".to_string());
+    }
+
+    let connector = if let Some(ca_path) = tls_ca_cert {
+        let cfg = TlsClientConfig::new(
+            Some(ca_path),
+            tls_cert,
+            tls_key,
+            tls_server_name.clone(),
+            tls_handshake_timeout_ms,
+        )
+        .map_err(|e| e.to_string())?;
+        Some(Arc::new(
+            TlsClientConnector::from_config(&cfg).map_err(|e| e.to_string())?,
+        ))
+    } else {
+        None
+    };
+
+    let auth_token = match auth_token_file {
+        Some(path) => Some(RedactedToken::from_file(&path).map_err(|e| e.to_string())?),
+        None => match env_token {
+            Some(raw) if !raw.is_empty() => {
+                Some(RedactedToken::from_str_token(raw).map_err(|e| e.to_string())?)
+            }
+            _ => None,
+        },
+    };
+
+    Ok(ClientSecurity {
+        connector,
+        server_name: tls_server_name,
+        auth_token,
+        handshake_timeout,
+    })
+}
+
+#[cfg(test)]
 fn parse_http_target(raw: &str) -> Result<String, String> {
+    parse_http_target_for_tls(raw, false)
+}
+
+fn parse_http_target_for_tls(raw: &str, tls_enabled: bool) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("--metrics-addr must not be empty".to_string());
     }
-    if trimmed.starts_with("https://") {
-        return Err(
-            "HTTPS is not supported for --metrics-addr; use http:// or <host:port>".to_string(),
-        );
-    }
-    let without_scheme = trimmed.strip_prefix("http://").unwrap_or(trimmed);
+    let without_scheme = if let Some(rest) = trimmed.strip_prefix("https://") {
+        if !tls_enabled {
+            return Err(
+                "HTTPS for --metrics-addr requires --tls-ca-cert to be configured".to_string(),
+            );
+        }
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        if tls_enabled {
+            return Err(
+                "plain http:// --metrics-addr is disallowed when TLS (--tls-ca-cert) is enabled; use https:// or <host:port>"
+                    .to_string(),
+            );
+        }
+        rest
+    } else {
+        trimmed
+    };
     let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
     if authority.is_empty() {
         return Err(format!("invalid --metrics-addr '{raw}'"));
@@ -718,45 +872,93 @@ fn parse_http_target(raw: &str) -> Result<String, String> {
     Ok(authority.to_string())
 }
 
-async fn http_get(addr: &str, path: &str, timeout_ms: u64) -> Result<(u16, String), String> {
-    let authority = parse_http_target(addr)?;
+async fn http_get_io<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    authority: &str,
+    path: &str,
+    auth_token: Option<&RedactedToken>,
+) -> Result<Vec<u8>, String> {
+    let mut req = Vec::with_capacity(128 + path.len() + authority.len());
+    req.extend_from_slice(b"GET ");
+    req.extend_from_slice(path.as_bytes());
+    req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    req.extend_from_slice(authority.as_bytes());
+    req.extend_from_slice(b"\r\n");
+    if let Some(token) = auth_token {
+        req.extend_from_slice(b"Authorization: Bearer ");
+        req.extend_from_slice(token.expose_secret());
+        req.extend_from_slice(b"\r\n");
+    }
+    req.extend_from_slice(b"Connection: close\r\n\r\n");
+
+    let write_res = stream.write_all(&req).await;
+    zeroize_vec(&mut req);
+    write_res.map_err(|e| format!("failed to write HTTP request to {authority}: {e}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("failed to flush HTTP request to {authority}: {e}"))?;
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| format!("failed to read HTTP response from {authority}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if buf.len().saturating_add(n) > MAX_HTTP_RESPONSE_BYTES {
+            return Err(format!(
+                "HTTP response from {authority}{path} exceeded {MAX_HTTP_RESPONSE_BYTES} bytes"
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
+
+async fn http_get(
+    addr: &str,
+    path: &str,
+    timeout_ms: u64,
+    security: &ClientSecurity,
+) -> Result<(u16, String), String> {
+    let tls_enabled = security.connector.is_some();
+    let scheme = if tls_enabled { "https" } else { "http" };
+    let authority = parse_http_target_for_tls(addr, tls_enabled)?;
     let timeout_dur = Duration::from_millis(timeout_ms.max(1));
 
     let raw_response = tokio::time::timeout(timeout_dur, async {
-        let mut stream = TcpStream::connect(&authority)
+        let tcp = TcpStream::connect(&authority)
             .await
             .map_err(|e| format!("failed to connect to {authority}: {e}"))?;
-        let req = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| format!("failed to write HTTP request to {authority}: {e}"))?;
-        stream
-            .flush()
-            .await
-            .map_err(|e| format!("failed to flush HTTP request to {authority}: {e}"))?;
-
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            let n = stream
-                .read(&mut chunk)
+        let _ = set_tcp_nodelay(&tcp);
+        if let Some(connector) = &security.connector {
+            let server_name = security
+                .server_name
+                .as_deref()
+                .or_else(|| connector.default_server_name())
+                .unwrap_or(extract_endpoint_host(&authority).map_err(|e| e.to_string())?);
+            let mut tls_stream = connector
+                .connect_tcp(tcp, server_name)
                 .await
-                .map_err(|e| format!("failed to read HTTP response from {authority}: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            if buf.len().saturating_add(n) > MAX_HTTP_RESPONSE_BYTES {
-                return Err(format!(
-                    "HTTP response from {authority}{path} exceeded {MAX_HTTP_RESPONSE_BYTES} bytes"
-                ));
-            }
-            buf.extend_from_slice(&chunk[..n]);
+                .map_err(|e| format!("TLS handshake to {authority} failed: {e}"))?;
+            http_get_io(
+                &mut tls_stream,
+                &authority,
+                path,
+                security.auth_token.as_ref(),
+            )
+            .await
+        } else {
+            let mut plain = tcp;
+            http_get_io(&mut plain, &authority, path, security.auth_token.as_ref()).await
         }
-        Ok::<Vec<u8>, String>(buf)
     })
     .await
-    .map_err(|_| format!("HTTP GET http://{authority}{path} timed out after {timeout_ms}ms"))??;
+    .map_err(|_| format!("HTTP GET {scheme}://{authority}{path} timed out after {timeout_ms}ms"))??;
 
     parse_http_response(&raw_response)
 }
@@ -824,6 +1026,10 @@ fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
         .map(|pos| (pos, 2))
 }
 
+/// Legacy gRPC Metrics RPC fallback.
+///
+/// Intentionally remains plaintext because `tonic` TLS is not compiled in
+/// (absent from offline `Cargo.lock`); Checkpoint 3 replaces legacy gRPC.
 async fn fetch_legacy_grpc_metrics(
     grpc_addr: &str,
     timeout_ms: u64,
@@ -1857,7 +2063,8 @@ async fn execute_command(
         Cmd::ClientMetrics => write_client_metrics(client, opts, out),
         Cmd::Health => {
             if let Some(addr) = opts.metrics_addr.as_deref() {
-                let (status, body) = http_get(addr, "/healthz", opts.timeout_ms).await?;
+                let (status, body) =
+                    http_get(addr, "/healthz", opts.timeout_ms, &opts.security).await?;
                 if opts.json {
                     write_json(
                         out,
@@ -1899,7 +2106,7 @@ async fn execute_command(
                 .metrics_addr
                 .as_deref()
                 .ok_or_else(|| "ready requires --metrics-addr <host:port>".to_string())?;
-            let (status, body) = http_get(addr, "/readyz", opts.timeout_ms).await?;
+            let (status, body) = http_get(addr, "/readyz", opts.timeout_ms, &opts.security).await?;
             if opts.json {
                 write_json(
                     out,
@@ -1915,7 +2122,8 @@ async fn execute_command(
         }
         Cmd::Metrics => {
             if let Some(addr) = opts.metrics_addr.as_deref() {
-                let (status, body) = http_get(addr, "/metrics", opts.timeout_ms).await?;
+                let (status, body) =
+                    http_get(addr, "/metrics", opts.timeout_ms, &opts.security).await?;
                 if opts.json {
                     write_json(
                         out,
@@ -2089,6 +2297,7 @@ where
                 .metrics_addr
                 .or_else(|| base_opts.metrics_addr.clone()),
             grpc_addr: parsed.grpc_addr.or_else(|| base_opts.grpc_addr.clone()),
+            security: base_opts.security.clone(),
         };
         if let Err(cmd_err) = execute_command(client, parsed.cmd, &cmd_opts, out).await {
             writeln!(err, "error: {cmd_err}").map_err(|e| e.to_string())?;
@@ -2101,20 +2310,42 @@ where
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
-    let opts = OutputOpts {
-        hex: args.hex,
-        json: args.json,
-        timeout_ms: args.timeout_ms,
-        metrics_addr: args.metrics_addr,
-        grpc_addr: args.grpc_addr,
-    };
-
     let result = async {
+        // Read HOMEKV_AUTH_TOKEN directly (not via clap `env = ...`) so secrets never appear in --help or parse errors.
+        let env_token = std::env::var(AUTH_TOKEN_ENV).ok();
+        let security = build_client_security(
+            args.tls_cert,
+            args.tls_key,
+            args.tls_ca_cert,
+            args.tls_server_name,
+            args.tls_handshake_timeout_ms,
+            args.auth_token_file,
+            env_token.as_deref(),
+        )?;
+        let opts = OutputOpts {
+            hex: args.hex,
+            json: args.json,
+            timeout_ms: args.timeout_ms,
+            metrics_addr: args.metrics_addr,
+            grpc_addr: args.grpc_addr,
+            security: security.clone(),
+        };
         let endpoints = resolve_endpoints(&args.host, args.port, args.endpoints.as_deref())?;
         let config = build_client_config(endpoints, opts.timeout_ms, args.idempotency.into())?;
-        let client = HomeKvClient::connect(config)
-            .await
+        let client = if security.uses_custom_transport() {
+            let transport = TlsClientTransport::new(
+                security.connector.clone(),
+                security.server_name.clone(),
+                security.auth_token.clone(),
+                security.handshake_timeout,
+            )
             .map_err(|e| e.to_string())?;
+            HomeKvClient::with_transport(config, Arc::new(transport)).map_err(|e| e.to_string())?
+        } else {
+            HomeKvClient::connect(config)
+                .await
+                .map_err(|e| e.to_string())?
+        };
         let mut stdout = io::stdout().lock();
         let mut stderr = io::stderr().lock();
         match args.cmd {
@@ -2158,6 +2389,7 @@ mod tests {
             timeout_ms: 5_000,
             metrics_addr: None,
             grpc_addr: None,
+            security: ClientSecurity::plain(5_000),
         }
     }
 
@@ -2755,5 +2987,125 @@ quit
 
         handle.shutdown().await;
         engine.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn security_cli_flags_aliases_and_validation_fail_closed() {
+        Args::command().debug_assert();
+        let help = Args::command().render_help().to_string();
+        assert!(help.contains("--tls-cert"));
+        assert!(help.contains("--tls-ca-cert"));
+        assert!(help.contains("--auth-token-file"));
+        assert!(help.contains("plaintext only"));
+        assert!(!help.contains("secret-value"));
+
+        // Kebab-case canonical flags.
+        let kebab = Args::try_parse_from([
+            "hkvctl",
+            "--tls-cert",
+            "/tmp/client.pem",
+            "--tls-key",
+            "/tmp/client.key",
+            "--tls-ca-cert",
+            "/tmp/ca.pem",
+            "--tls-handshake-timeout-ms",
+            "2500",
+            "--tls-server-name",
+            "homekv.internal",
+            "--auth-token-file",
+            "/tmp/tok.txt",
+            "get",
+            "k",
+        ])
+        .unwrap();
+        assert_eq!(kebab.tls_cert, Some(PathBuf::from("/tmp/client.pem")));
+        assert_eq!(kebab.tls_key, Some(PathBuf::from("/tmp/client.key")));
+        assert_eq!(kebab.tls_ca_cert, Some(PathBuf::from("/tmp/ca.pem")));
+        assert_eq!(kebab.tls_handshake_timeout_ms, 2500);
+        assert_eq!(kebab.tls_server_name.as_deref(), Some("homekv.internal"));
+        assert_eq!(kebab.auth_token_file, Some(PathBuf::from("/tmp/tok.txt")));
+
+        // Snake-case aliases matching homekv.rs.
+        let snake = Args::try_parse_from([
+            "hkvctl",
+            "--tls_cert",
+            "/tmp/client.pem",
+            "--tls_key",
+            "/tmp/client.key",
+            "--tls_ca_cert",
+            "/tmp/ca.pem",
+            "--tls_handshake_timeout_ms",
+            "1500",
+            "--tls_server_name",
+            "homekv.internal",
+            "--auth_tokens_file",
+            "/tmp/tok.txt",
+            "get",
+            "k",
+        ])
+        .unwrap();
+        assert_eq!(snake.tls_cert, Some(PathBuf::from("/tmp/client.pem")));
+        assert_eq!(snake.tls_handshake_timeout_ms, 1500);
+        assert_eq!(snake.auth_token_file, Some(PathBuf::from("/tmp/tok.txt")));
+
+        // Fail-closed validation checks.
+        assert!(build_client_security(
+            Some(PathBuf::from("/tmp/c.pem")),
+            None,
+            Some(PathBuf::from("/tmp/ca.pem")),
+            None,
+            5_000,
+            None,
+            None,
+        )
+        .is_err());
+        assert!(build_client_security(
+            Some(PathBuf::from("/tmp/c.pem")),
+            Some(PathBuf::from("/tmp/k.pem")),
+            None,
+            None,
+            5_000,
+            None,
+            None,
+        )
+        .is_err());
+        assert!(build_client_security(
+            None,
+            None,
+            None,
+            Some("srv".into()),
+            5_000,
+            None,
+            None,
+        )
+        .is_err());
+        assert!(build_client_security(None, None, None, None, 0, None, None).is_err());
+        assert!(build_client_security(None, None, None, None, 60_001, None, None).is_err());
+
+        // Short invalid env token must fail closed without leaking token bytes.
+        let bad_tok = "tiny-bad";
+        let err = build_client_security(None, None, None, None, 5_000, None, Some(bad_tok))
+            .unwrap_err();
+        assert!(!err.contains(bad_tok));
+
+        // Valid env token is redacted in Debug.
+        let good_tok = "client-secret-token-0123456789";
+        let sec = build_client_security(None, None, None, None, 5_000, None, Some(good_tok))
+            .unwrap();
+        assert!(sec.uses_custom_transport());
+        assert!(!format!("{sec:?}").contains(good_tok));
+        assert!(format!("{sec:?}").contains("<redacted>"));
+
+        // HTTPS target parsing rules.
+        assert_eq!(
+            parse_http_target_for_tls("https://127.0.0.1:20004/metrics", true).unwrap(),
+            "127.0.0.1:20004"
+        );
+        assert_eq!(
+            parse_http_target_for_tls("127.0.0.1:20004", true).unwrap(),
+            "127.0.0.1:20004"
+        );
+        assert!(parse_http_target_for_tls("http://127.0.0.1:20004/metrics", true).is_err());
+        assert!(parse_http_target_for_tls("https://127.0.0.1:20004/metrics", false).is_err());
     }
 }

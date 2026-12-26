@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,8 +7,10 @@ use std::time::Duration;
 use atomic_counter::{AtomicCounter, RelaxedCounter};
 use clap::{Parser, ValueEnum};
 use simplelog::{ColorChoice, Config as LogConfig, LevelFilter, TermLogger, TerminalMode};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+#[cfg(test)]
+use tokio::net::TcpStream;
 use tokio::sync::{watch, Semaphore};
 use tonic::transport::Server;
 use tonic::{Code, Request, Response, Status};
@@ -16,7 +19,17 @@ use homekv::cluster::ClusterBackendKind;
 #[cfg(feature = "cluster-actor")]
 use homekv::data_model::{DataCommand, DataResponse, DeleteCondition, SetCondition, TtlSpec};
 use homekv::data_plane::{CodecLimits, CodecLimitsV2};
-use homekv::data_plane_runtime::{DataPlaneV2Metrics, DataPlaneV2MetricsSnapshot, RuntimeLimits};
+use homekv::data_plane_runtime::{
+    serve_listener_v2_with_metrics, serve_stream_v2_with_metrics, DataPlaneV2Metrics,
+    DataPlaneV2MetricsSnapshot, RequestHandlerV2, RuntimeError, RuntimeLimits,
+};
+use homekv::security::{
+    find_http_header_value, peek_and_authenticate_connection, security_error_to_grpc_status,
+    set_tcp_nodelay, spawn_tonic_accept_loop, validate_security_options, AuthConfig,
+    AuthenticatedPrefixStream, AuthorizedDataPlaneHandler, PrincipalRole, SecurityConnectInfo,
+    SecurityError, SecurityOptionsInput, TlsClientAuthMode, TlsServerAcceptor,
+    ValidatedSecurityOptions, DEFAULT_MAX_CONCURRENT_HANDSHAKES, DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS,
+};
 use homekv::single_node::{SingleNodeConfig, SingleNodeEngine};
 use homekv::storage::{ShardStore, ShardStoreMetrics};
 
@@ -61,14 +74,21 @@ mod unix_signal {
     use std::time::Duration;
 
     static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static RELOAD_TLS: AtomicBool = AtomicBool::new(false);
 
     extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
         // Async-signal-safe atomic flag only; no allocations, locks, or logging.
         SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
     }
 
+    extern "C" fn handle_reload_signal(_sig: libc::c_int) {
+        // Async-signal-safe atomic flag only; no allocations, locks, or logging.
+        RELOAD_TLS.store(true, Ordering::Release);
+    }
+
     pub fn install_handlers() -> Result<(), std::io::Error> {
         SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+        RELOAD_TLS.store(false, Ordering::Release);
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = handle_shutdown_signal as *const () as libc::sighandler_t;
@@ -81,14 +101,30 @@ mod unix_signal {
                     return Err(std::io::Error::last_os_error());
                 }
             }
+
+            let mut reload_sa: libc::sigaction = std::mem::zeroed();
+            reload_sa.sa_sigaction = handle_reload_signal as *const () as libc::sighandler_t;
+            reload_sa.sa_flags = libc::SA_RESTART;
+            if libc::sigemptyset(&mut reload_sa.sa_mask) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::sigaction(libc::SIGHUP, &reload_sa, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
         }
         Ok(())
     }
 
-    pub async fn wait_for_shutdown_signal() {
-        while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+    pub fn take_reload_tls() -> bool {
+        RELOAD_TLS.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn shutdown_requested() -> bool {
+        SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+    }
+
+    pub async fn sleep_poll_interval() {
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
@@ -98,7 +134,15 @@ mod unix_signal {
         Ok(())
     }
 
-    pub async fn wait_for_shutdown_signal() {
+    pub fn take_reload_tls() -> bool {
+        false
+    }
+
+    pub fn shutdown_requested() -> bool {
+        false
+    }
+
+    pub async fn sleep_poll_interval() {
         std::future::pending::<()>().await;
     }
 }
@@ -126,6 +170,8 @@ enum HomeKvBackend {
 pub struct HomeKvServer {
     backend: HomeKvBackend,
     status: StoreStatus,
+    auth: Option<Arc<AuthConfig>>,
+    require_auth: bool,
     #[cfg(feature = "gossip")]
     _honey_bees: Option<Arc<Mutex<HoneyBees>>>,
 }
@@ -135,6 +181,8 @@ impl HomeKvServer {
         HomeKvServer {
             backend: HomeKvBackend::Single(store),
             status: StoreStatus::new(),
+            auth: None,
+            require_auth: false,
             #[cfg(feature = "gossip")]
             _honey_bees: None,
         }
@@ -145,6 +193,8 @@ impl HomeKvServer {
         HomeKvServer {
             backend: HomeKvBackend::Single(store),
             status: StoreStatus::new(),
+            auth: None,
+            require_auth: false,
             _honey_bees: Some(honey_bees),
         }
     }
@@ -159,9 +209,37 @@ impl HomeKvServer {
         HomeKvServer {
             backend: HomeKvBackend::Actor(node),
             status: StoreStatus::new(),
+            auth: None,
+            require_auth: false,
             #[cfg(feature = "gossip")]
             _honey_bees: None,
         }
+    }
+
+    fn with_security(mut self, auth: Option<Arc<AuthConfig>>, require_auth: bool) -> Self {
+        self.auth = auth;
+        self.require_auth = require_auth;
+        self
+    }
+
+    fn authorize_grpc<T>(
+        &self,
+        request: &Request<T>,
+        required: PrincipalRole,
+    ) -> std::result::Result<(), Status> {
+        if !self.require_auth {
+            return Ok(());
+        }
+        let Some(auth) = self.auth.as_ref() else {
+            return Err(Status::new(Code::Unauthenticated, "authentication required"));
+        };
+        let peer_role = request
+            .extensions()
+            .get::<SecurityConnectInfo>()
+            .and_then(|info| info.peer_role);
+        auth.authorize_grpc_metadata(request.metadata(), peer_role, required)
+            .map(|_| ())
+            .map_err(security_error_to_grpc_status)
     }
 
     fn storage_error() -> Status {
@@ -175,6 +253,7 @@ impl HomeKvService for HomeKvServer {
         &self,
         request: Request<GetRequest>,
     ) -> std::result::Result<Response<GetResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadOnly)?;
         self.status.cmds_count.inc();
 
         let keys = request.into_inner().keys;
@@ -223,6 +302,7 @@ impl HomeKvService for HomeKvServer {
         &self,
         request: Request<SetRequest>,
     ) -> std::result::Result<Response<SetResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadWrite)?;
         self.status.cmds_count.inc();
 
         let records = request.into_inner().records;
@@ -270,6 +350,7 @@ impl HomeKvService for HomeKvServer {
         &self,
         request: Request<DelRequest>,
     ) -> std::result::Result<Response<DelResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadWrite)?;
         self.status.cmds_count.inc();
 
         let keys = request.into_inner().keys;
@@ -305,8 +386,9 @@ impl HomeKvService for HomeKvServer {
 
     async fn metrics(
         &self,
-        _request: Request<()>,
+        request: Request<()>,
     ) -> std::result::Result<Response<MetricsResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadOnly)?;
         log::trace!("grpc request: cmd=metrics");
         let (keys_count, values_size_in_bytes) = match &self.backend {
             HomeKvBackend::Single(store) => {
@@ -385,6 +467,23 @@ enum ActorRoutingArg {
     Redirect,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum TlsClientAuthArg {
+    None,
+    Optional,
+    Require,
+}
+
+impl From<TlsClientAuthArg> for TlsClientAuthMode {
+    fn from(arg: TlsClientAuthArg) -> Self {
+        match arg {
+            TlsClientAuthArg::None => TlsClientAuthMode::None,
+            TlsClientAuthArg::Optional => TlsClientAuthMode::Optional,
+            TlsClientAuthArg::Require => TlsClientAuthMode::Require,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "HOMEKV Server",
@@ -416,6 +515,30 @@ struct Opt {
     /// Optional port for the HTTP/1.1 observability server (disabled when omitted; `0` binds an ephemeral port).
     #[arg(long = "metrics_port")]
     metrics_port: Option<u16>,
+    /// PEM certificate chain for TLS on Data Plane v2, gRPC, HTTP observability, and (with `--raft_peer_tls`) Raft peer RPCs.
+    #[arg(long = "tls_cert")]
+    tls_cert: Option<PathBuf>,
+    /// PEM private key paired with `--tls_cert`.
+    #[arg(long = "tls_key")]
+    tls_key: Option<PathBuf>,
+    /// PEM CA certificate bundle used to verify peer client certificates (and peer servers when `--raft_peer_tls` is set).
+    #[arg(long = "tls_ca_cert")]
+    tls_ca_cert: Option<PathBuf>,
+    /// Mutual-TLS client certificate policy (`none`, `optional`, or `require`).
+    #[arg(long = "tls_client_auth", value_enum, default_value_t = TlsClientAuthArg::None)]
+    tls_client_auth: TlsClientAuthArg,
+    /// Handshake timeout in milliseconds for TLS and `"HSAU"` v1 auth preamble (`1..=60000`).
+    #[arg(long = "tls_handshake_timeout_ms", default_value_t = DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS)]
+    tls_handshake_timeout_ms: u64,
+    /// Enforce mutual TLS on `"HKRW"` multi-process Raft peer RPC sockets (requires `--tls_cert`, `--tls_key`, and `--tls_ca_cert`).
+    #[arg(long = "raft_peer_tls", default_value_t = false)]
+    raft_peer_tls: bool,
+    /// Path to UTF-8 auth policy file containing `token:<role>:<secret>` and `mtls:<role>:<principal>` entries.
+    #[arg(long = "auth_tokens_file")]
+    auth_tokens_file: Option<PathBuf>,
+    /// Enforce bearer-token / mTLS role authentication across Data Plane v2, gRPC, and HTTP observability routes.
+    #[arg(long = "require_auth", default_value_t = false)]
+    require_auth: bool,
     #[arg(long = "compact_max_frame", default_value = "8388608")]
     compact_max_frame: usize,
     #[arg(long = "compact_max_key", default_value = "65536")]
@@ -541,6 +664,252 @@ struct Opt {
     /// Disable `fsync` on actor WAL/snapshot writes (local testing only).
     #[arg(long = "actor_no_fsync", default_value = "false")]
     actor_no_fsync: bool,
+}
+
+fn validate_server_security(opt: &Opt) -> Result<ValidatedSecurityOptions, SecurityError> {
+    let input = SecurityOptionsInput {
+        tls_cert: opt.tls_cert.as_deref(),
+        tls_key: opt.tls_key.as_deref(),
+        tls_ca_cert: opt.tls_ca_cert.as_deref(),
+        tls_client_auth: opt.tls_client_auth.into(),
+        tls_handshake_timeout_ms: opt.tls_handshake_timeout_ms,
+        raft_peer_tls: opt.raft_peer_tls,
+        auth_tokens_file: opt.auth_tokens_file.as_deref(),
+        require_auth: opt.require_auth,
+    };
+    validate_security_options(&input)
+}
+
+fn collect_reload_acceptors(security: &ValidatedSecurityOptions) -> Vec<Arc<TlsServerAcceptor>> {
+    let mut acceptors = Vec::new();
+    if let Some(acc) = &security.server_acceptor {
+        acceptors.push(Arc::clone(acc));
+    }
+    if let Some(acc) = &security.raft_peer_acceptor {
+        acceptors.push(Arc::clone(acc));
+    }
+    acceptors
+}
+
+async fn reload_acceptors_blocking(acceptors: &[Arc<TlsServerAcceptor>]) {
+    if acceptors.is_empty() {
+        return;
+    }
+    let snapshot: Vec<Arc<TlsServerAcceptor>> = acceptors.iter().map(Arc::clone).collect();
+    let results = tokio::task::spawn_blocking(move || {
+        snapshot
+            .into_iter()
+            .enumerate()
+            .map(|(idx, acc)| (idx, acc.reload_from_files()))
+            .collect::<Vec<_>>()
+    })
+    .await;
+    match results {
+        Ok(outcomes) => {
+            for (idx, res) in outcomes {
+                match res {
+                    Ok(()) => log::info!("TLS certificate reload succeeded (acceptor={idx})"),
+                    Err(err) => log::warn!(
+                        "TLS certificate reload failed (acceptor={idx}); keeping active config: {err}"
+                    ),
+                }
+            }
+        }
+        Err(err) => {
+            log::warn!("TLS certificate reload task aborted; keeping active config: {err}");
+        }
+    }
+}
+
+async fn wait_for_shutdown_signal_with_reload(reload_acceptors: Vec<Arc<TlsServerAcceptor>>) {
+    while !unix_signal::shutdown_requested() {
+        if unix_signal::take_reload_tls() {
+            reload_acceptors_blocking(&reload_acceptors).await;
+        }
+        unix_signal::sleep_poll_interval().await;
+    }
+}
+
+struct DataPlaneServerHandle {
+    local_addr: SocketAddr,
+    metrics: Arc<DataPlaneV2Metrics>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl DataPlaneServerHandle {
+    fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    fn metrics(&self) -> &Arc<DataPlaneV2Metrics> {
+        &self.metrics
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+fn spawn_data_plane_v2_server<H: RequestHandlerV2>(
+    listener: TcpListener,
+    handler: Arc<H>,
+    codec_limits: CodecLimitsV2,
+    runtime_limits: RuntimeLimits,
+    security: &ValidatedSecurityOptions,
+) -> Result<DataPlaneServerHandle, RuntimeError> {
+    let runtime_limits = runtime_limits.validate()?;
+    let local_addr = listener.local_addr()?;
+    let metrics = Arc::new(DataPlaneV2Metrics::default());
+    let acceptor = security.server_acceptor.clone();
+    let auth = if security.require_auth {
+        security.auth_config.clone()
+    } else {
+        None
+    };
+    let handshake_timeout = security.handshake_timeout;
+
+    let task = if acceptor.is_none() && auth.is_none() {
+        let task_metrics = Arc::clone(&metrics);
+        tokio::spawn(async move {
+            let _ = serve_listener_v2_with_metrics(
+                listener,
+                handler,
+                codec_limits,
+                runtime_limits,
+                task_metrics,
+            )
+            .await;
+        })
+    } else {
+        let task_metrics = Arc::clone(&metrics);
+        let handshake_sem = Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_HANDSHAKES));
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _peer_addr) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        log::warn!("compact data-plane accept error: {err}");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                };
+                if let Err(err) = set_tcp_nodelay(&tcp) {
+                    log::debug!("compact data-plane set_nodelay failed: {}", err.kind());
+                    continue;
+                }
+                let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
+                    drop(tcp);
+                    continue;
+                };
+                let conn_acceptor = acceptor.clone();
+                let conn_auth = auth.clone();
+                let conn_handler = Arc::clone(&handler);
+                let conn_metrics = Arc::clone(&task_metrics);
+                tokio::spawn(async move {
+                    match (conn_acceptor, conn_auth) {
+                        (Some(acc), Some(auth_cfg)) => {
+                            let (mut tls_stream, peer_id) = match acc.accept_tcp(tcp).await {
+                                Ok(pair) => pair,
+                                Err(err) => {
+                                    drop(permit);
+                                    log::debug!("compact TLS handshake rejected: {err}");
+                                    return;
+                                }
+                            };
+                            let outcome = match peek_and_authenticate_connection(
+                                &mut tls_stream,
+                                auth_cfg.as_ref(),
+                                peer_id.as_ref(),
+                                handshake_timeout,
+                            )
+                            .await
+                            {
+                                Ok(outcome) => outcome,
+                                Err(err) => {
+                                    drop(permit);
+                                    log::debug!("compact session auth rejected: {err}");
+                                    return;
+                                }
+                            };
+                            drop(permit);
+                            let stream =
+                                AuthenticatedPrefixStream::new(tls_stream, outcome.replay_prefix);
+                            let authed_handler =
+                                Arc::new(AuthorizedDataPlaneHandler::new(conn_handler, outcome.role));
+                            let _ = serve_stream_v2_with_metrics(
+                                stream,
+                                authed_handler,
+                                codec_limits,
+                                runtime_limits,
+                                conn_metrics,
+                            )
+                            .await;
+                        }
+                        (Some(acc), None) => {
+                            let (tls_stream, _peer_id) = match acc.accept_tcp(tcp).await {
+                                Ok(pair) => pair,
+                                Err(err) => {
+                                    drop(permit);
+                                    log::debug!("compact TLS handshake rejected: {err}");
+                                    return;
+                                }
+                            };
+                            drop(permit);
+                            let _ = serve_stream_v2_with_metrics(
+                                tls_stream,
+                                conn_handler,
+                                codec_limits,
+                                runtime_limits,
+                                conn_metrics,
+                            )
+                            .await;
+                        }
+                        (None, Some(auth_cfg)) => {
+                            let mut plain = tcp;
+                            let outcome = match peek_and_authenticate_connection(
+                                &mut plain,
+                                auth_cfg.as_ref(),
+                                None,
+                                handshake_timeout,
+                            )
+                            .await
+                            {
+                                Ok(outcome) => outcome,
+                                Err(err) => {
+                                    drop(permit);
+                                    log::debug!("compact session auth rejected: {err}");
+                                    return;
+                                }
+                            };
+                            drop(permit);
+                            let stream =
+                                AuthenticatedPrefixStream::new(plain, outcome.replay_prefix);
+                            let authed_handler =
+                                Arc::new(AuthorizedDataPlaneHandler::new(conn_handler, outcome.role));
+                            let _ = serve_stream_v2_with_metrics(
+                                stream,
+                                authed_handler,
+                                codec_limits,
+                                runtime_limits,
+                                conn_metrics,
+                            )
+                            .await;
+                        }
+                        (None, None) => unreachable!(),
+                    }
+                });
+            }
+        })
+    };
+
+    Ok(DataPlaneServerHandle {
+        local_addr,
+        metrics,
+        task: Some(task),
+    })
 }
 
 #[cfg(any(feature = "cluster-actor", test))]
@@ -691,6 +1060,8 @@ struct MetricsState {
     grpc_cmds_count: Arc<RelaxedCounter>,
     dp_metrics: Arc<DataPlaneV2Metrics>,
     backend: MetricsBackend,
+    auth: Option<Arc<AuthConfig>>,
+    require_auth: bool,
 }
 
 impl MetricsState {
@@ -977,6 +1348,7 @@ impl MetricsServerHandle {
 fn spawn_metrics_server(
     listener: TcpListener,
     state: MetricsState,
+    tls_acceptor: Option<Arc<TlsServerAcceptor>>,
 ) -> Result<MetricsServerHandle, std::io::Error> {
     let local_addr = listener.local_addr()?;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -999,8 +1371,35 @@ fn spawn_metrics_server(
                                 continue;
                             };
                             let conn_state = state.clone();
+                            let conn_acceptor = tls_acceptor.clone();
                             tokio::spawn(async move {
-                                let _ = handle_http_connection(stream, &conn_state).await;
+                                if let Some(acceptor) = conn_acceptor {
+                                    let (tls_stream, peer_identity) = match acceptor.accept_tcp(stream).await {
+                                        Ok(pair) => pair,
+                                        Err(err) => {
+                                            log::debug!("metrics TLS handshake rejected: {err}");
+                                            drop(conn_state);
+                                            drop(permit);
+                                            return;
+                                        }
+                                    };
+                                    let peer_role = match (&conn_state.auth, &peer_identity) {
+                                        (Some(auth), Some(id)) if conn_state.require_auth => {
+                                            match auth.try_authenticate_peer_identity(id) {
+                                                Ok(role) => role,
+                                                Err(_) => {
+                                                    drop(conn_state);
+                                                    drop(permit);
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        _ => None,
+                                    };
+                                    let _ = handle_http_connection_io(tls_stream, &conn_state, peer_role).await;
+                                } else {
+                                    let _ = handle_http_connection_io(stream, &conn_state, None).await;
+                                }
                                 drop(conn_state);
                                 drop(permit);
                             });
@@ -1035,7 +1434,9 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
         .map(|pos| pos + 4)
 }
 
-async fn read_http_request_head(stream: &mut TcpStream) -> Result<HttpHeadResult, std::io::Error> {
+async fn read_http_request_head<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<HttpHeadResult, std::io::Error> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     loop {
@@ -1058,8 +1459,8 @@ async fn read_http_request_head(stream: &mut TcpStream) -> Result<HttpHeadResult
     }
 }
 
-async fn write_http_response(
-    stream: &mut TcpStream,
+async fn write_http_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     status: &str,
     content_type: &str,
     extra_header: Option<&str>,
@@ -1081,7 +1482,7 @@ async fn write_http_response(
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "http write timeout"))?
 }
 
-async fn drain_bounded_after_close(stream: &mut TcpStream) {
+async fn drain_bounded_after_close<S: AsyncRead + Unpin>(stream: &mut S) {
     // Consume a small bounded tail after half-close so Linux does not reset the socket
     // with unread client bytes before the client finishes reading our 431 response.
     let mut sink = [0u8; 4096];
@@ -1096,9 +1497,10 @@ async fn drain_bounded_after_close(stream: &mut TcpStream) {
     .await;
 }
 
-async fn handle_http_connection(
-    mut stream: TcpStream,
+async fn handle_http_connection_io<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
     state: &MetricsState,
+    peer_role: Option<PrincipalRole>,
 ) -> Result<(), std::io::Error> {
     let head =
         match tokio::time::timeout(HTTP_IO_TIMEOUT, read_http_request_head(&mut stream)).await {
@@ -1168,6 +1570,43 @@ async fn handle_http_connection(
             "method not allowed\n",
         )
         .await;
+    }
+
+    if state.require_auth {
+        let Some(auth) = state.auth.as_ref() else {
+            return write_http_response(
+                &mut stream,
+                "401 Unauthorized",
+                "text/plain; charset=utf-8",
+                Some("WWW-Authenticate: Bearer\r\n"),
+                "unauthorized\n",
+            )
+            .await;
+        };
+        let auth_header = find_http_header_value(&raw_head, "authorization");
+        match auth.authorize_http_request(auth_header, peer_role, PrincipalRole::ReadOnly) {
+            Ok(_) => {}
+            Err(SecurityError::Forbidden { .. }) => {
+                return write_http_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "text/plain; charset=utf-8",
+                    None,
+                    "forbidden\n",
+                )
+                .await;
+            }
+            Err(_) => {
+                return write_http_response(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "text/plain; charset=utf-8",
+                    Some("WWW-Authenticate: Bearer\r\n"),
+                    "unauthorized\n",
+                )
+                .await;
+            }
+        }
     }
 
     let path = target.split_once('?').map_or(target, |(p, _)| p);
@@ -1306,10 +1745,13 @@ fn parse_peer_addr_map(
 }
 
 #[cfg(feature = "cluster-raft")]
-async fn run_multiprocess_raft(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_multiprocess_raft(
+    opt: Opt,
+    security: ValidatedSecurityOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
     use homekv::cluster::raft_wire::{
         default_shared_peer_transport_config, MultiProcessRaftConfig, MultiProcessRaftNode,
-        RaftWireConfig,
+        RaftWireConfig, RaftWireTlsConfig,
     };
     use homekv::data_model::SystemClock;
     use std::collections::BTreeMap;
@@ -1344,6 +1786,21 @@ async fn run_multiprocess_raft(opt: Opt) -> Result<(), Box<dyn std::error::Error
     let (codec_limits, runtime_limits) = compact_limits(&opt)?;
     let metrics_addr = parse_metrics_addr(&opt)?;
 
+    let wire = RaftWireConfig::default();
+    let raft_peer_tls = if let (Some(acceptor), Some(connector)) = (
+        security.raft_peer_acceptor.clone(),
+        security.raft_peer_connector.clone(),
+    ) {
+        Some(RaftWireTlsConfig::new(
+            acceptor,
+            connector,
+            security.handshake_timeout,
+            BTreeMap::new(),
+        )?)
+    } else {
+        None
+    };
+
     let compact_listener = TcpListener::bind(compact_addr).await?;
     let advertised_compact_addr = compact_listener.local_addr()?.to_string();
     let metrics_listener = bind_optional_metrics_listener(metrics_addr).await?;
@@ -1375,18 +1832,21 @@ async fn run_multiprocess_raft(opt: Opt) -> Result<(), Box<dyn std::error::Error
         heartbeat_ms: 100,
         election_min_ms: 500,
         election_max_ms: 1000,
-        wire: RaftWireConfig::default(),
+        wire,
         transport: default_shared_peer_transport_config(),
+        raft_peer_tls,
     };
     config.validate()?;
 
+    let reload_acceptors = collect_reload_acceptors(&security);
     let node = Arc::new(MultiProcessRaftNode::start(config).await?);
-    let compact_handle = node.serve_data_plane_v2_listener(
+    let dp_handler = Arc::new(node.data_plane_handler(opt.compact_max_in_flight, Arc::new(SystemClock)));
+    let compact_handle = spawn_data_plane_v2_server(
         compact_listener,
+        dp_handler,
         codec_limits,
         runtime_limits,
-        opt.compact_max_in_flight,
-        Arc::new(SystemClock),
+        &security,
     )?;
     let dp_metrics = compact_handle.metrics().clone();
 
@@ -1400,20 +1860,27 @@ async fn run_multiprocess_raft(opt: Opt) -> Result<(), Box<dyn std::error::Error
             node: RaftMetricsTarget::MultiProcess(node.clone()),
             shards,
         },
+        auth: security.auth_config.clone(),
+        require_auth: security.require_auth,
     };
     let metrics_handle = metrics_listener
-        .map(|listener| spawn_metrics_server(listener, metrics_state))
+        .map(|listener| {
+            spawn_metrics_server(listener, metrics_state, security.server_acceptor.clone())
+        })
         .transpose()?;
 
     log::info!(
-        "homekv multi-process raft node running: id={} peer={:?} compact={} metrics={:?}",
+        "homekv multi-process raft node running: id={} peer={:?} compact={} metrics={:?} tls={} raft_peer_tls={} require_auth={}",
         local_node_id,
         node.peer_local_addr(),
         compact_handle.local_addr(),
         metrics_handle.as_ref().map(MetricsServerHandle::local_addr),
+        security.server_acceptor.is_some(),
+        security.raft_peer_acceptor.is_some(),
+        security.require_auth,
     );
 
-    unix_signal::wait_for_shutdown_signal().await;
+    wait_for_shutdown_signal_with_reload(reload_acceptors).await;
     draining.store(true, Ordering::Release);
     log::info!("shutdown signal received; draining homekv (multi-process raft mode)");
 
@@ -1432,9 +1899,12 @@ async fn run_multiprocess_raft(opt: Opt) -> Result<(), Box<dyn std::error::Error
 }
 
 #[cfg(feature = "cluster-raft")]
-async fn run_placement(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_placement(
+    opt: Opt,
+    security: ValidatedSecurityOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
     if opt.raft_peers.is_some() || opt.raft_node_id.is_some() || opt.raft_peer_bind.is_some() {
-        return run_multiprocess_raft(opt).await;
+        return run_multiprocess_raft(opt, security).await;
     }
 
     use homekv::data_model::SystemClock;
@@ -1469,15 +1939,20 @@ async fn run_placement(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
         .map(|id| (*id, advertised_compact_addr.clone()))
         .collect();
 
+    let reload_acceptors = collect_reload_acceptors(&security);
     let node = Arc::new(PlacementNode::start(config).await?);
-    let compact_handle = node.serve_data_plane_v2_listener(
+    let dp_handler = Arc::new(node.data_plane_handler(
         node_ids[0],
-        compact_listener,
         data_endpoints,
-        codec_limits,
-        runtime_limits,
         opt.compact_max_in_flight,
         Arc::new(SystemClock),
+    ));
+    let compact_handle = spawn_data_plane_v2_server(
+        compact_listener,
+        dp_handler,
+        codec_limits,
+        runtime_limits,
+        &security,
     )?;
     let dp_metrics = compact_handle.metrics().clone();
 
@@ -1491,18 +1966,24 @@ async fn run_placement(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
             node: RaftMetricsTarget::Embedded(node.clone()),
             shards,
         },
+        auth: security.auth_config.clone(),
+        require_auth: security.require_auth,
     };
     let metrics_handle = metrics_listener
-        .map(|listener| spawn_metrics_server(listener, metrics_state))
+        .map(|listener| {
+            spawn_metrics_server(listener, metrics_state, security.server_acceptor.clone())
+        })
         .transpose()?;
 
     log::info!(
-        "homekv placement node (cluster-raft) running: compact={} metrics={:?}",
+        "homekv placement node (cluster-raft) running: compact={} metrics={:?} tls={} require_auth={}",
         compact_handle.local_addr(),
         metrics_handle.as_ref().map(MetricsServerHandle::local_addr),
+        security.server_acceptor.is_some(),
+        security.require_auth,
     );
 
-    unix_signal::wait_for_shutdown_signal().await;
+    wait_for_shutdown_signal_with_reload(reload_acceptors).await;
     draining.store(true, Ordering::Release);
     log::info!("shutdown signal received; draining homekv (raft mode)");
 
@@ -1519,7 +2000,10 @@ async fn run_placement(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(not(feature = "cluster-raft"))]
-async fn run_placement(_opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_placement(
+    _opt: Opt,
+    _security: ValidatedSecurityOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
     Err(
         "raft/placement mode is not compiled in this binary; rebuild with `--features cluster-raft`"
             .into(),
@@ -1527,7 +2011,10 @@ async fn run_placement(_opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(feature = "cluster-actor")]
-async fn run_actor(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_actor(
+    opt: Opt,
+    security: ValidatedSecurityOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
     use homekv::cluster::actor::{
         ActorClusterNode, ActorFormationMode, ActorNodeConfig, ActorPersistenceConfig,
         ActorQuicRemotingConfig, ActorQuicTlsMode, ActorRoutingPolicy, ActorWalConfig,
@@ -1632,6 +2119,7 @@ async fn run_actor(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
 
     let compact_listener = TcpListener::bind(compact_addr).await?;
     let advertised_compact_addr = compact_listener.local_addr()?;
+    let grpc_listener = TcpListener::bind(server_addr).await?;
     let metrics_listener = bind_optional_metrics_listener(metrics_addr).await?;
 
     let snapshot_every_n_events = NonZeroU64::new(opt.actor_snapshot_interval);
@@ -1662,12 +2150,25 @@ async fn run_actor(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
         remoting,
         ..ActorNodeConfig::default()
     };
+    let reload_acceptors = collect_reload_acceptors(&security);
     let node = Arc::new(ActorClusterNode::start(actor_cfg).await?);
-    let compact_handle =
-        node.serve_data_plane_v2_listener(compact_listener, codec_limits, runtime_limits)?;
+    let dp_handler = node.data_plane_handler();
+    let compact_handle = spawn_data_plane_v2_server(
+        compact_listener,
+        dp_handler,
+        codec_limits,
+        runtime_limits,
+        &security,
+    )?;
     let dp_metrics = compact_handle.metrics().clone();
 
-    let homekv = HomeKvServer::with_actor_node(node.clone());
+    let enforced_auth = if security.require_auth {
+        security.auth_config.clone()
+    } else {
+        None
+    };
+    let homekv =
+        HomeKvServer::with_actor_node(node.clone()).with_security(enforced_auth.clone(), security.require_auth);
     let grpc_cmds_count = homekv.status.cmds_count.clone();
     let draining = Arc::new(AtomicBool::new(false));
     let metrics_state = MetricsState {
@@ -1676,28 +2177,41 @@ async fn run_actor(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
         grpc_cmds_count,
         dp_metrics,
         backend: MetricsBackend::Actor(node.clone()),
+        auth: security.auth_config.clone(),
+        require_auth: security.require_auth,
     };
     let metrics_handle = metrics_listener
-        .map(|listener| spawn_metrics_server(listener, metrics_state))
+        .map(|listener| {
+            spawn_metrics_server(listener, metrics_state, security.server_acceptor.clone())
+        })
         .transpose()?;
 
     log::info!(
-        "homekv actor node running: grpc={server_addr} compact={} rf={} metrics={:?}",
+        "homekv actor node running: grpc={server_addr} compact={} rf={} metrics={:?} tls={} require_auth={}",
         compact_handle.local_addr(),
         validated.replication_factor,
         metrics_handle.as_ref().map(MetricsServerHandle::local_addr),
+        security.server_acceptor.is_some(),
+        security.require_auth,
     );
 
+    let (grpc_incoming, grpc_accept_task) = spawn_tonic_accept_loop(
+        grpc_listener,
+        security.server_acceptor.clone(),
+        enforced_auth,
+        DEFAULT_MAX_CONCURRENT_HANDSHAKES,
+    );
     let shutdown_draining = draining.clone();
     let shutdown_fut = async move {
-        unix_signal::wait_for_shutdown_signal().await;
+        wait_for_shutdown_signal_with_reload(reload_acceptors).await;
         shutdown_draining.store(true, Ordering::Release);
         log::info!("shutdown signal received; draining homekv (actor mode)");
     };
     let grpc_result = Server::builder()
         .add_service(HomeKvServiceServer::new(homekv))
-        .serve_with_shutdown(server_addr, shutdown_fut)
+        .serve_with_incoming_shutdown(grpc_incoming, shutdown_fut)
         .await;
+    let _ = grpc_accept_task.await;
 
     draining.store(true, Ordering::Release);
     if let Some(handle) = metrics_handle {
@@ -1712,11 +2226,17 @@ async fn run_actor(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(not(feature = "cluster-actor"))]
-async fn run_actor(_opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_actor(
+    _opt: Opt,
+    _security: ValidatedSecurityOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
     Err("actor cluster mode is not compiled in this binary; rebuild with `--features cluster-actor`".into())
 }
 
-async fn run_single(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_single(
+    opt: Opt,
+    security: ValidatedSecurityOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
     let server_addr: SocketAddr = format!("{}:{}", opt.host, opt.port).parse()?;
     let compact_addr: SocketAddr = format!("{}:{}", opt.compact_host, opt.compact_port).parse()?;
     let (codec_limits, runtime_limits) = compact_limits(&opt)?;
@@ -1741,21 +2261,36 @@ async fn run_single(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
 
     let compact_listener = TcpListener::bind(compact_addr).await?;
     let advertised_compact_addr = compact_listener.local_addr()?;
+    let grpc_listener = TcpListener::bind(server_addr).await?;
     let metrics_listener = bind_optional_metrics_listener(metrics_addr).await?;
 
+    let reload_acceptors = collect_reload_acceptors(&security);
     let engine = SingleNodeEngine::start(SingleNodeConfig {
         data_endpoint: advertised_compact_addr.to_string(),
         ..SingleNodeConfig::default()
     });
     let store = engine.store().clone();
-    let compact_handle =
-        engine.serve_data_plane_v2_listener(compact_listener, codec_limits, runtime_limits)?;
+    let dp_handler = engine.handler().clone();
+    let compact_handle = spawn_data_plane_v2_server(
+        compact_listener,
+        dp_handler,
+        codec_limits,
+        runtime_limits,
+        &security,
+    )?;
     let dp_metrics = compact_handle.metrics().clone();
 
+    let enforced_auth = if security.require_auth {
+        security.auth_config.clone()
+    } else {
+        None
+    };
     #[cfg(feature = "gossip")]
-    let homekv = HomeKvServer::with_store_and_honey_bees(store.clone(), honey_bees);
+    let homekv = HomeKvServer::with_store_and_honey_bees(store.clone(), honey_bees)
+        .with_security(enforced_auth.clone(), security.require_auth);
     #[cfg(not(feature = "gossip"))]
-    let homekv = HomeKvServer::with_store(store.clone());
+    let homekv =
+        HomeKvServer::with_store(store.clone()).with_security(enforced_auth.clone(), security.require_auth);
     let grpc_cmds_count = homekv.status.cmds_count.clone();
 
     let draining = Arc::new(AtomicBool::new(false));
@@ -1765,27 +2300,40 @@ async fn run_single(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
         grpc_cmds_count,
         dp_metrics,
         backend: MetricsBackend::Single(store),
+        auth: security.auth_config.clone(),
+        require_auth: security.require_auth,
     };
     let metrics_handle = metrics_listener
-        .map(|listener| spawn_metrics_server(listener, metrics_state))
+        .map(|listener| {
+            spawn_metrics_server(listener, metrics_state, security.server_acceptor.clone())
+        })
         .transpose()?;
 
     log::info!(
-        "homekv single node running: grpc={server_addr} compact={} metrics={:?}",
+        "homekv single node running: grpc={server_addr} compact={} metrics={:?} tls={} require_auth={}",
         compact_handle.local_addr(),
         metrics_handle.as_ref().map(MetricsServerHandle::local_addr),
+        security.server_acceptor.is_some(),
+        security.require_auth,
     );
 
+    let (grpc_incoming, grpc_accept_task) = spawn_tonic_accept_loop(
+        grpc_listener,
+        security.server_acceptor.clone(),
+        enforced_auth,
+        DEFAULT_MAX_CONCURRENT_HANDSHAKES,
+    );
     let shutdown_draining = draining.clone();
     let shutdown_fut = async move {
-        unix_signal::wait_for_shutdown_signal().await;
+        wait_for_shutdown_signal_with_reload(reload_acceptors).await;
         shutdown_draining.store(true, Ordering::Release);
         log::info!("shutdown signal received; draining homekv (single mode)");
     };
     let grpc_result = Server::builder()
         .add_service(HomeKvServiceServer::new(homekv))
-        .serve_with_shutdown(server_addr, shutdown_fut)
+        .serve_with_incoming_shutdown(grpc_incoming, shutdown_fut)
         .await;
+    let _ = grpc_accept_task.await;
 
     draining.store(true, Ordering::Release);
     if let Some(handle) = metrics_handle {
@@ -1802,6 +2350,8 @@ async fn run_single(opt: Opt) -> Result<(), Box<dyn std::error::Error>> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opt = Opt::parse();
+    // Validate TLS/mTLS/auth configuration fail-closed BEFORE initializing logs or binding ports.
+    let security = validate_server_security(&opt)?;
     let _ = TermLogger::init(
         opt.log_level.into(),
         LogConfig::default(),
@@ -1809,18 +2359,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ColorChoice::Auto,
     );
     if let Err(err) = unix_signal::install_handlers() {
-        log::warn!("failed to install SIGINT/SIGTERM handlers: {err}");
+        log::warn!("failed to install SIGINT/SIGTERM/SIGHUP handlers: {err}");
     }
     let _compiled = ClusterBackendKind::compiled_backends();
 
     if opt.placement || opt.cluster_mode == ClusterModeArg::Raft {
-        return run_placement(opt).await;
+        return run_placement(opt, security).await;
     }
 
     match opt.cluster_mode {
-        ClusterModeArg::Single => run_single(opt).await,
-        ClusterModeArg::Actor => run_actor(opt).await,
-        ClusterModeArg::Raft => run_placement(opt).await,
+        ClusterModeArg::Single => run_single(opt, security).await,
+        ClusterModeArg::Actor => run_actor(opt, security).await,
+        ClusterModeArg::Raft => run_placement(opt, security).await,
     }
 }
 
@@ -1857,9 +2407,11 @@ mod tests {
             grpc_cmds_count: Arc::new(RelaxedCounter::new(0)),
             dp_metrics: Arc::new(DataPlaneV2Metrics::default()),
             backend: MetricsBackend::Single(store.clone()),
+            auth: None,
+            require_auth: false,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let handle = spawn_metrics_server(listener, state).unwrap();
+        let handle = spawn_metrics_server(listener, state, None).unwrap();
         (handle, draining, store)
     }
 
@@ -2130,5 +2682,210 @@ mod tests {
         assert!(parse_peer_addr_map("1=bad", "raft_peers").is_err());
         assert!(parse_peer_addr_map("1:127.0.0.1:1000", "raft_peers").is_err());
         assert!(parse_peer_addr_map("1=127.0.0.1:1000,1=127.0.0.1:1001", "raft_peers").is_err());
+    }
+
+    #[test]
+    fn security_cli_flags_and_fail_closed_startup_validation() {
+        let defaults = Opt::try_parse_from(["homekv"]).unwrap();
+        assert_eq!(defaults.tls_cert, None);
+        assert_eq!(defaults.tls_key, None);
+        assert_eq!(defaults.tls_ca_cert, None);
+        assert_eq!(defaults.tls_client_auth, TlsClientAuthArg::None);
+        assert_eq!(
+            defaults.tls_handshake_timeout_ms,
+            DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS
+        );
+        assert!(!defaults.raft_peer_tls);
+        assert_eq!(defaults.auth_tokens_file, None);
+        assert!(!defaults.require_auth);
+        let validated = validate_server_security(&defaults).unwrap();
+        assert!(validated.server_acceptor.is_none());
+        assert!(validated.raft_peer_acceptor.is_none());
+        assert!(!validated.require_auth);
+
+        // Partial TLS pair -> fail closed.
+        let partial = Opt::try_parse_from(["homekv", "--tls_cert", "/tmp/c.pem"]).unwrap();
+        assert!(validate_server_security(&partial).is_err());
+
+        // client_auth=require without CA -> fail closed.
+        let no_ca = Opt::try_parse_from([
+            "homekv",
+            "--tls_cert",
+            "/tmp/c.pem",
+            "--tls_key",
+            "/tmp/k.pem",
+            "--tls_client_auth",
+            "require",
+        ])
+        .unwrap();
+        assert!(validate_server_security(&no_ca).is_err());
+
+        // Timeout bounds 0 / 60001 -> fail closed.
+        let bad_to_lo = Opt::try_parse_from(["homekv", "--tls_handshake_timeout_ms", "0"]).unwrap();
+        assert!(validate_server_security(&bad_to_lo).is_err());
+        let bad_to_hi =
+            Opt::try_parse_from(["homekv", "--tls_handshake_timeout_ms", "60001"]).unwrap();
+        assert!(validate_server_security(&bad_to_hi).is_err());
+
+        // --raft_peer_tls without cert/key/ca -> fail closed.
+        let bad_raft_tls = Opt::try_parse_from(["homekv", "--raft_peer_tls"]).unwrap();
+        assert!(validate_server_security(&bad_raft_tls).is_err());
+
+        // --require_auth without --auth_tokens_file -> fail closed.
+        let bad_auth = Opt::try_parse_from(["homekv", "--require_auth"]).unwrap();
+        assert!(validate_server_security(&bad_auth).is_err());
+    }
+
+    #[tokio::test]
+    async fn observability_http_enforces_bearer_auth_when_required() {
+        let ro_secret = "readonly-token-0123456789";
+        let rw_secret = "readwrite-token-9876543210";
+        let auth = Arc::new(
+            AuthConfig::parse_str(&format!(
+                "token:readonly:{ro_secret}\ntoken:readwrite:{rw_secret}\n"
+            ))
+            .unwrap(),
+        );
+        let store = ShardStore::spawn(4);
+        let draining = Arc::new(AtomicBool::new(false));
+        let state = MetricsState {
+            mode: "single",
+            draining,
+            grpc_cmds_count: Arc::new(RelaxedCounter::new(0)),
+            dp_metrics: Arc::new(DataPlaneV2Metrics::default()),
+            backend: MetricsBackend::Single(store.clone()),
+            auth: Some(auth),
+            require_auth: true,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let handle = spawn_metrics_server(listener, state, None).unwrap();
+        let addr = handle.local_addr();
+
+        for path in ["/healthz", "/readyz", "/metrics"] {
+            // Missing token -> 401
+            let resp = send_raw_http(
+                addr,
+                format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes(),
+            )
+            .await;
+            assert!(resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{path}: {resp}");
+            assert!(resp.contains("WWW-Authenticate: Bearer\r\n"));
+
+            // Invalid token -> 401 without echoing token
+            let bad = "wrong-token-abcdef0123456789";
+            let resp = send_raw_http(
+                addr,
+                format!(
+                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {bad}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await;
+            assert!(resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{path}: {resp}");
+            assert!(!resp.contains(bad));
+
+            // Valid ReadOnly token -> 200
+            let resp = send_raw_http(
+                addr,
+                format!(
+                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {ro_secret}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await;
+            assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{path}: {resp}");
+            assert!(!resp.contains(ro_secret));
+        }
+
+        handle.shutdown().await;
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn grpc_enforces_bearer_roles_and_never_falls_back_on_bad_bearer() {
+        let ro_secret = "grpc-readonly-0123456789";
+        let rw_secret = "grpc-readwrite-9876543210";
+        let bad_secret = "grpc-invalid-secret-000000";
+        let auth = Arc::new(
+            AuthConfig::parse_str(&format!(
+                "token:readonly:{ro_secret}\ntoken:readwrite:{rw_secret}\n"
+            ))
+            .unwrap(),
+        );
+        let store = ShardStore::spawn(4);
+        let grpc = HomeKvServer::with_store(store.clone()).with_security(Some(auth), true);
+
+        // Missing auth -> Unauthenticated
+        let err = grpc
+            .get(Request::new(GetRequest {
+                keys: vec!["k".into()],
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::Unauthenticated);
+
+        // ReadOnly bearer -> get/metrics OK, set/del PermissionDenied
+        let mut ro_get = Request::new(GetRequest {
+            keys: vec!["k".into()],
+        });
+        ro_get
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {ro_secret}").parse().unwrap());
+        assert!(grpc.get(ro_get).await.is_ok());
+
+        let mut ro_metrics = Request::new(());
+        ro_metrics
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {ro_secret}").parse().unwrap());
+        assert!(grpc.metrics(ro_metrics).await.is_ok());
+
+        let mut ro_set = Request::new(SetRequest {
+            records: vec![Record {
+                key: "k".into(),
+                value: Some(b"v".to_vec()),
+            }],
+        });
+        ro_set
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {ro_secret}").parse().unwrap());
+        assert_eq!(grpc.set(ro_set).await.unwrap_err().code(), Code::PermissionDenied);
+
+        let mut ro_del = Request::new(DelRequest {
+            keys: vec!["k".into()],
+        });
+        ro_del
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {ro_secret}").parse().unwrap());
+        assert_eq!(grpc.del(ro_del).await.unwrap_err().code(), Code::PermissionDenied);
+
+        // Invalid bearer MUST fail closed even when SecurityConnectInfo carries Admin mTLS role.
+        let mut bad_req = Request::new(GetRequest {
+            keys: vec!["k".into()],
+        });
+        bad_req
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {bad_secret}").parse().unwrap());
+        bad_req.extensions_mut().insert(SecurityConnectInfo {
+            remote_addr: None,
+            peer_identity: None,
+            peer_role: Some(PrincipalRole::Admin),
+        });
+        let err = grpc.get(bad_req).await.unwrap_err();
+        assert_eq!(err.code(), Code::Unauthenticated);
+        assert!(!err.message().contains(bad_secret));
+
+        // ReadWrite bearer -> set OK
+        let mut rw_set = Request::new(SetRequest {
+            records: vec![Record {
+                key: "k".into(),
+                value: Some(b"v".to_vec()),
+            }],
+        });
+        rw_set
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {rw_secret}").parse().unwrap());
+        assert!(grpc.set(rw_set).await.is_ok());
+
+        store.shutdown().await.unwrap();
     }
 }
