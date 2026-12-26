@@ -722,6 +722,7 @@ message AdminStatusResponse {
     string tls_client_auth = 7;
     bool require_auth = 8;
     GetMetricsResponse metrics = 9;
+    string consistency = 10;
 }
 
 message AdminShardRequest {

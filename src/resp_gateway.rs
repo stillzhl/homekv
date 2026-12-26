@@ -370,27 +370,106 @@ where
         read_end += n;
 
         let mut protocol_error: Option<&'static str> = None;
+        let mut handler_fast_reads = 0u64;
 
         while read_pos < read_end {
-            // Zero-alloc inline fast path for direct unauthenticated plain GET.
+            // Zero-alloc inline fast path for unauthenticated plain GET / SET.
             if !config.require_auth {
-                if let RespBackend::Store { store, .. } = &backend {
-                    if let Some((key, consumed)) =
-                        try_parse_fast_get(&read_buf[read_pos..read_end], &config)
-                    {
-                        val_scratch.clear();
-                        if let Some(res) = store.get_fast_v2_bytes_into(key, &mut val_scratch) {
-                            read_pos += consumed;
-                            match res {
-                                Ok(true) => write_bulk(&mut write_buf, &val_scratch, &mut itoa_buf),
-                                Ok(false) => write_null(&mut write_buf, session.proto),
-                                Err(err) => {
-                                    write_error(&mut write_buf, &format!("ERR storage error: {err:?}"));
+                match &backend {
+                    RespBackend::Store { store, .. } => {
+                        if let Some((key, consumed)) =
+                            try_parse_fast_get(&read_buf[read_pos..read_end], &config)
+                        {
+                            val_scratch.clear();
+                            if let Some(res) = store.get_fast_v2_bytes_into(key, &mut val_scratch) {
+                                read_pos += consumed;
+                                match res {
+                                    Ok(true) => write_bulk(&mut write_buf, &val_scratch, &mut itoa_buf),
+                                    Ok(false) => write_null(&mut write_buf, session.proto),
+                                    Err(err) => {
+                                        write_error(&mut write_buf, &format!("ERR storage error: {err:?}"));
+                                    }
                                 }
+                                continue;
                             }
-                            continue;
                         }
                     }
+                    RespBackend::Handler {
+                        handler,
+                        route_judge,
+                        topology,
+                        local_node_id,
+                        ..
+                    } => {
+                        if let Some((key, consumed)) =
+                            try_parse_fast_get(&read_buf[read_pos..read_end], &config)
+                        {
+                            let shard_id = shard_for_key(key).as_u16();
+                            let cluster_ok = if config.mode != RespMode::Cluster {
+                                true
+                            } else if route_judge.is_some() {
+                                false
+                            } else {
+                                static_cluster_is_local(shard_id, topology.as_ref(), *local_node_id)
+                            };
+                            if cluster_ok {
+                                val_scratch.clear();
+                                if let Some(res) = handler.try_handle_v2_get_into_batched(
+                                    shard_id,
+                                    key,
+                                    &mut val_scratch,
+                                ) {
+                                    read_pos += consumed;
+                                    match res {
+                                        Ok(true) => {
+                                            handler_fast_reads += 1;
+                                            write_bulk(&mut write_buf, &val_scratch, &mut itoa_buf);
+                                        }
+                                        Ok(false) => {
+                                            handler_fast_reads += 1;
+                                            write_null(&mut write_buf, session.proto);
+                                        }
+                                        Err(status) => {
+                                            write_error(
+                                                &mut write_buf,
+                                                &format!("ERR backend status: {status:?}"),
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else if let Some((key, value, consumed)) =
+                            try_parse_fast_set(&read_buf[read_pos..read_end], &config)
+                        {
+                            let shard_id = shard_for_key(key).as_u16();
+                            let cluster_ok = if config.mode != RespMode::Cluster {
+                                true
+                            } else if route_judge.is_some() {
+                                false
+                            } else {
+                                static_cluster_is_local(shard_id, topology.as_ref(), *local_node_id)
+                            };
+                            if cluster_ok {
+                                if let Some(res) =
+                                    handler.try_handle_v2_set_fast(shard_id, key, value)
+                                {
+                                    read_pos += consumed;
+                                    match res {
+                                        Ok(_) => write_buf.extend_from_slice(b"+OK\r\n"),
+                                        Err(status) => {
+                                            write_error(
+                                                &mut write_buf,
+                                                &format!("ERR backend status: {status:?}"),
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    RespBackend::Client { .. } => {}
                 }
             }
             match parse_command(&read_buf[read_pos..read_end], &config) {
@@ -418,6 +497,11 @@ where
                         break;
                     }
                 }
+            }
+        }
+        if handler_fast_reads > 0 {
+            if let RespBackend::Handler { handler, .. } = &backend {
+                handler.flush_fast_get_metrics(handler_fast_reads);
             }
         }
 
@@ -487,6 +571,70 @@ fn try_parse_fast_get<'a>(buf: &'a [u8], cfg: &RespGatewayConfig) -> Option<(&'a
         return None;
     }
     Some((&buf[key_start..key_end], frame_end))
+}
+
+#[inline]
+fn try_parse_fast_set<'a>(
+    buf: &'a [u8],
+    cfg: &RespGatewayConfig,
+) -> Option<(&'a [u8], &'a [u8], usize)> {
+    const PREFIX: &[u8] = b"*3\r\n$3\r\nSET\r\n$";
+    if buf.len() < PREFIX.len() + 9 {
+        return None;
+    }
+    if !buf.starts_with(PREFIX) && !buf.starts_with(b"*3\r\n$3\r\nset\r\n$") {
+        return None;
+    }
+    let rest = &buf[PREFIX.len()..];
+    let klen_end = find_crlf(rest)?;
+    if klen_end > 16 {
+        return None;
+    }
+    let klen = parse_non_negative_usize(&rest[..klen_end])?;
+    if klen == 0 || klen > cfg.max_bulk_bytes {
+        return None;
+    }
+    let key_start = PREFIX.len() + klen_end + 2;
+    let key_end = key_start.checked_add(klen)?;
+    if buf.len() < key_end + 4 || buf[key_end] != b'\r' || buf[key_end + 1] != b'\n' || buf[key_end + 2] != b'$' {
+        return None;
+    }
+    let vrest = &buf[key_end + 3..];
+    let vlen_end = find_crlf(vrest)?;
+    if vlen_end > 16 {
+        return None;
+    }
+    let vlen = parse_non_negative_usize(&vrest[..vlen_end])?;
+    if vlen > cfg.max_bulk_bytes {
+        return None;
+    }
+    let val_start = key_end + 3 + vlen_end + 2;
+    let val_end = val_start.checked_add(vlen)?;
+    let frame_end = val_end.checked_add(2)?;
+    if buf.len() < frame_end || buf[val_end] != b'\r' || buf[val_end + 1] != b'\n' {
+        return None;
+    }
+    Some((&buf[key_start..key_end], &buf[val_start..val_end], frame_end))
+}
+
+#[inline]
+fn static_cluster_is_local(
+    shard_id: u16,
+    topology: Option<&TopologySnapshot>,
+    local_node_id: Option<u64>,
+) -> bool {
+    let (Some(topo), Some(local_id)) = (topology, local_node_id) else {
+        return true;
+    };
+    let shard = topo
+        .shards
+        .get(shard_id as usize)
+        .filter(|s| s.shard_id == shard_id)
+        .or_else(|| topo.shards.iter().find(|s| s.shard_id == shard_id));
+    match shard {
+        Some(s) => s.leader_hint.unwrap_or(s.desired_leader) == local_id,
+        None => true,
+    }
 }
 
 struct SessionState {
@@ -890,7 +1038,12 @@ async fn check_cluster_routing(
             local_node_id: Some(local_id),
             ..
         } => {
-            if let Some(shard) = topo.shards.iter().find(|s| s.shard_id == first_shard) {
+            if let Some(shard) = topo
+                .shards
+                .get(first_shard as usize)
+                .filter(|s| s.shard_id == first_shard)
+                .or_else(|| topo.shards.iter().find(|s| s.shard_id == first_shard))
+            {
                 let owner = shard.leader_hint.unwrap_or(shard.desired_leader);
                 if owner != *local_id {
                     let ep = topo

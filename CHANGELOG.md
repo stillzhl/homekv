@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 > Note: Releases prior to `0.4.0` were developed on `main` without Git release tags; historical entries below summarize the corresponding `Cargo.toml` versions and verified specs.
 
+## [Unreleased]
+
+### Added
+
+- **Spec 0017 — Tunable Consistency (`--consistency {strong,eventual}`) & Eventual Cluster Benchmarks**:
+  - Added `--consistency {strong,eventual}` CLI flag (default `strong`; fail-closed rejection for `eventual` in `raft`/`--placement`/`single` and for conflicting explicit `--actor_write_consistency`/`--actor_read_consistency` flags before binding ports).
+  - Added `string consistency = 10;` to `homekv.v1.AdminStatusResponse` and surfaced `"consistency": "strong" | "eventual" | "tunable"` in `GET /v1/admin/status`, gRPC `AdminStatus`, and `hkvctl admin status`.
+  - Added `ReadConsistency::LocalOne` zero-hop read fast path (TTL enforced, `local_lease_reads_total == 0`), `BatchedReplicaEntryWire`, `ClusterWireMessage::BatchReplicateEntries`, flat `ClusterWireMessage::BatchReplicateRaw` (with `FxHash` and `InlineKey` hot-key dedup), and per-node `AsyncReplicationBatcher` (`256` entries / `2 ms`, `ActorClusterNode::flush_replication()` on shutdown).
+  - Added `#[repr(align(64))]` `EventualMemoryShard` with disjoint `FxHashMap` `fast_bytes` single-lookup storage for plain TTL-free `Bytes`, zero-decode `try_handle_v2_set_fast` in Compact Data Plane v2 and RESP3 gateway (plus O(1) static cluster shard lookup in `resp_gateway.rs`), and fail-closed `FastReplHub` persistent loopback TCP replication lane active strictly under `--actor_insecure_dev_tls` + eventual memory mode (production mTLS stays strictly on `tellus` QUIC mTLS).
+  - Extended `hkvv1bench cluster-suite` with `actor-strong-mem`, `actor-eventual-mem`, `actor-eventual-mem-rf2`, `actor-eventual-mem-resp3`, `actor-eventual-mem-rf2-resp3`, `actor-eventual-wal`, and automated `actor_verification` (`GET /v1/admin/status`, `GET /metrics` sums, and `128`-key cross-replica LWW convergence checks).
+  - Published full `--release` comparative results in [`docs/v1-benchmark-report.md`](docs/v1-benchmark-report.md) Section 5B (`v1-cluster-eventual-{8020,set,get}.json`, `authoritative_performance_result: false`).
+
 ## [1.0.0] - 2026-12-26
 
 > **Review-Gate Disclosure:** Wave 2 `.axl` technical reviews ran on `gemini-flash-worker-agy` while `claude-opus-5-5-high` third-party quota was exhausted; the Claude Opus 5.5 review checkboxes in those specs remain honestly unchecked.

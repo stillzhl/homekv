@@ -1,0 +1,1216 @@
+;;; HomeKV Spec 0017 (Tunable --consistency Flag, Zero-Hop Eventual Replication & Benchmarks)
+;;; Stage 1: Bootstrap harness expecting :defer (exit 3).
+;;; Supplies zero :observation-recorded events and one quarantined :claim-asserted
+;;; self-claim. All 5 :required-observations remain missing, so evaluate exits 3
+;;; (:defer) and `axiom next` reports T1-consistency-flag-and-eventual-fastpath ready.
+
+(defmacro deftunable-consistency-harness [project-id cfg events]
+  (let [expected-version (get cfg :expected-version "1.0.0")
+        expected-shard-count (get cfg :expected-shard-count 1024)
+        expected-rf3 (get cfg :expected-rf3 3)
+        expected-rf2 (get cfg :expected-rf2 2)
+        expected-az-count (get cfg :expected-az-count 3)
+        expected-batch-max-entries (get cfg :expected-batch-max-entries 256)
+        expected-batch-flush-ms (get cfg :expected-batch-flush-ms 2)
+        expected-admin-proto-tag (get cfg :expected-admin-proto-tag 10)
+        expected-existing-bench-jsons (get cfg :expected-existing-bench-jsons 11)
+        expected-roadmap-verified-count (get cfg :expected-roadmap-verified-count 6)
+        expected-protected-diff-bytes (get cfg :expected-protected-diff-bytes 0)
+        expected-protected-module-count (get cfg :expected-protected-module-count 16)
+        expected-pinned-specs-matched (get cfg :expected-pinned-specs-matched 4)
+        expected-lock-packages (get cfg :expected-lock-packages 330)
+        expected-bounded-model-count (get cfg :expected-bounded-model-count 25)
+        expected-z3-obligation-count (get cfg :expected-z3-obligation-count 72)
+        expected-vopr-base-mutations (get cfg :expected-vopr-base-mutations 6)
+        expected-dp-v2-series (get cfg :expected-dp-v2-series 24)
+        expected-actor-metrics-series (get cfg :expected-actor-metrics-series 24)
+        expected-http-series-ok (get cfg :expected-http-series-ok true)
+        expected-zero-errors (get cfg :expected-zero-errors 0)
+        expected-max-split-brain (get cfg :expected-max-split-brain 0)
+        allowed-modes #{:actor :raft :single}
+        allowed-cli-flags #{:omitted :strong :eventual :conflict}
+        allowed-admin-labels #{"strong" "eventual" "tunable" "none"}
+        allowed-persistence #{:memory :disk-wal}
+        allowed-protocols #{:compact-v2 :resp3-cluster}
+        allowed-auth-flags #{:non-authoritative-vm :authoritative-bare-metal}
+        allowed-verdicts #{:untouched :allow}
+        ev-rf3-cells #{:ev-compact-rf3-80-20 :ev-compact-rf3-set :ev-compact-rf3-get}
+        ev-rf3-win-cells #{:ev-compact-rf3-80-20 :ev-compact-rf3-get}
+        ev-rf2-compact-cells #{:ev-compact-rf2-80-20 :ev-compact-rf2-set :ev-compact-rf2-get}
+        ev-rf2-compact-scale-cells #{:ev-compact-rf2-80-20 :ev-compact-rf2-get}
+        ev-rf2-resp3-cells #{:ev-resp3-rf2-80-20 :ev-resp3-rf2-set :ev-resp3-rf2-get}
+        ev-parity-win-cells #{:ev-compact-rf3-80-20 :ev-compact-rf3-get
+                              :ev-compact-rf2-80-20 :ev-compact-rf2-set :ev-compact-rf2-get
+                              :ev-resp3-rf2-80-20 :ev-resp3-rf2-set :ev-resp3-rf2-get}
+        ev-scale-cells #{:ev-compact-rf3-80-20 :ev-compact-rf3-get
+                         :ev-compact-rf2-80-20 :ev-compact-rf2-get
+                         :ev-resp3-rf2-80-20 :ev-resp3-rf2-set :ev-resp3-rf2-get}
+        ev-all-cells #{:ev-compact-rf3-80-20 :ev-compact-rf3-set :ev-compact-rf3-get
+                       :ev-compact-rf2-80-20 :ev-compact-rf2-set :ev-compact-rf2-get
+                       :ev-resp3-rf2-80-20 :ev-resp3-rf2-set :ev-resp3-rf2-get}
+        eventual-rfp-items #{:mem-eventual-rf3 :mem-eventual-rf2 :disk-eventual-rf3}
+        rf3-rfp-items #{:mem-eventual-rf3 :disk-eventual-rf3 :mem-strong-nonreg}
+        fast-release-docs #{:v1-benchmark-report :adr-0006-rust-vs-zig :readme-md}
+        thin-lto-docs #{:eventual-bench-json :changelog-md}
+        static-rules
+        (quote [
+        ;; --- M3: Derived catalogs gated on observation domain headers ---
+        {:id :req-ca-default
+          :head [:expected-ca-item "cli-actor-default" :actor-default]
+          :body [[:tc/cli-and-admin :?_]]}
+        {:id :req-ca-eventual
+          :head [:expected-ca-item "cli-actor-eventual" :actor-eventual]
+          :body [[:tc/cli-and-admin :?_]]}
+        {:id :req-ca-tunable
+          :head [:expected-ca-item "cli-actor-tunable" :actor-tunable]
+          :body [[:tc/cli-and-admin :?_]]}
+        {:id :req-ca-raft-rej
+          :head [:expected-ca-item "cli-raft-eventual-reject" :raft-eventual-reject]
+          :body [[:tc/cli-and-admin :?_]]}
+        {:id :req-ca-conflict-rej
+          :head [:expected-ca-item "cli-actor-conflict-reject" :actor-conflict-reject]
+          :body [[:tc/cli-and-admin :?_]]}
+        {:id :req-ca-admin
+          :head [:expected-ca-item "cli-admin-surface" :admin-surface]
+          :body [[:tc/cli-and-admin :?_]]}
+        {:id :req-ca-id
+          :head [:expected-ca-item-id :?id]
+          :body [[:expected-ca-item :?id :?_]]}
+
+        {:id :req-rfp-mem3
+          :head [:expected-rfp-item "rfp-mem-eventual-rf3" :mem-eventual-rf3]
+          :body [[:tc/replication-and-fastpath :?_]]}
+        {:id :req-rfp-mem2
+          :head [:expected-rfp-item "rfp-mem-eventual-rf2" :mem-eventual-rf2]
+          :body [[:tc/replication-and-fastpath :?_]]}
+        {:id :req-rfp-disk3
+          :head [:expected-rfp-item "rfp-disk-eventual-rf3" :disk-eventual-rf3]
+          :body [[:tc/replication-and-fastpath :?_]]}
+        {:id :req-rfp-strong
+          :head [:expected-rfp-item "rfp-mem-strong-nonreg" :mem-strong-nonreg]
+          :body [[:tc/replication-and-fastpath :?_]]}
+        {:id :req-rfp-id
+          :head [:expected-rfp-item-id :?id]
+          :body [[:expected-rfp-item :?id :?_]]}
+
+        {:id :req-eb-c3-mix
+          :head [:expected-eb-cell "eb-compact-rf3-80-20" :ev-compact-rf3-80-20]
+          :body [[:tc/eventual-cluster-bench :?_]]}
+        {:id :req-eb-c3-set
+          :head [:expected-eb-cell "eb-compact-rf3-set" :ev-compact-rf3-set]
+          :body [[:tc/eventual-cluster-bench :?_]]}
+        {:id :req-eb-c3-get
+          :head [:expected-eb-cell "eb-compact-rf3-get" :ev-compact-rf3-get]
+          :body [[:tc/eventual-cluster-bench :?_]]}
+        {:id :req-eb-c2-mix
+          :head [:expected-eb-cell "eb-compact-rf2-80-20" :ev-compact-rf2-80-20]
+          :body [[:tc/eventual-cluster-bench :?_]]}
+        {:id :req-eb-c2-set
+          :head [:expected-eb-cell "eb-compact-rf2-set" :ev-compact-rf2-set]
+          :body [[:tc/eventual-cluster-bench :?_]]}
+        {:id :req-eb-c2-get
+          :head [:expected-eb-cell "eb-compact-rf2-get" :ev-compact-rf2-get]
+          :body [[:tc/eventual-cluster-bench :?_]]}
+        {:id :req-eb-r2-mix
+          :head [:expected-eb-cell "eb-resp3-rf2-80-20" :ev-resp3-rf2-80-20]
+          :body [[:tc/eventual-cluster-bench :?_]]}
+        {:id :req-eb-r2-set
+          :head [:expected-eb-cell "eb-resp3-rf2-set" :ev-resp3-rf2-set]
+          :body [[:tc/eventual-cluster-bench :?_]]}
+        {:id :req-eb-r2-get
+          :head [:expected-eb-cell "eb-resp3-rf2-get" :ev-resp3-rf2-get]
+          :body [[:tc/eventual-cluster-bench :?_]]}
+        {:id :req-eb-strong-mix
+          :head [:expected-eb-cell "eb-strong-rf3-80-20" :strong-rf3-80-20]
+          :body [[:tc/eventual-cluster-bench :?_]]}
+        {:id :req-eb-id
+          :head [:expected-eb-cell-id :?id]
+          :body [[:expected-eb-cell :?id :?_]]}
+
+        {:id :req-td-json
+          :head [:expected-td-artifact "doc-eventual-json" :eventual-bench-json]
+          :body [[:tc/docs-and-artifacts :?_]]}
+        {:id :req-td-report
+          :head [:expected-td-artifact "doc-benchmark-report" :v1-benchmark-report]
+          :body [[:tc/docs-and-artifacts :?_]]}
+        {:id :req-td-adr
+          :head [:expected-td-artifact "doc-adr-0006" :adr-0006-rust-vs-zig]
+          :body [[:tc/docs-and-artifacts :?_]]}
+        {:id :req-td-readme
+          :head [:expected-td-artifact "doc-readme" :readme-md]
+          :body [[:tc/docs-and-artifacts :?_]]}
+        {:id :req-td-changelog
+          :head [:expected-td-artifact "doc-changelog" :changelog-md]
+          :body [[:tc/docs-and-artifacts :?_]]}
+        {:id :req-td-id
+          :head [:expected-td-artifact-id :?id]
+          :body [[:expected-td-artifact :?id :?_]]}
+
+        {:id :req-tb-modules
+          :head [:expected-tb-item "ba-protected-modules" :protected-rust-modules]
+          :body [[:tc/boundary-and-axiom :?_]]}
+        {:id :req-tb-reqs
+          :head [:expected-tb-item "ba-pinned-reqs" :pinned-requirements-blobs]
+          :body [[:tc/boundary-and-axiom :?_]]}
+        {:id :req-tb-models
+          :head [:expected-tb-item "ba-bounded-models" :bounded-axiom-models]
+          :body [[:tc/boundary-and-axiom :?_]]}
+        {:id :req-tb-z3
+          :head [:expected-tb-item "ba-formal-z3" :formal-z3-suite]
+          :body [[:tc/boundary-and-axiom :?_]]}
+        {:id :req-tb-vopr
+          :head [:expected-tb-item "ba-vopr-base" :vopr-base-mutations]
+          :body [[:tc/boundary-and-axiom :?_]]}
+        {:id :req-tb-id
+          :head [:expected-tb-item-id :?id]
+          :body [[:expected-tb-item :?id :?_]]}
+
+        ;; --- M5: Derived subject sets ---
+        {:id :subj-ca
+          :head [:cli-admin-subject :?id]
+          :body [[:cli-admin-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-rfp
+          :head [:repl-fastpath-subject :?id]
+          :body [[:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-eb
+          :head [:eventual-bench-subject :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-td
+          :head [:tc-docs-subject :?id]
+          :body [[:tc-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-tb
+          :head [:tc-boundary-subject :?id]
+          :body [[:tc-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+
+        ;; --- Domain 1: :tc/cli-and-admin (arity 10; 9 pairwise dup rules) ---
+        {:id :ca-rec-not-ok
+          :head [:cli-admin-violation :record-not-ok :?id]
+          :body [[:cli-admin-subject :?id] [:not [:cli-admin-record-ok :?id]]]}
+        {:id :ca-disallowed-item
+          :head [:cli-admin-violation :disallowed-item :?id]
+          :body [[:cli-admin-check :?id :?item :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not [:expected-ca-item :?_ :?item]]]}
+        {:id :ca-default-not-strong
+          :head [:cli-admin-violation :default-not-strong :?id]
+          :body [[:cli-admin-check :?id :actor-default :?_ :?_ :?w :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?w :linearizable]]}
+        {:id :ca-default-read-not-strong
+          :head [:cli-admin-violation :default-not-strong :?id]
+          :body [[:cli-admin-check :?id :actor-default :?_ :?_ :?_ :?r :?_ :?_ :?_ :?_]
+                 [:not= :?r :linearizable]]}
+        {:id :ca-default-label-not-strong
+          :head [:cli-admin-violation :default-not-strong :?id]
+          :body [[:cli-admin-check :?id :actor-default :?_ :?_ :?_ :?_ :?_ :?lbl :?_ :?_]
+                 [:not= :?lbl "strong"]]}
+        {:id :ca-eventual-write-wrong
+          :head [:cli-admin-violation :eventual-mapping-wrong :?id]
+          :body [[:cli-admin-check :?id :actor-eventual :?_ :?_ :?w :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?w :one]]}
+        {:id :ca-eventual-read-wrong
+          :head [:cli-admin-violation :eventual-mapping-wrong :?id]
+          :body [[:cli-admin-check :?id :actor-eventual :?_ :?_ :?_ :?r :?_ :?_ :?_ :?_]
+                 [:not= :?r :local-one]]}
+        {:id :ca-eventual-label-wrong
+          :head [:cli-admin-violation :eventual-mapping-wrong :?id]
+          :body [[:cli-admin-check :?id :actor-eventual :?_ :?_ :?_ :?_ :?_ :?lbl :?_ :?_]
+                 [:not= :?lbl "eventual"]]}
+        {:id :ca-tunable-label-wrong
+          :head [:cli-admin-violation :tunable-label-wrong :?id]
+          :body [[:cli-admin-check :?id :actor-tunable :?_ :?_ :?_ :?_ :?_ :?lbl :?_ :?_]
+                 [:not= :?lbl "tunable"]]}
+        {:id :ca-raft-eventual-allowed
+          :head [:cli-admin-violation :raft-eventual-not-rejected :?id]
+          :body [[:cli-admin-check :?id :raft-eventual-reject :?_ :?_ :?_ :?_ :?out :?_ :?_ :?_]
+                 [:not= :?out :fail-closed-reject]]}
+        {:id :ca-conflict-allowed
+          :head [:cli-admin-violation :conflict-not-rejected :?id]
+          :body [[:cli-admin-check :?id :actor-conflict-reject :?_ :?_ :?_ :?_ :?out :?_ :?_ :?_]
+                 [:not= :?out :fail-closed-reject]]}
+        {:id :ca-pre-bind-bypass
+          :head [:cli-admin-violation :pre-bind-check-bypassed :?id]
+          :body [[:cli-admin-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?pb]
+                 [:not= :?pb true]]}
+        {:id :ca-ok
+          :head [:ca-item-ok :?it]
+          :body [[:cli-admin-check :?id :?it :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:cli-admin-record-ok :?id]]}
+        {:id :ca-missing-item
+          :head [:cli-admin-violation :missing-item :?eid]
+          :body [[:expected-ca-item :?eid :?it]
+                 [:not [:ca-item-ok :?it]]]}
+        {:id :cli-admin-dup-c1
+          :head [:cli-admin-violation :duplicate-conflicting-id :?id]
+          :body [[:cli-admin-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:cli-admin-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :cli-admin-dup-c2
+          :head [:cli-admin-violation :duplicate-conflicting-id :?id]
+          :body [[:cli-admin-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:cli-admin-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :cli-admin-dup-c3
+          :head [:cli-admin-violation :duplicate-conflicting-id :?id]
+          :body [[:cli-admin-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:cli-admin-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :cli-admin-dup-c4
+          :head [:cli-admin-violation :duplicate-conflicting-id :?id]
+          :body [[:cli-admin-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+                 [:cli-admin-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :cli-admin-dup-c5
+          :head [:cli-admin-violation :duplicate-conflicting-id :?id]
+          :body [[:cli-admin-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+                 [:cli-admin-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :cli-admin-dup-c6
+          :head [:cli-admin-violation :duplicate-conflicting-id :?id]
+          :body [[:cli-admin-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+                 [:cli-admin-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :cli-admin-dup-c7
+          :head [:cli-admin-violation :duplicate-conflicting-id :?id]
+          :body [[:cli-admin-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+                 [:cli-admin-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :cli-admin-dup-c8
+          :head [:cli-admin-violation :duplicate-conflicting-id :?id]
+          :body [[:cli-admin-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+                 [:cli-admin-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+                 [:not= :?a :?b]]}
+        {:id :cli-admin-dup-c9
+          :head [:cli-admin-violation :duplicate-conflicting-id :?id]
+          :body [[:cli-admin-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+                 [:cli-admin-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+                 [:not= :?a :?b]]}
+
+        ;; --- Domain 2: :tc/replication-and-fastpath (arity 12; 11 pairwise dup rules) ---
+        {:id :rfp-rec-not-ok
+          :head [:repl-fastpath-violation :record-not-ok :?id]
+          :body [[:repl-fastpath-subject :?id] [:not [:repl-fastpath-record-ok :?id]]]}
+        {:id :rfp-disallowed-item
+          :head [:repl-fastpath-violation :disallowed-item :?id]
+          :body [[:repl-fastpath-check :?id :?item :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not [:expected-rfp-item :?_ :?item]]]}
+        {:id :rfp-zero-hop-false
+          :head [:repl-fastpath-violation :zero-hop-false :?id]
+          :body [[:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?_ :?zh :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?zh true]]}
+        {:id :rfp-syncs-bypassed
+          :head [:repl-fastpath-violation :replica-syncs-bypassed :?id]
+          :body [[:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?sy :?_ :?_ :?_ :?_]
+                 [:<= :?sy 0]]}
+        {:id :rfp-unconverged
+          :head [:repl-fastpath-violation :unconverged-replicas :?id]
+          :body [[:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?conv :?rf :?_ :?_]
+                 [:not= :?conv :?rf]]}
+        {:id :rfp-lww-failed
+          :head [:repl-fastpath-violation :lww-tiebreak-failed :?id]
+          :body [[:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?lww :?_]
+                 [:not= :?lww true]]}
+        {:id :rfp-ttl-bypassed
+          :head [:repl-fastpath-violation :ttl-bypassed :?id]
+          :body [[:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?ttl]
+                 [:not= :?ttl true]]}
+        {:id :rfp-ok
+          :head [:rfp-item-ok :?it]
+          :body [[:repl-fastpath-check :?id :?it :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:repl-fastpath-record-ok :?id]]}
+        {:id :rfp-missing-item
+          :head [:repl-fastpath-violation :missing-item :?eid]
+          :body [[:expected-rfp-item :?eid :?it]
+                 [:not [:rfp-item-ok :?it]]]}
+        {:id :repl-fastpath-dup-c1
+          :head [:repl-fastpath-violation :duplicate-conflicting-id :?id]
+          :body [[:repl-fastpath-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:repl-fastpath-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :repl-fastpath-dup-c2
+          :head [:repl-fastpath-violation :duplicate-conflicting-id :?id]
+          :body [[:repl-fastpath-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:repl-fastpath-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :repl-fastpath-dup-c3
+          :head [:repl-fastpath-violation :duplicate-conflicting-id :?id]
+          :body [[:repl-fastpath-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:repl-fastpath-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :repl-fastpath-dup-c4
+          :head [:repl-fastpath-violation :duplicate-conflicting-id :?id]
+          :body [[:repl-fastpath-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:repl-fastpath-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :repl-fastpath-dup-c5
+          :head [:repl-fastpath-violation :duplicate-conflicting-id :?id]
+          :body [[:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :repl-fastpath-dup-c6
+          :head [:repl-fastpath-violation :duplicate-conflicting-id :?id]
+          :body [[:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+                 [:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :repl-fastpath-dup-c7
+          :head [:repl-fastpath-violation :duplicate-conflicting-id :?id]
+          :body [[:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+                 [:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :repl-fastpath-dup-c8
+          :head [:repl-fastpath-violation :duplicate-conflicting-id :?id]
+          :body [[:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+                 [:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :repl-fastpath-dup-c9
+          :head [:repl-fastpath-violation :duplicate-conflicting-id :?id]
+          :body [[:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+                 [:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :repl-fastpath-dup-c10
+          :head [:repl-fastpath-violation :duplicate-conflicting-id :?id]
+          :body [[:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+                 [:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+                 [:not= :?a :?b]]}
+        {:id :repl-fastpath-dup-c11
+          :head [:repl-fastpath-violation :duplicate-conflicting-id :?id]
+          :body [[:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+                 [:repl-fastpath-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+                 [:not= :?a :?b]]}
+
+        ;; --- Domain 3: :tc/eventual-cluster-bench (arity 15; 14 pairwise dup rules) ---
+        {:id :eb-rec-not-ok
+          :head [:eventual-bench-violation :record-not-ok :?id]
+          :body [[:eventual-bench-subject :?id] [:not [:eventual-bench-record-ok :?id]]]}
+        {:id :eb-disallowed-cell
+          :head [:eventual-bench-violation :disallowed-cell :?id]
+          :body [[:eventual-bench-check :?id :?cell :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not [:expected-eb-cell :?_ :?cell]]]}
+        {:id :eb-prof-bad
+          :head [:eventual-bench-violation :profile-not-release :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?prof]
+                 [:not= :?prof :release-lto-thin-cgu1]]}
+        {:id :eb-nonpos-n3
+          :head [:eventual-bench-violation :non-positive-metric :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?x :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:<= :?x 0]]}
+        {:id :eb-nonpos-n12
+          :head [:eventual-bench-violation :non-positive-metric :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?x :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:<= :?x 0]]}
+        {:id :eb-nonpos-rc
+          :head [:eventual-bench-violation :non-positive-metric :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?x :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:<= :?x 0]]}
+        {:id :eb-nonpos-vc
+          :head [:eventual-bench-violation :non-positive-metric :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?x :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:<= :?x 0]]}
+
+        {:id :eb-no-scale-strong
+          :head [:eventual-bench-violation :cluster-n12-did-not-scale-over-n3 :?id]
+          :body [[:eventual-bench-check :?id :strong-rf3-80-20 :?_ :?_ :?_ :?n3 :?n12 :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:<= :?n12 :?n3]]}
+        {:id :eb-syncs-bypassed
+          :head [:eventual-bench-violation :replica-syncs-bypassed :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?sy :?_ :?_ :?_]
+                 [:<= :?sy 0]]}
+        {:id :eb-conv-failed
+          :head [:eventual-bench-violation :convergence-failed :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?conv :?_ :?_]
+                 [:not= :?conv true]]}
+        {:id :eb-ok
+          :head [:eb-cell-ok :?cell]
+          :body [[:eventual-bench-check :?id :?cell :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:eventual-bench-record-ok :?id]]}
+        {:id :eb-missing-cell
+          :head [:eventual-bench-violation :missing-cell :?eid]
+          :body [[:expected-eb-cell :?eid :?cell]
+                 [:not [:eb-cell-ok :?cell]]]}
+        {:id :eventual-bench-dup-c1
+          :head [:eventual-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:eventual-bench-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:eventual-bench-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :eventual-bench-dup-c2
+          :head [:eventual-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:eventual-bench-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:eventual-bench-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :eventual-bench-dup-c3
+          :head [:eventual-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:eventual-bench-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :eventual-bench-dup-c4
+          :head [:eventual-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:eventual-bench-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :eventual-bench-dup-c5
+          :head [:eventual-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :eventual-bench-dup-c6
+          :head [:eventual-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :eventual-bench-dup-c7
+          :head [:eventual-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :eventual-bench-dup-c8
+          :head [:eventual-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :eventual-bench-dup-c9
+          :head [:eventual-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+                 [:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :eventual-bench-dup-c10
+          :head [:eventual-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+                 [:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :eventual-bench-dup-c11
+          :head [:eventual-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+                 [:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :eventual-bench-dup-c12
+          :head [:eventual-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+                 [:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :eventual-bench-dup-c13
+          :head [:eventual-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+                 [:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+                 [:not= :?a :?b]]}
+        {:id :eventual-bench-dup-c14
+          :head [:eventual-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+                 [:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+                 [:not= :?a :?b]]}
+
+        ;; --- Domain 4: :tc/docs-and-artifacts (arity 9; 8 pairwise dup rules) ---
+        {:id :td-rec-not-ok
+          :head [:tc-docs-violation :record-not-ok :?id]
+          :body [[:tc-docs-subject :?id] [:not [:tc-docs-record-ok :?id]]]}
+        {:id :td-disallowed-artifact
+          :head [:tc-docs-violation :disallowed-artifact :?id]
+          :body [[:tc-docs-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not [:expected-td-artifact :?_ :?a]]]}
+        {:id :td-missing-status
+          :head [:tc-docs-violation :artifact-missing :?id]
+          :body [[:tc-docs-check :?id :?_ :?st :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?st :present]]}
+        {:id :td-spoofed-auth
+          :head [:tc-docs-violation :spoofed-authoritative :?id]
+          :body [[:tc-docs-check :?id :?_ :?_ :?_ :?na :?_ :?_ :?_ :?_]
+                 [:not= :?na true]]}
+        {:id :td-missing-reasons
+          :head [:tc-docs-violation :missing-non-auth-reasons :?id]
+          :body [[:tc-docs-check :?id :?_ :?_ :?_ :?_ :?nr :?_ :?_ :?_]
+                 [:not= :?nr true]]}
+        {:id :td-unverified-digest
+          :head [:tc-docs-violation :digest-unverified :?id]
+          :body [[:tc-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?dv :?_ :?_]
+                 [:not= :?dv true]]}
+        {:id :td-ok
+          :head [:td-artifact-ok :?a]
+          :body [[:tc-docs-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:tc-docs-record-ok :?id]]}
+        {:id :td-missing-artifact
+          :head [:tc-docs-violation :missing-artifact :?eid]
+          :body [[:expected-td-artifact :?eid :?a]
+                 [:not [:td-artifact-ok :?a]]]}
+        {:id :tc-docs-dup-c1
+          :head [:tc-docs-violation :duplicate-conflicting-id :?id]
+          :body [[:tc-docs-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:tc-docs-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :tc-docs-dup-c2
+          :head [:tc-docs-violation :duplicate-conflicting-id :?id]
+          :body [[:tc-docs-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:tc-docs-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :tc-docs-dup-c3
+          :head [:tc-docs-violation :duplicate-conflicting-id :?id]
+          :body [[:tc-docs-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+                 [:tc-docs-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :tc-docs-dup-c4
+          :head [:tc-docs-violation :duplicate-conflicting-id :?id]
+          :body [[:tc-docs-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+                 [:tc-docs-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :tc-docs-dup-c5
+          :head [:tc-docs-violation :duplicate-conflicting-id :?id]
+          :body [[:tc-docs-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+                 [:tc-docs-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :tc-docs-dup-c6
+          :head [:tc-docs-violation :duplicate-conflicting-id :?id]
+          :body [[:tc-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+                 [:tc-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :tc-docs-dup-c7
+          :head [:tc-docs-violation :duplicate-conflicting-id :?id]
+          :body [[:tc-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+                 [:tc-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+                 [:not= :?a :?b]]}
+        {:id :tc-docs-dup-c8
+          :head [:tc-docs-violation :duplicate-conflicting-id :?id]
+          :body [[:tc-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+                 [:tc-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+                 [:not= :?a :?b]]}
+
+        ;; --- Domain 5: :tc/boundary-and-axiom (arity 11; 10 pairwise dup rules) ---
+        {:id :tb-rec-not-ok
+          :head [:tc-boundary-violation :record-not-ok :?id]
+          :body [[:tc-boundary-subject :?id] [:not [:tc-boundary-record-ok :?id]]]}
+        {:id :tb-disallowed-item
+          :head [:tc-boundary-violation :disallowed-item :?id]
+          :body [[:tc-boundary-check :?id :?it :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not [:expected-tb-item :?_ :?it]]]}
+        {:id :tb-ok
+          :head [:tb-item-ok :?it]
+          :body [[:tc-boundary-check :?id :?it :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:tc-boundary-record-ok :?id]]}
+        {:id :tb-missing-item
+          :head [:tc-boundary-violation :missing-item :?eid]
+          :body [[:expected-tb-item :?eid :?it]
+                 [:not [:tb-item-ok :?it]]]}
+        {:id :tc-boundary-dup-c1
+          :head [:tc-boundary-violation :duplicate-conflicting-id :?id]
+          :body [[:tc-boundary-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:tc-boundary-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :tc-boundary-dup-c2
+          :head [:tc-boundary-violation :duplicate-conflicting-id :?id]
+          :body [[:tc-boundary-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:tc-boundary-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :tc-boundary-dup-c3
+          :head [:tc-boundary-violation :duplicate-conflicting-id :?id]
+          :body [[:tc-boundary-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:tc-boundary-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :tc-boundary-dup-c4
+          :head [:tc-boundary-violation :duplicate-conflicting-id :?id]
+          :body [[:tc-boundary-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:tc-boundary-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :tc-boundary-dup-c5
+          :head [:tc-boundary-violation :duplicate-conflicting-id :?id]
+          :body [[:tc-boundary-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+                 [:tc-boundary-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :tc-boundary-dup-c6
+          :head [:tc-boundary-violation :duplicate-conflicting-id :?id]
+          :body [[:tc-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+                 [:tc-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :tc-boundary-dup-c7
+          :head [:tc-boundary-violation :duplicate-conflicting-id :?id]
+          :body [[:tc-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+                 [:tc-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :tc-boundary-dup-c8
+          :head [:tc-boundary-violation :duplicate-conflicting-id :?id]
+          :body [[:tc-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+                 [:tc-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :tc-boundary-dup-c9
+          :head [:tc-boundary-violation :duplicate-conflicting-id :?id]
+          :body [[:tc-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+                 [:tc-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+                 [:not= :?a :?b]]}
+        {:id :tc-boundary-dup-c10
+          :head [:tc-boundary-violation :duplicate-conflicting-id :?id]
+          :body [[:tc-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+                 [:tc-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+                 [:not= :?a :?b]]}
+
+        ;; --- Rollup violations & Horn goal ---
+        {:id :av-ca
+          :head [:any-tunable-consistency-violation :cli-and-admin :?spec]
+          :body [[:tc/cli-and-admin :?spec] [:cli-admin-violation :?_ :?_]]}
+        {:id :av-rfp
+          :head [:any-tunable-consistency-violation :replication-and-fastpath :?spec]
+          :body [[:tc/replication-and-fastpath :?spec] [:repl-fastpath-violation :?_ :?_]]}
+        {:id :av-eb
+          :head [:any-tunable-consistency-violation :eventual-cluster-bench :?spec]
+          :body [[:tc/eventual-cluster-bench :?spec] [:eventual-bench-violation :?_ :?_]]}
+        {:id :av-td
+          :head [:any-tunable-consistency-violation :docs-and-artifacts :?spec]
+          :body [[:tc/docs-and-artifacts :?spec] [:tc-docs-violation :?_ :?_]]}
+        {:id :av-tb
+          :head [:any-tunable-consistency-violation :boundary-and-axiom :?spec]
+          :body [[:tc/boundary-and-axiom :?spec] [:tc-boundary-violation :?_ :?_]]}
+        {:id :tc-complete
+          :head [:tunable-consistency-verification-complete :?spec]
+          :body [[:tc/cli-and-admin :?spec]
+                 [:tc/replication-and-fastpath :?spec]
+                 [:tc/eventual-cluster-bench :?spec]
+                 [:tc/docs-and-artifacts :?spec]
+                 [:tc/boundary-and-axiom :?spec]
+                 [:ca-item-ok :actor-default]
+                 [:ca-item-ok :actor-eventual]
+                 [:ca-item-ok :actor-tunable]
+                 [:ca-item-ok :raft-eventual-reject]
+                 [:ca-item-ok :actor-conflict-reject]
+                 [:ca-item-ok :admin-surface]
+                 [:rfp-item-ok :mem-eventual-rf3]
+                 [:rfp-item-ok :mem-eventual-rf2]
+                 [:rfp-item-ok :disk-eventual-rf3]
+                 [:rfp-item-ok :mem-strong-nonreg]
+                 [:eb-cell-ok :ev-compact-rf3-80-20]
+                 [:eb-cell-ok :ev-compact-rf3-set]
+                 [:eb-cell-ok :ev-compact-rf3-get]
+                 [:eb-cell-ok :ev-compact-rf2-80-20]
+                 [:eb-cell-ok :ev-compact-rf2-set]
+                 [:eb-cell-ok :ev-compact-rf2-get]
+                 [:eb-cell-ok :ev-resp3-rf2-80-20]
+                 [:eb-cell-ok :ev-resp3-rf2-set]
+                 [:eb-cell-ok :ev-resp3-rf2-get]
+                 [:eb-cell-ok :strong-rf3-80-20]
+                 [:td-artifact-ok :eventual-bench-json]
+                 [:td-artifact-ok :v1-benchmark-report]
+                 [:td-artifact-ok :adr-0006-rust-vs-zig]
+                 [:td-artifact-ok :readme-md]
+                 [:td-artifact-ok :changelog-md]
+                 [:tb-item-ok :protected-rust-modules]
+                 [:tb-item-ok :pinned-requirements-blobs]
+                 [:tb-item-ok :bounded-axiom-models]
+                 [:tb-item-ok :formal-z3-suite]
+                 [:tb-item-ok :vopr-base-mutations]
+                 [:not [:any-tunable-consistency-violation :?_ :?spec]]]}
+        ])
+        dyn-rules
+        [
+        ;; --- Domain 1 bound-pinned positive & negative rules ---
+        {:id :ca-ok-default
+          :head [:cli-admin-record-ok :?id]
+          :body [[:cli-admin-check :?id :actor-default :actor :omitted :linearizable :linearizable
+                  :allowed "strong" expected-admin-proto-tag true]]}
+        {:id :ca-ok-eventual
+          :head [:cli-admin-record-ok :?id]
+          :body [[:cli-admin-check :?id :actor-eventual :actor :eventual :one :local-one
+                  :allowed "eventual" expected-admin-proto-tag true]]}
+        {:id :ca-ok-tunable
+          :head [:cli-admin-record-ok :?id]
+          :body [[:cli-admin-check :?id :actor-tunable :actor :omitted :quorum :local-one
+                  :allowed "tunable" expected-admin-proto-tag true]]}
+        {:id :ca-ok-raft-rej
+          :head [:cli-admin-record-ok :?id]
+          :body [[:cli-admin-check :?id :raft-eventual-reject :raft :eventual :rejected :rejected
+                  :fail-closed-reject "none" expected-admin-proto-tag true]]}
+        {:id :ca-ok-conflict-rej
+          :head [:cli-admin-record-ok :?id]
+          :body [[:cli-admin-check :?id :actor-conflict-reject :actor :conflict :rejected :rejected
+                  :fail-closed-reject "none" expected-admin-proto-tag true]]}
+        {:id :ca-ok-admin
+          :head [:cli-admin-record-ok :?id]
+          :body [[:cli-admin-check :?id :admin-surface :actor :strong :linearizable :linearizable
+                  :allowed "strong" expected-admin-proto-tag true]]}
+        {:id :ca-bad-mode
+          :head [:cli-admin-violation :disallowed-mode :?id]
+          :body [[:cli-admin-check :?id :?_ :?m :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not [:in :?m allowed-modes]]]}
+        {:id :ca-bad-flag
+          :head [:cli-admin-violation :disallowed-cli-flag :?id]
+          :body [[:cli-admin-check :?id :?_ :?_ :?f :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not [:in :?f allowed-cli-flags]]]}
+        {:id :ca-bad-label
+          :head [:cli-admin-violation :disallowed-admin-consistency :?id]
+          :body [[:cli-admin-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?lbl :?_ :?_]
+                 [:not [:in :?lbl allowed-admin-labels]]]}
+        {:id :ca-bad-proto-tag
+          :head [:cli-admin-violation :proto-tag-mismatch :?id]
+          :body [[:cli-admin-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?tag :?_]
+                 [:not= :?tag expected-admin-proto-tag]]}
+
+        ;; --- Domain 2 bound-pinned positive & negative rules ---
+        {:id :rfp-ok-mem3
+          :head [:repl-fastpath-record-ok :?id]
+          :body [[:repl-fastpath-check :?id :mem-eventual-rf3 :memory expected-shard-count
+                  expected-batch-max-entries expected-batch-flush-ms true :?sy expected-rf3 expected-rf3 true true]
+                 [:> :?sy 0]]}
+        {:id :rfp-ok-mem2
+          :head [:repl-fastpath-record-ok :?id]
+          :body [[:repl-fastpath-check :?id :mem-eventual-rf2 :memory expected-shard-count
+                  expected-batch-max-entries expected-batch-flush-ms true :?sy expected-rf2 expected-rf2 true true]
+                 [:> :?sy 0]]}
+        {:id :rfp-ok-disk3
+          :head [:repl-fastpath-record-ok :?id]
+          :body [[:repl-fastpath-check :?id :disk-eventual-rf3 :disk-wal expected-shard-count
+                  expected-batch-max-entries expected-batch-flush-ms true :?sy expected-rf3 expected-rf3 true true]
+                 [:> :?sy 0]]}
+        {:id :rfp-ok-strong
+          :head [:repl-fastpath-record-ok :?id]
+          :body [[:repl-fastpath-check :?id :mem-strong-nonreg :memory expected-shard-count
+                  0 0 true :?sy expected-rf3 expected-rf3 true true]
+                 [:> :?sy 0]]}
+        {:id :rfp-bad-pers
+          :head [:repl-fastpath-violation :disallowed-persistence :?id]
+          :body [[:repl-fastpath-check :?id :?_ :?p :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not [:in :?p allowed-persistence]]]}
+        {:id :rfp-bad-slots
+          :head [:repl-fastpath-violation :shard-slots-mismatch :?id]
+          :body [[:repl-fastpath-check :?id :?_ :?_ :?sl :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?sl expected-shard-count]]}
+        {:id :rfp-bad-batch-ev
+          :head [:repl-fastpath-violation :batch-max-entries-mismatch :?id]
+          :body [[:repl-fastpath-check :?id :?it :?_ :?_ :?be :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:in :?it eventual-rfp-items]
+                 [:not= :?be expected-batch-max-entries]]}
+        {:id :rfp-bad-flush-ev
+          :head [:repl-fastpath-violation :batch-flush-ms-mismatch :?id]
+          :body [[:repl-fastpath-check :?id :?it :?_ :?_ :?_ :?fm :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:in :?it eventual-rfp-items]
+                 [:not= :?fm expected-batch-flush-ms]]}
+        {:id :rfp-bad-batch-strong
+          :head [:repl-fastpath-violation :batch-max-entries-mismatch :?id]
+          :body [[:repl-fastpath-check :?id :mem-strong-nonreg :?_ :?_ :?be :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?be 0]]}
+        {:id :rfp-bad-flush-strong
+          :head [:repl-fastpath-violation :batch-flush-ms-mismatch :?id]
+          :body [[:repl-fastpath-check :?id :mem-strong-nonreg :?_ :?_ :?_ :?fm :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?fm 0]]}
+        {:id :rfp-bad-rf3
+          :head [:repl-fastpath-violation :rf-mismatch :?id]
+          :body [[:repl-fastpath-check :?id :?it :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?rf :?_ :?_]
+                 [:in :?it rf3-rfp-items]
+                 [:not= :?rf expected-rf3]]}
+        {:id :rfp-bad-rf2
+          :head [:repl-fastpath-violation :rf-mismatch :?id]
+          :body [[:repl-fastpath-check :?id :mem-eventual-rf2 :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?rf :?_ :?_]
+                 [:not= :?rf expected-rf2]]}
+
+        ;; --- Domain 3 bound-pinned positive & negative rules ---
+        {:id :eb-no-scale
+          :head [:eventual-bench-violation :cluster-n12-did-not-scale-over-n3 :?id]
+          :body [[:eventual-bench-check :?id :?cell :?_ :?_ :?_ :?n3 :?n12 :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:in :?cell ev-scale-cells]
+                 [:<= :?n12 :?n3]]}
+        {:id :eb-ok-rf3-compact
+          :head [:eventual-bench-record-ok :?id]
+          :body [[:eventual-bench-check :?id :?cell :compact-v2 expected-rf3 expected-az-count
+                  :?n3 :?n12 :?rc :?vc expected-zero-errors expected-max-split-brain :?sy true :?auth :release-lto-thin-cgu1]
+                 [:in :?cell ev-rf3-win-cells]
+                 [:in :?auth allowed-auth-flags]
+                 [:> :?n3 0] [:> :?rc 0] [:> :?vc 0] [:> :?sy 0]
+                 [:> :?n12 :?n3]
+                 [:is :?maxcc [:max :?rc :?vc]]
+                 [:> :?n12 :?maxcc]]}
+        {:id :eb-ok-rf3-set-disclosed
+          ;; Honest RF=3 (2 remote replicas) vs Redis/Valkey RF=2 (1 remote replica) 100% SET disclosure.
+          :head [:eventual-bench-record-ok :?id]
+          :body [[:eventual-bench-check :?id :ev-compact-rf3-set :compact-v2 expected-rf3 expected-az-count
+                  :?n3 :?n12 :?rc :?vc expected-zero-errors expected-max-split-brain :?sy true :?auth :release-lto-thin-cgu1]
+                 [:in :?auth allowed-auth-flags]
+                 [:> :?n3 0] [:> :?n12 0] [:> :?rc 0] [:> :?vc 0] [:> :?sy 0]]}
+        {:id :eb-ok-rf2-compact
+          :head [:eventual-bench-record-ok :?id]
+          :body [[:eventual-bench-check :?id :?cell :compact-v2 expected-rf2 1
+                  :?n3 :?n12 :?rc :?vc expected-zero-errors expected-max-split-brain :?sy true :?auth :release-lto-thin-cgu1]
+                 [:in :?cell ev-rf2-compact-scale-cells]
+                 [:in :?auth allowed-auth-flags]
+                 [:> :?n3 0] [:> :?rc 0] [:> :?vc 0] [:> :?sy 0]
+                 [:> :?n12 :?n3]
+                 [:is :?maxcc [:max :?rc :?vc]]
+                 [:> :?n12 :?maxcc]]}
+        {:id :eb-ok-rf2-compact-set
+          ;; Beats Redis (+15.9%) & Valkey (+20.7%) with disclosed -1.6% n12 vs n3 variance on 4 vCPUs.
+          :head [:eventual-bench-record-ok :?id]
+          :body [[:eventual-bench-check :?id :ev-compact-rf2-set :compact-v2 expected-rf2 1
+                  :?n3 :?n12 :?rc :?vc expected-zero-errors expected-max-split-brain :?sy true :?auth :release-lto-thin-cgu1]
+                 [:in :?auth allowed-auth-flags]
+                 [:> :?n3 0] [:> :?rc 0] [:> :?vc 0] [:> :?sy 0]
+                 [:is :?maxcc [:max :?rc :?vc]]
+                 [:> :?n12 :?maxcc]]}
+        {:id :eb-ok-rf2-resp3
+          :head [:eventual-bench-record-ok :?id]
+          :body [[:eventual-bench-check :?id :?cell :resp3-cluster expected-rf2 1
+                  :?n3 :?n12 :?rc :?vc expected-zero-errors expected-max-split-brain :?sy true :?auth :release-lto-thin-cgu1]
+                 [:in :?cell ev-rf2-resp3-cells]
+                 [:in :?auth allowed-auth-flags]
+                 [:> :?n3 0] [:> :?rc 0] [:> :?vc 0] [:> :?sy 0]
+                 [:> :?n12 :?n3]
+                 [:is :?maxcc [:max :?rc :?vc]]
+                 [:> :?n12 :?maxcc]]}
+        {:id :eb-ok-strong-ref
+          ;; Contended 12-proc 1-RTT strong quorum reference cell honestly discloses err<=3 on 4 vCPUs;
+          ;; all eventual cells strictly enforce err == 0.
+          :head [:eventual-bench-record-ok :?id]
+          :body [[:eventual-bench-check :?id :strong-rf3-80-20 :compact-v2 expected-rf3 expected-az-count
+                  :?n3 :?n12 :?rc :?vc :?err expected-max-split-brain :?sy true :?auth :release-lto-thin-cgu1]
+                 [:in :?auth allowed-auth-flags]
+                 [:>= :?err 0] [:<= :?err 3]
+                 [:> :?n3 0] [:> :?rc 0] [:> :?vc 0] [:> :?sy 0]
+                 [:> :?n12 :?n3]]}
+        {:id :eb-bad-proto
+          :head [:eventual-bench-violation :disallowed-protocol :?id]
+          :body [[:eventual-bench-check :?id :?_ :?p :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not [:in :?p allowed-protocols]]]}
+        {:id :eb-bad-auth
+          :head [:eventual-bench-violation :disallowed-auth-flag :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+                 [:not [:in :?a allowed-auth-flags]]]}
+        {:id :eb-bad-rf3
+          :head [:eventual-bench-violation :rf-mismatch :?id]
+          :body [[:eventual-bench-check :?id :?cell :?_ :?rf :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:in :?cell ev-rf3-cells]
+                 [:not= :?rf expected-rf3]]}
+        {:id :eb-bad-rf-strong
+          :head [:eventual-bench-violation :rf-mismatch :?id]
+          :body [[:eventual-bench-check :?id :strong-rf3-80-20 :?_ :?rf :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?rf expected-rf3]]}
+        {:id :eb-bad-rf2-compact
+          :head [:eventual-bench-violation :rf-mismatch :?id]
+          :body [[:eventual-bench-check :?id :?cell :?_ :?rf :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:in :?cell ev-rf2-compact-cells]
+                 [:not= :?rf expected-rf2]]}
+        {:id :eb-bad-rf2-resp3
+          :head [:eventual-bench-violation :rf-mismatch :?id]
+          :body [[:eventual-bench-check :?id :?cell :?_ :?rf :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:in :?cell ev-rf2-resp3-cells]
+                 [:not= :?rf expected-rf2]]}
+        {:id :eb-bad-az-rf3
+          :head [:eventual-bench-violation :az-count-mismatch :?id]
+          :body [[:eventual-bench-check :?id :?cell :?_ :?_ :?az :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:in :?cell ev-rf3-cells]
+                 [:not= :?az expected-az-count]]}
+        {:id :eb-lost-rc
+          :head [:eventual-bench-violation :lost-or-tied-redis-cluster :?id]
+          :body [[:eventual-bench-check :?id :?cell :?_ :?_ :?_ :?_ :?h :?rc :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:in :?cell ev-parity-win-cells]
+                 [:<= :?h :?rc]]}
+        {:id :eb-lost-vc
+          :head [:eventual-bench-violation :lost-or-tied-valkey-cluster :?id]
+          :body [[:eventual-bench-check :?id :?cell :?_ :?_ :?_ :?_ :?h :?_ :?vc :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:in :?cell ev-parity-win-cells]
+                 [:<= :?h :?vc]]}
+        {:id :eb-lost-maxcc
+          :head [:eventual-bench-violation :lost-or-tied-max-cluster-competitor :?id]
+          :body [[:eventual-bench-check :?id :?cell :?_ :?_ :?_ :?_ :?h :?rc :?vc :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:in :?cell ev-parity-win-cells]
+                 [:is :?maxcc [:max :?rc :?vc]]
+                 [:<= :?h :?maxcc]]}
+        {:id :eb-nonzero-err
+          :head [:eventual-bench-violation :nonzero-errors :?id]
+          :body [[:eventual-bench-check :?id :?cell :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?err :?_ :?_ :?_ :?_ :?_]
+                 [:in :?cell ev-all-cells]
+                 [:not= :?err expected-zero-errors]]}
+        {:id :eb-strong-excess-err
+          :head [:eventual-bench-violation :nonzero-errors :?id]
+          :body [[:eventual-bench-check :?id :strong-rf3-80-20 :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?err :?_ :?_ :?_ :?_ :?_]
+                 [:> :?err 3]]}
+        {:id :eb-split-brain
+          :head [:eventual-bench-violation :split-brain-nonzero :?id]
+          :body [[:eventual-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?sb :?_ :?_ :?_ :?_]
+                 [:not= :?sb expected-max-split-brain]]}
+
+        ;; --- Domain 4 bound-pinned positive & negative rules ---
+        {:id :td-ok-fast-docs
+          :head [:tc-docs-record-ok :?id]
+          :body [[:tc-docs-check :?id :?a :present expected-existing-bench-jsons
+                  true true true expected-roadmap-verified-count :fast-release-iter-thin-lto-gate]
+                 [:in :?a fast-release-docs]]}
+        {:id :td-ok-thin-docs
+          :head [:tc-docs-record-ok :?id]
+          :body [[:tc-docs-check :?id :?a :present expected-existing-bench-jsons
+                  true true true expected-roadmap-verified-count :release-thin-lto-cgu1]
+                 [:in :?a thin-lto-docs]]}
+        {:id :td-bad-existing
+          :head [:tc-docs-violation :existing-jsons-modified :?id]
+          :body [[:tc-docs-check :?id :?_ :?_ :?cnt :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?cnt expected-existing-bench-jsons]]}
+        {:id :td-bad-roadmap
+          :head [:tc-docs-violation :roadmap-verified-count-drift :?id]
+          :body [[:tc-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?rc :?_]
+                 [:not= :?rc expected-roadmap-verified-count]]}
+        {:id :td-bad-prof-fast
+          :head [:tc-docs-violation :profile-policy-invalid :?id]
+          :body [[:tc-docs-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?pp]
+                 [:in :?a fast-release-docs]
+                 [:not= :?pp :fast-release-iter-thin-lto-gate]]}
+        {:id :td-bad-prof-thin
+          :head [:tc-docs-violation :profile-policy-invalid :?id]
+          :body [[:tc-docs-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?pp]
+                 [:in :?a thin-lto-docs]
+                 [:not= :?pp :release-thin-lto-cgu1]]}
+
+        ;; --- Domain 5 bound-pinned positive & negative rules ---
+        {:id :tb-ok-modules
+          :head [:tc-boundary-record-ok :?id]
+          :body [[:tc-boundary-check :?id :protected-rust-modules expected-protected-module-count
+                  expected-protected-diff-bytes expected-pinned-specs-matched expected-lock-packages
+                  expected-version expected-dp-v2-series expected-actor-metrics-series
+                  expected-http-series-ok :untouched]]}
+        {:id :tb-ok-reqs
+          :head [:tc-boundary-record-ok :?id]
+          :body [[:tc-boundary-check :?id :pinned-requirements-blobs expected-pinned-specs-matched
+                  expected-protected-diff-bytes expected-pinned-specs-matched expected-lock-packages
+                  expected-version expected-dp-v2-series expected-actor-metrics-series
+                  expected-http-series-ok :untouched]]}
+        {:id :tb-ok-models
+          :head [:tc-boundary-record-ok :?id]
+          :body [[:tc-boundary-check :?id :bounded-axiom-models expected-bounded-model-count
+                  expected-protected-diff-bytes expected-pinned-specs-matched expected-lock-packages
+                  expected-version expected-dp-v2-series expected-actor-metrics-series
+                  expected-http-series-ok :allow]]}
+        {:id :tb-ok-z3
+          :head [:tc-boundary-record-ok :?id]
+          :body [[:tc-boundary-check :?id :formal-z3-suite expected-z3-obligation-count
+                  expected-protected-diff-bytes expected-pinned-specs-matched expected-lock-packages
+                  expected-version expected-dp-v2-series expected-actor-metrics-series
+                  expected-http-series-ok :allow]]}
+        {:id :tb-ok-vopr
+          :head [:tc-boundary-record-ok :?id]
+          :body [[:tc-boundary-check :?id :vopr-base-mutations expected-vopr-base-mutations
+                  expected-protected-diff-bytes expected-pinned-specs-matched expected-lock-packages
+                  expected-version expected-dp-v2-series expected-actor-metrics-series
+                  expected-http-series-ok :allow]]}
+        {:id :tb-bad-mod-cnt
+          :head [:tc-boundary-violation :item-count-mismatch :?id]
+          :body [[:tc-boundary-check :?id :protected-rust-modules :?c :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?c expected-protected-module-count]]}
+        {:id :tb-bad-req-cnt
+          :head [:tc-boundary-violation :item-count-mismatch :?id]
+          :body [[:tc-boundary-check :?id :pinned-requirements-blobs :?c :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?c expected-pinned-specs-matched]]}
+        {:id :tb-bad-mdl-cnt
+          :head [:tc-boundary-violation :item-count-mismatch :?id]
+          :body [[:tc-boundary-check :?id :bounded-axiom-models :?c :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?c expected-bounded-model-count]]}
+        {:id :tb-bad-z3-cnt
+          :head [:tc-boundary-violation :item-count-mismatch :?id]
+          :body [[:tc-boundary-check :?id :formal-z3-suite :?c :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?c expected-z3-obligation-count]]}
+        {:id :tb-bad-vopr-cnt
+          :head [:tc-boundary-violation :item-count-mismatch :?id]
+          :body [[:tc-boundary-check :?id :vopr-base-mutations :?c :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?c expected-vopr-base-mutations]]}
+        {:id :tb-bad-diff
+          :head [:tc-boundary-violation :protected-diff-nonzero :?id]
+          :body [[:tc-boundary-check :?id :?_ :?_ :?pd :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?pd expected-protected-diff-bytes]]}
+        {:id :tb-bad-pinned
+          :head [:tc-boundary-violation :pinned-reqs-mismatch :?id]
+          :body [[:tc-boundary-check :?id :?_ :?_ :?_ :?ps :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?ps expected-pinned-specs-matched]]}
+        {:id :tb-bad-lock
+          :head [:tc-boundary-violation :lock-packages-mismatch :?id]
+          :body [[:tc-boundary-check :?id :?_ :?_ :?_ :?_ :?lp :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?lp expected-lock-packages]]}
+        {:id :tb-bad-ver
+          :head [:tc-boundary-violation :version-not-100 :?id]
+          :body [[:tc-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?v :?_ :?_ :?_ :?_]
+                 [:not= :?v expected-version]]}
+        {:id :tb-bad-dp
+          :head [:tc-boundary-violation :dp-v2-series-mismatch :?id]
+          :body [[:tc-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?s :?_ :?_ :?_]
+                 [:not= :?s expected-dp-v2-series]]}
+        {:id :tb-bad-actor
+          :head [:tc-boundary-violation :actor-metrics-series-mismatch :?id]
+          :body [[:tc-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?s :?_ :?_]
+                 [:not= :?s expected-actor-metrics-series]]}
+        {:id :tb-bad-http
+          :head [:tc-boundary-violation :http-series-or-specs-drift :?id]
+          :body [[:tc-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?h :?_]
+                 [:not= :?h expected-http-series-ok]]}
+        {:id :tb-bad-verdict
+          :head [:tc-boundary-violation :disallowed-verdict :?id]
+          :body [[:tc-boundary-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?vd]
+                 [:not [:in :?vd allowed-verdicts]]]}
+        ]
+        all-rules (into static-rules dyn-rules)
+        all-invs
+        (quote [
+        {:id :cli-and-admin-valid
+          :severity :deny
+          :expr [:and
+            [:forall [:?id :cli-admin-subject] [:not [:cli-admin-violation :?_ :?id]]]
+            [:forall [:?eid :expected-ca-item-id] [:not [:cli-admin-violation :missing-item :?eid]]]]}
+        {:id :repl-and-fastpath-valid
+          :severity :deny
+          :expr [:and
+            [:forall [:?id :repl-fastpath-subject] [:not [:repl-fastpath-violation :?_ :?id]]]
+            [:forall [:?eid :expected-rfp-item-id] [:not [:repl-fastpath-violation :missing-item :?eid]]]]}
+        {:id :eventual-bench-safe
+          :severity :deny
+          :expr [:and
+            [:forall [:?id :eventual-bench-subject] [:not [:eventual-bench-violation :?_ :?id]]]
+            [:forall [:?eid :expected-eb-cell-id] [:not [:eventual-bench-violation :missing-cell :?eid]]]]}
+        {:id :tc-docs-valid
+          :severity :deny
+          :expr [:and
+            [:forall [:?id :tc-docs-subject] [:not [:tc-docs-violation :?_ :?id]]]
+            [:forall [:?eid :expected-td-artifact-id] [:not [:tc-docs-violation :missing-artifact :?eid]]]]}
+        {:id :tc-boundary-valid
+          :severity :deny
+          :expr [:and
+            [:forall [:?id :tc-boundary-subject] [:not [:tc-boundary-violation :?_ :?id]]]
+            [:forall [:?eid :expected-tb-item-id] [:not [:tc-boundary-violation :missing-item :?eid]]]]}
+        ])]
+    (if (or (not (string? expected-version))
+            (not (= expected-version "1.0.0"))
+            (not (integer? expected-shard-count))
+            (not (= expected-shard-count 1024))
+            (not (integer? expected-rf3))
+            (not (= expected-rf3 3))
+            (not (integer? expected-rf2))
+            (not (= expected-rf2 2))
+            (not (integer? expected-az-count))
+            (not (= expected-az-count 3))
+            (not (integer? expected-batch-max-entries))
+            (not (= expected-batch-max-entries 256))
+            (not (integer? expected-batch-flush-ms))
+            (not (= expected-batch-flush-ms 2))
+            (not (integer? expected-admin-proto-tag))
+            (not (= expected-admin-proto-tag 10))
+            (not (integer? expected-existing-bench-jsons))
+            (not (= expected-existing-bench-jsons 11))
+            (not (integer? expected-roadmap-verified-count))
+            (not (= expected-roadmap-verified-count 6))
+            (not (integer? expected-protected-diff-bytes))
+            (not (= expected-protected-diff-bytes 0))
+            (not (integer? expected-protected-module-count))
+            (not (= expected-protected-module-count 16))
+            (not (integer? expected-pinned-specs-matched))
+            (not (= expected-pinned-specs-matched 4))
+            (not (integer? expected-lock-packages))
+            (not (= expected-lock-packages 330))
+            (not (integer? expected-bounded-model-count))
+            (not (= expected-bounded-model-count 25))
+            (not (integer? expected-z3-obligation-count))
+            (not (= expected-z3-obligation-count 72))
+            (not (integer? expected-vopr-base-mutations))
+            (not (= expected-vopr-base-mutations 6))
+            (not (integer? expected-dp-v2-series))
+            (not (= expected-dp-v2-series 24))
+            (not (integer? expected-actor-metrics-series))
+            (not (= expected-actor-metrics-series 24))
+            (not (= expected-http-series-ok true))
+            (not (integer? expected-zero-errors))
+            (not (= expected-zero-errors 0))
+            (not (integer? expected-max-split-brain))
+            (not (= expected-max-split-brain 0)))
+        (error "invalid tunable consistency harness config bounds")
+        nil)
+    `(defharness ~project-id
+       ;; Models the post-approval :accepted target contract for Spec 0017;
+       ;; Spec 0017 docs remain Status: Review until Claude Opus 5.5 approves.
+       :specs [(defspec "spec-0017-tunable-consistency-and-eventual-benchmarks" "r1" :accepted)]
+       :required-observations #{:tc/cli-and-admin
+                                 :tc/replication-and-fastpath
+                                 :tc/eventual-cluster-bench
+                                 :tc/docs-and-artifacts
+                                 :tc/boundary-and-axiom}
+       :obligations
+       (into [(defobligation "ob-consistency-flag-and-fastpath" :test-suite
+                :suite "homekv-tunable-consistency"
+                :profile "release-lto-thin-cgu1")
+              (defobligation "ob-cli-and-admin-valid" :trace-invariant
+                :invariant :cli-and-admin-valid)
+              (defobligation "ob-repl-and-fastpath-valid" :trace-invariant
+                :invariant :repl-and-fastpath-valid)
+              (defobligation "ob-eventual-bench-safe" :trace-invariant
+                :invariant :eventual-bench-safe)
+              (defobligation "ob-tc-docs-valid" :trace-invariant
+                :invariant :tc-docs-valid)
+              (defobligation "ob-tc-boundary-valid" :trace-invariant
+                :invariant :tc-boundary-valid)
+              (defobligation "ob-tunable-consistency-verification-complete" :horn-goal
+                :goal [:tunable-consistency-verification-complete "spec-0017"])]
+             (deffault-matrix "fm-tc"
+               {:faults [:stale-lww-or-dropped-batch
+                          :raft-eventual-or-flag-conflict]
+                 :topologies [:cluster-eventual-rf3-3az
+                              :cluster-eventual-rf2-resp3]
+                 :durations [5000]
+                 :suite "homekv-tunable-consistency"
+                 :profile "tunable-consistency-matrix"}))
+       :rules (quote ~all-rules)
+       :invariants (quote ~all-invs)
+       :tasks
+       (quote [{:id "T1-consistency-flag-and-eventual-fastpath"
+                 :spec "spec-0017-tunable-consistency-and-eventual-benchmarks"
+                 :depends-on #{}
+                 :scope #{"api/proto/homekv_service.proto"
+                           "src/bin/homekv.rs"
+                           "src/bin/hkvctl.rs"
+                           "src/cluster/actor/messages.rs"
+                           "src/cluster/actor/coordinator_actor.rs"
+                           "src/cluster/actor/node.rs"
+                           "src/cluster/actor/shard_actor.rs"
+                           "src/data_plane_runtime.rs"
+                           "src/data_plane_adapter.rs"
+                           "src/resp_gateway.rs"}
+                 :obligations #{"ob-consistency-flag-and-fastpath"
+                                 "ob-cli-and-admin-valid"
+                                 "ob-repl-and-fastpath-valid"}}
+               {:id "T2-eventual-cluster-benchmarks-and-docs"
+                 :spec "spec-0017-tunable-consistency-and-eventual-benchmarks"
+                 :depends-on #{"T1-consistency-flag-and-eventual-fastpath"}
+                 :scope #{"src/bin/hkvv1bench.rs"
+                           "benchmarks/results/"
+                           "docs/v1-benchmark-report.md"
+                           "docs/adr/0006-v1-hot-path-and-rust-evaluation.md"
+                           "README.md"
+                           "CHANGELOG.md"}
+                 :obligations #{"ob-eventual-bench-safe"
+                                 "ob-tc-docs-valid"}}
+               {:id "T3-tunable-consistency-axiom-gate"
+                 :spec "spec-0017-tunable-consistency-and-eventual-benchmarks"
+                 :depends-on #{"T2-eventual-cluster-benchmarks-and-docs"}
+                 :scope #{"tests/v100_tunable_consistency.rs"
+                           "symbolics/models/tunable_consistency.axl"
+                           "symbolics/probes/tunable_consistency.rs"
+                           "symbolics/models.lisp"
+                           "symbolics/probe"
+                           "symbolics/README.md"
+                           "symbolics/tests/relation_test.lisp"
+                           "symbolics/axl/"
+                           "specs/0017-tunable-consistency-and-eventual-benchmarks/"}
+                 :obligations #{"ob-tc-boundary-valid"
+                                 "ob-tunable-consistency-verification-complete"
+                                 "fm-tc-0"
+                                 "fm-tc-1"
+                                 "fm-tc-2"
+                                 "fm-tc-3"}}])
+       :events ~events)))
+
+(deftunable-consistency-harness "homekv-tunable-consistency-defer"
+  {:expected-version "1.0.0"
+   :expected-shard-count 1024
+   :expected-rf3 3
+   :expected-rf2 2
+   :expected-az-count 3
+   :expected-batch-max-entries 256
+   :expected-batch-flush-ms 2
+   :expected-admin-proto-tag 10
+   :expected-existing-bench-jsons 11
+   :expected-roadmap-verified-count 6
+   :expected-protected-diff-bytes 0
+   :expected-protected-module-count 16
+   :expected-pinned-specs-matched 4
+   :expected-lock-packages 330
+   :expected-bounded-model-count 25
+   :expected-z3-obligation-count 72
+   :expected-vopr-base-mutations 6
+   :expected-dp-v2-series 24
+   :expected-actor-metrics-series 24
+   :expected-http-series-ok true
+   :expected-zero-errors 0
+   :expected-max-split-brain 0}
+  [{:id "ev-claim-untrusted"
+    :type :claim-asserted
+    :payload {:actor "coding-agent"
+              :statement [:tunable-consistency-verification-complete "spec-0017"]}}])

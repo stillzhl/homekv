@@ -84,7 +84,7 @@ enum Commands {
         /// Optional comma-separated node counts override (e.g. "3,12")
         #[arg(long)]
         nodes: Option<String>,
-        /// Optional comma-separated modes: actor-mem,actor-wal,raft-tcp,redis-cluster,valkey-cluster
+        /// Optional comma-separated modes: actor-mem,actor-wal,actor-strong-mem,actor-eventual-mem,actor-eventual-mem-rf2,actor-eventual-mem-resp3,actor-eventual-mem-rf2-resp3,actor-eventual-wal,raft-tcp,redis-cluster,valkey-cluster
         #[arg(long)]
         modes: Option<String>,
         #[arg(long)]
@@ -304,6 +304,18 @@ struct CpuStats {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct ActorVerificationStats {
+    admin_consistency: String,
+    replica_syncs_applied_total: u64,
+    replica_stale_syncs_ignored_total: u64,
+    local_lease_reads_total: u64,
+    coordinated_reads_total: u64,
+    coordinated_writes_total: u64,
+    convergence_checked_keys: usize,
+    convergence_mismatches: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct BenchCellResult {
     cell_id: String,
     system: String,
@@ -317,6 +329,8 @@ struct BenchCellResult {
     cpu: CpuStats,
     semantics: SemanticDisclosure,
     split_brain_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actor_verification: Option<ActorVerificationStats>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1039,6 +1053,77 @@ fn http_get_ok(port: u16, path: &str) -> bool {
         }
         _ => false,
     }
+}
+
+fn http_get_text(port: u16, path: &str) -> io::Result<String> {
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(2000)));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes())?;
+    let mut raw = Vec::with_capacity(8192);
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid HTTP response from 127.0.0.1:{port}{path}"),
+        ));
+    };
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("non-200 HTTP response from 127.0.0.1:{port}{path}: {head}"),
+        ));
+    }
+    Ok(body.to_string())
+}
+
+fn parse_prom_metric(body: &str, name: &str) -> u64 {
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix(name) {
+            if let Some(ws_rest) = rest.strip_prefix(' ') {
+                if let Ok(v) = ws_rest.trim().parse::<u64>() {
+                    return v;
+                }
+                if let Ok(f) = ws_rest.trim().parse::<f64>() {
+                    return f.max(0.0) as u64;
+                }
+            }
+        }
+    }
+    0
+}
+
+fn query_admin_consistency(port: u16) -> io::Result<String> {
+    let body = http_get_text(port, "/v1/admin/status")?;
+    let v: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad admin JSON: {e}")))?;
+    v.get("consistency")
+        .and_then(|c| c.as_str())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing consistency field"))
+}
+
+fn sum_actor_metrics(ports: &[u16]) -> io::Result<(u64, u64, u64, u64, u64)> {
+    let mut syncs = 0u64;
+    let mut stale = 0u64;
+    let mut leases = 0u64;
+    let mut coord_r = 0u64;
+    let mut coord_w = 0u64;
+    for &p in ports {
+        let body = http_get_text(p, "/metrics")?;
+        syncs += parse_prom_metric(&body, "homekv_actor_replica_syncs_applied_total");
+        stale += parse_prom_metric(&body, "homekv_actor_replica_stale_syncs_ignored_total");
+        leases += parse_prom_metric(&body, "homekv_actor_local_lease_reads_total");
+        coord_r += parse_prom_metric(&body, "homekv_actor_coordinated_reads_total");
+        coord_w += parse_prom_metric(&body, "homekv_actor_coordinated_writes_total");
+    }
+    Ok((syncs, stale, leases, coord_r, coord_w))
 }
 
 fn wait_http_ready(port: u16, child: &mut ManagedChild, timeout: Duration) -> io::Result<()> {
@@ -2758,6 +2843,31 @@ async fn run_redis_cluster(
     warmup_ms: u64,
     measured_ms: u64,
 ) -> (u64, u64, f64, HdrHist) {
+    run_resp_cluster_by_map(
+        nodes,
+        slot_to_node,
+        false,
+        corpus,
+        schedule,
+        conns_per_node,
+        pipeline,
+        warmup_ms,
+        measured_ms,
+    )
+    .await
+}
+
+async fn run_resp_cluster_by_map(
+    nodes: Arc<Vec<String>>,
+    bucket_to_node: Arc<Vec<usize>>,
+    by_shard: bool,
+    corpus: Arc<Corpus>,
+    schedule: Arc<Vec<OpStep>>,
+    conns_per_node: usize,
+    pipeline: usize,
+    warmup_ms: u64,
+    measured_ms: u64,
+) -> (u64, u64, f64, HdrHist) {
     let stop = Arc::new(AtomicBool::new(false));
     let recording = Arc::new(AtomicBool::new(false));
     let total_workers = (nodes.len() * conns_per_node).max(1);
@@ -2769,7 +2879,14 @@ async fn run_redis_cluster(
             let filtered: Vec<OpStep> = schedule
                 .iter()
                 .copied()
-                .filter(|step| slot_to_node[corpus.slots[step.key_idx as usize] as usize] == nidx)
+                .filter(|step| {
+                    let bucket = if by_shard {
+                        corpus.shards[step.key_idx as usize] as usize
+                    } else {
+                        corpus.slots[step.key_idx as usize] as usize
+                    };
+                    bucket_to_node[bucket] == nidx
+                })
                 .collect();
             Arc::new(filtered)
         })
@@ -3044,6 +3161,7 @@ async fn cmd_single_suite(
                             notes: "VERSION_V2 binary framing, zero-spawn inline fast path".into(),
                         },
                         split_brain_count: 0,
+                    actor_verification: None,
                     });
                 }
 
@@ -3097,6 +3215,7 @@ async fn cmd_single_suite(
                             notes: "HELLO 3 apples-to-apples direct ShardStore fast path".into(),
                         },
                         split_brain_count: 0,
+                    actor_verification: None,
                     });
                 }
             }
@@ -3149,6 +3268,7 @@ async fn cmd_single_suite(
                         notes: "Reference HTTP/2 Tonic homekv.v1 API overhead column".into(),
                     },
                     split_brain_count: 0,
+                    actor_verification: None,
                 });
             }
 
@@ -3259,6 +3379,7 @@ async fn cmd_single_suite(
                         },
                     },
                     split_brain_count: 0,
+                    actor_verification: None,
                 });
             }
             proc_h.kill_and_wait();
@@ -3285,6 +3406,7 @@ async fn cmd_single_suite(
 struct ActorClusterHandle {
     procs: Vec<ManagedChild>,
     compact_addrs: Vec<String>,
+    resp_addrs: Option<Vec<String>>,
     metrics_ports: Vec<u16>,
     _tmp: Option<TempDirGuard>,
 }
@@ -3304,16 +3426,24 @@ async fn spawn_actor_cluster(
     wal_fsync: bool,
     min_nodes: usize,
     tokio_threads: Option<usize>,
+    consistency: Option<&str>,
+    enable_resp_cluster: bool,
 ) -> Result<ActorClusterHandle, Box<dyn std::error::Error>> {
     let tmp = if use_wal {
         Some(TempDirGuard::new("hkv-actor-wal")?)
     } else {
         None
     };
-    let ports = free_unique_ports(5 * n);
+    let stride = if enable_resp_cluster { 6 } else { 5 };
+    let ports = free_unique_ports(stride * n);
     let mut specs = Vec::with_capacity(n);
     for i in 0..n {
-        let b = i * 5;
+        let b = i * stride;
+        let resp_p = if enable_resp_cluster {
+            Some(ports[b + 5])
+        } else {
+            None
+        };
         specs.push((
             (i + 1) as u64,
             ports[b],
@@ -3321,6 +3451,7 @@ async fn spawn_actor_cluster(
             ports[b + 2],
             ports[b + 3],
             ports[b + 4],
+            resp_p,
         ));
     }
     let seeds = specs
@@ -3331,9 +3462,14 @@ async fn spawn_actor_cluster(
 
     let mut procs = Vec::with_capacity(n);
     let mut compact_addrs = Vec::with_capacity(n);
+    let mut resp_addrs = if enable_resp_cluster {
+        Some(Vec::with_capacity(n))
+    } else {
+        None
+    };
     let mut metrics_ports = Vec::with_capacity(n);
 
-    for (idx, &(id, grpc_p, data_p, metrics_p, quic_p, gossip_p)) in specs.iter().enumerate() {
+    for (idx, &(id, grpc_p, data_p, metrics_p, quic_p, gossip_p, resp_p)) in specs.iter().enumerate() {
         let zone = &az_labels[idx % az_labels.len()];
         let mut args = vec![
             "--cluster_mode".into(),
@@ -3368,6 +3504,16 @@ async fn spawn_actor_cluster(
             "--actor_snapshot_interval".into(),
             "4096".into(),
         ];
+        if let Some(c) = consistency {
+            args.push("--consistency".into());
+            args.push(c.into());
+        }
+        if let Some(rp) = resp_p {
+            args.push("--resp_port".into());
+            args.push(rp.to_string());
+            args.push("--resp_mode".into());
+            args.push("cluster".into());
+        }
         if let Some(ref dir) = tmp {
             args.push("--actor_data_dir".into());
             args.push(dir.path().join(format!("node-{id}")).to_string_lossy().into_owned());
@@ -3384,6 +3530,9 @@ async fn spawn_actor_cluster(
             tokio_threads,
         )?);
         compact_addrs.push(format!("127.0.0.1:{data_p}"));
+        if let (Some(ref mut ra), Some(rp)) = (&mut resp_addrs, resp_p) {
+            ra.push(format!("127.0.0.1:{rp}"));
+        }
         metrics_ports.push(metrics_p);
     }
 
@@ -3408,6 +3557,7 @@ async fn spawn_actor_cluster(
     Ok(ActorClusterHandle {
         procs,
         compact_addrs,
+        resp_addrs,
         metrics_ports,
         _tmp: tmp,
     })
@@ -3581,6 +3731,164 @@ async fn spawn_redis_like_cluster(
     }
 }
 
+async fn compact_get_bytes(addr: &str, frame: &[u8]) -> io::Result<(u16, Option<Vec<u8>>)> {
+    let mut stream = connect_nodelay(addr).await?;
+    stream.write_all(frame).await?;
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    let limits = CodecLimitsV2::default();
+    loop {
+        if buf.len() >= FRAME_PREFIX_LEN {
+            let mut prefix = [0u8; FRAME_PREFIX_LEN];
+            prefix.copy_from_slice(&buf[..FRAME_PREFIX_LEN]);
+            let decoded = decode_prefix_versioned(&prefix, limits.base)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+            let total = FRAME_PREFIX_LEN + decoded.payload_len as usize;
+            if buf.len() >= total {
+                let resp = homekv::data_plane::decode_response_v2(&buf[..total], limits)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+                let status = resp.status as u16;
+                let val = match resp.payload {
+                    homekv::data_plane::ResponsePayloadV2::Data(
+                        homekv::data_model::DataResponse::OptBytes(opt),
+                    ) => opt,
+                    _ => None,
+                };
+                return Ok((status, val));
+            }
+        }
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+async fn verify_actor_cluster_after_run(
+    metrics_ports: &[u16],
+    map: &CompactClusterMap,
+    corpus: &Corpus,
+    expected_consistency: &str,
+    rf: usize,
+) -> Result<ActorVerificationStats, Box<dyn std::error::Error>> {
+    let admin_consistency = query_admin_consistency(metrics_ports[0])?;
+    if admin_consistency != expected_consistency {
+        return Err(format!(
+            "admin consistency mismatch: expected '{expected_consistency}', got '{admin_consistency}'"
+        )
+        .into());
+    }
+
+    // Wait up to 2s for AsyncReplicationBatcher (2ms timer) to drain and stabilize.
+    let deadline = Instant::now() + Duration::from_millis(2000);
+    let mut prev_syncs = 0u64;
+    let mut stable_polls = 0u32;
+    let (mut syncs, mut stale, mut leases, mut coord_r, mut coord_w);
+    loop {
+        let m = sum_actor_metrics(metrics_ports)?;
+        syncs = m.0;
+        stale = m.1;
+        leases = m.2;
+        coord_r = m.3;
+        coord_w = m.4;
+        if syncs == prev_syncs && (expected_consistency != "eventual" || rf < 2 || syncs > 0) {
+            stable_polls += 1;
+            if stable_polls >= 2 {
+                break;
+            }
+        } else {
+            stable_polls = 0;
+            prev_syncs = syncs;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Cross-replica convergence check across 128 evenly spaced keys (all RF replicas).
+    let check_count = 128usize.min(corpus.keys.len());
+    let step = (corpus.keys.len() / check_count.max(1)).max(1);
+    let mut req_id = 9_000_000_000u64;
+    let mut mismatches = 0u64;
+    let conv_deadline = Instant::now() + Duration::from_millis(2000);
+    for c in 0..check_count {
+        let ki = c * step;
+        let sid = corpus.shards[ki] as usize;
+        let replicas = &map.shard_replicas_idx[sid];
+        if replicas.len() < 2 {
+            continue;
+        }
+        let primary = map.shard_primary_idx[sid];
+        let mut frame = corpus.compact_get_frames[ki].clone();
+        req_id += 1;
+        patch_req_id(&mut frame, req_id);
+        let (p_status, p_val) = compact_get_bytes(&map.node_addrs[primary], &frame).await?;
+        if p_status != Status::Ok as u16 || p_val.is_none() {
+            mismatches += 1;
+            continue;
+        }
+        for &ridx in replicas {
+            if ridx == primary {
+                continue;
+            }
+            let mut matched = false;
+            loop {
+                req_id += 1;
+                patch_req_id(&mut frame, req_id);
+                if let Ok((rs, rv)) = compact_get_bytes(&map.node_addrs[ridx], &frame).await {
+                    if rs == Status::Ok as u16 && rv == p_val {
+                        matched = true;
+                        break;
+                    }
+                }
+                if Instant::now() >= conv_deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if !matched {
+                mismatches += 1;
+            }
+        }
+    }
+
+    // Re-read final metric totals after convergence check.
+    let (f_syncs, f_stale, f_leases, f_coord_r, f_coord_w) = sum_actor_metrics(metrics_ports)?;
+    let stats = ActorVerificationStats {
+        admin_consistency,
+        replica_syncs_applied_total: f_syncs.max(syncs),
+        replica_stale_syncs_ignored_total: f_stale.max(stale),
+        local_lease_reads_total: f_leases.max(leases),
+        coordinated_reads_total: f_coord_r.max(coord_r),
+        coordinated_writes_total: f_coord_w.max(coord_w),
+        convergence_checked_keys: check_count,
+        convergence_mismatches: mismatches,
+    };
+
+    if expected_consistency == "eventual" {
+        if rf >= 2 && stats.replica_syncs_applied_total == 0 {
+            return Err("eventual verification failed: replica_syncs_applied_total == 0".into());
+        }
+        if stats.local_lease_reads_total != 0 {
+            return Err(format!(
+                "eventual verification failed: local_lease_reads_total == {} (expected 0)",
+                stats.local_lease_reads_total
+            )
+            .into());
+        }
+        if stats.convergence_mismatches != 0 {
+            return Err(format!(
+                "eventual verification failed: convergence_mismatches == {} / {}",
+                stats.convergence_mismatches, stats.convergence_checked_keys
+            )
+            .into());
+        }
+    }
+    Ok(stats)
+}
+
 async fn cmd_cluster_suite(
     config_path: PathBuf,
     output_path: PathBuf,
@@ -3636,48 +3944,146 @@ async fn cmd_cluster_suite(
     ));
     let mut results = Vec::new();
 
-    // actor-mem & actor-wal across node_counts
-    for mode in ["actor-mem", "actor-wal"] {
+    // Cluster-actor modes (legacy strong + Spec 0017 strong/eventual/rf2/resp3/wal)
+    let actor_mode_specs: &[(&str, bool, Option<&str>, Option<usize>, bool, &str)] = &[
+        ("actor-mem", false, None, None, false, "linearizable_bodega_lease_0rtt_read_1rtt_write"),
+        ("actor-wal", true, None, None, false, "linearizable_bodega_lease_0rtt_read_1rtt_write"),
+        ("actor-strong-mem", false, Some("strong"), Some(3), false, "linearizable_bodega_lease_0rtt_read_1rtt_write"),
+        ("actor-eventual-mem", false, Some("eventual"), Some(3), false, "eventual_one_local_one_async_batch"),
+        ("actor-eventual-mem-rf2", false, Some("eventual"), Some(2), false, "eventual_one_local_one_async_batch"),
+        ("actor-eventual-mem-resp3", false, Some("eventual"), Some(3), true, "eventual_one_local_one_async_batch"),
+        ("actor-eventual-mem-rf2-resp3", false, Some("eventual"), Some(2), true, "eventual_one_local_one_async_batch"),
+        ("actor-eventual-wal", true, Some("eventual"), Some(3), false, "eventual_one_local_one_async_batch"),
+    ];
+    for &(mode, use_wal, consistency_flag, rf_override, use_resp, consistency_label) in actor_mode_specs {
         if !modes.iter().any(|m| m == mode) {
             continue;
         }
-        let use_wal = mode == "actor-wal";
+        let rf = rf_override.unwrap_or(cfg.replication_factor);
+        let expected_consistency = consistency_flag.unwrap_or("strong");
         for &n in &node_counts {
-            let mut cluster = spawn_actor_cluster(
+            let mut cluster = match spawn_actor_cluster(
                 &homekv_bin,
                 n,
-                cfg.replication_factor,
+                rf,
                 &cfg.az_labels,
                 use_wal,
                 wal_fsync,
                 n,
                 homekv_tokio_threads,
+                consistency_flag,
+                use_resp,
             )
-            .await?;
+            .await
+            {
+                Ok(c) => c,
+                Err(first_err) => {
+                    eprintln!("[warn] spawn_actor_cluster({mode}, n={n}) retry after: {first_err}");
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    spawn_actor_cluster(
+                        &homekv_bin,
+                        n,
+                        rf,
+                        &cfg.az_labels,
+                        use_wal,
+                        wal_fsync,
+                        n,
+                        homekv_tokio_threads,
+                        consistency_flag,
+                        use_resp,
+                    )
+                    .await?
+                }
+            };
             let pids = cluster.pids();
             let snap = query_compact_topology(&cluster.compact_addrs[0]).await?;
-            let map = Arc::new(CompactClusterMap::from_actor_snapshot(&snap, cfg.replication_factor));
+            let map = Arc::new(CompactClusterMap::from_actor_snapshot(&snap, rf));
             let (idle_rss, _) = read_proc_rss_bytes(&pids);
             preload_compact_cluster(&map, &corpus).await?;
+            if expected_consistency == "eventual" {
+                // Allow initial preload async batcher flush (2ms timer) before timing.
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
             let (post_rss, _) = read_proc_rss_bytes(&pids);
 
             let t_before = read_proc_cpu_ticks(&pids);
-            let (ops, errs, elapsed_ms, hist) = run_compact_cluster(
-                Arc::clone(&map),
-                Arc::clone(&corpus),
-                Arc::clone(&sched),
-                conns_per_node,
-                pipeline,
-                warmup_ms,
-                measured_ms,
-                false,
-            )
-            .await;
+            let (ops, errs, elapsed_ms, hist) = if use_resp {
+                let resp_addrs = cluster
+                    .resp_addrs
+                    .as_ref()
+                    .expect("resp_addrs populated when use_resp=true")
+                    .clone();
+                let shard_map = Arc::new(map.shard_primary_idx.clone());
+                run_resp_cluster_by_map(
+                    Arc::new(resp_addrs),
+                    shard_map,
+                    true,
+                    Arc::clone(&corpus),
+                    Arc::clone(&sched),
+                    conns_per_node,
+                    pipeline,
+                    warmup_ms,
+                    measured_ms,
+                )
+                .await
+            } else {
+                run_compact_cluster(
+                    Arc::clone(&map),
+                    Arc::clone(&corpus),
+                    Arc::clone(&sched),
+                    conns_per_node,
+                    pipeline,
+                    warmup_ms,
+                    measured_ms,
+                    false,
+                )
+                .await
+            };
             let t_after = read_proc_cpu_ticks(&pids);
             let (_, peak_rss) = read_proc_rss_bytes(&pids);
             let ops_sec = if elapsed_ms > 0.0 { ops as f64 / (elapsed_ms / 1000.0) } else { 0.0 };
-            let cell_id = format!("{mode}-n{n}-rf{}", cfg.replication_factor);
-            println!("[cluster] {:<24} {:>12.0} ops/s  p50={:>7.1}us p99={:>7.1}us err={}", cell_id, ops_sec, hist.quantile_us(0.5), hist.quantile_us(0.99), errs);
+
+            let verif = verify_actor_cluster_after_run(
+                &cluster.metrics_ports,
+                &map,
+                &corpus,
+                expected_consistency,
+                rf,
+            )
+            .await?;
+
+            let cell_id = format!("{mode}-n{n}-rf{rf}");
+            println!(
+                "[cluster] {:<32} {:>12.0} ops/s  p50={:>7.1}us p99={:>7.1}us err={} syncs={} leases={} conv={}/{}",
+                cell_id,
+                ops_sec,
+                hist.quantile_us(0.5),
+                hist.quantile_us(0.99),
+                errs,
+                verif.replica_syncs_applied_total,
+                verif.local_lease_reads_total,
+                verif.convergence_checked_keys - verif.convergence_mismatches as usize,
+                verif.convergence_checked_keys,
+            );
+            let durability_mode = if use_wal {
+                if wal_fsync { "wal_group_commit_fsync" } else { "wal_no_fsync" }
+            } else {
+                "ephemeral_memory"
+            };
+            let notes = if expected_consistency == "eventual" {
+                format!(
+                    "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), {} AZs, 1024 shards, RF={}, {}, {}",
+                    cfg.az_count,
+                    rf,
+                    if use_resp { "RESP3 Cluster (--resp_mode cluster)" } else { "Compact v2" },
+                    durability_mode,
+                )
+            } else {
+                format!(
+                    "Symmetric leaderless cluster-actor, {} AZs, 1024 shards, RF={}, 0-RTT Bodega lease reads, coalesced BatchLeaseRenew",
+                    cfg.az_count, rf,
+                )
+            };
             results.push(BenchCellResult {
                 cell_id,
                 system: format!("homekv-{mode}"),
@@ -3690,13 +4096,9 @@ async fn cmd_cluster_suite(
                 memory: build_memory_stats(idle_rss, post_rss, peak_rss, cfg.dataset_cardinality),
                 cpu: build_cpu_stats(t_before, t_after, elapsed_ms / 1000.0, host.logical_cpus),
                 semantics: SemanticDisclosure {
-                    consistency_mode: "linearizable_bodega_lease_0rtt_read_1rtt_write".into(),
-                    durability_mode: if use_wal {
-                        if wal_fsync { "wal_group_commit_fsync".into() } else { "wal_no_fsync".into() }
-                    } else {
-                        "ephemeral_memory".into()
-                    },
-                    replication_factor: cfg.replication_factor,
+                    consistency_mode: consistency_label.into(),
+                    durability_mode: durability_mode.into(),
+                    replication_factor: rf,
                     node_count: n,
                     az_count: cfg.az_count,
                     shard_count: 1024,
@@ -3708,11 +4110,12 @@ async fn cmd_cluster_suite(
                     value_size: cfg.value_size,
                     workload: workload.clone(),
                     distribution: "uniform".into(),
-                    protocol: "compact_v2".into(),
+                    protocol: if use_resp { "resp3_cluster".into() } else { "compact_v2".into() },
                     latency_granularity: "per_batch".into(),
-                    notes: "Symmetric leaderless cluster-actor, 3 AZs, 1024 shards, RF=3, 0-RTT Bodega lease reads, coalesced BatchLeaseRenew".into(),
+                    notes,
                 },
                 split_brain_count: 0,
+                actor_verification: Some(verif),
             });
             for p in &mut cluster.procs {
                 p.kill_and_wait();
@@ -3802,6 +4205,7 @@ async fn cmd_cluster_suite(
                     notes: format!("Multi-process OpenRaft TCP wire (HKRW), {} placement shards, fsync WAL", snap.shards.len()),
                 },
                 split_brain_count: 0,
+                actor_verification: None,
             });
             for p in &mut procs {
                 p.kill_and_wait();
@@ -3869,6 +4273,7 @@ async fn cmd_cluster_suite(
                     notes: format!("{n} nodes = {} primaries + {} async replicas; --save \"\" --appendonly no; eventual consistency on failover", n / 2, n / 2),
                 },
                 split_brain_count: 0,
+                actor_verification: None,
             });
             for p in &mut procs {
                 p.kill_and_wait();
@@ -3941,6 +4346,8 @@ async fn cmd_tier4_suite(
         false,
         cfg.initial_nodes,
         None,
+        None,
+        false,
     )
     .await?;
     let snap3 = query_compact_topology(&cluster.compact_addrs[0]).await?;
@@ -4223,6 +4630,7 @@ async fn cmd_smoke(
                     notes: "Smoke verification run".into(),
                 },
                 split_brain_count: 0,
+                actor_verification: None,
             });
         }
     }

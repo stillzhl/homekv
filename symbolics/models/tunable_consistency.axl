@@ -1,0 +1,84 @@
+;;; Spec 0017 — 25th bounded Axiom model for tunable consistency (`--consistency {strong,eventual}`),
+;;; `EventualMemoryShard`, `AsyncReplicationBatcher`, `FastReplHub` (`InsecureDev`-only security boundary),
+;;; exact SHA-256 report binding across all 14 benchmark JSONs (incl. 3 new `v1-cluster-eventual-*.json`),
+;;; 60/60 eventual cells (`err == 0`, `local_lease_reads_total == 0`, `replica_syncs_applied_total > 0`,
+;;; `128/128` convergence), `deftunable-consistency-harness` macro SHA-256 parity across `defer`/`deny`/`allow`,
+;;; and preserved `origin/main` invariants.
+
+(def expected-new-jsons 3)
+(def expected-eventual-cells 60)
+(def expected-cargo-lock-packages 330)
+(def expected-parking-lot-count 0)
+(def expected-dp-series-count 24)
+(def expected-actor-series-count 24)
+(def expected-base-mutations 6)
+(def expected-formal-total 72)
+(def expected-protected-modules 16)
+(def expected-pinned-requirements 4)
+
+(def surfaces ["impl-and-security" "bench-and-boundaries"])
+
+(def invariants
+  [{:id "REQ-C5-001-002/cli-admin-fastpath-and-security"
+    :assert [:implies [:= :surface "impl-and-security"]
+             [:and [:= :cli-consistency-flag-ok true]
+                   [:= :admin-proto-tag-10-ok true]
+                   [:= :eventual-shard-align-std-lock-ok true]
+                   [:= :fast-repl-insecure-dev-only true]
+                   [:= :batcher-caps-and-shutdown-ok true]
+                   [:= :local-lease-gated-on-linearizable true]
+                   [:= :live-homekv-default-strong-ok true]
+                   [:= :live-cli-fail-closed-ok true]]]}
+   {:id "REQ-C5-003/eventual-benchmarks-digests-and-disclosures"
+    :assert [:implies [:= :surface "bench-and-boundaries"]
+             [:and [:= :new-jsons-count expected-new-jsons]
+                   [:= :all-jsons-non-authoritative true]
+                   [:= :report-digests-verified true]
+                   [:= :eventual-cells-verified expected-eventual-cells]
+                   [:= :eventual-n12-wins-ok true]
+                   [:= :honest-disclosures-ok true]
+                   [:= :axl-macro-parity-ok true]
+                   [:= :docs-consistency-and-roadmap-ok true]]]}
+   {:id "REQ-C5-004/boundaries-and-invariants"
+    :assert [:and [:= :cargo-version-100 true]
+                  [:= :lock-package-count expected-cargo-lock-packages]
+                  [:= :parking-lot-count expected-parking-lot-count]
+                  [:= :dp-series-count expected-dp-series-count]
+                  [:= :actor-series-count expected-actor-series-count]
+                  [:= :vopr-base-mutations-len expected-base-mutations]
+                  [:= :formal-total expected-formal-total]
+                  [:= :protected-modules-present expected-protected-modules]
+                  [:= :pinned-requirements-matched expected-pinned-requirements]]}
+   {:id "control/tunable-consistency-surface-separation"
+    :assert [:implies [:= :surface "impl-and-security"]
+             [:= :report-digests-verified false]]}])
+
+{:schema/version 1
+ :id "homekv/tunable-consistency-contracts"
+ :domains {:surface surfaces}
+ :observations {:cli-consistency-flag-ok :bool
+                :admin-proto-tag-10-ok :bool
+                :eventual-shard-align-std-lock-ok :bool
+                :fast-repl-insecure-dev-only :bool
+                :batcher-caps-and-shutdown-ok :bool
+                :local-lease-gated-on-linearizable :bool
+                :live-homekv-default-strong-ok :bool
+                :live-cli-fail-closed-ok :bool
+                :new-jsons-count :nat
+                :all-jsons-non-authoritative :bool
+                :report-digests-verified :bool
+                :eventual-cells-verified :nat
+                :eventual-n12-wins-ok :bool
+                :honest-disclosures-ok :bool
+                :axl-macro-parity-ok :bool
+                :docs-consistency-and-roadmap-ok :bool
+                :cargo-version-100 :bool
+                :lock-package-count :nat
+                :parking-lot-count :nat
+                :dp-series-count :nat
+                :actor-series-count :nat
+                :vopr-base-mutations-len :nat
+                :formal-total :nat
+                :protected-modules-present :nat
+                :pinned-requirements-matched :nat}
+ :invariants invariants}

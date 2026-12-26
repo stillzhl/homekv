@@ -23,8 +23,9 @@ use crate::cluster::actor::consensus::{
     DEFAULT_LEASE_DURATION,
 };
 use crate::cluster::actor::coordinator_actor::{
-    ClusterNodeActor, ClusterNodeActorConfig, NodeShardDirectory, ShardHostSpawner,
-    TouchedShardBitmap,
+    allocate_eventual_memory_shards, AsyncReplicationBatcher, ClusterNodeActor,
+    ClusterNodeActorConfig, EventualMemoryShard, FastReplHub, NodeShardDirectory,
+    ShardHostSpawner, TouchedShardBitmap,
 };
 use crate::cluster::actor::messages::{
     ActorClusterMetrics, ActorClusterMetricsSnapshot, ActorNodeError, ActorRoutingPolicy,
@@ -284,6 +285,72 @@ impl ActorDataPlaneHandler {
         Some(outcome)
     }
 
+    fn try_fast_local_one_read(
+        &self,
+        dir: &NodeShardDirectory,
+        shard_id: u16,
+        op: &DataCommand,
+    ) -> Option<Result<DataResponse, DataError>> {
+        if !matches!(dir.replication.read_consistency, ReadConsistency::LocalOne) {
+            return None;
+        }
+        let outcome = dir.read_views[shard_id as usize].try_read_local_one(dir.clock.as_ref(), op)?;
+        dir.metrics
+            .coordinated_reads_total
+            .fetch_add(1, Ordering::Relaxed);
+        dir.metrics
+            .quorum_reads_completed
+            .fetch_add(1, Ordering::Relaxed);
+        Some(outcome)
+    }
+
+    fn execute_eventual_local(
+        &self,
+        dir: &NodeShardDirectory,
+        eventual_shards: &[EventualMemoryShard],
+        shard_id: u16,
+        token: Option<IdempotencyToken>,
+        op: DataCommand,
+    ) -> Result<DataResponse, DataError> {
+        dir.touched_bitmap.mark(shard_id);
+        let slot = &eventual_shards[shard_id as usize];
+        if op.is_read_only() {
+            let outcome = slot.execute_read(dir.clock.as_ref(), &op);
+            dir.metrics
+                .coordinated_reads_total
+                .fetch_add(1, Ordering::Relaxed);
+            dir.metrics
+                .quorum_reads_completed
+                .fetch_add(1, Ordering::Relaxed);
+            return outcome;
+        }
+        let (outcome, delta) = slot.execute_write(
+            self.node_id,
+            shard_id,
+            dir.placement.epoch(),
+            dir.clock.as_ref(),
+            token,
+            op,
+        );
+        dir.metrics
+            .coordinated_writes_total
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(entry) = delta {
+            if let Some(ref batcher) = dir.replication_batcher {
+                batcher.enqueue_for_replicas(
+                    dir.placement.replicas_for(shard_id),
+                    &dir.peers,
+                    self.node_id,
+                    entry,
+                );
+            }
+            dir.metrics
+                .quorum_writes_completed
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        outcome
+    }
+
     async fn dispatch_command(
         &self,
         shard_id: u16,
@@ -313,13 +380,26 @@ impl ActorDataPlaneHandler {
         };
 
         if is_local {
-            // 0-RTT Bodega leased read fast-view: execute directly in memory
-            // without entering the shard actor mailbox when lease is valid,
-            // epoch matches, and shard is completely clean.
+            if let Some(ref eventual_shards) = dir.eventual_shards {
+                if op.is_read_only() && token.is_some() {
+                    return ShardOutcome::InternalError(
+                        "read-only command cannot carry idempotency token".into(),
+                    );
+                }
+                let outcome =
+                    self.execute_eventual_local(&dir, eventual_shards, shard_id, token, op);
+                return ShardOutcome::Applied(outcome);
+            }
+
+            // 0-RTT Bodega leased read fast-view (or LocalOne Disk fast-view):
+            // execute directly in memory without entering the shard actor mailbox.
             if op.is_read_only() && token.is_none() {
                 if let Some(outcome) =
                     self.try_fast_linearizable_read(&dir, shard_id, primary_id, is_primary, &op)
                 {
+                    return ShardOutcome::Applied(outcome);
+                }
+                if let Some(outcome) = self.try_fast_local_one_read(&dir, shard_id, &op) {
                     return ShardOutcome::Applied(outcome);
                 }
             }
@@ -572,32 +652,67 @@ impl RequestHandler for ActorDataPlaneHandler {
 #[async_trait]
 impl RequestHandlerV2 for ActorDataPlaneHandler {
     fn try_handle_v2_fast(&self, request: RequestV2) -> Result<HandlerResponseV2, RequestV2> {
-        if request.token.is_some() || request.shard_id >= LOGICAL_SHARD_COUNT {
+        if request.shard_id >= LOGICAL_SHARD_COUNT {
             return Err(request);
         }
         let RequestPayloadV2::Data(ref op) = request.payload else {
             return Err(request);
         };
-        if !op.is_read_only() || shard_for_key(op.key()).as_u16() != request.shard_id {
+        let key_shard = shard_for_key(op.key()).as_u16();
+        if key_shard != request.shard_id {
             return Err(request);
         }
-        let outcome_opt = {
+        enum FastDispatch {
+            Handled(HandlerResponseV2),
+            Fallback,
+        }
+        let decision = {
             let borrowed = self.directory_rx.borrow();
             let Some(ref dir) = *borrowed else {
                 return Err(request);
             };
             let primary_id = dir.placement.primary_replica_for(request.shard_id);
             let is_primary = primary_id == Some(self.node_id);
-            if !is_primary && !dir.placement.is_replica(request.shard_id, self.node_id) {
-                None
+            let is_local = is_primary || dir.placement.is_replica(request.shard_id, self.node_id);
+            if !is_local {
+                FastDispatch::Fallback
+            } else if let Some(ref eventual_shards) = dir.eventual_shards {
+                if op.is_read_only() && request.token.is_some() {
+                    FastDispatch::Handled(HandlerResponseV2::empty(Status::MalformedRequest))
+                } else {
+                    let shard_id = request.shard_id;
+                    let token = request.token;
+                    let RequestPayloadV2::Data(op) = request.payload else {
+                        unreachable!()
+                    };
+                    return match self.execute_eventual_local(
+                        dir,
+                        eventual_shards,
+                        shard_id,
+                        token,
+                        op,
+                    ) {
+                        Ok(data) => Ok(HandlerResponseV2::ok_data(data)),
+                        Err(err) => Ok(HandlerResponseV2::domain_error(err)),
+                    };
+                }
+            } else if request.token.is_some() || !op.is_read_only() {
+                FastDispatch::Fallback
+            } else if let Some(outcome) = self
+                .try_fast_linearizable_read(dir, request.shard_id, primary_id, is_primary, op)
+                .or_else(|| self.try_fast_local_one_read(dir, request.shard_id, op))
+            {
+                match outcome {
+                    Ok(data) => FastDispatch::Handled(HandlerResponseV2::ok_data(data)),
+                    Err(err) => FastDispatch::Handled(HandlerResponseV2::domain_error(err)),
+                }
             } else {
-                self.try_fast_linearizable_read(dir, request.shard_id, primary_id, is_primary, op)
+                FastDispatch::Fallback
             }
         };
-        match outcome_opt {
-            Some(Ok(data)) => Ok(HandlerResponseV2::ok_data(data)),
-            Some(Err(err)) => Ok(HandlerResponseV2::domain_error(err)),
-            None => Err(request),
+        match decision {
+            FastDispatch::Handled(resp) => Ok(resp),
+            FastDispatch::Fallback => Err(request),
         }
     }
 
@@ -625,30 +740,57 @@ impl RequestHandlerV2 for ActorDataPlaneHandler {
         }
         let borrowed = self.directory_rx.borrow();
         let dir = borrowed.as_ref()?;
-        let ReadConsistency::Linearizable { lease_scope, .. } = dir.replication.read_consistency
-        else {
-            return None;
-        };
-        if !matches!(lease_scope, ReadLeaseScope::AllReplicas) {
-            let primary_id = dir.placement.primary_replica_for(shard_id);
-            let is_primary = primary_id == Some(self.node_id);
-            if !is_primary && !dir.placement.is_replica(shard_id, self.node_id) {
+        if let Some(ref eventual_shards) = dir.eventual_shards {
+            let is_local = dir.placement.primary_replica_for(shard_id) == Some(self.node_id)
+                || dir.placement.is_replica(shard_id, self.node_id);
+            if !is_local {
                 return None;
             }
-            let primary_same_region = primary_id
-                .and_then(|pid| dir.peers.get(&pid))
-                .is_some_and(|p| p.info.location.cloud_region == self.location.cloud_region);
-            if !is_primary && !primary_same_region {
-                return None;
-            }
+            let found = eventual_shards[shard_id as usize].try_get_bytes_into(
+                dir.clock.as_ref(),
+                key,
+                out,
+            )?;
+            return Some(Ok(found));
         }
-        let found = dir.read_views[shard_id as usize].try_read_bytes_into(
-            dir.placement.epoch(),
-            dir.clock.as_ref(),
-            key,
-            out,
-        )?;
-        Some(Ok(found))
+        match dir.replication.read_consistency {
+            ReadConsistency::LocalOne => {
+                let is_local = dir.placement.primary_replica_for(shard_id) == Some(self.node_id)
+                    || dir.placement.is_replica(shard_id, self.node_id);
+                if !is_local {
+                    return None;
+                }
+                let found = dir.read_views[shard_id as usize].try_read_local_one_bytes_into(
+                    dir.clock.as_ref(),
+                    key,
+                    out,
+                )?;
+                Some(Ok(found))
+            }
+            ReadConsistency::Linearizable { lease_scope, .. } => {
+                if !matches!(lease_scope, ReadLeaseScope::AllReplicas) {
+                    let primary_id = dir.placement.primary_replica_for(shard_id);
+                    let is_primary = primary_id == Some(self.node_id);
+                    if !is_primary && !dir.placement.is_replica(shard_id, self.node_id) {
+                        return None;
+                    }
+                    let primary_same_region = primary_id
+                        .and_then(|pid| dir.peers.get(&pid))
+                        .is_some_and(|p| p.info.location.cloud_region == self.location.cloud_region);
+                    if !is_primary && !primary_same_region {
+                        return None;
+                    }
+                }
+                let found = dir.read_views[shard_id as usize].try_read_bytes_into(
+                    dir.placement.epoch(),
+                    dir.clock.as_ref(),
+                    key,
+                    out,
+                )?;
+                Some(Ok(found))
+            }
+            _ => None,
+        }
     }
 
     fn flush_fast_get_metrics(&self, completed_reads: u64) {
@@ -660,12 +802,69 @@ impl RequestHandlerV2 for ActorDataPlaneHandler {
             dir.metrics
                 .coordinated_reads_total
                 .fetch_add(completed_reads, Ordering::Relaxed);
-            dir.metrics
-                .local_lease_reads_total
-                .fetch_add(completed_reads, Ordering::Relaxed);
+            if matches!(
+                dir.replication.read_consistency,
+                ReadConsistency::Linearizable { .. }
+            ) {
+                dir.metrics
+                    .local_lease_reads_total
+                    .fetch_add(completed_reads, Ordering::Relaxed);
+            }
             dir.metrics
                 .quorum_reads_completed
                 .fetch_add(completed_reads, Ordering::Relaxed);
+        }
+    }
+
+    fn try_handle_v2_set_fast(
+        &self,
+        shard_id: u16,
+        key: &[u8],
+        value: &[u8],
+    ) -> Option<Result<u64, Status>> {
+        if shard_id >= LOGICAL_SHARD_COUNT || shard_for_key(key).as_u16() != shard_id {
+            return None;
+        }
+        let borrowed = self.directory_rx.borrow();
+        let dir = borrowed.as_ref()?;
+        let eventual_shards = dir.eventual_shards.as_ref()?;
+        let is_local = dir.placement.primary_replica_for(shard_id) == Some(self.node_id)
+            || dir.placement.is_replica(shard_id, self.node_id);
+        if !is_local {
+            return None;
+        }
+        dir.touched_bitmap.mark(shard_id);
+        let res = eventual_shards[shard_id as usize].execute_set_bytes_fast(
+            self.node_id,
+            dir.placement.epoch(),
+            dir.clock.as_ref(),
+            key,
+            value,
+        );
+        dir.metrics
+            .coordinated_writes_total
+            .fetch_add(1, Ordering::Relaxed);
+        match res {
+            Ok((version, eff_epoch, stamp)) => {
+                if let Some(ref batcher) = dir.replication_batcher {
+                    batcher.enqueue_raw_for_replicas(
+                        dir.placement.replicas_for(shard_id),
+                        &dir.peers,
+                        self.node_id,
+                        shard_id,
+                        eff_epoch,
+                        stamp,
+                        version,
+                        key,
+                        value,
+                    );
+                }
+                dir.metrics
+                    .quorum_writes_completed
+                    .fetch_add(1, Ordering::Relaxed);
+                Some(Ok(version))
+            }
+            Err(_) => Some(Err(Status::InternalError)),
         }
     }
 
@@ -726,12 +925,15 @@ pub struct ActorClusterNode {
     peers_rx: watch::Receiver<BTreeMap<ClusterNodeId, ActorRef<ClusterWireMessage>>>,
     directory_rx: watch::Receiver<Option<Arc<NodeShardDirectory>>>,
     read_views: Arc<[Arc<ShardReadFastView>]>,
+    replication_batcher: Option<Arc<AsyncReplicationBatcher>>,
+    fast_repl: Option<Arc<FastReplHub>>,
     next_config_epoch: AtomicU64,
     metrics: Arc<ActorClusterMetrics>,
     wal_store: Option<ActorWalStore>,
     system: Mutex<Option<ActorSystem<ClusterWireMessage>>>,
     quic: Mutex<Option<TellusQuicCluster>>,
     lease_heartbeat: Mutex<Option<JoinHandle<()>>>,
+    batch_flusher: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ActorClusterNode {
@@ -757,7 +959,59 @@ impl ActorClusterNode {
         let (directory_tx, directory_rx) = watch::channel(None);
         let touched_bitmap = Arc::new(TouchedShardBitmap::new());
         let read_views = allocate_shard_read_views();
+        let eventual_shards = match (
+            &config.persistence,
+            config.replication.write_consistency,
+            config.replication.read_consistency,
+            config.shard_idle_passivation,
+        ) {
+            (
+                ActorPersistenceConfig::Memory { .. },
+                WriteConsistency::One,
+                ReadConsistency::LocalOne,
+                None,
+            ) => Some(allocate_eventual_memory_shards()),
+            _ => None,
+        };
+        if eventual_shards.is_none()
+            && matches!(config.replication.read_consistency, ReadConsistency::LocalOne)
+        {
+            for view in read_views.iter() {
+                view.enable_local_one_mirror();
+            }
+        }
         let metrics = Arc::new(ActorClusterMetrics::default());
+        // Fail-closed security: bind plaintext loopback TCP replication ONLY for
+        // InsecureDev + EventualMemoryShard. Production MutualTls stays strictly on QUIC.
+        let fast_repl = match (&eventual_shards, &config.remoting) {
+            (Some(shards), Some(remoting_cfg))
+                if matches!(
+                    remoting_cfg.tls_mode,
+                    crate::cluster::actor::transport::ActorQuicTlsMode::InsecureDev
+                ) =>
+            {
+                let hub = FastReplHub::start(
+                    remoting_cfg.bind_addr.ip(),
+                    shards.clone(),
+                    metrics.clone(),
+                    touched_bitmap.clone(),
+                )
+                .await
+                .map_err(|e| ActorNodeError::Remoting(format!("fast repl bind failed: {e}")))?;
+                Some(hub)
+            }
+            _ => None,
+        };
+        let replication_batcher = if matches!(
+            config.replication.write_consistency,
+            WriteConsistency::One
+        ) {
+            Some(Arc::new(
+                AsyncReplicationBatcher::default().with_fast_repl(fast_repl.clone()),
+            ))
+        } else {
+            None
+        };
 
         let node_id = config.node_id;
         let clock = config.clock.clone();
@@ -783,11 +1037,13 @@ impl ActorClusterNode {
                 let store = MeteredStore::new(InMemoryStore::default(), metrics.clone());
                 let metrics_cb = metrics.clone();
                 let views_cb = read_views.clone();
+                let batcher_cb = replication_batcher.clone();
                 let spawner: ShardHostSpawner = Arc::new(move |root_ctx, host_config| {
                     let store = store.clone();
                     let clock = clock.clone();
                     let metrics_cb = metrics_cb.clone();
                     let views_cb = views_cb.clone();
+                    let batcher_cb = batcher_cb.clone();
                     let host_actor = Host::new(host_config, move |&shard_id: &u16, host_ctx| {
                         let persistence = Persistence::new(store.clone())
                             .with_snapshot_store(store.clone())
@@ -803,7 +1059,8 @@ impl ActorClusterNode {
                                 snapshot_every_n_events,
                                 metrics_cb.clone(),
                                 fast_view,
-                            ),
+                            )
+                            .with_replication_batcher(batcher_cb.clone()),
                             persistence,
                             shard_config,
                         )
@@ -819,11 +1076,13 @@ impl ActorClusterNode {
                 let store = MeteredStore::new(wal.clone(), metrics.clone());
                 let metrics_cb = metrics.clone();
                 let views_cb = read_views.clone();
+                let batcher_cb = replication_batcher.clone();
                 let spawner: ShardHostSpawner = Arc::new(move |root_ctx, host_config| {
                     let store = store.clone();
                     let clock = clock.clone();
                     let metrics_cb = metrics_cb.clone();
                     let views_cb = views_cb.clone();
+                    let batcher_cb = batcher_cb.clone();
                     let host_actor = Host::new(host_config, move |&shard_id: &u16, host_ctx| {
                         let persistence = Persistence::new(store.clone())
                             .with_snapshot_store(store.clone())
@@ -839,7 +1098,8 @@ impl ActorClusterNode {
                                 snapshot_every_n_events,
                                 metrics_cb.clone(),
                                 fast_view,
-                            ),
+                            )
+                            .with_replication_batcher(batcher_cb.clone()),
                             persistence,
                             shard_config,
                         )
@@ -863,11 +1123,16 @@ impl ActorClusterNode {
             directory_tx,
             touched_bitmap,
             read_views: read_views.clone(),
+            eventual_shards: eventual_shards.clone(),
+            replication_batcher: replication_batcher.clone(),
+            fast_repl: fast_repl.clone(),
             metrics: metrics.clone(),
             initial_touched_shards,
             spawn_shard_host,
         });
 
+        let has_eventual_shards = eventual_shards.is_some();
+        let fast_repl_addr = fast_repl.as_ref().map(|h| h.local_addr());
         let system = ActorSystem::new(root_actor);
         let node_ref = system.root().clone();
 
@@ -877,6 +1142,7 @@ impl ActorClusterNode {
                 self_info,
                 node_ref.clone(),
                 placement_rx.clone(),
+                fast_repl_addr,
             )
             .await?;
             Some(handle)
@@ -884,10 +1150,11 @@ impl ActorClusterNode {
             None
         };
 
-        let lease_heartbeat_task = spawn_node_lease_heartbeat(
-            config.node_id,
-            directory_rx.clone(),
-        );
+        let lease_heartbeat_task = (!has_eventual_shards)
+            .then(|| spawn_node_lease_heartbeat(config.node_id, directory_rx.clone()));
+        let batch_flusher_task = replication_batcher
+            .as_ref()
+            .map(|batcher| spawn_replication_batch_flusher(batcher.clone(), directory_rx.clone()));
 
         Ok(Self {
             node_id: config.node_id,
@@ -899,12 +1166,15 @@ impl ActorClusterNode {
             peers_rx,
             directory_rx,
             read_views,
+            replication_batcher,
+            fast_repl,
             next_config_epoch: AtomicU64::new(2),
             metrics,
             wal_store,
             system: Mutex::new(Some(system)),
             quic: Mutex::new(quic),
-            lease_heartbeat: Mutex::new(Some(lease_heartbeat_task)),
+            lease_heartbeat: Mutex::new(lease_heartbeat_task),
+            batch_flusher: Mutex::new(batch_flusher_task),
         })
     }
 
@@ -927,6 +1197,12 @@ impl ActorClusterNode {
     /// Return the atomic-fenced 0-RTT read fast-view for `shard_id` (if valid).
     pub fn shard_read_fast_view(&self, shard_id: u16) -> Option<&Arc<ShardReadFastView>> {
         self.read_views.get(shard_id as usize)
+    }
+
+    /// Return the bound loopback `FastReplHub` TCP address, if enabled
+    /// (strictly `InsecureDev` + `EventualMemoryShard`; always `None` under `MutualTls`).
+    pub fn fast_repl_addr(&self) -> Option<SocketAddr> {
+        self.fast_repl.as_ref().map(|h| h.local_addr())
     }
 
     pub async fn quic_addr(&self) -> Option<SocketAddr> {
@@ -1493,9 +1769,30 @@ impl ActorClusterNode {
         Ok(())
     }
 
-    /// Stop this node cleanly (leaving QUIC cluster first if enabled), causing
-    /// all watchers to receive `tellus` `Incoming::Terminated` signals.
+    /// Flush all pending outbound `AsyncReplicationBatcher` deltas immediately.
+    /// Returns the total number of entries dispatched to sibling peers.
+    pub fn flush_replication(&self) -> usize {
+        self.replication_batcher
+            .as_ref()
+            .map_or(0, |b| b.flush_all())
+    }
+
+    /// Stop this node cleanly (draining pending async replication batches and
+    /// leaving the QUIC cluster first if enabled), causing all watchers to receive
+    /// `tellus` `Incoming::Terminated` signals.
     pub async fn shutdown(&self) -> Result<(), ActorNodeError> {
+        if let Some(bf) = self.batch_flusher.lock().await.take() {
+            bf.abort();
+            let _ = bf.await;
+        }
+        let _ = self.flush_replication();
+        if let Some(ref hub) = self.fast_repl {
+            let deadline = Instant::now() + Duration::from_millis(50);
+            while hub.inflight() > 0 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            hub.shutdown();
+        }
         if let Some(hb) = self.lease_heartbeat.lock().await.take() {
             hb.abort();
             let _ = hb.await;
@@ -1514,6 +1811,26 @@ impl ActorClusterNode {
         }
         Ok(())
     }
+}
+
+/// Periodic `2 ms` flusher for `WriteConsistency::One` fire-and-forget batches.
+fn spawn_replication_batch_flusher(
+    batcher: Arc<AsyncReplicationBatcher>,
+    directory_rx: watch::Receiver<Option<Arc<NodeShardDirectory>>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(batcher.flush_interval());
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            if directory_rx.has_changed().is_err() {
+                break;
+            }
+            if let Some(dir) = directory_rx.borrow().clone() {
+                let _ = batcher.flush_for_live_peers(&dir.peers);
+            }
+        }
+    })
 }
 
 /// Coalesced per-`(primary, peer)` Bodega Roster Lease heartbeat.
@@ -2039,6 +2356,421 @@ mod reconfig_tests {
         for n in nodes {
             n.shutdown().await.unwrap();
         }
+    }
+
+    #[test]
+    fn eventual_memory_shard_alignment_lww_tie_break_tombstones_ttl_and_tokens() {
+        use crate::cluster::actor::replication::ReplicaStamp;
+        use crate::data_model::SimClock;
+
+        assert_eq!(std::mem::align_of::<EventualMemoryShard>(), 64);
+        assert_eq!(std::mem::size_of::<EventualMemoryShard>() % 64, 0);
+
+        let clock = SimClock::new(1_000);
+        let shard = EventualMemoryShard::new();
+        let key = b"ev-k1".to_vec();
+        let sid = shard_for_key(&key).as_u16();
+
+        // Write with idempotency token and replay.
+        let tok = IdempotencyToken {
+            client_id: 7,
+            seq_no: 1,
+        };
+        let (res1, delta1) = shard.execute_write(
+            1,
+            sid,
+            1,
+            &clock,
+            Some(tok),
+            DataCommand::Incr { key: key.clone() },
+        );
+        assert_eq!(res1.unwrap(), DataResponse::Int(1));
+        assert!(delta1.is_some());
+        let (res_dup, delta_dup) = shard.execute_write(
+            1,
+            sid,
+            1,
+            &clock,
+            Some(tok),
+            DataCommand::Incr { key: key.clone() },
+        );
+        assert_eq!(res_dup.unwrap(), DataResponse::Int(1));
+        assert!(delta_dup.is_none());
+
+        // Set string with 50ms TTL, verify zero-alloc read before and after expiry.
+        let ttl_key = b"ev-ttl".to_vec();
+        let ttl_sid = shard_for_key(&ttl_key).as_u16();
+        let (set_res, set_delta) = shard.execute_write(
+            1,
+            ttl_sid,
+            1,
+            &clock,
+            None,
+            DataCommand::Set {
+                key: ttl_key.clone(),
+                value: b"short-lived".to_vec(),
+                condition: SetCondition::Always,
+                ttl: TtlSpec::RelativeMs(50),
+                return_prev: false,
+            },
+        );
+        assert!(set_res.unwrap().is_applied_mutation());
+        let set_delta = set_delta.unwrap();
+
+        let mut buf = Vec::new();
+        assert_eq!(
+            shard.try_get_bytes_into(&clock, &ttl_key, &mut buf),
+            Some(true)
+        );
+        assert_eq!(buf, b"short-lived");
+
+        clock.advance_ms(60);
+        buf.clear();
+        assert_eq!(
+            shard.try_get_bytes_into(&clock, &ttl_key, &mut buf),
+            Some(false)
+        );
+        assert!(buf.is_empty());
+
+        // LWW tie-break & tombstone anti-resurrection.
+        let lww_key = b"ev-lww".to_vec();
+        let s_low = ReplicaStamp {
+            hlc_ts_ms: 2_000,
+            origin_node_id: 1,
+            origin_seq: 1,
+        };
+        let s_high = ReplicaStamp {
+            hlc_ts_ms: 2_000,
+            origin_node_id: 2,
+            origin_seq: 1,
+        };
+        let rec_low = bincode::deserialize(&set_delta.record_bincode).unwrap();
+        let rec_none: Option<crate::data_model::EntryRecord> = None;
+        let (applied_low, _) = shard.apply_lww_entry(1, s_low, lww_key.clone(), rec_low);
+        assert!(applied_low);
+        let (applied_tomb, _) = shard.apply_lww_entry(1, s_high, lww_key.clone(), rec_none);
+        assert!(applied_tomb);
+        // Stale pre-delete SET must be ignored and never resurrect deleted key.
+        let rec_low2 = bincode::deserialize(&set_delta.record_bincode).unwrap();
+        let (applied_stale, _) = shard.apply_lww_entry(1, s_low, lww_key.clone(), rec_low2);
+        assert!(!applied_stale);
+        let out = shard
+            .execute_read(&clock, &DataCommand::Get { key: lww_key })
+            .unwrap();
+        assert_eq!(out, DataResponse::OptBytes(None));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_replication_batcher_dedups_hot_keys_caps_at_256_and_flushes_on_timer_and_shutdown()
+    {
+        use crate::cluster::actor::messages::BatchedReplicaEntryWire;
+        use crate::cluster::actor::replication::ReplicaStamp;
+
+        let ev_repl = ReplicationConfig {
+            replication_factor: 3,
+            write_consistency: WriteConsistency::One,
+            read_consistency: ReadConsistency::LocalOne,
+            ..ReplicationConfig::default()
+        };
+        let cluster_id = *b"homekv-evbatch01";
+        let mut nodes = Vec::new();
+        for id in 1u64..=3 {
+            nodes.push(Arc::new(
+                ActorClusterNode::start(ActorNodeConfig {
+                    node_id: id,
+                    cluster_id,
+                    data_endpoint: format!("127.0.0.1:{}", 21200 + id),
+                    location: TopologyLocation::new("us-east-1", format!("z-{id}")),
+                    replication: ev_repl,
+                    ..ActorNodeConfig::default()
+                })
+                .await
+                .unwrap(),
+            ));
+        }
+        ActorClusterMesh::form(&nodes, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        // 1) Direct batcher test: hot-key overwrite dedup retains strictly highest ReplicaStamp.
+        let batcher = AsyncReplicationBatcher::new(256, Duration::from_millis(50));
+        let target_ref = nodes[1].node_ref().clone();
+        let hot_key = b"hot-dedup-key".to_vec();
+        let hot_sid = shard_for_key(&hot_key).as_u16();
+        let make_rec = |v: &[u8]| {
+            bincode::serialize(&Some(crate::data_model::EntryRecord {
+                version: 1,
+                expires_at_ms: None,
+                value: crate::data_model::DataValue::Bytes(v.to_vec()),
+            }))
+            .unwrap()
+        };
+        batcher.enqueue(
+            2,
+            target_ref.clone(),
+            BatchedReplicaEntryWire {
+                shard_id: hot_sid,
+                epoch: 1,
+                stamp: ReplicaStamp {
+                    hlc_ts_ms: 5_000,
+                    origin_node_id: 1,
+                    origin_seq: 1,
+                },
+                key: hot_key.clone(),
+                record_bincode: make_rec(b"old"),
+            },
+        );
+        batcher.enqueue(
+            2,
+            target_ref.clone(),
+            BatchedReplicaEntryWire {
+                shard_id: hot_sid,
+                epoch: 1,
+                stamp: ReplicaStamp {
+                    hlc_ts_ms: 5_000,
+                    origin_node_id: 1,
+                    origin_seq: 2,
+                },
+                key: hot_key.clone(),
+                record_bincode: make_rec(b"newest"),
+            },
+        );
+        // Out-of-order older stamp must NOT replace newer stamp.
+        batcher.enqueue(
+            2,
+            target_ref.clone(),
+            BatchedReplicaEntryWire {
+                shard_id: hot_sid,
+                epoch: 1,
+                stamp: ReplicaStamp {
+                    hlc_ts_ms: 4_999,
+                    origin_node_id: 9,
+                    origin_seq: 9,
+                },
+                key: hot_key.clone(),
+                record_bincode: make_rec(b"stale"),
+            },
+        );
+        assert_eq!(batcher.pending_for_peer(2), 1);
+        assert_eq!(batcher.flush_all(), 1);
+        assert_eq!(batcher.pending_len(), 0);
+
+        // 2) Enqueue 256 distinct keys -> triggers immediate cap flush (pending drops to 0).
+        for i in 0u32..256 {
+            let k = format!("cap-{i}").into_bytes();
+            let sid = shard_for_key(&k).as_u16();
+            batcher.enqueue(
+                2,
+                target_ref.clone(),
+                BatchedReplicaEntryWire {
+                    shard_id: sid,
+                    epoch: 1,
+                    stamp: ReplicaStamp {
+                        hlc_ts_ms: 6_000,
+                        origin_node_id: 1,
+                        origin_seq: 10 + u64::from(i),
+                    },
+                    key: k,
+                    record_bincode: make_rec(b"v"),
+                },
+            );
+        }
+        assert_eq!(batcher.pending_for_peer(2), 0);
+
+        // 3) Dead-peer pruning drops queued entries for absent peers.
+        batcher.enqueue(
+            999,
+            target_ref,
+            BatchedReplicaEntryWire {
+                shard_id: hot_sid,
+                epoch: 1,
+                stamp: ReplicaStamp {
+                    hlc_ts_ms: 7_000,
+                    origin_node_id: 1,
+                    origin_seq: 1,
+                },
+                key: b"orphan".to_vec(),
+                record_bincode: make_rec(b"x"),
+            },
+        );
+        assert_eq!(batcher.pending_for_peer(999), 1);
+        batcher.flush_for_live_peers(&BTreeMap::new());
+        assert_eq!(batcher.pending_len(), 0);
+
+        // 4) End-to-end eventual fast-path SET/GET/DEL + 2ms timer flush + metric checks.
+        let handler0 = nodes[0].data_plane_handler();
+        let e2e_key = b"e2e-ev-key".to_vec();
+        let e2e_sid = shard_for_key(&e2e_key).as_u16();
+        let set_fast = handler0
+            .try_handle_v2_fast(RequestV2 {
+                request_id: 10,
+                shard_id: e2e_sid,
+                token: Some(IdempotencyToken {
+                    client_id: 42,
+                    seq_no: 1,
+                }),
+                payload: RequestPayloadV2::Data(DataCommand::Set {
+                    key: e2e_key.clone(),
+                    value: b"eventual-value".to_vec(),
+                    condition: SetCondition::Always,
+                    ttl: TtlSpec::Clear,
+                    return_prev: false,
+                }),
+            })
+            .expect("EventualMemoryShard executes SET synchronously with token");
+        assert_eq!(set_fast.status, Status::Ok);
+
+        // Zero-alloc batched GET on node 0 MUST NOT increment local_lease_reads_total.
+        let mut out = Vec::new();
+        assert_eq!(
+            handler0.try_handle_v2_get_into_batched(e2e_sid, &e2e_key, &mut out),
+            Some(Ok(true))
+        );
+        assert_eq!(out, b"eventual-value");
+        handler0.flush_fast_get_metrics(1);
+        let m0 = nodes[0].metrics();
+        assert!(m0.coordinated_reads_total >= 1);
+        assert!(m0.quorum_reads_completed >= 1);
+        assert_eq!(m0.local_lease_reads_total, 0);
+
+        // Wait for 2ms periodic flusher to replicate hot_key + cap + e2e_key across all 3 nodes.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let n1_ok = matches!(
+                nodes[1]
+                    .execute(None, DataCommand::Get { key: e2e_key.clone() })
+                    .await,
+                Ok(Ok(DataResponse::OptBytes(Some(ref v)))) if v == b"eventual-value"
+            );
+            let n2_ok = matches!(
+                nodes[2]
+                    .execute(None, DataCommand::Get { key: e2e_key.clone() })
+                    .await,
+                Ok(Ok(DataResponse::OptBytes(Some(ref v)))) if v == b"eventual-value"
+            );
+            if n1_ok
+                && n2_ok
+                && nodes[1].metrics().replica_syncs_applied_total > 0
+                && nodes[2].metrics().replica_syncs_applied_total > 0
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "eventual replicas did not converge");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            nodes[1]
+                .execute(None, DataCommand::Get { key: hot_key })
+                .await
+                .unwrap()
+                .unwrap(),
+            DataResponse::OptBytes(Some(b"newest".to_vec()))
+        );
+
+        // Delete tombstone converges via flush_replication().
+        assert!(handler0
+            .try_handle_v2_fast(RequestV2 {
+                request_id: 11,
+                shard_id: e2e_sid,
+                token: None,
+                payload: RequestPayloadV2::Data(DataCommand::Del {
+                    key: e2e_key.clone(),
+                    condition: DeleteCondition::Always,
+                    return_prev: false,
+                }),
+            })
+            .is_ok());
+        let _ = nodes[0].flush_replication();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let n1_gone = matches!(
+                nodes[1]
+                    .execute(None, DataCommand::Get { key: e2e_key.clone() })
+                    .await,
+                Ok(Ok(DataResponse::OptBytes(None)))
+            );
+            let n2_gone = matches!(
+                nodes[2]
+                    .execute(None, DataCommand::Get { key: e2e_key.clone() })
+                    .await,
+                Ok(Ok(DataResponse::OptBytes(None)))
+            );
+            if n1_gone && n2_gone {
+                break;
+            }
+            assert!(Instant::now() < deadline, "delete tombstone did not converge");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Shutdown drains cleanly.
+        for n in nodes {
+            n.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disk_wal_eventual_mode_persists_and_serves_local_one_fast_view_with_zero_lease_count()
+    {
+        use crate::cluster::actor::persistence::ActorWalConfig;
+
+        let dir = std::env::temp_dir().join(format!(
+            "homekv-disk-ev-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = ActorNodeConfig {
+            node_id: 1,
+            cluster_id: *b"homekv-diskev001",
+            data_endpoint: "127.0.0.1:21301".to_string(),
+            location: TopologyLocation::new("us-east-1", "z-1"),
+            replication: ReplicationConfig {
+                replication_factor: 1,
+                write_consistency: WriteConsistency::One,
+                read_consistency: ReadConsistency::LocalOne,
+                ..ReplicationConfig::default()
+            },
+            persistence: ActorPersistenceConfig::Disk(
+                ActorWalConfig::new(&dir).with_fsync(false),
+            ),
+            ..ActorNodeConfig::default()
+        };
+        let node = ActorClusterNode::start(cfg).await.unwrap();
+        let key = b"disk-ev-key".to_vec();
+        let sid = shard_for_key(&key).as_u16();
+        let res = node
+            .execute(
+                None,
+                DataCommand::Set {
+                    key: key.clone(),
+                    value: b"wal-backed".to_vec(),
+                    condition: SetCondition::Always,
+                    ttl: TtlSpec::Clear,
+                    return_prev: false,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(res.is_applied_mutation());
+
+        // Disk mode LocalOne fast-view MUST serve GET without lease deadline checks.
+        let handler = node.data_plane_handler();
+        let mut buf = Vec::new();
+        assert_eq!(
+            handler.try_handle_v2_get_into_batched(sid, &key, &mut buf),
+            Some(Ok(true))
+        );
+        assert_eq!(buf, b"wal-backed");
+        handler.flush_fast_get_metrics(1);
+        let m = node.metrics();
+        assert!(m.wal_events_persisted_total >= 1);
+        assert!(m.coordinated_reads_total >= 1);
+        assert!(m.quorum_reads_completed >= 1);
+        assert_eq!(m.local_lease_reads_total, 0);
+
+        node.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     trait DataRespExt {

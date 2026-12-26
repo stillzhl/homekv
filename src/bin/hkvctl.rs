@@ -1235,6 +1235,7 @@ async fn execute_admin_command(
                     "source": "grpc",
                     "mode": resp.mode,
                     "version": resp.version,
+                    "consistency": resp.consistency,
                     "ready": resp.ready,
                     "draining": resp.draining,
                     "uptime_ms": resp.uptime_ms,

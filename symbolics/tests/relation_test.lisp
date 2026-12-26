@@ -871,7 +871,7 @@
          (mem-cor (funcall t-find-row (axv:make-ax-str "memory") (axv:make-ax-str "corruption-and-torn-tail-matrix")))
          (disk-pass (funcall t-find-row (axv:make-ax-str "disk-fsync") (axv:make-ax-str "passivation-guard-and-fixed-metrics"))))
     (is (clj-= (axv:make-ax-int 10) (clj-count t-rows)))
-    (is (clj-= (axv:make-ax-int 24) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:make-ax-int 25) (clj-count hkv-models:*models*)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
     (is (clj-= (axv:make-ax-str "REQ-ACT-004/bodega-0rtt-and-dirty-hold") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "zero-rtt-backup-reads") (axv:make-ax-int 0)))))
     (is (clj-= (axv:make-ax-str "REQ-ACT-004/bodega-0rtt-and-dirty-hold") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "stale-read-observed") axv:+true+))))
@@ -1563,3 +1563,79 @@
                (violated (axv:make-ax-str "v1_release_certification") (clj-assoc r-bd (axv:kw "pinned-requirements-matched") (axv:make-ax-int 3)))))
     (is (clj-= (axv:make-ax-str "control/v1-release-surface-separation")
                (violated (axv:make-ax-str "v1_release_certification") (clj-assoc r-bd (axv:kw "live-healthz-v100") axv:+true+))))))
+
+(deftest tunable-consistency-contracts
+  (let* ((t-spec (hkv-models:model "tunable_consistency"))
+         (r-is (axv:ax-map-of
+                (axv:kw "surface") (axv:make-ax-str "impl-and-security")
+                (axv:kw "cli-consistency-flag-ok") axv:+true+
+                (axv:kw "admin-proto-tag-10-ok") axv:+true+
+                (axv:kw "eventual-shard-align-std-lock-ok") axv:+true+
+                (axv:kw "fast-repl-insecure-dev-only") axv:+true+
+                (axv:kw "batcher-caps-and-shutdown-ok") axv:+true+
+                (axv:kw "local-lease-gated-on-linearizable") axv:+true+
+                (axv:kw "live-homekv-default-strong-ok") axv:+true+
+                (axv:kw "live-cli-fail-closed-ok") axv:+true+
+                (axv:kw "new-jsons-count") (axv:make-ax-int 0)
+                (axv:kw "all-jsons-non-authoritative") axv:+false+
+                (axv:kw "report-digests-verified") axv:+false+
+                (axv:kw "eventual-cells-verified") (axv:make-ax-int 0)
+                (axv:kw "eventual-n12-wins-ok") axv:+false+
+                (axv:kw "honest-disclosures-ok") axv:+false+
+                (axv:kw "axl-macro-parity-ok") axv:+false+
+                (axv:kw "docs-consistency-and-roadmap-ok") axv:+false+
+                (axv:kw "cargo-version-100") axv:+true+
+                (axv:kw "lock-package-count") (axv:make-ax-int 330)
+                (axv:kw "parking-lot-count") (axv:make-ax-int 0)
+                (axv:kw "dp-series-count") (axv:make-ax-int 24)
+                (axv:kw "actor-series-count") (axv:make-ax-int 24)
+                (axv:kw "vopr-base-mutations-len") (axv:make-ax-int 6)
+                (axv:kw "formal-total") (axv:make-ax-int 72)
+                (axv:kw "protected-modules-present") (axv:make-ax-int 16)
+                (axv:kw "pinned-requirements-matched") (axv:make-ax-int 4)))
+         (r-bb (axv:ax-map-of
+                (axv:kw "surface") (axv:make-ax-str "bench-and-boundaries")
+                (axv:kw "cli-consistency-flag-ok") axv:+false+
+                (axv:kw "admin-proto-tag-10-ok") axv:+false+
+                (axv:kw "eventual-shard-align-std-lock-ok") axv:+false+
+                (axv:kw "fast-repl-insecure-dev-only") axv:+false+
+                (axv:kw "batcher-caps-and-shutdown-ok") axv:+false+
+                (axv:kw "local-lease-gated-on-linearizable") axv:+false+
+                (axv:kw "live-homekv-default-strong-ok") axv:+false+
+                (axv:kw "live-cli-fail-closed-ok") axv:+false+
+                (axv:kw "new-jsons-count") (axv:make-ax-int 3)
+                (axv:kw "all-jsons-non-authoritative") axv:+true+
+                (axv:kw "report-digests-verified") axv:+true+
+                (axv:kw "eventual-cells-verified") (axv:make-ax-int 60)
+                (axv:kw "eventual-n12-wins-ok") axv:+true+
+                (axv:kw "honest-disclosures-ok") axv:+true+
+                (axv:kw "axl-macro-parity-ok") axv:+true+
+                (axv:kw "docs-consistency-and-roadmap-ok") axv:+true+
+                (axv:kw "cargo-version-100") axv:+true+
+                (axv:kw "lock-package-count") (axv:make-ax-int 330)
+                (axv:kw "parking-lot-count") (axv:make-ax-int 0)
+                (axv:kw "dp-series-count") (axv:make-ax-int 24)
+                (axv:kw "actor-series-count") (axv:make-ax-int 24)
+                (axv:kw "vopr-base-mutations-len") (axv:make-ax-int 6)
+                (axv:kw "formal-total") (axv:make-ax-int 72)
+                (axv:kw "protected-modules-present") (axv:make-ax-int 16)
+                (axv:kw "pinned-requirements-matched") (axv:make-ax-int 4)))
+         (t-rows (axv:ax-vec-of r-is r-bb)))
+    (is (clj-= (axv:make-ax-int 25) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:make-ax-int 2) (clj-count t-rows)))
+    (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
+    (is (clj-= (axv:kw "defer") (clj-kw-get (axv:kw "result") (axrel:check t-spec (axv:ax-vec-of r-is)))))
+    (is (clj-= (axv:make-ax-str "REQ-C5-001-002/cli-admin-fastpath-and-security")
+               (violated (axv:make-ax-str "tunable_consistency") (clj-assoc r-is (axv:kw "fast-repl-insecure-dev-only") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C5-001-002/cli-admin-fastpath-and-security")
+               (violated (axv:make-ax-str "tunable_consistency") (clj-assoc r-is (axv:kw "admin-proto-tag-10-ok") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C5-003/eventual-benchmarks-digests-and-disclosures")
+               (violated (axv:make-ax-str "tunable_consistency") (clj-assoc r-bb (axv:kw "eventual-cells-verified") (axv:make-ax-int 59)))))
+    (is (clj-= (axv:make-ax-str "REQ-C5-003/eventual-benchmarks-digests-and-disclosures")
+               (violated (axv:make-ax-str "tunable_consistency") (clj-assoc r-bb (axv:kw "axl-macro-parity-ok") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C5-004/boundaries-and-invariants")
+               (violated (axv:make-ax-str "tunable_consistency") (clj-assoc r-bb (axv:kw "parking-lot-count") (axv:make-ax-int 1)))))
+    (is (clj-= (axv:make-ax-str "REQ-C5-004/boundaries-and-invariants")
+               (violated (axv:make-ax-str "tunable_consistency") (clj-assoc r-is (axv:kw "lock-package-count") (axv:make-ax-int 331)))))
+    (is (clj-= (axv:make-ax-str "control/tunable-consistency-surface-separation")
+               (violated (axv:make-ax-str "tunable_consistency") (clj-assoc r-is (axv:kw "report-digests-verified") axv:+true+))))))

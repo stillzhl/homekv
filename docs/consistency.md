@@ -111,3 +111,23 @@ The fault matrix should include:
 - slow or paused replicas.
 
 Performance results are publishable only after the tested configuration passes the corresponding correctness suite.
+
+## Tunable Consistency (`--consistency`, Spec 0017)
+
+HomeKV defaults to **`strong`** consistency across all modes. Operators may explicitly opt into **`eventual`** mode in `--cluster_mode actor` via `--consistency eventual`:
+
+| Flag / Combination | Mode | Effective Semantics | Status Endpoint (`consistency`) |
+| --- | --- | --- | --- |
+| *(omitted)* or `--consistency strong` | `single`, `actor`, `raft`, `--placement` | Linearizable (`WriteConsistency::Linearizable` + `ReadConsistency::Linearizable` in `actor`) | `"strong"` |
+| `--consistency eventual` | `actor` | `WriteConsistency::One` + `ReadConsistency::LocalOne` (HLC Last-Write-Wins, async batched sibling replication via `AsyncReplicationBatcher` `256` entries / `2 ms`, hot-key dedup) | `"eventual"` |
+| `--consistency eventual` | `raft`, `--placement`, `single` | **Rejected fail-closed** before binding any ports | — |
+| Conflicting explicit `--consistency` and `--actor_write_consistency` / `--actor_read_consistency` | `actor` | **Rejected fail-closed** before binding any ports | — |
+| Omitted `--consistency` with mixed explicit `--actor_write_consistency` / `--actor_read_consistency` | `actor` | Per-flag tunable combination | `"tunable"` (or `"strong"` / `"eventual"` when matching) |
+
+Key eventual-mode guarantees and disclosures:
+
+- **Zero lease illusion:** `ReadConsistency::LocalOne` bypasses Bodega Roster Leases and never increments `homekv_actor_local_lease_reads_total` (`0` in eventual mode).
+- **In-memory fast path vs. Disk WAL:** With `--actor_ephemeral_memory` and passivation disabled, mutations and reads execute synchronously on cache-line-aligned `EventualMemoryShard` slots (`#[repr(align(64))]`) with disjoint `FxHashMap` `fast_bytes` storage for plain TTL-free `Bytes`. With `--actor_data_dir`, durable writes continue through `ShardReplicaActor` -> `ActorWalStore` while `LocalOne` reads serve from `ShardReadFastView` (TTL enforced).
+- **Transport security:** Production `--actor_tls_*` (`MutualTls`) replicates strictly over `tellus` QUIC mTLS (`BatchReplicateRaw` / `BatchReplicateEntries`). Only `--actor_insecure_dev_tls` (`InsecureDev`) in eventual memory mode enables the persistent loopback TCP `FastReplHub` lane (matching Redis/Valkey Cluster's unencrypted TCP replication on loopback).
+- **Observability:** Effective mode is reported in `GET /v1/admin/status`, gRPC `homekv.v1.AdminStatusResponse.consistency` (tag `10`), and `hkvctl admin status`.
+- **Durability/loss trade-off:** Writes acknowledged under `WriteConsistency::One` may be lost if the accepting node crashes before the async `256`-entry / `2 ms` batch reaches siblings, and stale reads from lagging replicas are expected until convergence.

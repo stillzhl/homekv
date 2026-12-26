@@ -31,12 +31,16 @@ pub use consensus::{
     majority_quorum, Ballot, CommittedKeyState, CommittedTokenRecord, LinearizableKeySnapshot,
     SlotId,
 };
-pub use coordinator_actor::{NodeShardDirectory, TouchedShardBitmap};
+pub use coordinator_actor::{
+    allocate_eventual_memory_shards, AsyncReplicationBatcher, EventualMemoryShard,
+    NodeShardDirectory, TouchedShardBitmap, ASYNC_REPLICATION_BATCH_FLUSH_INTERVAL,
+    ASYNC_REPLICATION_BATCH_MAX_ENTRIES,
+};
 pub use messages::{
     ActorClusterMetrics, ActorClusterMetricsSnapshot, ActorNodeError, ActorRoutingPolicy,
-    ClusterWireMessage, ClusterWireReply, LeaseRenewReplyWire, PrimaryReadLeaseReplyWire,
-    ReplicaAckWire, ReplicaEntryReadWire, ShardFenceReplyWire, ShardOutcome, SlotAcceptReplyWire,
-    CLUSTER_ACTOR_RECEPTIONIST_KEY,
+    BatchedReplicaEntryWire, ClusterWireMessage, ClusterWireReply, LeaseRenewReplyWire,
+    PrimaryReadLeaseReplyWire, ReplicaAckWire, ReplicaEntryReadWire, ShardFenceReplyWire,
+    ShardOutcome, SlotAcceptReplyWire, CLUSTER_ACTOR_RECEPTIONIST_KEY,
 };
 pub use node::{
     ActorClusterMesh, ActorClusterNode, ActorDataPlaneHandler, ActorDataPlaneServerHandle,

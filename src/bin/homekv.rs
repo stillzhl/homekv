@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use atomic_counter::{AtomicCounter, RelaxedCounter};
-use clap::{Parser, ValueEnum};
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use serde_json::{json, Map, Value};
 use simplelog::{ColorChoice, Config as LogConfig, LevelFilter, TermLogger, TerminalMode};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -291,6 +292,7 @@ impl HomeKvServer {
         let handler: Arc<dyn RequestHandlerV2> = Arc::new(ShardRequestHandler::local(store.clone()));
         let state = MetricsState {
             mode: "single",
+            consistency: "strong",
             draining: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),
             grpc_cmds_count: cmds_count.clone(),
@@ -1629,6 +1631,7 @@ impl HomeKvService for HomeKvServer {
         Ok(Response::new(homekv_v1::AdminStatusResponse {
             mode: self.state.mode.to_string(),
             version: HOMEKV_VERSION.to_string(),
+            consistency: self.state.consistency.to_string(),
             ready: m.ready,
             draining: m.draining,
             uptime_ms: self.state.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64,
@@ -1742,6 +1745,12 @@ enum ClusterModeArg {
     Single,
     Actor,
     Raft,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ConsistencyLevelArg {
+    Strong,
+    Eventual,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1943,6 +1952,12 @@ struct Opt {
     /// Replication factor for `--cluster_mode actor` (defaults to `3` when `--actor_bind` is set, else `1`).
     #[arg(long = "actor_rf")]
     actor_rf: Option<usize>,
+    /// High-level consistency profile (`strong` or `eventual`). Defaults to
+    /// `strong` when omitted; fails closed on conflicts with explicit
+    /// `--actor_write_consistency`/`--actor_read_consistency` and rejects
+    /// `eventual` in `raft`, `--placement`, or `single` mode before binding ports.
+    #[arg(long = "consistency", value_enum)]
+    consistency: Option<ConsistencyLevelArg>,
     /// Write consistency level for `--cluster_mode actor`.
     #[arg(long = "actor_write_consistency", value_enum, default_value_t = ActorWriteConsistencyArg::Linearizable)]
     actor_write_consistency: ActorWriteConsistencyArg,
@@ -2290,6 +2305,131 @@ struct ValidatedActorCliOptions {
     persistence: ValidatedActorPersistence,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedConsistency {
+    label: &'static str,
+    actor_write: ActorWriteConsistencyArg,
+    actor_read: ActorReadConsistencyArg,
+}
+
+fn resolve_consistency_options(
+    opt: &Opt,
+    write_explicit: bool,
+    read_explicit: bool,
+) -> Result<ResolvedConsistency, String> {
+    if opt.placement || opt.cluster_mode == ClusterModeArg::Raft {
+        return match opt.consistency {
+            Some(ConsistencyLevelArg::Eventual) => {
+                Err("--consistency eventual is not supported in raft/placement mode".to_string())
+            }
+            None | Some(ConsistencyLevelArg::Strong) => Ok(ResolvedConsistency {
+                label: "strong",
+                actor_write: opt.actor_write_consistency,
+                actor_read: opt.actor_read_consistency,
+            }),
+        };
+    }
+
+    match opt.cluster_mode {
+        ClusterModeArg::Single => match opt.consistency {
+            Some(ConsistencyLevelArg::Eventual) => {
+                Err("--consistency eventual is not supported in single mode".to_string())
+            }
+            None | Some(ConsistencyLevelArg::Strong) => Ok(ResolvedConsistency {
+                label: "strong",
+                actor_write: opt.actor_write_consistency,
+                actor_read: opt.actor_read_consistency,
+            }),
+        },
+        ClusterModeArg::Actor => match opt.consistency {
+            Some(ConsistencyLevelArg::Eventual) => {
+                if write_explicit && opt.actor_write_consistency != ActorWriteConsistencyArg::One {
+                    return Err(format!(
+                        "--consistency eventual conflicts with --actor_write_consistency {:?}",
+                        opt.actor_write_consistency
+                    ));
+                }
+                if read_explicit
+                    && opt.actor_read_consistency != ActorReadConsistencyArg::LocalOne
+                {
+                    return Err(format!(
+                        "--consistency eventual conflicts with --actor_read_consistency {:?}",
+                        opt.actor_read_consistency
+                    ));
+                }
+                Ok(ResolvedConsistency {
+                    label: "eventual",
+                    actor_write: ActorWriteConsistencyArg::One,
+                    actor_read: ActorReadConsistencyArg::LocalOne,
+                })
+            }
+            Some(ConsistencyLevelArg::Strong) => {
+                if write_explicit
+                    && opt.actor_write_consistency != ActorWriteConsistencyArg::Linearizable
+                {
+                    return Err(format!(
+                        "--consistency strong conflicts with --actor_write_consistency {:?}",
+                        opt.actor_write_consistency
+                    ));
+                }
+                if read_explicit
+                    && opt.actor_read_consistency != ActorReadConsistencyArg::Linearizable
+                {
+                    return Err(format!(
+                        "--consistency strong conflicts with --actor_read_consistency {:?}",
+                        opt.actor_read_consistency
+                    ));
+                }
+                Ok(ResolvedConsistency {
+                    label: "strong",
+                    actor_write: ActorWriteConsistencyArg::Linearizable,
+                    actor_read: ActorReadConsistencyArg::Linearizable,
+                })
+            }
+            None => {
+                let label = match (opt.actor_write_consistency, opt.actor_read_consistency) {
+                    (
+                        ActorWriteConsistencyArg::Linearizable,
+                        ActorReadConsistencyArg::Linearizable,
+                    ) => "strong",
+                    (ActorWriteConsistencyArg::One, ActorReadConsistencyArg::LocalOne) => {
+                        "eventual"
+                    }
+                    _ => "tunable",
+                };
+                Ok(ResolvedConsistency {
+                    label,
+                    actor_write: opt.actor_write_consistency,
+                    actor_read: opt.actor_read_consistency,
+                })
+            }
+        },
+        ClusterModeArg::Raft => match opt.consistency {
+            Some(ConsistencyLevelArg::Eventual) => {
+                Err("--consistency eventual is not supported in raft/placement mode".to_string())
+            }
+            None | Some(ConsistencyLevelArg::Strong) => Ok(ResolvedConsistency {
+                label: "strong",
+                actor_write: opt.actor_write_consistency,
+                actor_read: opt.actor_read_consistency,
+            }),
+        },
+    }
+}
+
+fn resolve_consistency_from_matches(
+    opt: &Opt,
+    matches: &clap::ArgMatches,
+) -> Result<ResolvedConsistency, String> {
+    let write_explicit = matches
+        .value_source("actor_write_consistency")
+        .is_some_and(|src| src != ValueSource::DefaultValue);
+    let read_explicit = matches
+        .value_source("actor_read_consistency")
+        .is_some_and(|src| src != ValueSource::DefaultValue);
+    resolve_consistency_options(opt, write_explicit, read_explicit)
+}
+
 #[cfg(any(feature = "cluster-actor", test))]
 fn validate_actor_cli_options(
     actor_bind: Option<SocketAddr>,
@@ -2443,6 +2583,7 @@ enum MetricsBackend {
 #[derive(Clone)]
 struct MetricsState {
     mode: &'static str,
+    consistency: &'static str,
     draining: Arc<AtomicBool>,
     started_at: Instant,
     grpc_cmds_count: Arc<RelaxedCounter>,
@@ -4558,6 +4699,7 @@ async fn handle_http_connection_io<S: AsyncRead + AsyncWrite + Unpin>(
                 &json!({
                     "mode": state.mode,
                     "version": HOMEKV_VERSION,
+                    "consistency": state.consistency,
                     "ready": m.ready,
                     "draining": m.draining,
                     "uptime_ms": uptime_ms,
@@ -4931,6 +5073,7 @@ async fn run_multiprocess_raft(
     let draining = Arc::new(AtomicBool::new(false));
     let metrics_state = MetricsState {
         mode: "raft",
+        consistency: "strong",
         draining: draining.clone(),
         started_at: Instant::now(),
         grpc_cmds_count: Arc::new(RelaxedCounter::new(0)),
@@ -5064,6 +5207,7 @@ async fn run_placement(
     let draining = Arc::new(AtomicBool::new(false));
     let metrics_state = MetricsState {
         mode: "raft",
+        consistency: "strong",
         draining: draining.clone(),
         started_at: Instant::now(),
         grpc_cmds_count: Arc::new(RelaxedCounter::new(0)),
@@ -5129,6 +5273,7 @@ async fn run_placement(
 async fn run_actor(
     opt: Opt,
     security: ValidatedSecurityOptions,
+    resolved_consistency: ResolvedConsistency,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use homekv::cluster::actor::{
         ActorClusterNode, ActorFormationMode, ActorNodeConfig, ActorPersistenceConfig,
@@ -5192,7 +5337,7 @@ async fn run_actor(
     };
 
     let quorum_timeout = Duration::from_millis(opt.actor_quorum_timeout_ms);
-    let write_consistency = match opt.actor_write_consistency {
+    let write_consistency = match resolved_consistency.actor_write {
         ActorWriteConsistencyArg::One => WriteConsistency::One,
         ActorWriteConsistencyArg::LocalQuorum => WriteConsistency::LocalQuorum {
             timeout: quorum_timeout,
@@ -5211,7 +5356,7 @@ async fn run_actor(
         ActorReadLeaseScopeArg::AllReplicas => ReadLeaseScope::AllReplicas,
         ActorReadLeaseScopeArg::SameRegion => ReadLeaseScope::SameRegion,
     };
-    let read_consistency = match opt.actor_read_consistency {
+    let read_consistency = match resolved_consistency.actor_read {
         ActorReadConsistencyArg::LocalOne => ReadConsistency::LocalOne,
         ActorReadConsistencyArg::LocalQuorum => ReadConsistency::LocalQuorum {
             timeout: quorum_timeout,
@@ -5307,6 +5452,7 @@ async fn run_actor(
     let grpc_cmds_count = Arc::new(RelaxedCounter::new(0));
     let metrics_state = MetricsState {
         mode: "actor",
+        consistency: resolved_consistency.label,
         draining: draining.clone(),
         started_at: Instant::now(),
         grpc_cmds_count,
@@ -5330,9 +5476,10 @@ async fn run_actor(
         .transpose()?;
 
     log::info!(
-        "homekv actor node running: grpc={server_addr} compact={} rf={} metrics={:?} resp={:?} tls={} require_auth={}",
+        "homekv actor node running: grpc={server_addr} compact={} rf={} consistency={} metrics={:?} resp={:?} tls={} require_auth={}",
         compact_handle.local_addr(),
         validated.replication_factor,
+        resolved_consistency.label,
         metrics_handle.as_ref().map(MetricsServerHandle::local_addr),
         resp_handle.as_ref().map(|h| h.local_addr()),
         security.server_acceptor.is_some(),
@@ -5376,6 +5523,7 @@ async fn run_actor(
 async fn run_actor(
     _opt: Opt,
     _security: ValidatedSecurityOptions,
+    _resolved_consistency: ResolvedConsistency,
 ) -> Result<(), Box<dyn std::error::Error>> {
     Err("actor cluster mode is not compiled in this binary; rebuild with `--features cluster-actor`".into())
 }
@@ -5459,6 +5607,7 @@ async fn run_single(
     let grpc_cmds_count = Arc::new(RelaxedCounter::new(0));
     let metrics_state = MetricsState {
         mode: "single",
+        consistency: "strong",
         draining: draining.clone(),
         started_at: Instant::now(),
         grpc_cmds_count,
@@ -5529,8 +5678,10 @@ async fn run_single(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let opt = Opt::parse();
-    // Validate TLS/mTLS/auth configuration fail-closed BEFORE initializing logs or binding ports.
+    let matches = Opt::command().get_matches();
+    let opt = Opt::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
+    // Validate TLS/mTLS/auth and consistency configuration fail-closed BEFORE initializing logs or binding ports.
+    let resolved_consistency = resolve_consistency_from_matches(&opt, &matches)?;
     let security = validate_server_security(&opt)?;
     let _ = TermLogger::init(
         opt.log_level.into(),
@@ -5549,7 +5700,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match opt.cluster_mode {
         ClusterModeArg::Single => run_single(opt, security).await,
-        ClusterModeArg::Actor => run_actor(opt, security).await,
+        ClusterModeArg::Actor => run_actor(opt, security, resolved_consistency).await,
         ClusterModeArg::Raft => run_placement(opt, security).await,
     }
 }
@@ -5585,6 +5736,7 @@ mod tests {
         let draining = Arc::new(AtomicBool::new(false));
         let state = MetricsState {
             mode: "single",
+            consistency: "strong",
             draining: draining.clone(),
             started_at: Instant::now(),
             grpc_cmds_count: Arc::new(RelaxedCounter::new(0)),
@@ -5945,6 +6097,7 @@ mod tests {
         let draining = Arc::new(AtomicBool::new(false));
         let state = MetricsState {
             mode: "single",
+            consistency: "strong",
             draining,
             started_at: Instant::now(),
             grpc_cmds_count: Arc::new(RelaxedCounter::new(0)),
@@ -6091,7 +6244,13 @@ mod tests {
         assert!(send_raw_http(addr, b"GET /v1/topology HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.contains("\"placement_epoch\":1"));
 
         // Admin routes: status, shard, transfer-leader (409 in single), reload-tls, drain -> readyz 503
-        assert!(send_raw_http(addr, b"GET /v1/admin/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.contains("\"mode\":\"single\""));
+        let status_resp =
+            send_raw_http(addr, b"GET /v1/admin/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(status_resp.contains("\"mode\":\"single\""), "{status_resp}");
+        assert!(
+            status_resp.contains("\"consistency\":\"strong\""),
+            "{status_resp}"
+        );
         assert!(send_raw_http(addr, b"GET /v1/admin/shard?shard_id=0 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.contains("\"shard_id\":0"));
         assert!(send_raw_http(addr, post("/v1/admin/transfer-leader", r#"{"shard_id":0,"target_node_id":2}"#).as_bytes()).await.starts_with("HTTP/1.1 409 Conflict\r\n"));
         assert!(send_raw_http(addr, post("/v1/admin/reload-tls", "{}").as_bytes()).await.contains("\"ok\":true"));
@@ -6100,6 +6259,176 @@ mod tests {
 
         handle.shutdown().await;
         store.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn consistency_cli_resolution_and_fail_closed_validation() {
+        let parse = |args: &[&str]| -> Result<ResolvedConsistency, String> {
+            let matches = Opt::command()
+                .try_get_matches_from(args)
+                .map_err(|e| e.to_string())?;
+            let opt = Opt::from_arg_matches(&matches).map_err(|e| e.to_string())?;
+            resolve_consistency_from_matches(&opt, &matches)
+        };
+
+        // Defaults stay strong across single, actor, raft, placement.
+        assert_eq!(
+            parse(&["homekv"]).unwrap(),
+            ResolvedConsistency {
+                label: "strong",
+                actor_write: ActorWriteConsistencyArg::Linearizable,
+                actor_read: ActorReadConsistencyArg::Linearizable,
+            }
+        );
+        assert_eq!(
+            parse(&["homekv", "--cluster_mode", "actor"]).unwrap(),
+            ResolvedConsistency {
+                label: "strong",
+                actor_write: ActorWriteConsistencyArg::Linearizable,
+                actor_read: ActorReadConsistencyArg::Linearizable,
+            }
+        );
+        assert_eq!(
+            parse(&["homekv", "--cluster_mode", "raft"]).unwrap().label,
+            "strong"
+        );
+        assert_eq!(
+            parse(&["homekv", "--placement"]).unwrap().label,
+            "strong"
+        );
+        assert_eq!(
+            parse(&["homekv", "--cluster_mode", "raft", "--consistency", "strong"])
+                .unwrap()
+                .label,
+            "strong"
+        );
+        assert_eq!(
+            parse(&["homekv", "--cluster_mode", "single", "--consistency", "strong"])
+                .unwrap()
+                .label,
+            "strong"
+        );
+
+        // --consistency eventual maps to One + LocalOne in actor mode.
+        assert_eq!(
+            parse(&["homekv", "--cluster_mode", "actor", "--consistency", "eventual"]).unwrap(),
+            ResolvedConsistency {
+                label: "eventual",
+                actor_write: ActorWriteConsistencyArg::One,
+                actor_read: ActorReadConsistencyArg::LocalOne,
+            }
+        );
+        // Compatible explicit flags are accepted.
+        assert_eq!(
+            parse(&[
+                "homekv",
+                "--cluster_mode",
+                "actor",
+                "--consistency",
+                "eventual",
+                "--actor_write_consistency",
+                "one",
+                "--actor_read_consistency",
+                "local-one",
+            ])
+            .unwrap()
+            .label,
+            "eventual"
+        );
+        assert_eq!(
+            parse(&[
+                "homekv",
+                "--cluster_mode",
+                "actor",
+                "--consistency",
+                "strong",
+                "--actor_write_consistency",
+                "linearizable",
+                "--actor_read_consistency",
+                "linearizable",
+            ])
+            .unwrap()
+            .label,
+            "strong"
+        );
+
+        // Omitting --consistency with custom actor flags reports "tunable" (or "eventual" for One+LocalOne).
+        assert_eq!(
+            parse(&[
+                "homekv",
+                "--cluster_mode",
+                "actor",
+                "--actor_write_consistency",
+                "quorum",
+                "--actor_read_consistency",
+                "local-one",
+            ])
+            .unwrap()
+            .label,
+            "tunable"
+        );
+        assert_eq!(
+            parse(&[
+                "homekv",
+                "--cluster_mode",
+                "actor",
+                "--actor_write_consistency",
+                "one",
+                "--actor_read_consistency",
+                "local-one",
+            ])
+            .unwrap()
+            .label,
+            "eventual"
+        );
+
+        // Fail-closed rejections: raft, placement, single + eventual.
+        assert!(parse(&["homekv", "--cluster_mode", "raft", "--consistency", "eventual"]).is_err());
+        assert!(parse(&["homekv", "--placement", "--consistency", "eventual"]).is_err());
+        assert!(parse(&["homekv", "--cluster_mode", "single", "--consistency", "eventual"]).is_err());
+        assert!(parse(&["homekv", "--consistency", "eventual"]).is_err());
+
+        // Fail-closed conflicts with explicit --actor_write_consistency / --actor_read_consistency.
+        assert!(parse(&[
+            "homekv",
+            "--cluster_mode",
+            "actor",
+            "--consistency",
+            "eventual",
+            "--actor_write_consistency",
+            "linearizable",
+        ])
+        .is_err());
+        assert!(parse(&[
+            "homekv",
+            "--cluster_mode",
+            "actor",
+            "--consistency",
+            "eventual",
+            "--actor_read_consistency",
+            "quorum",
+        ])
+        .is_err());
+        assert!(parse(&[
+            "homekv",
+            "--cluster_mode",
+            "actor",
+            "--consistency",
+            "strong",
+            "--actor_write_consistency",
+            "one",
+        ])
+        .is_err());
+        assert!(parse(&[
+            "homekv",
+            "--cluster_mode",
+            "actor",
+            "--consistency",
+            "strong",
+            "--actor_read_consistency",
+            "local-one",
+        ])
+        .is_err());
     }
 
     #[tokio::test]
