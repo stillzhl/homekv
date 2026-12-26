@@ -11,6 +11,7 @@ service HomeKvService {
     rpc Delete(DeleteRequest) returns (DeleteResponse);
     rpc Exists(ExistsRequest) returns (ExistsResponse);
     rpc Type(TypeRequest) returns (TypeResponse);
+    rpc Scan(ScanRequest) returns (ScanResponse);
 
     // Int64 Counters
     rpc IncrBy(IncrByRequest) returns (IncrByResponse);
@@ -768,4 +769,27 @@ message AdminReloadTlsResponse {
     uint32 total = 3;
     uint32 failures = 4;
     repeated string details = 5;
+}
+
+message ScanRequest {
+    bytes start_key = 1;
+    optional bytes end_key = 2;
+    optional bytes prefix = 3;
+    uint32 limit = 4;
+    bool include_values = 5;
+    optional uint32 shard_id = 6;
+}
+
+message ScanEntry {
+    bytes key = 1;
+    ValueType value_type = 2;
+    uint64 version = 3;
+    optional bytes value = 4;
+}
+
+message ScanResponse {
+    repeated ScanEntry entries = 1;
+    optional bytes next_start_key = 2;
+    DataError error = 3;
+    RouteRedirect redirect = 4;
 }

@@ -169,6 +169,42 @@ impl<R: RouteHintProvider> ShardRequestHandler<R> {
                     None => HandlerResponseV2::empty(Status::ClosedOrUnavailable),
                 };
             }
+            RequestPayloadV2::ShardScan(query) => {
+                let limits = crate::data_plane::CodecLimitsV2::default();
+                if crate::data_plane::validate_shard_scan_query(request.token, &query, limits)
+                    .is_err()
+                {
+                    return HandlerResponseV2::empty(Status::MalformedRequest);
+                }
+                if let Some(judge) = &self.route_judge {
+                    match judge.resolve_shard(request.shard_id).await {
+                        RouteDecision::Local { .. } => {}
+                        RouteDecision::Redirect(redirect) => {
+                            return HandlerResponseV2::redirect(redirect);
+                        }
+                        RouteDecision::Unavailable => {
+                            return HandlerResponseV2::empty(Status::ClosedOrUnavailable);
+                        }
+                    }
+                } else if self.route_hints.disposition(request.shard_id)
+                    == RouteDisposition::AdvisoryNotOwner
+                {
+                    return HandlerResponseV2::empty(Status::StaleRouteOrNotOwner);
+                }
+                let now_ms = self.clock.now_ms();
+                return match self
+                    .store
+                    .try_scan_shard_at(request.shard_id, now_ms, query, limits)
+                    .await
+                {
+                    Ok(Ok(page)) => HandlerResponseV2::ok_shard_scan(page),
+                    Ok(Err(crate::data_plane::CodecError::ValueTooLarge { .. })) => {
+                        HandlerResponseV2::empty(Status::InternalError)
+                    }
+                    Ok(Err(_)) => HandlerResponseV2::empty(Status::MalformedRequest),
+                    Err(error) => HandlerResponseV2::empty(status_for_engine_error(&error)),
+                };
+            }
             RequestPayloadV2::Data(op) => op,
         };
 
@@ -204,12 +240,15 @@ impl<R: RouteHintProvider> ShardRequestHandler<R> {
 
     fn try_execute_v2_fast(&self, request: RequestV2) -> Result<HandlerResponseV2, RequestV2> {
         if self.route_judge.is_some()
-            || matches!(request.payload, RequestPayloadV2::TopologyQuery { .. })
+            || matches!(
+                request.payload,
+                RequestPayloadV2::TopologyQuery { .. } | RequestPayloadV2::ShardScan(_)
+            )
         {
             return Err(request);
         }
         let RequestPayloadV2::Data(op) = request.payload else {
-            unreachable!("topology query handled above");
+            return Err(request);
         };
 
         // Recompute shard identity from the key before consulting any routing

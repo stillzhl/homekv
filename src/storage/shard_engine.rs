@@ -228,6 +228,14 @@ enum Request {
         rng: SeededRng,
         reply: oneshot::Sender<ShardEngineResult<(Vec<Vec<u8>>, SeededRng)>>,
     },
+    ScanShardAt {
+        as_of_ts_ms: u64,
+        query: crate::data_plane::ShardScanQuery,
+        limits: crate::data_plane::CodecLimitsV2,
+        reply: oneshot::Sender<
+            ShardEngineResult<Result<crate::data_plane::ShardScanPage, crate::data_plane::CodecError>>,
+        >,
+    },
     Metrics {
         reply: oneshot::Sender<ShardEngineResult<OwnerMetrics>>,
     },
@@ -954,6 +962,59 @@ impl ShardEngine {
         Ok(keys)
     }
 
+    pub async fn scan_shard_at(
+        &self,
+        as_of_ts_ms: u64,
+        query: crate::data_plane::ShardScanQuery,
+        limits: crate::data_plane::CodecLimitsV2,
+    ) -> ShardEngineResult<Result<crate::data_plane::ShardScanPage, crate::data_plane::CodecError>>
+    {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let _admission = self.admission.read().await;
+            self.ensure_open()?;
+            self.tx
+                .send(Request::ScanShardAt {
+                    as_of_ts_ms,
+                    query,
+                    limits,
+                    reply: reply_tx,
+                })
+                .await
+                .map_err(|_| ShardEngineError::Closed)?;
+        }
+        reply_rx
+            .await
+            .map_err(|_| ShardEngineError::OwnerStopped)?
+    }
+
+    pub async fn try_scan_shard_at(
+        &self,
+        as_of_ts_ms: u64,
+        query: crate::data_plane::ShardScanQuery,
+        limits: crate::data_plane::CodecLimitsV2,
+    ) -> ShardEngineResult<Result<crate::data_plane::ShardScanPage, crate::data_plane::CodecError>>
+    {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let _admission = self.admission.read().await;
+            self.ensure_open()?;
+            match self.tx.try_send(Request::ScanShardAt {
+                as_of_ts_ms,
+                query,
+                limits,
+                reply: reply_tx,
+            }) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => return Err(ShardEngineError::QueueFull),
+                Err(mpsc::error::TrySendError::Closed(_)) => return Err(ShardEngineError::Closed),
+            }
+        }
+        reply_rx
+            .await
+            .map_err(|_| ShardEngineError::OwnerStopped)?
+    }
+
     pub async fn metrics(&self) -> ShardEngineResult<ShardMetrics> {
         let (reply_tx, reply_rx) = oneshot::channel();
         {
@@ -1127,6 +1188,20 @@ async fn owner_loop(mut rx: mpsc::Receiver<Request>, shared: Arc<AlignedShardSta
                     .lock_state()
                     .collect_expired(as_of_ts_ms, max_batch, &mut rng);
                 let _ = reply.send(Ok((keys, rng)));
+            }
+            Request::ScanShardAt {
+                as_of_ts_ms,
+                query,
+                limits,
+                reply,
+            } => {
+                let page = crate::data_plane::scan_shard_data_at(
+                    &shared.lock_state().data,
+                    as_of_ts_ms,
+                    &query,
+                    limits,
+                );
+                let _ = reply.send(Ok(page));
             }
             Request::Metrics { reply } => {
                 let metrics = shared.lock_state().metrics();

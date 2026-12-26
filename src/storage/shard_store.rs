@@ -234,6 +234,32 @@ impl ShardStore {
             .await
     }
 
+    pub async fn scan_shard_at(
+        &self,
+        shard_id: u16,
+        as_of_ts_ms: u64,
+        query: crate::data_plane::ShardScanQuery,
+        limits: crate::data_plane::CodecLimitsV2,
+    ) -> ShardEngineResult<Result<crate::data_plane::ShardScanPage, crate::data_plane::CodecError>>
+    {
+        self.declared_shard(shard_id)?
+            .scan_shard_at(as_of_ts_ms, query, limits)
+            .await
+    }
+
+    pub async fn try_scan_shard_at(
+        &self,
+        shard_id: u16,
+        as_of_ts_ms: u64,
+        query: crate::data_plane::ShardScanQuery,
+        limits: crate::data_plane::CodecLimitsV2,
+    ) -> ShardEngineResult<Result<crate::data_plane::ShardScanPage, crate::data_plane::CodecError>>
+    {
+        self.declared_shard(shard_id)?
+            .try_scan_shard_at(as_of_ts_ms, query, limits)
+            .await
+    }
+
     pub async fn try_get_on_shard(
         &self,
         shard_id: u16,

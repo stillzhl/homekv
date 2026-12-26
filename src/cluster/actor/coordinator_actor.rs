@@ -1288,6 +1288,22 @@ impl EventualMemoryShard {
         guard.data.read_at(ts_ms, op)
     }
 
+    /// Execute a range scan merging `fast_bytes` and `data.entries` with TTL filtering.
+    pub fn scan_range(
+        &self,
+        clock: &dyn Clock,
+        query: &crate::data_plane::ShardScanQuery,
+        limits: crate::data_plane::CodecLimitsV2,
+    ) -> Result<crate::data_plane::ShardScanPage, crate::data_plane::CodecError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let ts_ms = clock.now_ms().max(guard.data.logical_clock_ms);
+        let fast_iter = guard
+            .fast_bytes
+            .iter()
+            .map(|(k, (_, ver, val))| (k.clone(), *ver, val.clone()));
+        crate::data_plane::scan_fast_bytes_and_data_at(fast_iter, &guard.data, ts_ms, query, limits)
+    }
+
     /// Execute any mutating [`DataCommand`] synchronously under an exclusive write lock,
     /// minting a monotonic [`ReplicaStamp`] and returning an encoded replication delta
     /// (with the lock already released before the caller enqueues into
@@ -2896,6 +2912,67 @@ impl Actor for ClusterNodeActor {
                         key,
                         as_of_ts_ms,
                         op,
+                        siblings,
+                        replication: self.cfg.replication,
+                        reply_to,
+                    },
+                });
+            }
+
+            Incoming::Message(ClusterWireMessage::PrimaryShardScanAndLease {
+                shard_id,
+                epoch,
+                as_of_ts_ms,
+                request_frame,
+                reply_to,
+            }) => {
+                if shard_id >= LOGICAL_SHARD_COUNT {
+                    reply_to.reply(crate::cluster::actor::messages::PrimaryShardScanReplyWire {
+                        shard_id,
+                        ok: false,
+                        timed_out: false,
+                        response_frame: Vec::new(),
+                    });
+                    return Ok(Control::Continue(state));
+                }
+                let limits = crate::data_plane::CodecLimitsV2::default();
+                let query = match crate::data_plane::decode_request_v2(&request_frame, limits) {
+                    Ok(req) if req.shard_id == shard_id && req.token.is_none() => {
+                        match req.payload {
+                            crate::data_plane::RequestPayloadV2::ShardScan(q) => q,
+                            _ => {
+                                reply_to.reply(
+                                    crate::cluster::actor::messages::PrimaryShardScanReplyWire {
+                                        shard_id,
+                                        ok: false,
+                                        timed_out: false,
+                                        response_frame: Vec::new(),
+                                    },
+                                );
+                                return Ok(Control::Continue(state));
+                            }
+                        }
+                    }
+                    _ => {
+                        reply_to.reply(
+                            crate::cluster::actor::messages::PrimaryShardScanReplyWire {
+                                shard_id,
+                                ok: false,
+                                timed_out: false,
+                                response_frame: Vec::new(),
+                            },
+                        );
+                        return Ok(Control::Continue(state));
+                    }
+                };
+                let siblings = self.sibling_replicas(&state, shard_id);
+                state.host.tell(HostEnvelope {
+                    key: shard_id,
+                    message: ShardReplicaCommand::HandlePrimaryShardScan {
+                        epoch,
+                        as_of_ts_ms,
+                        query,
+                        limits,
                         siblings,
                         replication: self.cfg.replication,
                         reply_to,

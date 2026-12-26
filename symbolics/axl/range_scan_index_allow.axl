@@ -1,0 +1,1067 @@
+;;; HomeKV Spec 0019 (Ordered Range Scanning & Unified Ordered Shard Index Benchmark, ADR 0004)
+;;; Stage 1: Bootstrap meta-harness expecting :defer (exit 3).
+;;; Supplies zero :observation-recorded events and one quarantined :claim-asserted
+;;; self-claim. All 6 :required-observations remain missing, so evaluate exits 3
+;;; (:defer) and `axiom next` reports T1-ordered-index-candidates ready.
+
+(defmacro defrange-scan-index-harness [pid events]
+  (let [mk-dup-rule (fn [prefix pred to-pred arity idx]
+                      (let [make-row (fn [v]
+                                       (into [pred :?id]
+                                             (vec (for [i (range 1 arity)]
+                                                    (if (= i idx) v :?_)))))]
+                        {:id (keyword (str prefix "-dup-c" idx))
+                         :head [to-pred :duplicate-conflicting-id :?id]
+                         :body [(make-row :?a)
+                                (make-row :?b)
+                                [:not= :?a :?b]]}))
+        dup-sl (vec (for [i (range 1 11)]
+                      (mk-dup-rule "sl" :seqlock-check
+                                   :seqlock-partial-batch-visibility 11 i)))
+        dup-so (vec (for [i (range 1 14)]
+                      (mk-dup-rule "so" :scan-order-check
+                                   :expired-or-out-of-order-scan-entry 14 i)))
+        dup-as (vec (for [i (range 1 13)]
+                      (mk-dup-rule "as" :actor-scan-check
+                                   :dirty-linearizable-shard-scan-anomaly 13 i)))
+        dup-wr (vec (for [i (range 1 17)]
+                      (mk-dup-rule "wr" :wire-rbac-check
+                                   :unbounded-or-tokenized-scan-frame-accepted 17 i)))
+        dup-ma (vec (for [i (range 1 9)]
+                      (mk-dup-rule "ma" :mem-acct-check
+                                   :memory-accounting-drift 9 i)))
+        dup-cb (vec (for [i (range 1 17)]
+                      (mk-dup-rule "cb" :compat-check
+                                   :broken-repo-compat-boundary 17 i)))
+        all-dups (into (into (into (into (into dup-sl dup-so) dup-as) dup-wr) dup-ma) dup-cb)
+        base-rules
+        (quote [
+;;; Predicate Positional Column Schemas (0-based):
+;;; :seqlock-check (11):
+;;;   [0]pred [1]id [2]kind [3]cand [4]seq-even? [5]seq-match? [6]batch-sz
+;;;   args (11): [1]id [2]kind [3]cand [4]seq-even? [5]seq-match? [6]batch-sz
+;;;              [7]vis [8]accepted? [9]quiescent? [10]reclaim-safe? [11]drop-clean?
+;;; :scan-order-check (14 args):
+;;;   id kind asc? in-range? expired-cnt limit returned cursor-ok? values-ok?
+;;;   kway-ok? binary-ok? has-more? has-cursor? cursor-bounds-ok?
+;;; :actor-scan-check (13 args):
+;;;   id kind consistency lease-elig? dirty-overlap? inflight-persist
+;;;   lease-valid? fast-served? held? metric-inc? barrier-ok? guard-ok? disposition
+;;; :wire-rbac-check (17 args):
+;;;   id kind req-tag resp-tag status has-token? shard-id limit max-elem
+;;;   key-len max-key role accepted? prealloc-ok? resp-decode-ok? http-ok? resp-gw-ok?
+;;; :mem-acct-check (9 args):
+;;;   id kind cand exp-live act-live exp-ret act-ret underflow? drop-leak?
+;;; :compat-check (17 args):
+;;;   id kind client-imp-ok? raft-dp-imp-ok? dm-diff cargo-pkgs parking-lot
+;;;   metrics-ok? roadmap-cnt probes-cnt z3-cnt stdio-cnt anchors-ok?
+;;;   raft-rs-imp-ok? bench-cnt vopr-cnt pinned-sha1-ok?
+
+          ;; --- 1. Derived expected catalogs (gated on observation headers for K3 non-vacuity) ---
+          {:id :req-sl-bt-put
+           :head [:expected-sl-item "sl-btree-put" :btree-single-put]
+           :body [[:rs/seqlock-batch :?_]]}
+          {:id :req-sl-bt-batch
+           :head [:expected-sl-item "sl-btree-batch" :btree-atomic-batch]
+           :body [[:rs/seqlock-batch :?_]]}
+          {:id :req-sl-put
+           :head [:expected-sl-item "sl-sl-put" :skiplist-single-put]
+           :body [[:rs/seqlock-batch :?_]]}
+          {:id :req-sl-batch
+           :head [:expected-sl-item "sl-sl-batch" :skiplist-atomic-batch]
+           :body [[:rs/seqlock-batch :?_]]}
+          {:id :req-sl-readers
+           :head [:expected-sl-item "sl-sl-readers" :skiplist-concurrent-readers]
+           :body [[:rs/seqlock-batch :?_]]}
+          {:id :req-sl-torn-retry
+           :head [:expected-sl-item "sl-sl-torn-retry" :skiplist-torn-retry]
+           :body [[:rs/seqlock-batch :?_]]}
+          {:id :req-sl-epoch-hold
+           :head [:expected-sl-item "sl-sl-epoch-hold" :skiplist-epoch-hold]
+           :body [[:rs/seqlock-batch :?_]]}
+          {:id :req-sl-epoch-reclaim
+           :head [:expected-sl-item "sl-sl-epoch-reclaim" :skiplist-epoch-reclaim]
+           :body [[:rs/seqlock-batch :?_]]}
+          {:id :req-sl-drop
+           :head [:expected-sl-item "sl-sl-drop" :skiplist-drop-cleanup]
+           :body [[:rs/seqlock-batch :?_]]}
+          {:id :req-sl-id
+           :head [:expected-sl-item-id :?eid]
+           :body [[:expected-sl-item :?eid :?_]]}
+
+          {:id :req-so-single
+           :head [:expected-so-item "so-single-asc" :single-shard-asc]
+           :body [[:rs/scan-ordering :?_]]}
+          {:id :req-so-prefix-ff
+           :head [:expected-so-item "so-prefix-ff" :prefix-ff-boundary]
+           :body [[:rs/scan-ordering :?_]]}
+          {:id :req-so-ttl
+           :head [:expected-so-item "so-ttl-filter" :ttl-expired-filtered]
+           :body [[:rs/scan-ordering :?_]]}
+          {:id :req-so-cursor
+           :head [:expected-so-item "so-cursor-next" :cursor-resume-no-dup]
+           :body [[:rs/scan-ordering :?_]]}
+          {:id :req-so-keys
+           :head [:expected-so-item "so-keys-only" :keys-only-no-values]
+           :body [[:rs/scan-ordering :?_]]}
+          {:id :req-so-kway
+           :head [:expected-so-item "so-kway" :cross-shard-kway-merge]
+           :body [[:rs/scan-ordering :?_]]}
+          {:id :req-so-resp
+           :head [:expected-so-item "so-resp-scan" :resp-scan-cursor]
+           :body [[:rs/scan-ordering :?_]]}
+          {:id :req-so-http
+           :head [:expected-so-item "so-http-b64" :http-binary-b64]
+           :body [[:rs/scan-ordering :?_]]}
+          {:id :req-so-empty
+           :head [:expected-so-item "so-empty-inv" :empty-inverted-range]
+           :body [[:rs/scan-ordering :?_]]}
+          {:id :req-so-id
+           :head [:expected-so-item-id :?eid]
+           :body [[:expected-so-item :?eid :?_]]}
+
+          {:id :req-as-0rtt
+           :head [:expected-as-item "as-strong-0rtt" :actor-strong-0rtt-lease]
+           :body [[:rs/actor-scan-consistency :?_]]}
+          {:id :req-as-hold
+           :head [:expected-as-item "as-strong-hold" :actor-strong-dirty-range-hold]
+           :body [[:rs/actor-scan-consistency :?_]]}
+          {:id :req-as-disjoint
+           :head [:expected-as-item "as-strong-disjoint" :actor-strong-disjoint-dirty-primary]
+           :body [[:rs/actor-scan-consistency :?_]]}
+          {:id :req-as-exp
+           :head [:expected-as-item "as-strong-exp" :actor-strong-expired-lease-fallback]
+           :body [[:rs/actor-scan-consistency :?_]]}
+          {:id :req-as-persist
+           :head [:expected-as-item "as-strong-persist" :actor-strong-inflight-persist-fallback]
+           :body [[:rs/actor-scan-consistency :?_]]}
+          {:id :req-as-local
+           :head [:expected-as-item "as-local-one" :actor-local-one-eventual]
+           :body [[:rs/actor-scan-consistency :?_]]}
+          {:id :req-as-quorum
+           :head [:expected-as-item "as-quorum-fb" :actor-quorum-primary-fallback]
+           :body [[:rs/actor-scan-consistency :?_]]}
+          {:id :req-as-raft
+           :head [:expected-as-item "as-raft-ri" :raft-linearizable-read-index]
+           :body [[:rs/actor-scan-consistency :?_]]}
+          {:id :req-as-id
+           :head [:expected-as-item-id :?eid]
+           :body [[:expected-as-item :?eid :?_]]}
+
+          {:id :req-wr-valid
+           :head [:expected-wr-item "wr-valid-frame" :valid-scan-frame]
+           :body [[:rs/wire-and-rbac-bounds :?_]]}
+          {:id :req-wr-token
+           :head [:expected-wr-item "wr-rej-token" :reject-token]
+           :body [[:rs/wire-and-rbac-bounds :?_]]}
+          {:id :req-wr-shard
+           :head [:expected-wr-item "wr-rej-shard" :reject-bad-shard]
+           :body [[:rs/wire-and-rbac-bounds :?_]]}
+          {:id :req-wr-zero
+           :head [:expected-wr-item "wr-rej-zero" :reject-zero-limit]
+           :body [[:rs/wire-and-rbac-bounds :?_]]}
+          {:id :req-wr-over-lim
+           :head [:expected-wr-item "wr-rej-over-lim" :reject-over-limit]
+           :body [[:rs/wire-and-rbac-bounds :?_]]}
+          {:id :req-wr-over-key
+           :head [:expected-wr-item "wr-rej-over-key" :reject-over-key]
+           :body [[:rs/wire-and-rbac-bounds :?_]]}
+          {:id :req-wr-status
+           :head [:expected-wr-item "wr-rej-status" :reject-bad-status-pair]
+           :body [[:rs/wire-and-rbac-bounds :?_]]}
+          {:id :req-wr-ro
+           :head [:expected-wr-item "wr-rbac-ro" :rbac-allow-readonly]
+           :body [[:rs/wire-and-rbac-bounds :?_]]}
+          {:id :req-wr-rw
+           :head [:expected-wr-item "wr-rbac-rw" :rbac-allow-readwrite]
+           :body [[:rs/wire-and-rbac-bounds :?_]]}
+          {:id :req-wr-adm
+           :head [:expected-wr-item "wr-rbac-adm" :rbac-allow-admin]
+           :body [[:rs/wire-and-rbac-bounds :?_]]}
+          {:id :req-wr-unauth
+           :head [:expected-wr-item "wr-rbac-unauth" :rbac-deny-unauth]
+           :body [[:rs/wire-and-rbac-bounds :?_]]}
+          {:id :req-wr-inv
+           :head [:expected-wr-item "wr-rbac-inv" :rbac-deny-invalid]
+           :body [[:rs/wire-and-rbac-bounds :?_]]}
+          {:id :req-wr-v2
+           :head [:expected-wr-item "wr-v2-404" :http-v2-stays-404]
+           :body [[:rs/wire-and-rbac-bounds :?_]]}
+          {:id :req-wr-resp-mal
+           :head [:expected-wr-item "wr-rej-resp" :reject-resp-malformed]
+           :body [[:rs/wire-and-rbac-bounds :?_]]}
+          {:id :req-wr-http-bad
+           :head [:expected-wr-item "wr-rej-http" :reject-http-405-and-conflict]
+           :body [[:rs/wire-and-rbac-bounds :?_]]}
+          {:id :req-wr-rgw-bad
+           :head [:expected-wr-item "wr-rej-rgw" :reject-resp-gw-malformed]
+           :body [[:rs/wire-and-rbac-bounds :?_]]}
+          {:id :req-wr-id
+           :head [:expected-wr-item-id :?eid]
+           :body [[:expected-wr-item :?eid :?_]]}
+
+          {:id :req-ma-bt-ins
+           :head [:expected-ma-item "ma-bt-ins" :btree-insert]
+           :body [[:rs/memory-accounting :?_]]}
+          {:id :req-ma-bt-grow
+           :head [:expected-ma-item "ma-bt-grow" :btree-replace-grow]
+           :body [[:rs/memory-accounting :?_]]}
+          {:id :req-ma-bt-shrink
+           :head [:expected-ma-item "ma-bt-shrink" :btree-replace-shrink]
+           :body [[:rs/memory-accounting :?_]]}
+          {:id :req-ma-bt-del
+           :head [:expected-ma-item "ma-bt-del" :btree-delete]
+           :body [[:rs/memory-accounting :?_]]}
+          {:id :req-ma-sl-ins
+           :head [:expected-ma-item "ma-sl-ins" :skiplist-insert]
+           :body [[:rs/memory-accounting :?_]]}
+          {:id :req-ma-sl-grow
+           :head [:expected-ma-item "ma-sl-grow" :skiplist-replace-grow]
+           :body [[:rs/memory-accounting :?_]]}
+          {:id :req-ma-sl-shrink
+           :head [:expected-ma-item "ma-sl-shrink" :skiplist-replace-shrink]
+           :body [[:rs/memory-accounting :?_]]}
+          {:id :req-ma-sl-retire
+           :head [:expected-ma-item "ma-sl-retire" :skiplist-delete-retire-held]
+           :body [[:rs/memory-accounting :?_]]}
+          {:id :req-ma-sl-reclaim
+           :head [:expected-ma-item "ma-sl-reclaim" :skiplist-quiescent-reclaim]
+           :body [[:rs/memory-accounting :?_]]}
+          {:id :req-ma-sl-drop
+           :head [:expected-ma-item "ma-sl-drop" :skiplist-drop-zero]
+           :body [[:rs/memory-accounting :?_]]}
+          {:id :req-ma-id
+           :head [:expected-ma-item-id :?eid]
+           :body [[:expected-ma-item :?eid :?_]]}
+
+          {:id :req-cb-imports
+           :head [:expected-cb-item "cb-imports" :client-and-raft-imports]
+           :body [[:rs/compat-boundary :?_]]}
+          {:id :req-cb-dm
+           :head [:expected-cb-item "cb-dm-deps" :data-model-and-deps]
+           :body [[:rs/compat-boundary :?_]]}
+          {:id :req-cb-metrics
+           :head [:expected-cb-item "cb-metrics-rm" :metrics-and-roadmap]
+           :body [[:rs/compat-boundary :?_]]}
+          {:id :req-cb-probes
+           :head [:expected-cb-item "cb-probes-z3" :probes-z3-and-anchors]
+           :body [[:rs/compat-boundary :?_]]}
+          {:id :req-cb-stdio
+           :head [:expected-cb-item "cb-stdio" :gateway-stdio-hygiene]
+           :body [[:rs/compat-boundary :?_]]}
+          {:id :req-cb-id
+           :head [:expected-cb-item-id :?eid]
+           :body [[:expected-cb-item :?eid :?_]]}
+
+          ;; --- 2. Subject sets derived from observed facts ---
+          {:id :subj-sl
+           :head [:sl-subject :?id]
+           :body [[:seqlock-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :subj-so
+           :head [:so-subject :?id]
+           :body [[:scan-order-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :subj-as
+           :head [:as-subject :?id]
+           :body [[:actor-scan-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :subj-wr
+           :head [:wr-subject :?id]
+           :body [[:wire-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :subj-ma
+           :head [:ma-subject :?id]
+           :body [[:mem-acct-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :subj-cb
+           :head [:cb-subject :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+
+          ;; --- 3. Positive item-ok rules (stratum 1, no negation) ---
+          {:id :ok-sl-bt-put
+           :head [:sl-item-ok :btree-single-put]
+           :body [[:seqlock-check :?_ :btree-single-put :btree-seqlock true true 1 1 true true true true]]}
+          {:id :ok-sl-bt-batch
+           :head [:sl-item-ok :btree-atomic-batch]
+           :body [[:seqlock-check :?_ :btree-atomic-batch :btree-seqlock true true :?bs :?bs true true true true]
+                  [:> :?bs 1]]}
+          {:id :ok-sl-put
+           :head [:sl-item-ok :skiplist-single-put]
+           :body [[:seqlock-check :?_ :skiplist-single-put :skiplist-seqlock true true 1 1 true true true true]]}
+          {:id :ok-sl-batch
+           :head [:sl-item-ok :skiplist-atomic-batch]
+           :body [[:seqlock-check :?_ :skiplist-atomic-batch :skiplist-seqlock true true :?bs :?bs true true true true]
+                  [:> :?bs 1]]}
+          {:id :ok-sl-readers
+           :head [:sl-item-ok :skiplist-concurrent-readers]
+           :body [[:seqlock-check :?_ :skiplist-concurrent-readers :skiplist-seqlock true true :?bs :?bs true true true true]
+                  [:>= :?bs 1]]}
+          {:id :ok-sl-torn-retry
+           :head [:sl-item-ok :skiplist-torn-retry]
+           :body [[:seqlock-check :?_ :skiplist-torn-retry :skiplist-seqlock true false :?bs :?vis false true true true]
+                  [:> :?bs 1]
+                  [:>= :?vis 0]
+                  [:< :?vis :?bs]]}
+          {:id :ok-sl-epoch-hold
+           :head [:sl-item-ok :skiplist-epoch-hold]
+           :body [[:seqlock-check :?_ :skiplist-epoch-hold :skiplist-seqlock true true 1 1 true false true true]]}
+          {:id :ok-sl-epoch-reclaim
+           :head [:sl-item-ok :skiplist-epoch-reclaim]
+           :body [[:seqlock-check :?_ :skiplist-epoch-reclaim :skiplist-seqlock true true 1 1 true true true true]]}
+          {:id :ok-sl-drop
+           :head [:sl-item-ok :skiplist-drop-cleanup]
+           :body [[:seqlock-check :?_ :skiplist-drop-cleanup :skiplist-seqlock true true 1 1 true true true true]]}
+
+          {:id :ok-so-no-more
+           :head [:so-item-ok :?kind]
+           :body [[:scan-order-check :?_ :?kind true true 0 :?lim :?ret true true true true false false true]
+                  [:in :?kind #{:single-shard-asc :prefix-ff-boundary :ttl-expired-filtered
+                                :keys-only-no-values :http-binary-b64}]
+                  [:> :?lim 0]
+                  [:>= :?ret 0]
+                  [:<= :?ret :?lim]]}
+          {:id :ok-so-empty
+           :head [:so-item-ok :empty-inverted-range]
+           :body [[:scan-order-check :?_ :empty-inverted-range true true 0 :?lim 0 true true true true false false true]
+                  [:> :?lim 0]]}
+          {:id :ok-so-more
+           :head [:so-item-ok :?kind]
+           :body [[:scan-order-check :?_ :?kind true true 0 :?lim :?lim true true true true true true true]
+                  [:in :?kind #{:cursor-resume-no-dup :cross-shard-kway-merge :resp-scan-cursor}]
+                  [:> :?lim 0]]}
+
+          {:id :ok-as-0rtt
+           :head [:as-item-ok :actor-strong-0rtt-lease]
+           :body [[:actor-scan-check :?_ :actor-strong-0rtt-lease :linearizable true false 0 true true false true false true :fast-0rtt]]}
+          {:id :ok-as-hold
+           :head [:as-item-ok :actor-strong-dirty-range-hold]
+           :body [[:actor-scan-check :?_ :actor-strong-dirty-range-hold :linearizable true true 0 true false true false false true :primary-held-then-clean]]}
+          {:id :ok-as-disjoint
+           :head [:as-item-ok :actor-strong-disjoint-dirty-primary]
+           :body [[:actor-scan-check :?_ :actor-strong-disjoint-dirty-primary :linearizable true false 0 true false false false false true :primary-clean]]}
+          {:id :ok-as-exp
+           :head [:as-item-ok :actor-strong-expired-lease-fallback]
+           :body [[:actor-scan-check :?_ :actor-strong-expired-lease-fallback :linearizable true false 0 false false false false false true :primary-clean]]}
+          {:id :ok-as-persist
+           :head [:as-item-ok :actor-strong-inflight-persist-fallback]
+           :body [[:actor-scan-check :?_ :actor-strong-inflight-persist-fallback :linearizable true false :?ip true false false false false true :primary-clean]
+                  [:> :?ip 0]]}
+          {:id :ok-as-quorum
+           :head [:as-item-ok :actor-quorum-primary-fallback]
+           :body [[:actor-scan-check :?_ :actor-quorum-primary-fallback :quorum false false 0 false false false false false true :primary-clean]]}
+          {:id :ok-as-local
+           :head [:as-item-ok :actor-local-one-eventual]
+           :body [[:actor-scan-check :?_ :actor-local-one-eventual :local-one false true 0 false true false false false true :local-one-fast]]}
+          {:id :ok-as-raft
+           :head [:as-item-ok :raft-linearizable-read-index]
+           :body [[:actor-scan-check :?_ :raft-linearizable-read-index :linearizable false false 0 false false false false true true :raft-linearizable]]}
+
+          {:id :ok-wr-valid
+           :head [:wr-item-ok :valid-scan-frame]
+           :body [[:wire-rbac-check :?_ :valid-scan-frame 3 5 :ok false :?sid :?lim :?me :?kl :?mk :readonly true true true true true]
+                  [:>= :?sid 0] [:<= :?sid 1023]
+                  [:> :?lim 0] [:<= :?lim :?me]
+                  [:>= :?kl 0] [:<= :?kl :?mk]]}
+          {:id :ok-wr-token
+           :head [:wr-item-ok :reject-token]
+           :body [[:wire-rbac-check :?_ :reject-token 3 0 :malformed true :?sid :?lim :?me :?kl :?mk :readonly false true true true true]
+                  [:>= :?sid 0] [:<= :?sid 1023] [:> :?lim 0] [:<= :?lim :?me] [:<= :?kl :?mk]]}
+          {:id :ok-wr-shard
+           :head [:wr-item-ok :reject-bad-shard]
+           :body [[:wire-rbac-check :?_ :reject-bad-shard 3 0 :malformed false :?sid :?lim :?me :?kl :?mk :readonly false true true true true]
+                  [:> :?sid 1023] [:> :?lim 0] [:<= :?lim :?me] [:<= :?kl :?mk]]}
+          {:id :ok-wr-zero
+           :head [:wr-item-ok :reject-zero-limit]
+           :body [[:wire-rbac-check :?_ :reject-zero-limit 3 0 :malformed false :?sid 0 :?me :?kl :?mk :readonly false true true true true]
+                  [:>= :?sid 0] [:<= :?sid 1023] [:<= :?kl :?mk]]}
+          {:id :ok-wr-over-lim
+           :head [:wr-item-ok :reject-over-limit]
+           :body [[:wire-rbac-check :?_ :reject-over-limit 3 0 :malformed false :?sid :?lim :?me :?kl :?mk :readonly false true true true true]
+                  [:>= :?sid 0] [:<= :?sid 1023] [:> :?lim :?me] [:<= :?kl :?mk]]}
+          {:id :ok-wr-over-key
+           :head [:wr-item-ok :reject-over-key]
+           :body [[:wire-rbac-check :?_ :reject-over-key 3 0 :malformed false :?sid :?lim :?me :?kl :?mk :readonly false true true true true]
+                  [:>= :?sid 0] [:<= :?sid 1023] [:> :?lim 0] [:<= :?lim :?me] [:> :?kl :?mk]]}
+          {:id :ok-wr-status
+           :head [:wr-item-ok :reject-bad-status-pair]
+           :body [[:wire-rbac-check :?_ :reject-bad-status-pair 3 5 :?st false :?sid :?lim :?me :?kl :?mk :readonly false true true true true]
+                  [:not= :?st :ok] [:>= :?sid 0] [:<= :?sid 1023] [:> :?lim 0] [:<= :?lim :?me] [:<= :?kl :?mk]]}
+          {:id :ok-wr-rbac-allow
+           :head [:wr-item-ok :?kind]
+           :body [[:wire-rbac-check :?_ :?kind 3 5 :ok false :?sid :?lim :?me :?kl :?mk :?role true true true true true]
+                  [:in :?kind #{:rbac-allow-readonly :rbac-allow-readwrite :rbac-allow-admin}]
+                  [:in :?role #{:readonly :readwrite :admin}]
+                  [:>= :?sid 0] [:<= :?sid 1023] [:> :?lim 0] [:<= :?lim :?me] [:<= :?kl :?mk]]}
+          {:id :ok-wr-rbac-unauth
+           :head [:wr-item-ok :rbac-deny-unauth]
+           :body [[:wire-rbac-check :?_ :rbac-deny-unauth 3 0 :unauthorized false :?sid :?lim :?me :?kl :?mk :unauth false true true true true]
+                  [:>= :?sid 0] [:<= :?sid 1023] [:> :?lim 0] [:<= :?lim :?me] [:<= :?kl :?mk]]}
+          {:id :ok-wr-rbac-inv
+           :head [:wr-item-ok :rbac-deny-invalid]
+           :body [[:wire-rbac-check :?_ :rbac-deny-invalid 3 0 :forbidden false :?sid :?lim :?me :?kl :?mk :invalid false true true true true]
+                  [:>= :?sid 0] [:<= :?sid 1023] [:> :?lim 0] [:<= :?lim :?me] [:<= :?kl :?mk]]}
+          {:id :ok-wr-v2
+           :head [:wr-item-ok :http-v2-stays-404]
+           :body [[:wire-rbac-check :?_ :http-v2-stays-404 3 0 :not-found false :?sid :?lim :?me :?kl :?mk :v2-path false true true true true]
+                  [:>= :?sid 0] [:<= :?sid 1023] [:> :?lim 0] [:<= :?lim :?me] [:<= :?kl :?mk]]}
+          {:id :ok-wr-resp-mal
+           :head [:wr-item-ok :reject-resp-malformed]
+           :body [[:wire-rbac-check :?_ :reject-resp-malformed 3 5 :malformed false :?sid :?lim :?me :?kl :?mk :readonly false true false true true]
+                  [:>= :?sid 0] [:<= :?sid 1023] [:> :?lim 0] [:<= :?lim :?me] [:<= :?kl :?mk]]}
+          {:id :ok-wr-http-bad
+           :head [:wr-item-ok :reject-http-405-and-conflict]
+           :body [[:wire-rbac-check :?_ :reject-http-405-and-conflict 3 0 :malformed false :?sid :?lim :?me :?kl :?mk :readonly false true true false true]
+                  [:>= :?sid 0] [:<= :?sid 1023] [:> :?lim 0] [:<= :?lim :?me] [:<= :?kl :?mk]]}
+          {:id :ok-wr-rgw-bad
+           :head [:wr-item-ok :reject-resp-gw-malformed]
+           :body [[:wire-rbac-check :?_ :reject-resp-gw-malformed 3 0 :malformed false :?sid :?lim :?me :?kl :?mk :readonly false true true true false]
+                  [:>= :?sid 0] [:<= :?sid 1023] [:> :?lim 0] [:<= :?lim :?me] [:<= :?kl :?mk]]}
+
+          {:id :ok-ma-btree
+           :head [:ma-item-ok :?kind]
+           :body [[:mem-acct-check :?_ :?kind :btree-seqlock :?el :?el 0 0 false false]
+                  [:in :?kind #{:btree-insert :btree-replace-grow :btree-replace-shrink :btree-delete}]
+                  [:>= :?el 0]]}
+          {:id :ok-ma-skiplist
+           :head [:ma-item-ok :?kind]
+           :body [[:mem-acct-check :?_ :?kind :skiplist-seqlock :?el :?el :?er :?er false false]
+                  [:in :?kind #{:skiplist-insert :skiplist-replace-grow :skiplist-replace-shrink
+                                :skiplist-delete-retire-held :skiplist-quiescent-reclaim :skiplist-drop-zero}]
+                  [:>= :?el 0] [:>= :?er 0]]}
+
+          {:id :ok-cb-item
+           :head [:cb-item-ok :?kind]
+           :body [[:compat-check :?_ :?kind true true 0 330 0 true 6 :?pr 72 0 true true 14 6 true]
+                  [:in :?kind #{:client-and-raft-imports :data-model-and-deps :metrics-and-roadmap
+                                :probes-z3-and-anchors :gateway-stdio-hygiene}]
+                  [:>= :?pr 26]]}
+
+          ;; --- 4. Violation Predicate 1: seqlock-partial-batch-visibility ---
+          {:id :sl-v-kind
+           :head [:seqlock-partial-batch-visibility :unknown-kind :?id]
+           :body [[:seqlock-check :?id :?k :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?k #{:btree-single-put :btree-atomic-batch
+                                   :skiplist-single-put :skiplist-atomic-batch
+                                   :skiplist-concurrent-readers :skiplist-torn-retry
+                                   :skiplist-epoch-hold :skiplist-epoch-reclaim
+                                   :skiplist-drop-cleanup}]]]}
+          {:id :sl-v-cand
+           :head [:seqlock-partial-batch-visibility :unknown-candidate :?id]
+           :body [[:seqlock-check :?id :?_ :?c :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?c #{:btree-seqlock :skiplist-seqlock}]]]}
+          {:id :sl-v-odd-accept
+           :head [:seqlock-partial-batch-visibility :accepted-odd-writer-seq :?id]
+           :body [[:seqlock-check :?id :?_ :?_ false :?_ :?_ :?_ true :?_ :?_ :?_]]}
+          {:id :sl-v-torn-accept
+           :head [:seqlock-partial-batch-visibility :accepted-mismatched-seqlock :?id]
+           :body [[:seqlock-check :?id :?_ :?_ :?_ false :?_ :?_ true :?_ :?_ :?_]]}
+          {:id :sl-v-partial-batch
+           :head [:seqlock-partial-batch-visibility :observed-partial-atomic-batch :?id]
+           :body [[:seqlock-check :?id :?_ :?_ :?_ :?_ :?bs :?vis true :?_ :?_ :?_]
+                  [:> :?vis 0] [:> :?bs :?vis]]}
+          {:id :sl-v-reject-clean
+           :head [:seqlock-partial-batch-visibility :rejected-clean-even-snapshot :?id]
+           :body [[:seqlock-check :?id :?_ :?_ true true :?bs :?bs false :?_ :?_ :?_]]}
+          {:id :sl-v-early-reclaim
+           :head [:seqlock-partial-batch-visibility :reclaimed-node-while-reader-pinned :?id]
+           :body [[:seqlock-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_]]}
+          {:id :sl-v-drop-leak
+           :head [:seqlock-partial-batch-visibility :drop-leaked-nodes :?id]
+           :body [[:seqlock-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false]]}
+          {:id :sl-v-missing
+           :head [:seqlock-partial-batch-visibility :missing-item :?eid]
+           :body [[:expected-sl-item :?eid :?it]
+                  [:not [:sl-item-ok :?it]]]}
+
+          ;; --- 5. Violation Predicate 2: expired-or-out-of-order-scan-entry ---
+          {:id :so-v-kind
+           :head [:expired-or-out-of-order-scan-entry :unknown-kind :?id]
+           :body [[:scan-order-check :?id :?k :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?k #{:single-shard-asc :prefix-ff-boundary :ttl-expired-filtered
+                                   :cursor-resume-no-dup :keys-only-no-values
+                                   :cross-shard-kway-merge :resp-scan-cursor :http-binary-b64
+                                   :empty-inverted-range}]]]}
+          {:id :so-v-order
+           :head [:expired-or-out-of-order-scan-entry :non-ascending-key-order :?id]
+           :body [[:scan-order-check :?id :?_ false :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :so-v-bounds
+           :head [:expired-or-out-of-order-scan-entry :entry-outside-effective-range :?id]
+           :body [[:scan-order-check :?id :?_ :?_ false :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :so-v-expired
+           :head [:expired-or-out-of-order-scan-entry :ttl-expired-entry-returned :?id]
+           :body [[:scan-order-check :?id :?_ :?_ :?_ :?exp :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:> :?exp 0]]}
+          {:id :so-v-bad-limit
+           :head [:expired-or-out-of-order-scan-entry :non-positive-limit :?id]
+           :body [[:scan-order-check :?id :?_ :?_ :?_ :?_ :?lim :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:<= :?lim 0]]}
+          {:id :so-v-over-limit
+           :head [:expired-or-out-of-order-scan-entry :returned-exceeds-limit :?id]
+           :body [[:scan-order-check :?id :?_ :?_ :?_ :?_ :?lim :?ret :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:> :?ret :?lim]]}
+          {:id :so-v-cursor
+           :head [:expired-or-out-of-order-scan-entry :invalid-resume-cursor :?id]
+           :body [[:scan-order-check :?id :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :so-v-values
+           :head [:expired-or-out-of-order-scan-entry :include-values-flag-violated :?id]
+           :body [[:scan-order-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?_]]}
+          {:id :so-v-kway
+           :head [:expired-or-out-of-order-scan-entry :broken-cross-shard-kway-merge :?id]
+           :body [[:scan-order-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_]]}
+          {:id :so-v-binary
+           :head [:expired-or-out-of-order-scan-entry :utf8-coercion-corrupted-bytes :?id]
+           :body [[:scan-order-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_]]}
+          {:id :so-v-missing-cursor
+           :head [:expired-or-out-of-order-scan-entry :missing-cursor-when-more-exist :?id]
+           :body [[:scan-order-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ true false :?_]]}
+          {:id :so-v-spurious-cursor
+           :head [:expired-or-out-of-order-scan-entry :spurious-cursor-at-end :?id]
+           :body [[:scan-order-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false true :?_]]}
+          {:id :so-v-cursor-bounds
+           :head [:expired-or-out-of-order-scan-entry :next-start-key-violates-inclusivity-or-max-key :?id]
+           :body [[:scan-order-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false]]}
+          {:id :so-v-empty-nonempty
+           :head [:expired-or-out-of-order-scan-entry :empty-range-returned-entries :?id]
+           :body [[:scan-order-check :?id :empty-inverted-range :?_ :?_ :?_ :?_ :?ret :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:> :?ret 0]]}
+          {:id :so-v-missing
+           :head [:expired-or-out-of-order-scan-entry :missing-item :?eid]
+           :body [[:expected-so-item :?eid :?it]
+                  [:not [:so-item-ok :?it]]]}
+
+          ;; --- 6. Violation Predicate 3: dirty-linearizable-shard-scan-anomaly ---
+          {:id :as-v-kind
+           :head [:dirty-linearizable-shard-scan-anomaly :unknown-kind :?id]
+           :body [[:actor-scan-check :?id :?k :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?k #{:actor-strong-0rtt-lease :actor-strong-dirty-range-hold
+                                   :actor-strong-disjoint-dirty-primary
+                                   :actor-strong-expired-lease-fallback
+                                   :actor-strong-inflight-persist-fallback
+                                   :actor-quorum-primary-fallback
+                                   :actor-local-one-eventual
+                                   :raft-linearizable-read-index}]]]}
+          {:id :as-v-fast-dirty
+           :head [:dirty-linearizable-shard-scan-anomaly :fast-path-served-dirty-shard :?id]
+           :body [[:actor-scan-check :?id :?_ :linearizable :?_ true :?_ :?_ true :?_ :?_ :?_ :?_ :?_]]}
+          {:id :as-v-fast-inelig
+           :head [:dirty-linearizable-shard-scan-anomaly :fast-path-without-eligible-lease :?id]
+           :body [[:actor-scan-check :?id :?_ :linearizable false :?_ :?_ :?_ true :?_ :?_ :?_ :?_ :?_]]}
+          {:id :as-v-fast-expired
+           :head [:dirty-linearizable-shard-scan-anomaly :fast-path-after-lease-expiry :?id]
+           :body [[:actor-scan-check :?id :?_ :linearizable :?_ :?_ :?_ false true :?_ :?_ :?_ :?_ :?_]]}
+          {:id :as-v-fast-persist
+           :head [:dirty-linearizable-shard-scan-anomaly :fast-path-during-inflight-persist :?id]
+           :body [[:actor-scan-check :?id :?_ :linearizable :?_ :?_ :?ip :?_ true :?_ :?_ :?_ :?_ :?_]
+                  [:> :?ip 0]]}
+          {:id :as-v-unheld-dirty
+           :head [:dirty-linearizable-shard-scan-anomaly :dirty-range-not-held-on-primary :?id]
+           :body [[:actor-scan-check :?id :?_ :linearizable :?_ true :?_ :?_ :?_ false :?_ :?_ :?_ :?disp]
+                  [:not= :?disp :fail-closed-timeout]]}
+          {:id :as-v-metric-local
+           :head [:dirty-linearizable-shard-scan-anomaly :lease-metric-incremented-on-non-0rtt-lease :?id]
+           :body [[:actor-scan-check :?id :?_ :?cons :?_ :?_ :?_ :?_ :?fs :?_ true :?_ :?_ :?_]
+                  [:or [:in :?cons #{:local-one :quorum :local-quorum}]
+                       [:= :?fs false]]]}
+          {:id :as-v-guard
+           :head [:dirty-linearizable-shard-scan-anomaly :scope-or-local-one-snapshot-guard-violated :?id]
+           :body [[:actor-scan-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_]]}
+          {:id :as-v-raft-barrier
+           :head [:dirty-linearizable-shard-scan-anomaly :raft-scan-missing-read-index :?id]
+           :body [[:actor-scan-check :?id :raft-linearizable-read-index :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_]]}
+          {:id :as-v-bad-disp
+           :head [:dirty-linearizable-shard-scan-anomaly :anomalous-scan-disposition :?id]
+           :body [[:actor-scan-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?disp]
+                  [:in :?disp #{:dirty-served :stale-accepted :metric-miscounted}]]}
+          {:id :as-v-missing
+           :head [:dirty-linearizable-shard-scan-anomaly :missing-item :?eid]
+           :body [[:expected-as-item :?eid :?it]
+                  [:not [:as-item-ok :?it]]]}
+
+          ;; --- 7. Violation Predicate 4: unbounded-or-tokenized-scan-frame-accepted ---
+          {:id :wr-v-kind
+           :head [:unbounded-or-tokenized-scan-frame-accepted :unknown-kind :?id]
+           :body [[:wire-rbac-check :?id :?k :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?k #{:valid-scan-frame :reject-token :reject-bad-shard
+                                   :reject-zero-limit :reject-over-limit :reject-over-key
+                                   :reject-bad-status-pair :rbac-allow-readonly
+                                   :rbac-allow-readwrite :rbac-allow-admin
+                                   :rbac-deny-unauth :rbac-deny-invalid :http-v2-stays-404
+                                   :reject-resp-malformed :reject-http-405-and-conflict
+                                   :reject-resp-gw-malformed}]]]}
+          {:id :wr-v-req-tag
+           :head [:unbounded-or-tokenized-scan-frame-accepted :invalid-request-tag :?id]
+           :body [[:wire-rbac-check :?id :?_ :?rt :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not= :?rt 3]]}
+          {:id :wr-v-resp-pair
+           :head [:unbounded-or-tokenized-scan-frame-accepted :scan-payload-paired-with-non-ok-status :?id]
+           :body [[:wire-rbac-check :?id :?_ :?_ 5 :?st :?_ :?_ :?_ :?_ :?_ :?_ :?_ true :?_ :?_ :?_ :?_]
+                  [:not= :?st :ok]]}
+          {:id :wr-v-token
+           :head [:unbounded-or-tokenized-scan-frame-accepted :tokenized-scan-accepted :?id]
+           :body [[:wire-rbac-check :?id :?_ :?_ :?_ :?_ true :?_ :?_ :?_ :?_ :?_ :?_ true :?_ :?_ :?_ :?_]]}
+          {:id :wr-v-shard
+           :head [:unbounded-or-tokenized-scan-frame-accepted :out-of-range-shard-id-accepted :?id]
+           :body [[:wire-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?sid :?_ :?_ :?_ :?_ :?_ true :?_ :?_ :?_ :?_]
+                  [:> :?sid 1023]]}
+          {:id :wr-v-zero-lim
+           :head [:unbounded-or-tokenized-scan-frame-accepted :zero-limit-scan-accepted :?id]
+           :body [[:wire-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?_ 0 :?_ :?_ :?_ :?_ true :?_ :?_ :?_ :?_]]}
+          {:id :wr-v-over-lim
+           :head [:unbounded-or-tokenized-scan-frame-accepted :oversized-limit-scan-accepted :?id]
+           :body [[:wire-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?lim :?me :?_ :?_ :?_ true :?_ :?_ :?_ :?_]
+                  [:> :?lim :?me]]}
+          {:id :wr-v-over-key
+           :head [:unbounded-or-tokenized-scan-frame-accepted :oversized-key-or-prefix-accepted :?id]
+           :body [[:wire-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?kl :?mk :?_ true :?_ :?_ :?_ :?_]
+                  [:> :?kl :?mk]]}
+          {:id :wr-v-rbac
+           :head [:unbounded-or-tokenized-scan-frame-accepted :unauthorized-or-v2-scan-accepted :?id]
+           :body [[:wire-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?role true :?_ :?_ :?_ :?_]
+                  [:in :?role #{:unauth :invalid :v2-path}]]}
+          {:id :wr-v-prealloc
+           :head [:unbounded-or-tokenized-scan-frame-accepted :prealloc-oom-guard-missing :?id]
+           :body [[:wire-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_]]}
+          {:id :wr-v-resp-decode
+           :head [:unbounded-or-tokenized-scan-frame-accepted :malformed-response-frame-accepted :?id]
+           :body [[:wire-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ true :?_ false :?_ :?_]]}
+          {:id :wr-v-http-bad
+           :head [:unbounded-or-tokenized-scan-frame-accepted :invalid-http-method-or-b64-accepted :?id]
+           :body [[:wire-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ true :?_ :?_ false :?_]]}
+          {:id :wr-v-rgw-bad
+           :head [:unbounded-or-tokenized-scan-frame-accepted :malformed-resp-cursor-or-arg-accepted :?id]
+           :body [[:wire-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ true :?_ :?_ :?_ false]]}
+          {:id :wr-v-valid-rejected
+           :head [:unbounded-or-tokenized-scan-frame-accepted :valid-authorized-scan-rejected :?id]
+           :body [[:wire-rbac-check :?id :?k :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?_ :?role false :?_ :?_ :?_ :?_]
+                  [:in :?k #{:valid-scan-frame :rbac-allow-readonly :rbac-allow-readwrite :rbac-allow-admin}]
+                  [:in :?role #{:readonly :readwrite :admin}]]}
+          {:id :wr-v-missing
+           :head [:unbounded-or-tokenized-scan-frame-accepted :missing-item :?eid]
+           :body [[:expected-wr-item :?eid :?it]
+                  [:not [:wr-item-ok :?it]]]}
+
+          ;; --- 8. Violation Predicate 5: memory-accounting-drift ---
+          {:id :ma-v-kind
+           :head [:memory-accounting-drift :unknown-kind :?id]
+           :body [[:mem-acct-check :?id :?k :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?k #{:btree-insert :btree-replace-grow :btree-replace-shrink
+                                   :btree-delete :skiplist-insert :skiplist-replace-grow
+                                   :skiplist-replace-shrink :skiplist-delete-retire-held
+                                   :skiplist-quiescent-reclaim :skiplist-drop-zero}]]]}
+          {:id :ma-v-cand
+           :head [:memory-accounting-drift :unknown-candidate :?id]
+           :body [[:mem-acct-check :?id :?_ :?c :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?c #{:btree-seqlock :skiplist-seqlock}]]]}
+          {:id :ma-v-live
+           :head [:memory-accounting-drift :live-logical-bytes-mismatch :?id]
+           :body [[:mem-acct-check :?id :?_ :?_ :?el :?al :?_ :?_ :?_ :?_]
+                  [:not= :?el :?al]]}
+          {:id :ma-v-retired
+           :head [:memory-accounting-drift :retired-bytes-mismatch :?id]
+           :body [[:mem-acct-check :?id :?_ :?_ :?_ :?_ :?er :?ar :?_ :?_]
+                  [:not= :?er :?ar]]}
+          {:id :ma-v-underflow
+           :head [:memory-accounting-drift :byte-counter-underflow :?id]
+           :body [[:mem-acct-check :?id :?_ :?_ :?_ :?_ :?_ :?_ true :?_]]}
+          {:id :ma-v-drop-leak
+           :head [:memory-accounting-drift :non-zero-bytes-after-drop :?id]
+           :body [[:mem-acct-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ true]]}
+          {:id :ma-v-neg-live
+           :head [:memory-accounting-drift :negative-live-bytes :?id]
+           :body [[:mem-acct-check :?id :?_ :?_ :?_ :?al :?_ :?_ :?_ :?_]
+                  [:< :?al 0]]}
+          {:id :ma-v-neg-ret
+           :head [:memory-accounting-drift :negative-retired-bytes :?id]
+           :body [[:mem-acct-check :?id :?_ :?_ :?_ :?_ :?_ :?ar :?_ :?_]
+                  [:< :?ar 0]]}
+          {:id :ma-v-missing
+           :head [:memory-accounting-drift :missing-item :?eid]
+           :body [[:expected-ma-item :?eid :?it]
+                  [:not [:ma-item-ok :?it]]]}
+
+          ;; --- 9. Violation Predicate 6: broken-repo-compat-boundary ---
+          {:id :cb-v-kind
+           :head [:broken-repo-compat-boundary :unknown-kind :?id]
+           :body [[:compat-check :?id :?k :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?k #{:client-and-raft-imports :data-model-and-deps :metrics-and-roadmap
+                                   :probes-z3-and-anchors :gateway-stdio-hygiene}]]]}
+          {:id :cb-v-client-imp
+           :head [:broken-repo-compat-boundary :client-import-set-drifted :?id]
+           :body [[:compat-check :?id :?_ false :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :cb-v-raft-imp
+           :head [:broken-repo-compat-boundary :raft-data-plane-import-set-drifted :?id]
+           :body [[:compat-check :?id :?_ :?_ false :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :cb-v-dm
+           :head [:broken-repo-compat-boundary :data-model-modified :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?diff :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not= :?diff 0]]}
+          {:id :cb-v-lock
+           :head [:broken-repo-compat-boundary :cargo-lock-package-count-drifted :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?pkgs :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not= :?pkgs 330]]}
+          {:id :cb-v-pl
+           :head [:broken-repo-compat-boundary :parking-lot-introduced :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?pl :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:> :?pl 0]]}
+          {:id :cb-v-metrics
+           :head [:broken-repo-compat-boundary :metrics-cardinality-drifted :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :cb-v-roadmap
+           :head [:broken-repo-compat-boundary :roadmap-verified-count-drifted :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?rm :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not= :?rm 6]]}
+          {:id :cb-v-probes
+           :head [:broken-repo-compat-boundary :existing-probes-regressed :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?pr :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:< :?pr 26]]}
+          {:id :cb-v-z3
+           :head [:broken-repo-compat-boundary :z3-formal-suite-regressed :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?z3 :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not= :?z3 72]]}
+          {:id :cb-v-stdio
+           :head [:broken-repo-compat-boundary :gateway-println-or-eprintln-added :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?st :?_ :?_ :?_ :?_ :?_]
+                  [:> :?st 0]]}
+          {:id :cb-v-anchors
+           :head [:broken-repo-compat-boundary :tunable-consistency-anchors-broken :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_]]}
+          {:id :cb-v-raft-rs-imp
+           :head [:broken-repo-compat-boundary :raft-rs-import-set-drifted :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_]]}
+          {:id :cb-v-bench-cnt
+           :head [:broken-repo-compat-boundary :benchmark-results-count-drifted :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?bc :?_ :?_]
+                  [:not= :?bc 14]]}
+          {:id :cb-v-vopr-cnt
+           :head [:broken-repo-compat-boundary :vopr-mutations-count-drifted :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?vc :?_]
+                  [:not= :?vc 6]]}
+          {:id :cb-v-sha1
+           :head [:broken-repo-compat-boundary :pinned-requirements-sha1-drifted :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false]]}
+          {:id :cb-v-missing
+           :head [:broken-repo-compat-boundary :missing-item :?eid]
+           :body [[:expected-cb-item :?eid :?it]
+                  [:not [:cb-item-ok :?it]]]}
+
+          ;; --- 10. Overall Horn goal (only derivable from real observations, never :claim-asserted) ---
+          {:id :goal-rs-complete
+           :head [:range-scan-index-verification-complete :?spec]
+           :body [[:rs/seqlock-batch :?spec]
+                  [:rs/scan-ordering :?spec]
+                  [:rs/actor-scan-consistency :?spec]
+                  [:rs/wire-and-rbac-bounds :?spec]
+                  [:rs/memory-accounting :?spec]
+                  [:rs/compat-boundary :?spec]
+                  [:sl-item-ok :btree-single-put]
+                  [:sl-item-ok :btree-atomic-batch]
+                  [:sl-item-ok :skiplist-single-put]
+                  [:sl-item-ok :skiplist-atomic-batch]
+                  [:sl-item-ok :skiplist-concurrent-readers]
+                  [:sl-item-ok :skiplist-torn-retry]
+                  [:sl-item-ok :skiplist-epoch-hold]
+                  [:sl-item-ok :skiplist-epoch-reclaim]
+                  [:sl-item-ok :skiplist-drop-cleanup]
+                  [:so-item-ok :single-shard-asc]
+                  [:so-item-ok :prefix-ff-boundary]
+                  [:so-item-ok :ttl-expired-filtered]
+                  [:so-item-ok :cursor-resume-no-dup]
+                  [:so-item-ok :keys-only-no-values]
+                  [:so-item-ok :cross-shard-kway-merge]
+                  [:so-item-ok :resp-scan-cursor]
+                  [:so-item-ok :http-binary-b64]
+                  [:so-item-ok :empty-inverted-range]
+                  [:as-item-ok :actor-strong-0rtt-lease]
+                  [:as-item-ok :actor-strong-dirty-range-hold]
+                  [:as-item-ok :actor-strong-disjoint-dirty-primary]
+                  [:as-item-ok :actor-strong-expired-lease-fallback]
+                  [:as-item-ok :actor-strong-inflight-persist-fallback]
+                  [:as-item-ok :actor-quorum-primary-fallback]
+                  [:as-item-ok :actor-local-one-eventual]
+                  [:as-item-ok :raft-linearizable-read-index]
+                  [:wr-item-ok :valid-scan-frame]
+                  [:wr-item-ok :reject-token]
+                  [:wr-item-ok :reject-bad-shard]
+                  [:wr-item-ok :reject-zero-limit]
+                  [:wr-item-ok :reject-over-limit]
+                  [:wr-item-ok :reject-over-key]
+                  [:wr-item-ok :reject-bad-status-pair]
+                  [:wr-item-ok :rbac-allow-readonly]
+                  [:wr-item-ok :rbac-allow-readwrite]
+                  [:wr-item-ok :rbac-allow-admin]
+                  [:wr-item-ok :rbac-deny-unauth]
+                  [:wr-item-ok :rbac-deny-invalid]
+                  [:wr-item-ok :http-v2-stays-404]
+                  [:wr-item-ok :reject-resp-malformed]
+                  [:wr-item-ok :reject-http-405-and-conflict]
+                  [:wr-item-ok :reject-resp-gw-malformed]
+                  [:ma-item-ok :btree-insert]
+                  [:ma-item-ok :btree-replace-grow]
+                  [:ma-item-ok :btree-replace-shrink]
+                  [:ma-item-ok :btree-delete]
+                  [:ma-item-ok :skiplist-insert]
+                  [:ma-item-ok :skiplist-replace-grow]
+                  [:ma-item-ok :skiplist-replace-shrink]
+                  [:ma-item-ok :skiplist-delete-retire-held]
+                  [:ma-item-ok :skiplist-quiescent-reclaim]
+                  [:ma-item-ok :skiplist-drop-zero]
+                  [:cb-item-ok :client-and-raft-imports]
+                  [:cb-item-ok :data-model-and-deps]
+                  [:cb-item-ok :metrics-and-roadmap]
+                  [:cb-item-ok :probes-z3-and-anchors]
+                  [:cb-item-ok :gateway-stdio-hygiene]]}])
+        all-rules (into base-rules all-dups)
+        all-invs
+        (quote [
+          {:id :ordered-index-batch-atomic
+           :severity :deny
+           :expr [:and
+             [:forall [:?id :sl-subject]
+               [:not [:seqlock-partial-batch-visibility :?_ :?id]]]
+             [:forall [:?eid :expected-sl-item-id]
+               [:not [:seqlock-partial-batch-visibility :missing-item :?eid]]]]}
+          {:id :scan-entries-live-and-ordered
+           :severity :deny
+           :expr [:and
+             [:forall [:?id :so-subject]
+               [:not [:expired-or-out-of-order-scan-entry :?_ :?id]]]
+             [:forall [:?eid :expected-so-item-id]
+               [:not [:expired-or-out-of-order-scan-entry :missing-item :?eid]]]]}
+          {:id :actor-and-raft-scan-linearizable
+           :severity :deny
+           :expr [:and
+             [:forall [:?id :as-subject]
+               [:not [:dirty-linearizable-shard-scan-anomaly :?_ :?id]]]
+             [:forall [:?eid :expected-as-item-id]
+               [:not [:dirty-linearizable-shard-scan-anomaly :missing-item :?eid]]]]}
+          {:id :scan-wire-and-rbac-bounded
+           :severity :deny
+           :expr [:and
+             [:forall [:?id :wr-subject]
+               [:not [:unbounded-or-tokenized-scan-frame-accepted :?_ :?id]]]
+             [:forall [:?eid :expected-wr-item-id]
+               [:not [:unbounded-or-tokenized-scan-frame-accepted :missing-item :?eid]]]]}
+          {:id :memory-accounting-exact
+           :severity :deny
+           :expr [:and
+             [:forall [:?id :ma-subject]
+               [:not [:memory-accounting-drift :?_ :?id]]]
+             [:forall [:?eid :expected-ma-item-id]
+               [:not [:memory-accounting-drift :missing-item :?eid]]]]}
+          {:id :repo-compat-boundary
+           :severity :deny
+           :expr [:and
+             [:forall [:?id :cb-subject]
+               [:not [:broken-repo-compat-boundary :?_ :?id]]]
+             [:forall [:?eid :expected-cb-item-id]
+               [:not [:broken-repo-compat-boundary :missing-item :?eid]]]]}])]
+    `(defharness ~pid
+       ;; Models the post-approval :accepted target contract for Spec 0019;
+       ;; Spec 0019 docs remain Status: Draft; Opus 5.5 checkbox stays [ ] honestly unchecked (#208).
+       :specs [(defspec "spec-0019-range-scan-and-ordered-index" "r1" :accepted)]
+       :required-observations #{:rs/seqlock-batch
+                                :rs/scan-ordering
+                                :rs/actor-scan-consistency
+                                :rs/wire-and-rbac-bounds
+                                :rs/memory-accounting
+                                :rs/compat-boundary}
+       :obligations
+       (into [(defobligation "ob-range-scan-suite" :test-suite
+                :suite "homekv-range-scan-index"
+                :profile "all-modes-and-gateways")
+              (defobligation "ob-ordered-index-batch-atomic" :trace-invariant
+                :invariant :ordered-index-batch-atomic)
+              (defobligation "ob-scan-entries-live-and-ordered" :trace-invariant
+                :invariant :scan-entries-live-and-ordered)
+              (defobligation "ob-actor-and-raft-scan-linearizable" :trace-invariant
+                :invariant :actor-and-raft-scan-linearizable)
+              (defobligation "ob-scan-wire-and-rbac-bounded" :trace-invariant
+                :invariant :scan-wire-and-rbac-bounded)
+              (defobligation "ob-memory-accounting-exact" :trace-invariant
+                :invariant :memory-accounting-exact)
+              (defobligation "ob-repo-compat-boundary" :trace-invariant
+                :invariant :repo-compat-boundary)
+              (defobligation "ob-range-scan-index-verification-complete" :horn-goal
+                :goal [:range-scan-index-verification-complete "spec-0019"])]
+             (deffault-matrix "fm-rs"
+               {:faults [:dirty-range-in-flight
+                         :expired-lease-and-pinned-reader]
+                :topologies [:single-and-actor-rf3
+                             :raft-rf3-and-gateways]
+                :durations [5000]
+                :suite "homekv-range-scan-index"
+                :profile "range-scan-and-ordered-index-matrix"}))
+       :rules (quote ~all-rules)
+       :invariants (quote ~all-invs)
+       :tasks
+       (quote [{:id "T1-ordered-index-candidates"
+                :spec "spec-0019-range-scan-and-ordered-index"
+                :depends-on #{}
+                :scope #{"src/storage/ordered_index.rs"
+                         "src/storage/mod.rs"}
+                :obligations #{"ob-ordered-index-batch-atomic"
+                               "ob-memory-accounting-exact"}}
+               {:id "T2-compact-v2-shard-scan-and-engines"
+                :spec "spec-0019-range-scan-and-ordered-index"
+                :depends-on #{"T1-ordered-index-candidates"}
+                :scope #{"src/data_plane.rs"
+                         "src/security.rs"
+                         "src/data_plane_runtime.rs"
+                         "src/data_plane_adapter.rs"
+                         "src/storage/shard_engine.rs"
+                         "src/storage/shard_store.rs"}
+                :obligations #{"ob-scan-wire-and-rbac-bounded"
+                               "ob-scan-entries-live-and-ordered"}}
+               {:id "T3-cluster-actor-and-raft-scan"
+                :spec "spec-0019-range-scan-and-ordered-index"
+                :depends-on #{"T2-compact-v2-shard-scan-and-engines"}
+                :scope #{"src/cluster/actor/messages.rs"
+                         "src/cluster/actor/shard_actor.rs"
+                         "src/cluster/actor/coordinator_actor.rs"
+                         "src/cluster/actor/node.rs"
+                         "src/raft_data_plane.rs"
+                         "src/client.rs"}
+                :obligations #{"ob-actor-and-raft-scan-linearizable"}}
+               {:id "T4-public-gateways-and-hkvctl-scan"
+                :spec "spec-0019-range-scan-and-ordered-index"
+                :depends-on #{"T3-cluster-actor-and-raft-scan"}
+                :scope #{"api/proto/homekv_service.proto"
+                         "src/bin/homekv.rs"
+                         "src/resp_gateway.rs"
+                         "src/bin/hkvctl.rs"}
+                :obligations #{"ob-scan-wire-and-rbac-bounded"
+                               "fm-rs-0"
+                               "fm-rs-1"
+                               "fm-rs-2"
+                               "fm-rs-3"}}
+               {:id "T5-bench-tests-and-axiom-gate"
+                :spec "spec-0019-range-scan-and-ordered-index"
+                :depends-on #{"T1-ordered-index-candidates"
+                              "T4-public-gateways-and-hkvctl-scan"}
+                :scope #{"src/bin/hkvv1bench.rs"
+                         "docs/adr/0004-crossbeam-storage-concurrency.md"
+                         "tests/"
+                         "symbolics/models/"
+                         "symbolics/probes/"
+                         "symbolics/axl/"
+                         "benchmarks/results/"
+                         "specs/0019-range-scan-and-ordered-index/"}
+                :obligations #{"ob-range-scan-suite"
+                               "ob-repo-compat-boundary"
+                               "ob-range-scan-index-verification-complete"}}])
+       :events ~events)))
+
+(defrange-scan-index-harness "homekv-range-scan-index-allow"
+  [{:id "ev-ob-range-scan-suite"
+    :type :evidence-recorded
+    :payload {:obligation "ob-range-scan-suite"
+              :passed? true
+              :fresh? true
+              :contract-digest :auto}}
+   {:id "ev-obs-sl-ok"
+    :type :observation-recorded
+    :payload {:kind :rs/seqlock-batch
+              :complete? true
+              :facts [[:rs/seqlock-batch "spec-0019"]
+                      [:seqlock-check "sl-btree-put" :btree-single-put :btree-seqlock true true 1 1 true true true true]
+                      [:seqlock-check "sl-btree-batch" :btree-atomic-batch :btree-seqlock true true 4 4 true true true true]
+                      [:seqlock-check "sl-sl-put" :skiplist-single-put :skiplist-seqlock true true 1 1 true true true true]
+                      [:seqlock-check "sl-sl-batch" :skiplist-atomic-batch :skiplist-seqlock true true 8 8 true true true true]
+                      [:seqlock-check "sl-sl-readers" :skiplist-concurrent-readers :skiplist-seqlock true true 4 4 true true true true]
+                      [:seqlock-check "sl-sl-torn-retry" :skiplist-torn-retry :skiplist-seqlock true false 4 2 false true true true]
+                      [:seqlock-check "sl-sl-epoch-hold" :skiplist-epoch-hold :skiplist-seqlock true true 1 1 true false true true]
+                      [:seqlock-check "sl-sl-epoch-reclaim" :skiplist-epoch-reclaim :skiplist-seqlock true true 1 1 true true true true]
+                      [:seqlock-check "sl-sl-drop" :skiplist-drop-cleanup :skiplist-seqlock true true 1 1 true true true true]]}}
+   {:id "ev-obs-so-ok"
+    :type :observation-recorded
+    :payload {:kind :rs/scan-ordering
+              :complete? true
+              :facts [[:rs/scan-ordering "spec-0019"]
+                      [:scan-order-check "so-single-asc" :single-shard-asc true true 0 100 42 true true true true false false true]
+                      [:scan-order-check "so-prefix-ff" :prefix-ff-boundary true true 0 100 3 true true true true false false true]
+                      [:scan-order-check "so-ttl-filter" :ttl-expired-filtered true true 0 100 5 true true true true false false true]
+                      [:scan-order-check "so-cursor-next" :cursor-resume-no-dup true true 0 10 10 true true true true true true true]
+                      [:scan-order-check "so-keys-only" :keys-only-no-values true true 0 100 12 true true true true false false true]
+                      [:scan-order-check "so-kway" :cross-shard-kway-merge true true 0 25 25 true true true true true true true]
+                      [:scan-order-check "so-resp-scan" :resp-scan-cursor true true 0 10 10 true true true true true true true]
+                      [:scan-order-check "so-http-b64" :http-binary-b64 true true 0 50 7 true true true true false false true]
+                      [:scan-order-check "so-empty-inv" :empty-inverted-range true true 0 10 0 true true true true false false true]]}}
+   {:id "ev-obs-as-ok"
+    :type :observation-recorded
+    :payload {:kind :rs/actor-scan-consistency
+              :complete? true
+              :facts [[:rs/actor-scan-consistency "spec-0019"]
+                      [:actor-scan-check "as-strong-0rtt" :actor-strong-0rtt-lease :linearizable true false 0 true true false true false true :fast-0rtt]
+                      [:actor-scan-check "as-strong-hold" :actor-strong-dirty-range-hold :linearizable true true 0 true false true false false true :primary-held-then-clean]
+                      [:actor-scan-check "as-strong-disjoint" :actor-strong-disjoint-dirty-primary :linearizable true false 0 true false false false false true :primary-clean]
+                      [:actor-scan-check "as-strong-exp" :actor-strong-expired-lease-fallback :linearizable true false 0 false false false false false true :primary-clean]
+                      [:actor-scan-check "as-strong-persist" :actor-strong-inflight-persist-fallback :linearizable true false 1 true false false false false true :primary-clean]
+                      [:actor-scan-check "as-quorum-fb" :actor-quorum-primary-fallback :quorum false false 0 false false false false false true :primary-clean]
+                      [:actor-scan-check "as-local-one" :actor-local-one-eventual :local-one false true 0 false true false false false true :local-one-fast]
+                      [:actor-scan-check "as-raft-ri" :raft-linearizable-read-index :linearizable false false 0 false false false false true true :raft-linearizable]]}}
+   {:id "ev-obs-wr-ok"
+    :type :observation-recorded
+    :payload {:kind :rs/wire-and-rbac-bounds
+              :complete? true
+              :facts [[:rs/wire-and-rbac-bounds "spec-0019"]
+                      [:wire-rbac-check "wr-valid-frame" :valid-scan-frame 3 5 :ok false 7 100 10000 32 65536 :readonly true true true true true]
+                      [:wire-rbac-check "wr-rej-token" :reject-token 3 0 :malformed true 7 100 10000 32 65536 :readonly false true true true true]
+                      [:wire-rbac-check "wr-rej-shard" :reject-bad-shard 3 0 :malformed false 1024 100 10000 32 65536 :readonly false true true true true]
+                      [:wire-rbac-check "wr-rej-zero" :reject-zero-limit 3 0 :malformed false 7 0 10000 32 65536 :readonly false true true true true]
+                      [:wire-rbac-check "wr-rej-over-lim" :reject-over-limit 3 0 :malformed false 7 10001 10000 32 65536 :readonly false true true true true]
+                      [:wire-rbac-check "wr-rej-over-key" :reject-over-key 3 0 :malformed false 7 100 10000 65537 65536 :readonly false true true true true]
+                      [:wire-rbac-check "wr-rej-status" :reject-bad-status-pair 3 5 :not-found false 7 100 10000 32 65536 :readonly false true true true true]
+                      [:wire-rbac-check "wr-rbac-ro" :rbac-allow-readonly 3 5 :ok false 7 100 10000 32 65536 :readonly true true true true true]
+                      [:wire-rbac-check "wr-rbac-rw" :rbac-allow-readwrite 3 5 :ok false 7 100 10000 32 65536 :readwrite true true true true true]
+                      [:wire-rbac-check "wr-rbac-adm" :rbac-allow-admin 3 5 :ok false 7 100 10000 32 65536 :admin true true true true true]
+                      [:wire-rbac-check "wr-rbac-unauth" :rbac-deny-unauth 3 0 :unauthorized false 7 100 10000 32 65536 :unauth false true true true true]
+                      [:wire-rbac-check "wr-rbac-inv" :rbac-deny-invalid 3 0 :forbidden false 7 100 10000 32 65536 :invalid false true true true true]
+                      [:wire-rbac-check "wr-v2-404" :http-v2-stays-404 3 0 :not-found false 7 100 10000 32 65536 :v2-path false true true true true]
+                      [:wire-rbac-check "wr-rej-resp" :reject-resp-malformed 3 5 :malformed false 7 100 10000 32 65536 :readonly false true false true true]
+                      [:wire-rbac-check "wr-rej-http" :reject-http-405-and-conflict 3 0 :malformed false 7 100 10000 32 65536 :readonly false true true false true]
+                      [:wire-rbac-check "wr-rej-rgw" :reject-resp-gw-malformed 3 0 :malformed false 7 100 10000 32 65536 :readonly false true true true false]]}}
+   {:id "ev-obs-ma-ok"
+    :type :observation-recorded
+    :payload {:kind :rs/memory-accounting
+              :complete? true
+              :facts [[:rs/memory-accounting "spec-0019"]
+                      [:mem-acct-check "ma-bt-ins" :btree-insert :btree-seqlock 128 128 0 0 false false]
+                      [:mem-acct-check "ma-bt-grow" :btree-replace-grow :btree-seqlock 256 256 0 0 false false]
+                      [:mem-acct-check "ma-bt-shrink" :btree-replace-shrink :btree-seqlock 96 96 0 0 false false]
+                      [:mem-acct-check "ma-bt-del" :btree-delete :btree-seqlock 0 0 0 0 false false]
+                      [:mem-acct-check "ma-sl-ins" :skiplist-insert :skiplist-seqlock 128 128 0 0 false false]
+                      [:mem-acct-check "ma-sl-grow" :skiplist-replace-grow :skiplist-seqlock 256 256 96 96 false false]
+                      [:mem-acct-check "ma-sl-shrink" :skiplist-replace-shrink :skiplist-seqlock 96 96 320 320 false false]
+                      [:mem-acct-check "ma-sl-retire" :skiplist-delete-retire-held :skiplist-seqlock 0 0 96 96 false false]
+                      [:mem-acct-check "ma-sl-reclaim" :skiplist-quiescent-reclaim :skiplist-seqlock 0 0 0 0 false false]
+                      [:mem-acct-check "ma-sl-drop" :skiplist-drop-zero :skiplist-seqlock 0 0 0 0 false false]]}}
+   {:id "ev-obs-cb-ok"
+    :type :observation-recorded
+    :payload {:kind :rs/compat-boundary
+              :complete? true
+              :facts [[:rs/compat-boundary "spec-0019"]
+                      [:compat-check "cb-imports" :client-and-raft-imports true true 0 330 0 true 6 26 72 0 true true 14 6 true]
+                      [:compat-check "cb-dm-deps" :data-model-and-deps true true 0 330 0 true 6 26 72 0 true true 14 6 true]
+                      [:compat-check "cb-metrics-rm" :metrics-and-roadmap true true 0 330 0 true 6 26 72 0 true true 14 6 true]
+                      [:compat-check "cb-probes-z3" :probes-z3-and-anchors true true 0 330 0 true 6 26 72 0 true true 14 6 true]
+                      [:compat-check "cb-stdio" :gateway-stdio-hygiene true true 0 330 0 true 6 26 72 0 true true 14 6 true]]}}
+   {:id "ev-fm-rs-0"
+    :type :evidence-recorded
+    :payload {:obligation "fm-rs-0"
+              :passed? true
+              :fresh? true
+              :contract-digest :auto}}
+   {:id "ev-fm-rs-1"
+    :type :evidence-recorded
+    :payload {:obligation "fm-rs-1"
+              :passed? true
+              :fresh? true
+              :contract-digest :auto}}
+   {:id "ev-fm-rs-2"
+    :type :evidence-recorded
+    :payload {:obligation "fm-rs-2"
+              :passed? true
+              :fresh? true
+              :contract-digest :auto}}
+   {:id "ev-fm-rs-3"
+    :type :evidence-recorded
+    :payload {:obligation "fm-rs-3"
+              :passed? true
+              :fresh? true
+              :contract-digest :auto}}])

@@ -42,12 +42,38 @@ const HIST_TOTAL_BUCKETS: usize = (HIST_MAX_EXP + 1) * HIST_SUB_BUCKETS;
     about = "HomeKV v1.0.0 multi-protocol comparative benchmark harness"
 )]
 struct Cli {
+    /// Optional shortcut suite name (e.g. `ordered-index` for ADR 0004 benchmark).
+    #[arg(long)]
+    suite: Option<String>,
+    #[arg(long, default_value_t = 10_000)]
+    num_keys: usize,
+    #[arg(long, default_value_t = 50_000)]
+    ops_per_thread: usize,
+    #[arg(long, default_value_t = 64)]
+    value_size: usize,
+    #[arg(long, default_value_t = 0x51a7_c0de)]
+    seed: u64,
+    #[arg(long)]
+    output: Option<PathBuf>,
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Run ADR 0004 in-tree ordered shard index microbenchmark matrix
+    OrderedIndex {
+        #[arg(long, default_value_t = 10_000)]
+        num_keys: usize,
+        #[arg(long, default_value_t = 50_000)]
+        ops_per_thread: usize,
+        #[arg(long, default_value_t = 64)]
+        value_size: usize,
+        #[arg(long, default_value_t = 0x51a7_c0de)]
+        seed: u64,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Run single-node comparative matrix (HomeKV Compact v2 + RESP3 vs Redis/Valkey/Memcached)
     SingleSuite {
         #[arg(long, default_value = "benchmarks/configs/v1-single-node.json")]
@@ -4832,10 +4858,56 @@ fn cmd_compare(
     Ok(if failures.is_empty() { 0 } else { 2 })
 }
 
+fn cmd_ordered_index(
+    num_keys: usize,
+    ops_per_thread: usize,
+    value_size: usize,
+    seed: u64,
+    output: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let report = homekv::storage::run_ordered_index_bench(num_keys, ops_per_thread, value_size, seed);
+    let json = serde_json::to_string_pretty(&report)?;
+    if let Some(path) = output {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(&path, &json)?;
+    } else {
+        println!("{json}");
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    match cli.command {
+    if let Some(ref suite) = cli.suite {
+        if suite == "ordered-index" {
+            return cmd_ordered_index(
+                cli.num_keys,
+                cli.ops_per_thread,
+                cli.value_size,
+                cli.seed,
+                cli.output,
+            );
+        }
+        return Err(format!("unknown --suite value: {suite}").into());
+    }
+    let Some(command) = cli.command else {
+        return Err("missing subcommand (or pass --suite ordered-index)".into());
+    };
+    match command {
+        Commands::OrderedIndex {
+            num_keys,
+            ops_per_thread,
+            value_size,
+            seed,
+            output,
+        } => {
+            cmd_ordered_index(num_keys, ops_per_thread, value_size, seed, output)?;
+        }
         Commands::SingleSuite {
             config,
             output,

@@ -355,6 +355,18 @@ pub struct PrimaryReadLeaseReplyWire {
 
 impl Schema for PrimaryReadLeaseReplyWire {}
 
+/// Remotable reply for [`ClusterWireMessage::PrimaryShardScanAndLease`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrimaryShardScanReplyWire {
+    pub shard_id: u16,
+    pub ok: bool,
+    pub timed_out: bool,
+    /// Encoded Compact v2 `ResponseV2` frame containing `ResponsePayloadV2::ShardScan`.
+    pub response_frame: Vec<u8>,
+}
+
+impl Schema for PrimaryShardScanReplyWire {}
+
 /// Single LWW entry (or delete tombstone when `record_bincode` encodes `None`)
 /// carried inside [`ClusterWireMessage::BatchReplicateEntries`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -497,6 +509,16 @@ pub enum ClusterWireMessage {
         as_of_ts_ms: u64,
         command_bincode: Vec<u8>,
         reply_to: ReplyTo<PrimaryReadLeaseReplyWire>,
+    },
+    /// 1-RTT linearizable shard range scan routed to the fenced shard primary
+    /// (holds until any dirty key overlapping `[effective_start .. effective_end)` commits).
+    PrimaryShardScanAndLease {
+        shard_id: u16,
+        epoch: u64,
+        as_of_ts_ms: u64,
+        /// Encoded Compact v2 `RequestV2` frame containing `RequestPayloadV2::ShardScan`.
+        request_frame: Vec<u8>,
+        reply_to: ReplyTo<PrimaryShardScanReplyWire>,
     },
     /// Install or merge a `ShardReplicaSnapshot` pushed during join/handoff.
     InstallShardSnapshot {

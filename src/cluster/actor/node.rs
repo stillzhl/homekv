@@ -890,6 +890,10 @@ impl RequestHandlerV2 for ActorDataPlaneHandler {
                 }
                 HandlerResponseV2::ok_topology(snap)
             }
+            RequestPayloadV2::ShardScan(query) => {
+                self.dispatch_shard_scan(request.shard_id, request.token, query)
+                    .await
+            }
             RequestPayloadV2::Data(op) => {
                 if op.is_read_only() && request.token.is_some() {
                     return HandlerResponseV2::empty(Status::MalformedRequest);
@@ -911,6 +915,198 @@ impl RequestHandlerV2 for ActorDataPlaneHandler {
                     }
                 }
             }
+        }
+    }
+}
+
+impl ActorDataPlaneHandler {
+    async fn dispatch_shard_scan(
+        &self,
+        shard_id: u16,
+        token: Option<IdempotencyToken>,
+        query: crate::data_plane::ShardScanQuery,
+    ) -> HandlerResponseV2 {
+        let limits = CodecLimitsV2::default();
+        if shard_id >= LOGICAL_SHARD_COUNT {
+            return HandlerResponseV2::empty(Status::WrongShard);
+        }
+        if crate::data_plane::validate_shard_scan_query(token, &query, limits).is_err() {
+            return HandlerResponseV2::empty(Status::MalformedRequest);
+        }
+        let dir_opt = self.directory_rx.borrow().clone();
+        let Some(dir) = dir_opt else {
+            return HandlerResponseV2::empty(Status::ClosedOrUnavailable);
+        };
+        let primary_id = dir.placement.primary_replica_for(shard_id);
+        let is_primary = primary_id == Some(self.node_id);
+        let is_local = is_primary || dir.placement.is_replica(shard_id, self.node_id);
+
+        if let Some(ref eventual_shards) = dir.eventual_shards {
+            if !is_local {
+                if let Some(pid) = primary_id {
+                    let endpoint_hint = dir.peers.get(&pid).map(|p| p.info.data_endpoint.clone());
+                    return HandlerResponseV2::redirect(RouteRedirect {
+                        format_version: ROUTE_REDIRECT_FORMAT_VERSION,
+                        route_epoch: dir.placement.epoch(),
+                        leader_hint: Some(pid),
+                        endpoint_hint,
+                    });
+                }
+                return HandlerResponseV2::empty(Status::ClosedOrUnavailable);
+            }
+            dir.metrics
+                .coordinated_reads_total
+                .fetch_add(1, Ordering::Relaxed);
+            return match eventual_shards[shard_id as usize].scan_range(
+                dir.clock.as_ref(),
+                &query,
+                limits,
+            ) {
+                Ok(page) => {
+                    dir.metrics
+                        .quorum_reads_completed
+                        .fetch_add(1, Ordering::Relaxed);
+                    HandlerResponseV2::ok_shard_scan(page)
+                }
+                Err(crate::data_plane::CodecError::ValueTooLarge { .. }) => {
+                    HandlerResponseV2::empty(Status::InternalError)
+                }
+                Err(_) => HandlerResponseV2::empty(Status::MalformedRequest),
+            };
+        }
+
+        match dir.replication.read_consistency {
+            ReadConsistency::Linearizable { lease_scope, .. } => {
+                let primary_same_region = primary_id
+                    .and_then(|pid| dir.peers.get(&pid))
+                    .is_some_and(|p| p.info.location.cloud_region == self.location.cloud_region);
+                let scope_ok = matches!(lease_scope, ReadLeaseScope::AllReplicas)
+                    || is_primary
+                    || primary_same_region;
+                if is_local && scope_ok {
+                    if let Some(res) = dir.read_views[shard_id as usize].try_scan(
+                        dir.placement.epoch(),
+                        dir.clock.as_ref(),
+                        &query,
+                        limits,
+                    ) {
+                        dir.metrics
+                            .coordinated_reads_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        return match res {
+                            Ok(page) => {
+                                // Strictly increment local_lease_reads_total ONLY on 0-RTT Linearizable hit.
+                                dir.metrics
+                                    .local_lease_reads_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                dir.metrics
+                                    .quorum_reads_completed
+                                    .fetch_add(1, Ordering::Relaxed);
+                                HandlerResponseV2::ok_shard_scan(page)
+                            }
+                            Err(crate::data_plane::CodecError::ValueTooLarge { .. }) => {
+                                HandlerResponseV2::empty(Status::InternalError)
+                            }
+                            Err(_) => HandlerResponseV2::empty(Status::MalformedRequest),
+                        };
+                    }
+                }
+                self.dispatch_primary_shard_scan(&dir, shard_id, primary_id, is_primary, query, limits)
+                    .await
+            }
+            ReadConsistency::Quorum { .. } | ReadConsistency::LocalQuorum { .. } => {
+                // Route Quorum/LocalQuorum shard scans to the fenced primary linearizable path
+                // (never incrementing local_lease_reads_total).
+                self.dispatch_primary_shard_scan(&dir, shard_id, primary_id, is_primary, query, limits)
+                    .await
+            }
+            ReadConsistency::LocalOne => {
+                if is_local {
+                    if let Some(res) = dir.read_views[shard_id as usize].try_scan_local_one(
+                        dir.clock.as_ref(),
+                        &query,
+                        limits,
+                    ) {
+                        dir.metrics
+                            .coordinated_reads_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        return match res {
+                            Ok(page) => {
+                                dir.metrics
+                                    .quorum_reads_completed
+                                    .fetch_add(1, Ordering::Relaxed);
+                                HandlerResponseV2::ok_shard_scan(page)
+                            }
+                            Err(crate::data_plane::CodecError::ValueTooLarge { .. }) => {
+                                HandlerResponseV2::empty(Status::InternalError)
+                            }
+                            Err(_) => HandlerResponseV2::empty(Status::MalformedRequest),
+                        };
+                    }
+                }
+                self.dispatch_primary_shard_scan(&dir, shard_id, primary_id, is_primary, query, limits)
+                    .await
+            }
+        }
+    }
+
+    async fn dispatch_primary_shard_scan(
+        &self,
+        dir: &Arc<NodeShardDirectory>,
+        shard_id: u16,
+        primary_id: Option<ClusterNodeId>,
+        is_primary: bool,
+        query: crate::data_plane::ShardScanQuery,
+        limits: CodecLimitsV2,
+    ) -> HandlerResponseV2 {
+        let Some(pid) = primary_id else {
+            return HandlerResponseV2::empty(Status::ClosedOrUnavailable);
+        };
+        let target_ref = if is_primary {
+            self.node_ref.clone()
+        } else if let Some(peer) = dir.peers.get(&pid) {
+            peer.node_ref.clone()
+        } else {
+            return HandlerResponseV2::empty(Status::ClosedOrUnavailable);
+        };
+        let Ok(request_frame) = crate::data_plane::encode_request_v2(
+            &RequestV2 {
+                request_id: 1,
+                shard_id,
+                token: None,
+                payload: RequestPayloadV2::ShardScan(query),
+            },
+            limits,
+        ) else {
+            return HandlerResponseV2::empty(Status::MalformedRequest);
+        };
+        dir.metrics
+            .coordinated_reads_total
+            .fetch_add(1, Ordering::Relaxed);
+        let epoch = dir.placement.epoch();
+        let as_of_ts_ms = dir.clock.now_ms();
+        let ask_res = target_ref
+            .ask(self.ask_timeout, |reply_to| {
+                ClusterWireMessage::PrimaryShardScanAndLease {
+                    shard_id,
+                    epoch,
+                    as_of_ts_ms,
+                    request_frame,
+                    reply_to,
+                }
+            })
+            .await;
+        match ask_res {
+            Ok(reply) if reply.ok => {
+                match crate::data_plane::decode_response_v2(&reply.response_frame, limits) {
+                    Ok(resp) if resp.status == Status::Ok => {
+                        HandlerResponseV2::new(Status::Ok, resp.payload)
+                    }
+                    _ => HandlerResponseV2::empty(Status::InternalError),
+                }
+            }
+            Ok(reply) if reply.timed_out => HandlerResponseV2::empty(Status::ClosedOrUnavailable),
+            _ => HandlerResponseV2::empty(Status::ClosedOrUnavailable),
         }
     }
 }

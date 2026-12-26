@@ -871,7 +871,7 @@
          (mem-cor (funcall t-find-row (axv:make-ax-str "memory") (axv:make-ax-str "corruption-and-torn-tail-matrix")))
          (disk-pass (funcall t-find-row (axv:make-ax-str "disk-fsync") (axv:make-ax-str "passivation-guard-and-fixed-metrics"))))
     (is (clj-= (axv:make-ax-int 10) (clj-count t-rows)))
-    (is (clj-= (axv:make-ax-int 26) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:make-ax-int 27) (clj-count hkv-models:*models*)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
     (is (clj-= (axv:make-ax-str "REQ-ACT-004/bodega-0rtt-and-dirty-hold") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "zero-rtt-backup-reads") (axv:make-ax-int 0)))))
     (is (clj-= (axv:make-ax-str "REQ-ACT-004/bodega-0rtt-and-dirty-hold") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "stale-read-observed") axv:+true+))))
@@ -1621,7 +1621,7 @@
                 (axv:kw "protected-modules-present") (axv:make-ax-int 16)
                 (axv:kw "pinned-requirements-matched") (axv:make-ax-int 4)))
          (t-rows (axv:ax-vec-of r-is r-bb)))
-    (is (clj-= (axv:make-ax-int 26) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:make-ax-int 27) (clj-count hkv-models:*models*)))
     (is (clj-= (axv:make-ax-int 2) (clj-count t-rows)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
     (is (clj-= (axv:kw "defer") (clj-kw-get (axv:kw "result") (axrel:check t-spec (axv:ax-vec-of r-is)))))
@@ -1685,7 +1685,7 @@
                 (axv:kw "protected-modules-present") (axv:make-ax-int 16)
                 (axv:kw "pinned-requirements-matched") (axv:make-ax-int 4)))
          (t-rows (axv:ax-vec-of r-mc r-sb)))
-    (is (clj-= (axv:make-ax-int 26) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:make-ax-int 27) (clj-count hkv-models:*models*)))
     (is (clj-= (axv:make-ax-int 2) (clj-count t-rows)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
     (is (clj-= (axv:kw "defer") (clj-kw-get (axv:kw "result") (axrel:check t-spec (axv:ax-vec-of r-mc)))))
@@ -1705,3 +1705,96 @@
                (violated (axv:make-ax-str "actor_write_amp") (clj-assoc r-mc (axv:kw "lock-package-count") (axv:make-ax-int 331)))))
     (is (clj-= (axv:make-ax-str "control/actor-write-amp-surface-separation")
                (violated (axv:make-ax-str "actor_write_amp") (clj-assoc r-mc (axv:kw "shared-wal-r3-zero-mut-ok") axv:+true+))))))
+
+(deftest range-scan-index-contracts
+  (flet ((mk-row (surface &rest overrides)
+           (let ((base (axv:ax-map-of
+                        (axv:kw "surface") (axv:make-ax-str surface)
+                        (axv:kw "seqlock-atomic-batch-ok") axv:+false+
+                        (axv:kw "seqlock-epoch-pin-reentrancy-ok") axv:+false+
+                        (axv:kw "seqlock-poison-fail-closed-ok") axv:+false+
+                        (axv:kw "seqlock-drop-cleanup-ok") axv:+false+
+                        (axv:kw "scan-order-and-ttl-ok") axv:+false+
+                        (axv:kw "scan-prefix-ff-and-empty-ok") axv:+false+
+                        (axv:kw "scan-cursor-bounds-ok") axv:+false+
+                        (axv:kw "scan-kway-merge-ok") axv:+false+
+                        (axv:kw "actor-fast-view-lease-and-scope-ok") axv:+false+
+                        (axv:kw "actor-local-one-and-eventual-ok") axv:+false+
+                        (axv:kw "actor-quorum-primary-fallback-ok") axv:+false+
+                        (axv:kw "actor-held-range-lifecycle-ok") axv:+false+
+                        (axv:kw "raft-linearizable-barrier-ok") axv:+false+
+                        (axv:kw "wire-tags-and-prealloc-ok") axv:+false+
+                        (axv:kw "wire-frame-budget-ok") axv:+false+
+                        (axv:kw "security-shard-scan-readonly-ok") axv:+false+
+                        (axv:kw "http-grpc-resp-proto-ok") axv:+false+
+                        (axv:kw "btree-accounting-exact-ok") axv:+false+
+                        (axv:kw "skiplist-replace-retires-value-only-ok") axv:+false+
+                        (axv:kw "skiplist-reclaim-drains-zero-ok") axv:+false+
+                        (axv:kw "axl-macro-parity-ok") axv:+false+
+                        (axv:kw "bench-jsons-count") (axv:make-ax-int 0)
+                        (axv:kw "docs-and-adr0004-ok") axv:+false+
+                        (axv:kw "stdio-hygiene-ok") axv:+false+
+                        (axv:kw "cargo-version-100") axv:+true+
+                        (axv:kw "lock-package-count") (axv:make-ax-int 330)
+                        (axv:kw "parking-lot-count") (axv:make-ax-int 0)
+                        (axv:kw "dp-series-count") (axv:make-ax-int 24)
+                        (axv:kw "actor-series-count") (axv:make-ax-int 24)
+                        (axv:kw "vopr-base-mutations-len") (axv:make-ax-int 6)
+                        (axv:kw "formal-total") (axv:make-ax-int 72)
+                        (axv:kw "protected-modules-present") (axv:make-ax-int 16)
+                        (axv:kw "pinned-requirements-matched") (axv:make-ax-int 4))))
+             (loop for (k v) on overrides by #'cddr
+                   do (setf base (clj-assoc base (axv:kw k) v)))
+             base)))
+    (let* ((t-spec (hkv-models:model "range_scan_index"))
+           (r-sl (mk-row "seqlock"
+                         "seqlock-atomic-batch-ok" axv:+true+
+                         "seqlock-epoch-pin-reentrancy-ok" axv:+true+
+                         "seqlock-poison-fail-closed-ok" axv:+true+
+                         "seqlock-drop-cleanup-ok" axv:+true+))
+           (r-so (mk-row "scan-order-ttl"
+                         "scan-order-and-ttl-ok" axv:+true+
+                         "scan-prefix-ff-and-empty-ok" axv:+true+
+                         "scan-cursor-bounds-ok" axv:+true+
+                         "scan-kway-merge-ok" axv:+true+))
+           (r-ar (mk-row "actor-raft-modes"
+                         "actor-fast-view-lease-and-scope-ok" axv:+true+
+                         "actor-local-one-and-eventual-ok" axv:+true+
+                         "actor-quorum-primary-fallback-ok" axv:+true+
+                         "actor-held-range-lifecycle-ok" axv:+true+
+                         "raft-linearizable-barrier-ok" axv:+true+))
+           (r-wr (mk-row "wire-rbac"
+                         "wire-tags-and-prealloc-ok" axv:+true+
+                         "wire-frame-budget-ok" axv:+true+
+                         "security-shard-scan-readonly-ok" axv:+true+
+                         "http-grpc-resp-proto-ok" axv:+true+))
+           (r-ma (mk-row "memory-accounting"
+                         "btree-accounting-exact-ok" axv:+true+
+                         "skiplist-replace-retires-value-only-ok" axv:+true+
+                         "skiplist-reclaim-drains-zero-ok" axv:+true+))
+           (r-rc (mk-row "repo-compat"
+                         "axl-macro-parity-ok" axv:+true+
+                         "bench-jsons-count" (axv:make-ax-int 14)
+                         "docs-and-adr0004-ok" axv:+true+
+                         "stdio-hygiene-ok" axv:+true+))
+           (t-rows (axv:ax-vec-of r-sl r-so r-ar r-wr r-ma r-rc)))
+      (is (clj-= (axv:make-ax-int 27) (clj-count hkv-models:*models*)))
+      (is (clj-= (axv:make-ax-int 6) (clj-count t-rows)))
+      (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
+      (is (clj-= (axv:kw "defer") (clj-kw-get (axv:kw "result") (axrel:check t-spec (axv:ax-vec-of r-sl)))))
+      (is (clj-= (axv:make-ax-str "REQ-RS-001/seqlock-batch-epoch-poison-and-drop")
+                 (violated (axv:make-ax-str "range_scan_index") (clj-assoc r-sl (axv:kw "seqlock-poison-fail-closed-ok") axv:+false+))))
+      (is (clj-= (axv:make-ax-str "REQ-RS-002/scan-order-ttl-prefix-cursor-and-kway")
+                 (violated (axv:make-ax-str "range_scan_index") (clj-assoc r-so (axv:kw "scan-prefix-ff-and-empty-ok") axv:+false+))))
+      (is (clj-= (axv:make-ax-str "REQ-RS-003/actor-and-raft-scan-modes")
+                 (violated (axv:make-ax-str "range_scan_index") (clj-assoc r-ar (axv:kw "raft-linearizable-barrier-ok") axv:+false+))))
+      (is (clj-= (axv:make-ax-str "REQ-RS-004-005/wire-rbac-and-public-gateways")
+                 (violated (axv:make-ax-str "range_scan_index") (clj-assoc r-wr (axv:kw "security-shard-scan-readonly-ok") axv:+false+))))
+      (is (clj-= (axv:make-ax-str "REQ-RS-001/memory-accounting-exact")
+                 (violated (axv:make-ax-str "range_scan_index") (clj-assoc r-ma (axv:kw "skiplist-replace-retires-value-only-ok") axv:+false+))))
+      (is (clj-= (axv:make-ax-str "REQ-RS-006/repo-compat-and-axl-parity")
+                 (violated (axv:make-ax-str "range_scan_index") (clj-assoc r-rc (axv:kw "bench-jsons-count") (axv:make-ax-int 15)))))
+      (is (clj-= (axv:make-ax-str "REQ-RS-006/boundaries-and-invariants")
+                 (violated (axv:make-ax-str "range_scan_index") (clj-assoc r-sl (axv:kw "lock-package-count") (axv:make-ax-int 331)))))
+      (is (clj-= (axv:make-ax-str "control/range-scan-index-surface-separation")
+                 (violated (axv:make-ax-str "range_scan_index") (clj-assoc r-sl (axv:kw "axl-macro-parity-ok") axv:+true+)))))))

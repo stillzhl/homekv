@@ -3413,6 +3413,288 @@ impl HomeKvClient {
         self.refresh_topology(None).await
     }
 
+    /// Execute a bounded ordered range scan against a single logical shard
+    /// (`0..=MAX_SHARD_ID`), following route redirects and retries.
+    pub async fn scan_shard(
+        &self,
+        shard_id: u16,
+        query: crate::data_plane::ShardScanQuery,
+    ) -> Result<crate::data_plane::ShardScanPage, ClientError> {
+        if shard_id > crate::data_plane::MAX_SHARD_ID {
+            return Err(ClientError::Protocol(Status::WrongShard));
+        }
+        crate::data_plane::validate_shard_scan_query(None, &query, self.inner.config.codec_limits)
+            .map_err(ClientError::Codec)?;
+
+        let policy = &self.inner.config.retry_policy;
+        let deadline_ms = self
+            .inner
+            .config
+            .clock
+            .now_ms()
+            .saturating_add(policy.request_timeout_ms);
+
+        for attempt in 1..=policy.max_attempts {
+            let now_ms = self.inner.config.clock.now_ms();
+            if now_ms >= deadline_ms {
+                self.inner
+                    .metrics
+                    .requests_failed
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(ClientError::Timeout);
+            }
+            let attempt_deadline =
+                deadline_ms.min(now_ms.saturating_add(policy.per_attempt_timeout_ms));
+            let target_endpoint = match self
+                .ensure_target_endpoint(shard_id, attempt_deadline)
+                .await
+            {
+                Ok(ep) => ep,
+                Err(err) => {
+                    if attempt == policy.max_attempts {
+                        self.inner
+                            .metrics
+                            .requests_failed
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Err(err);
+                    }
+                    self.inner.metrics.record_retry(RetryKind::Transport);
+                    self.sleep_backoff(attempt, *policy, deadline_ms).await?;
+                    continue;
+                }
+            };
+            let gen_before = self
+                .inner
+                .route_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation();
+            let request_id = self.allocate_request_id();
+            let request = RequestV2 {
+                request_id,
+                shard_id,
+                token: None,
+                payload: RequestPayloadV2::ShardScan(query.clone()),
+            };
+            let wire_frame = encode_request_v2(&request, self.inner.config.codec_limits)
+                .map_err(ClientError::Codec)?;
+            let outcome = self
+                .inner
+                .pool
+                .send_frame(&target_endpoint, request_id, wire_frame, attempt_deadline)
+                .await;
+            let (retry_kind, last_error, immediate_retry) = match outcome {
+                Ok(resp) => match resp.status {
+                    Status::Ok => match resp.payload {
+                        ResponsePayloadV2::ShardScan(page) => {
+                            self.inner
+                                .metrics
+                                .requests_succeeded
+                                .fetch_add(1, Ordering::Relaxed);
+                            return Ok(page);
+                        }
+                        other => {
+                            self.inner
+                                .metrics
+                                .requests_failed
+                                .fetch_add(1, Ordering::Relaxed);
+                            return Err(ClientError::Decode(format!(
+                                "expected ShardScan payload for Status::Ok, got {other:?}"
+                            )));
+                        }
+                    },
+                    Status::StaleRouteOrNotOwner => {
+                        self.inner
+                            .metrics
+                            .redirects_received
+                            .fetch_add(1, Ordering::Relaxed);
+                        let target_changed = self
+                            .handle_redirect_response(
+                                shard_id,
+                                &target_endpoint,
+                                resp.payload,
+                                gen_before,
+                                attempt_deadline,
+                            )
+                            .await;
+                        (
+                            RetryKind::StaleRoute,
+                            ClientError::Protocol(Status::StaleRouteOrNotOwner),
+                            target_changed && attempt == 1,
+                        )
+                    }
+                    Status::Overloaded => (
+                        RetryKind::Overloaded,
+                        ClientError::Protocol(Status::Overloaded),
+                        false,
+                    ),
+                    Status::ClosedOrUnavailable => {
+                        self.handle_unavailable_or_transport(
+                            shard_id,
+                            &target_endpoint,
+                            gen_before,
+                            true,
+                            attempt_deadline,
+                        )
+                        .await;
+                        (
+                            RetryKind::Unavailable,
+                            ClientError::Protocol(Status::ClosedOrUnavailable),
+                            false,
+                        )
+                    }
+                    status => {
+                        self.inner
+                            .metrics
+                            .requests_failed
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Err(ClientError::Protocol(status));
+                    }
+                },
+                Err(_) => {
+                    self.handle_unavailable_or_transport(
+                        shard_id,
+                        &target_endpoint,
+                        gen_before,
+                        false,
+                        attempt_deadline,
+                    )
+                    .await;
+                    (
+                        RetryKind::Transport,
+                        ClientError::Protocol(Status::ClosedOrUnavailable),
+                        false,
+                    )
+                }
+            };
+            if attempt == policy.max_attempts {
+                self.inner
+                    .metrics
+                    .requests_failed
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(ClientError::RetriesExhausted {
+                    attempts: attempt,
+                    last_error: Box::new(last_error),
+                });
+            }
+            self.inner.metrics.record_retry(retry_kind);
+            if !immediate_retry {
+                self.sleep_backoff(attempt, *policy, deadline_ms).await?;
+            }
+        }
+        Err(ClientError::Timeout)
+    }
+
+    /// Execute a globally ordered `k`-way min-heap merge scan across all
+    /// `LOGICAL_SHARD_COUNT` shards with bounded concurrency.
+    pub async fn scan(
+        &self,
+        query: crate::data_plane::ShardScanQuery,
+    ) -> Result<crate::data_plane::ShardScanPage, ClientError> {
+        crate::data_plane::validate_shard_scan_query(None, &query, self.inner.config.codec_limits)
+            .map_err(ClientError::Codec)?;
+        if crate::data_plane::compute_effective_scan_range(
+            &query.start_key,
+            query.end_key.as_deref(),
+            query.prefix.as_deref(),
+        )
+        .is_none()
+        {
+            return Ok(crate::data_plane::ShardScanPage {
+                entries: Vec::new(),
+                next_start_key: None,
+            });
+        }
+
+        const SCAN_CONCURRENCY: usize = 32;
+        let shard_count = crate::storage::LOGICAL_SHARD_COUNT as usize;
+        let sem = Arc::new(tokio::sync::Semaphore::new(SCAN_CONCURRENCY));
+        let mut handles = Vec::with_capacity(shard_count);
+        for shard_id in 0..crate::storage::LOGICAL_SHARD_COUNT {
+            let client = self.clone();
+            let q = query.clone();
+            let s = Arc::clone(&sem);
+            handles.push(tokio::spawn(async move {
+                let _permit = s
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| ClientError::Protocol(Status::ClosedOrUnavailable))?;
+                let page = client.scan_shard(shard_id, q).await?;
+                Ok::<(u16, crate::data_plane::ShardScanPage), ClientError>((shard_id, page))
+            }));
+        }
+
+        let mut pages: Vec<(u16, crate::data_plane::ShardScanPage)> =
+            Vec::with_capacity(shard_count);
+        for h in handles {
+            let res = h
+                .await
+                .map_err(|_| ClientError::Protocol(Status::InternalError))??;
+            if !res.1.entries.is_empty() || res.1.next_start_key.is_some() {
+                pages.push(res);
+            }
+        }
+
+        // k-way min-heap over (key, shard_idx, entry_idx) using Reverse.
+        // Also track the minimum unfetched `next_start_key` among shards whose
+        // returned page ended early (frame/limit truncation) so we never emit a
+        // key past a missing earlier key from another shard.
+        let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(Vec<u8>, usize, usize)>> =
+            std::collections::BinaryHeap::new();
+        let mut earliest_cursor: Option<Vec<u8>> = None;
+        let update_cursor = |cur: &mut Option<Vec<u8>>, cand: &[u8]| {
+            if cur.as_deref().is_none_or(|c| cand < c) {
+                *cur = Some(cand.to_vec());
+            }
+        };
+
+        for (p_idx, (_, page)) in pages.iter().enumerate() {
+            if let Some(first) = page.entries.first() {
+                heap.push(std::cmp::Reverse((first.key.clone(), p_idx, 0)));
+            } else if let Some(ref next) = page.next_start_key {
+                update_cursor(&mut earliest_cursor, next);
+            }
+        }
+
+        let limit = query.limit as usize;
+        let mut merged = Vec::with_capacity(limit.min(256));
+        let mut next_start_key: Option<Vec<u8>> = None;
+
+        while let Some(std::cmp::Reverse((key, p_idx, e_idx))) = heap.pop() {
+            if earliest_cursor
+                .as_deref()
+                .is_some_and(|c| c <= key.as_slice())
+            {
+                next_start_key = earliest_cursor.take();
+                break;
+            }
+            if merged.len() == limit {
+                next_start_key = Some(key);
+                break;
+            }
+            merged.push(pages[p_idx].1.entries[e_idx].clone());
+            let next_idx = e_idx + 1;
+            if let Some(next_entry) = pages[p_idx].1.entries.get(next_idx) {
+                heap.push(std::cmp::Reverse((
+                    next_entry.key.clone(),
+                    p_idx,
+                    next_idx,
+                )));
+            } else if let Some(ref next_cur) = pages[p_idx].1.next_start_key {
+                update_cursor(&mut earliest_cursor, next_cur);
+            }
+        }
+
+        if next_start_key.is_none() {
+            next_start_key = earliest_cursor;
+        }
+
+        Ok(crate::data_plane::ShardScanPage {
+            entries: merged,
+            next_start_key,
+        })
+    }
+
     pub fn counter(&self, key: impl KvEncode) -> CounterHandle {
         CounterHandle {
             client: self.clone(),
