@@ -303,6 +303,26 @@ pub struct LeaseRenewReplyWire {
 
 impl Schema for LeaseRenewReplyWire {}
 
+/// One per-shard entry inside [`ClusterWireMessage::BatchLeaseRenew`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseRenewEntryWire {
+    pub shard_id: u16,
+    pub epoch: u64,
+    pub fence: Ballot,
+    pub as_of_ts_ms: u64,
+}
+
+impl Schema for LeaseRenewEntryWire {}
+
+/// Batched reply for [`ClusterWireMessage::BatchLeaseRenew`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchLeaseRenewReplyWire {
+    pub from_node_id: u64,
+    pub replies: Vec<LeaseRenewReplyWire>,
+}
+
+impl Schema for BatchLeaseRenewReplyWire {}
+
 /// Remotable reply for [`ClusterWireMessage::LinearizableSlotAccept`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotAcceptReplyWire {
@@ -402,6 +422,12 @@ pub enum ClusterWireMessage {
         fence: Ballot,
         as_of_ts_ms: u64,
         reply_to: ReplyTo<LeaseRenewReplyWire>,
+    },
+    /// Coalesced per-`(primary, peer)` batch of primary lease renewals preserving
+    /// independent per-shard `(shard_id, epoch, fence, as_of_ts_ms)` validation.
+    BatchLeaseRenew {
+        entries: Vec<LeaseRenewEntryWire>,
+        reply_to: ReplyTo<BatchLeaseRenewReplyWire>,
     },
     /// 1-RTT linearizable write replication from the fenced shard primary.
     LinearizableSlotAccept {

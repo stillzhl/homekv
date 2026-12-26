@@ -1,0 +1,124 @@
+;;; Spec 0016 — 24th bounded Axiom model for HomeKV v1.0.0 release certification.
+;;; Covers raw benchmark JSON honesty (`authoritative_performance_result: false`),
+;;; Single-Node & Large-Scale Cluster headline victories, #170 refinements
+;;; (`p50 <= p95 <= p99 <= p99.9`, `CPU%`, `N=3<6<9<12`, Tier-4 `failover_duration_ms`,
+;;; `0` lost keys / `0` split-brain), pure-Rust SHA-256 report digest binding,
+;;; live `/v1/*` + `/v2/* -> 404` + `version == "1.0.0"`, `16/16` verified specs,
+;;; `Cargo.lock` `330` packages, 5-binary release workflow, `72/72` Z3 obligations,
+;;; `16` `architecture.edn` modules + `src/client.rs`, and pure-Rust SHA-1 checks
+;;; on the 4 pinned `requirements.md` blobs (zero `.git` dependency).
+
+(def expected-single-series 33)
+(def expected-v2-status 404)
+(def expected-specs-verified 16)
+(def expected-cargo-lock-packages 330)
+(def expected-release-bins 5)
+(def expected-dp-series-count 24)
+(def expected-actor-series-count 24)
+(def expected-base-mutations 6)
+(def expected-formal-proofs 55)
+(def expected-formal-witnesses 6)
+(def expected-formal-mutants 11)
+(def expected-formal-total 72)
+(def expected-protected-modules 16)
+(def expected-client-rs-count 1)
+(def expected-pinned-requirements 4)
+
+(def surfaces ["bench-and-docs" "release-and-boundaries"])
+
+(def invariants
+  [{:id "REQ-C4-001-003/benchmark-victories-telemetry-and-honesty"
+    :assert [:implies [:= :surface "bench-and-docs"]
+             [:and [:= :all-json-non-authoritative true]
+                   [:= :single-p64-wins-all true]
+                   [:= :resp3-p1-wins-all true]
+                   [:= :compact-p1-disclosed-tail-win true]
+                   [:= :single-telemetry-ok true]
+                   [:= :actor-mem-scaling-n3-n6-n9-n12 true]
+                   [:= :actor-wal-scaling-n3-n6-n9-n12 true]
+                   [:= :actor-n12-wins-cluster true]
+                   [:= :cluster-telemetry-ok true]
+                   [:= :cluster-8020-and-raft-ok true]
+                   [:= :tier4-reconfig-ms-pos true]
+                   [:= :tier4-failover-ms-pos true]
+                   [:= :tier4-lost-keys 0]
+                   [:= :tier4-split-brain 0]]]}
+   {:id "REQ-C4-005/docs-digests-and-release-workflow"
+    :assert [:implies [:= :surface "bench-and-docs"]
+             [:and [:= :report-digests-verified true]
+                   [:= :adr-0006-present true]
+                   [:= :roadmap-six-tracks-verified true]
+                   [:= :readme-and-changelog-v100 true]
+                   [:= :release-profile-thin-lto true]
+                   [:= :fast-release-profile-present true]
+                   [:= :release-workflow-bins expected-release-bins]]]}
+   {:id "REQ-C4-006/live-v100-api-and-specs-verified"
+    :assert [:implies [:= :surface "release-and-boundaries"]
+             [:and [:= :cargo-version-100 true]
+                   [:= :lock-version-100 true]
+                   [:= :lock-package-count expected-cargo-lock-packages]
+                   [:= :specs-verified-count expected-specs-verified]
+                   [:= :live-healthz-v100 true]
+                   [:= :live-single-series expected-single-series]
+                   [:= :live-v1-crud-ok true]
+                   [:= :live-v2-status expected-v2-status]
+                   [:= :hkvv1bench-help-ok true]]]}
+   {:id "REQ-C4-007/series-formal-and-boundaries"
+    :assert [:and [:= :dp-series-count expected-dp-series-count]
+                  [:= :actor-series-count expected-actor-series-count]
+                  [:= :vopr-base-mutations-len expected-base-mutations]
+                  [:= :formal-proofs expected-formal-proofs]
+                  [:= :formal-witnesses expected-formal-witnesses]
+                  [:= :formal-mutants expected-formal-mutants]
+                  [:= :formal-total expected-formal-total]
+                  [:= :protected-modules-present expected-protected-modules]
+                  [:= :client-rs-present expected-client-rs-count]
+                  [:= :pinned-requirements-matched expected-pinned-requirements]]}
+   {:id "control/v1-release-surface-separation"
+    :assert [:implies [:= :surface "bench-and-docs"]
+             [:= :live-healthz-v100 false]]}])
+
+{:schema/version 1
+ :id "homekv/v1-release-certification-contracts"
+ :domains {:surface surfaces}
+ :observations {:all-json-non-authoritative :bool
+                :single-p64-wins-all :bool
+                :resp3-p1-wins-all :bool
+                :compact-p1-disclosed-tail-win :bool
+                :single-telemetry-ok :bool
+                :actor-mem-scaling-n3-n6-n9-n12 :bool
+                :actor-wal-scaling-n3-n6-n9-n12 :bool
+                :actor-n12-wins-cluster :bool
+                :cluster-telemetry-ok :bool
+                :cluster-8020-and-raft-ok :bool
+                :tier4-reconfig-ms-pos :bool
+                :tier4-failover-ms-pos :bool
+                :tier4-lost-keys :nat
+                :tier4-split-brain :nat
+                :report-digests-verified :bool
+                :adr-0006-present :bool
+                :roadmap-six-tracks-verified :bool
+                :readme-and-changelog-v100 :bool
+                :release-profile-thin-lto :bool
+                :fast-release-profile-present :bool
+                :release-workflow-bins :nat
+                :cargo-version-100 :bool
+                :lock-version-100 :bool
+                :lock-package-count :nat
+                :specs-verified-count :nat
+                :live-healthz-v100 :bool
+                :live-single-series :nat
+                :live-v1-crud-ok :bool
+                :live-v2-status :nat
+                :hkvv1bench-help-ok :bool
+                :dp-series-count :nat
+                :actor-series-count :nat
+                :vopr-base-mutations-len :nat
+                :formal-proofs :nat
+                :formal-witnesses :nat
+                :formal-mutants :nat
+                :formal-total :nat
+                :protected-modules-present :nat
+                :client-rs-present :nat
+                :pinned-requirements-matched :nat}
+ :invariants invariants}

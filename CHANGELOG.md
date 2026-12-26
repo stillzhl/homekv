@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 > Note: Releases prior to `0.4.0` were developed on `main` without Git release tags; historical entries below summarize the corresponding `Cargo.toml` versions and verified specs.
 
+## [1.0.0] - 2026-12-26
+
+> **Review-Gate Disclosure:** Wave 2 `.axl` technical reviews ran on `gemini-flash-worker-agy` while `claude-opus-5-5-high` third-party quota was exhausted; the Claude Opus 5.5 review checkboxes in those specs remain honestly unchecked.
+
+### Added
+
+- **Spec 0016 — Comparative Benchmarks, Hot-Path Optimizations, ADR 0006 & `v1.0.0` Release Cut**:
+  - Added multi-protocol comparative benchmark harness [`hkvv1bench`](src/bin/hkvv1bench.rs) (zero new `Cargo.lock` packages; in-tree HDR nanosecond histogram, `VmRSS` bytes/key, CPU%, explicit semantic disclosures, fail-closed `authoritative_performance_result`) and configs under `benchmarks/configs/v1-*.json`.
+  - Published [`docs/v1-benchmark-report.md`](docs/v1-benchmark-report.md) with exact SHA-256 digests for all raw JSON artifacts under `benchmarks/results/` (shared 4-vCPU KVM VM, **`authoritative_performance_result: false`** disclosed prominently; `actor-wal` 100% GET ran with `--actor_no_fsync` / `wal_no_fsync` disclosed; `compact-p1-get` `-1.6%` vs Redis `7.0.15` disclosed with lower `p99`/`p99.9`).
+  - Added [`docs/adr/0006-v1-hot-path-and-rust-evaluation.md`](docs/adr/0006-v1-hot-path-and-rust-evaluation.md) recording `v1.0.0` hot-path profiling wins (`4.58x` single-node `compact-p64-get` -> `2,056,175 ops/s`; `585x–624x` `cluster-actor` `N=12` -> `2.79M–2.98M ops/s`) and retaining 100% Rust over Zig / kernel-bypass pending dedicated bare-metal `perf` data.
+  - Added `ClusterWireMessage::BatchLeaseRenew` (`55 ms` coalesced heartbeat per `(primary, peer)`), Dekker-fenced (`Ordering::SeqCst`) lock-free `try_grant_same_fence_lease` / `try_extend_primary_lease_fast`, `BatchV2Metrics`, O(1) `LocalActiveIds`, inline zero-alloc `try_handle_v2_get_into_batched`, and zero-copy RESP `GET` fast path.
+  - Promoted [`specs/0001-homekv-v1/verification.md`](specs/0001-homekv-v1/verification.md) from `Accepted` to `Verified` (leaving pinned `requirements.md` untouched), marked all 6 `v1.0.0` tracks `Verified` in [`docs/roadmap.md`](docs/roadmap.md), updated [`README.md`](README.md), and expanded `.github/workflows/release.yml` to build, smoke-check, and package all 5 binaries (`homekv`, `hkvctl`, `hkvwal`, `hkvsim`, `hkvv1bench`).
+- **Spec 0015 — Pure `/v1/*` HTTP-JSON, `homekv.v1` gRPC, RESP2/RESP3 Gateway & `hkvwal` Parity (`#148`, `1544b90`)**:
+  - Shipped `--resp_port` / `--resp_host` / `--resp_mode {direct,proxy,cluster}` RESP2/RESP3 gateway, pure `/v1/*` HTTP-JSON routes (`/v1/kv`, `/v1/batch`, `/v1/int/*`, `/v1/hash/*`, `/v1/list/*`, `/v1/set/*`, `/v1/zset/*`, `/v1/topology`, `/v1/admin/*`), and `homekv.v1` gRPC service.
+  - Made `hkvwal` feature-portable across all 4 Cargo feature modes with parity for both Raft (`HKVWAL01`/`HKVMTA01`) and `ActorWalStore` (`HKVAWL01`/`HKVAMT01`/`HKVASN01`/`HKVAID01`) directories.
+  - Added `[profile.fast-release]` (`opt-level = 2`, `codegen-units = 256`, `lto = false`, `incremental = true`) for fast local iteration while retaining `[profile.release]` (`lto = "thin"`, `codegen-units = 1`) for releases and benchmarks.
+  - Added 23rd bounded Axiom model `gateway_and_admin_ops`.
+- **Spec 0014 — `rustls` TLS/mTLS, RBAC Auth & Raft Peer mTLS (`#147`, `13c37f6`)**:
+  - Added `rustls 0.23.49` TLS 1.3/1.2 + mTLS (`--tls_cert`, `--tls_key`, `--tls_ca_cert`, `--tls_client_auth`, `--tls_handshake_timeout_ms`), `subtle::ConstantTimeEq` token & CN/SAN RBAC (`ReadOnly`/`ReadWrite`/`Admin`, `--auth_tokens_file`, `--require_auth`), `"HSAU"` preamble authentication (`0` hot-path crypto ops), Raft peer mTLS (`--raft_peer_tls`), `SIGHUP` + `/v1/admin/reload-tls` zero-drop rotation, and `TlsClientTransport` for `HomeKvClient` / `hkvctl`.
+  - Added 22nd bounded Axiom model `transport_security`.
+- **Spec 0013 — Multi-Process Raft TCP Wire & Actor Joint-Quorum Reconfig (`#146`, `06f9e81`)**:
+  - Added framed `"HKRW"` v1 TCP peer transport (`src/cluster/raft_wire.rs`) with pre-alloc caps (`4 MiB` / `16 MiB`), peer ID validation, drop-cancellation accounting, and 3-OS-process failover/catch-up tests.
+  - Added consensus-safe joint-quorum (`C_old,new`, `N > RF`) `ShardReconfigState` for `cluster-actor`, extended `symbolics/formal/actor_leases.axl` to `23` obligations (`72/72` Z3 `4.13.3` total), extended `hkvsim` with `N=5, RF=3` campaigns, and added 21st bounded Axiom model `cluster_v1_consensus`.
+
+### Changed
+
+- Bumped package version from `0.4.0` to `1.0.0` in `Cargo.toml` and `Cargo.lock` (`0` new `[[package]]` entries).
+- Live data-plane listener (`--data_port`, alias `--compact_port`, default `20003`) serves Compact Data Plane v2 only (`serve_listener_v2_only_with_metrics`).
+
 ## [0.4.0] - 2026-12-25
 
 ### Added

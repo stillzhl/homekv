@@ -103,13 +103,46 @@ impl ShardStore {
         self.shard(op.key()).try_execute_at(now_ms, token, op).await
     }
 
+    #[inline]
     pub fn try_execute_fast_at(
         &self,
         now_ms: u64,
         token: Option<IdempotencyToken>,
         op: DataCommand,
     ) -> ShardEngineResult<Result<DataResponse, DataError>> {
-        self.shard(op.key()).try_execute_fast_at(now_ms, token, op)
+        let shard_id = shard_for_key(op.key()).as_u16();
+        self.shards[shard_id as usize].try_execute_fast_at_verified(now_ms, token, op)
+    }
+
+    #[inline]
+    pub fn try_execute_fast_at_on_shard(
+        &self,
+        shard_id: u16,
+        now_ms: u64,
+        token: Option<IdempotencyToken>,
+        op: DataCommand,
+    ) -> ShardEngineResult<Result<DataResponse, DataError>> {
+        self.shards[shard_id as usize].try_execute_fast_at_verified(now_ms, token, op)
+    }
+
+    #[inline]
+    pub fn get_fast_v2_bytes_into_on_shard(
+        &self,
+        shard_id: u16,
+        key: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Option<ShardEngineResult<bool>> {
+        self.shards[shard_id as usize].get_fast_v2_bytes_into_verified(key, out)
+    }
+
+    #[inline]
+    pub fn get_fast_v2_bytes_into(
+        &self,
+        key: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Option<ShardEngineResult<bool>> {
+        let shard_id = shard_for_key(key).as_u16();
+        self.shards[shard_id as usize].get_fast_v2_bytes_into_verified(key, out)
     }
 
     pub fn get_fast_into(&self, key: &[u8], out: &mut Vec<u8>) -> ShardEngineResult<bool> {

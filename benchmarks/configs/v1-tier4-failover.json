@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "suite": "v1-tier4-failover",
+  "seed": 20261226,
+  "initial_nodes": 3,
+  "expanded_nodes": 5,
+  "replication_factor": 3,
+  "az_count": 3,
+  "az_labels": ["az-a", "az-b", "az-c"],
+  "key_size": 16,
+  "value_size": 64,
+  "preload_keys": 512,
+  "probe_interval_ms": 10,
+  "post_event_window_ms": 5000,
+  "reconfig_timeout_ms": 20000,
+  "failover_timeout_ms": 20000
+}

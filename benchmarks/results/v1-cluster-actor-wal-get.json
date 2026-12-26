@@ -1,0 +1,242 @@
+{
+  "schema_version": 1,
+  "suite": "v1-cluster-scaling",
+  "authoritative_performance_result": false,
+  "host": {
+    "git_commit": "1544b90dade8a7dcfbf36360c1be66169854819e",
+    "rust_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "os_kernel": "Linux 6.18.65 x86_64 GNU/Linux",
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.10GHz",
+    "logical_cpus": 4,
+    "total_memory_bytes": 16787316736,
+    "cargo_profile": "release",
+    "competitor_versions": {
+      "memcached": "memcached 1.6.24",
+      "redis-server": "Redis server v=7.0.15 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=9d5b9ad0902a17d6",
+      "valkey-server": "Server v=7.2.14 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=f00e43c83b3025b1"
+    },
+    "authoritative_performance_result": false,
+    "non_authoritative_reasons": [
+      "cpuinfo reports hypervisor flag (virtualized host)",
+      "systemd-detect-virt=kvm",
+      "cpufreq scaling_governor unavailable",
+      "client and server share loopback host without disjoint CPU pinning"
+    ],
+    "timestamp_unix_s": 1798266139
+  },
+  "results": [
+    {
+      "cell_id": "actor-wal-n3-rf3",
+      "system": "homekv-actor-wal",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c4-bench/release/homekv --cluster_mode actor --host 127.0.0.1 --port 38299 --data_port 41139 --metrics_port 38365 --gossip_port 45317 --actor_node_id 1 --actor_bind 127.0.0.1:36655 --actor_seeds 127.0.0.1:36655,127.0.0.1:37889,127.0.0.1:39811 --actor_min_nodes 3 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --actor_data_dir /tmp/hkv-actor-wal-1069792-1798266139610109357/node-1 --actor_no_fsync",
+      "measured_ops": 4677184,
+      "errors": 0,
+      "elapsed_ms": 3000.877548,
+      "ops_per_sec": 1558605.4163113756,
+      "latency_us": {
+        "count": 4677184,
+        "min_us": 23.514,
+        "mean_us": 241.01949692806613,
+        "p50_us": 139.263,
+        "p95_us": 581.631,
+        "p99_us": 3014.655,
+        "p999_us": 5570.559,
+        "max_us": 12557.541
+      },
+      "memory": {
+        "idle_rss_bytes": 44883968,
+        "post_preload_rss_bytes": 315281408,
+        "peak_rss_bytes": 315760640,
+        "rss_delta_bytes": 270397440,
+        "rss_bytes_per_key": 5407.9488
+      },
+      "cpu": {
+        "cpu_utilization_pct": 88.14,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "linearizable_bodega_lease_0rtt_read_1rtt_write",
+        "durability_mode": "wal_no_fsync",
+        "replication_factor": 3,
+        "node_count": 3,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 6,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor, 3 AZs, 1024 shards, RF=3, 0-RTT Bodega lease reads, coalesced BatchLeaseRenew"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "actor-wal-n6-rf3",
+      "system": "homekv-actor-wal",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c4-bench/release/homekv --cluster_mode actor --host 127.0.0.1 --port 35013 --data_port 41663 --metrics_port 44347 --gossip_port 46037 --actor_node_id 1 --actor_bind 127.0.0.1:41841 --actor_seeds 127.0.0.1:41841,127.0.0.1:37725,127.0.0.1:32993,127.0.0.1:42487,127.0.0.1:36685,127.0.0.1:46537 --actor_min_nodes 6 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --actor_data_dir /tmp/hkv-actor-wal-1069792-1798266177831787726/node-1 --actor_no_fsync",
+      "measured_ops": 5910528,
+      "errors": 0,
+      "elapsed_ms": 3001.944136,
+      "ops_per_sec": 1968900.0635020477,
+      "latency_us": {
+        "count": 5910528,
+        "min_us": 45.643,
+        "mean_us": 384.21976498614004,
+        "p50_us": 176.127,
+        "p95_us": 1376.255,
+        "p99_us": 3866.623,
+        "p999_us": 6881.279,
+        "max_us": 14159.596
+      },
+      "memory": {
+        "idle_rss_bytes": 93020160,
+        "post_preload_rss_bytes": 370413568,
+        "peak_rss_bytes": 371322880,
+        "rss_delta_bytes": 277393408,
+        "rss_bytes_per_key": 5547.86816
+      },
+      "cpu": {
+        "cpu_utilization_pct": 85.78,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "linearizable_bodega_lease_0rtt_read_1rtt_write",
+        "durability_mode": "wal_no_fsync",
+        "replication_factor": 3,
+        "node_count": 6,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 12,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor, 3 AZs, 1024 shards, RF=3, 0-RTT Bodega lease reads, coalesced BatchLeaseRenew"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "actor-wal-n9-rf3",
+      "system": "homekv-actor-wal",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c4-bench/release/homekv --cluster_mode actor --host 127.0.0.1 --port 34545 --data_port 43175 --metrics_port 39995 --gossip_port 36747 --actor_node_id 1 --actor_bind 127.0.0.1:38811 --actor_seeds 127.0.0.1:38811,127.0.0.1:41193,127.0.0.1:33221,127.0.0.1:36005,127.0.0.1:37517,127.0.0.1:39041,127.0.0.1:41961,127.0.0.1:34241,127.0.0.1:33981 --actor_min_nodes 9 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --actor_data_dir /tmp/hkv-actor-wal-1069792-1798266217411191230/node-1 --actor_no_fsync",
+      "measured_ops": 5025280,
+      "errors": 0,
+      "elapsed_ms": 3001.124237,
+      "ops_per_sec": 1674465.8345178664,
+      "latency_us": {
+        "count": 5025280,
+        "min_us": 47.099,
+        "mean_us": 681.2612503311258,
+        "p50_us": 466.943,
+        "p95_us": 2064.383,
+        "p99_us": 3833.855,
+        "p999_us": 7012.351,
+        "max_us": 15962.617
+      },
+      "memory": {
+        "idle_rss_bytes": 142888960,
+        "post_preload_rss_bytes": 428285952,
+        "peak_rss_bytes": 429072384,
+        "rss_delta_bytes": 285396992,
+        "rss_bytes_per_key": 5707.93984
+      },
+      "cpu": {
+        "cpu_utilization_pct": 91.72,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "linearizable_bodega_lease_0rtt_read_1rtt_write",
+        "durability_mode": "wal_no_fsync",
+        "replication_factor": 3,
+        "node_count": 9,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 18,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor, 3 AZs, 1024 shards, RF=3, 0-RTT Bodega lease reads, coalesced BatchLeaseRenew"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "actor-wal-n12-rf3",
+      "system": "homekv-actor-wal",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c4-bench/release/homekv --cluster_mode actor --host 127.0.0.1 --port 32979 --data_port 35719 --metrics_port 43467 --gossip_port 32861 --actor_node_id 1 --actor_bind 127.0.0.1:34087 --actor_seeds 127.0.0.1:34087,127.0.0.1:34647,127.0.0.1:38477,127.0.0.1:43557,127.0.0.1:33363,127.0.0.1:41489,127.0.0.1:34435,127.0.0.1:45541,127.0.0.1:44973,127.0.0.1:35443,127.0.0.1:41577,127.0.0.1:34699 --actor_min_nodes 12 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --actor_data_dir /tmp/hkv-actor-wal-1069792-1798266257690043227/node-1 --actor_no_fsync",
+      "measured_ops": 5513280,
+      "errors": 0,
+      "elapsed_ms": 3000.6965609999997,
+      "ops_per_sec": 1837333.3950709987,
+      "latency_us": {
+        "count": 5513280,
+        "min_us": 26.986,
+        "mean_us": 829.1291055545881,
+        "p50_us": 622.591,
+        "p95_us": 2359.295,
+        "p99_us": 3997.695,
+        "p999_us": 6684.671,
+        "max_us": 11339.316
+      },
+      "memory": {
+        "idle_rss_bytes": 197799936,
+        "post_preload_rss_bytes": 489848832,
+        "peak_rss_bytes": 490926080,
+        "rss_delta_bytes": 292048896,
+        "rss_bytes_per_key": 5840.97792
+      },
+      "cpu": {
+        "cpu_utilization_pct": 96.64,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "linearizable_bodega_lease_0rtt_read_1rtt_write",
+        "durability_mode": "wal_no_fsync",
+        "replication_factor": 3,
+        "node_count": 12,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 24,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor, 3 AZs, 1024 shards, RF=3, 0-RTT Bodega lease reads, coalesced BatchLeaseRenew"
+      },
+      "split_brain_count": 0
+    }
+  ],
+  "headline_cells": [
+    "actor-mem-n12-rf3",
+    "actor-wal-n12-rf3"
+  ],
+  "scaling_cells": [
+    "actor-mem",
+    "actor-wal",
+    "raft-tcp"
+  ]
+}

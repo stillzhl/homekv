@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "suite": "v1-cluster-scaling",
+  "seed": 20261226,
+  "dataset_cardinality": 50000,
+  "schedule_length": 131072,
+  "key_size": 16,
+  "value_size": 64,
+  "shard_count": 1024,
+  "replication_factor": 3,
+  "az_count": 3,
+  "az_labels": ["az-a", "az-b", "az-c"],
+  "node_counts": [3, 6, 9, 12],
+  "competitor_node_counts": [6, 12],
+  "connections_per_node": 2,
+  "pipeline_depth": 32,
+  "client_threads": 4,
+  "warmup_ms": 1500,
+  "measured_ms": 3000,
+  "workload": "read80_write20",
+  "read_only_workload": "get",
+  "actor_wal_fsync": true,
+  "headline_cells": [
+    "actor-mem-n12-rf3",
+    "actor-wal-n12-rf3"
+  ],
+  "scaling_cells": [
+    "actor-mem",
+    "actor-wal",
+    "raft-tcp"
+  ]
+}

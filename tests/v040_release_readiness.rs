@@ -240,7 +240,7 @@ fn check_common_http_bounds(metrics_port: u16, expected_mode: &str, expected_ser
     let parsed: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(parsed["status"], "ok");
     assert_eq!(parsed["mode"], expected_mode);
-    assert_eq!(parsed["version"], "0.4.0");
+    assert_eq!(parsed["version"], "1.0.0");
 
     let (status, _, _) = raw_http(
         metrics_port,
@@ -258,7 +258,7 @@ fn check_common_http_bounds(metrics_port: u16, expected_mode: &str, expected_ser
     assert!(head.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"));
     assert_eq!(count_prometheus_series(&metrics_body), expected_series);
     assert!(metrics_body.contains(&format!(
-        "homekv_build_info{{version=\"0.4.0\",mode=\"{expected_mode}\"}} 1"
+        "homekv_build_info{{version=\"1.0.0\",mode=\"{expected_mode}\"}} 1"
     )));
 
     let (status, _, _) = raw_http(
@@ -889,13 +889,13 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn release_artifacts_and_src_hygiene() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
 
-    // Cargo.toml version 0.4.0 + 8 metadata fields.
+    // Cargo.toml version 1.0.0 + 8 metadata fields.
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     let package_section = cargo_toml
         .split("\n[features]")
         .next()
         .expect("[package] section");
-    assert!(package_section.contains("version = \"0.4.0\""));
+    assert!(package_section.contains("version = \"1.0.0\""));
     for field in [
         "rust-version =",
         "license =",

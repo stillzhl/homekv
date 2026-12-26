@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "suite": "v1-cluster-scaling",
+  "authoritative_performance_result": false,
+  "host": {
+    "git_commit": "1544b90dade8a7dcfbf36360c1be66169854819e",
+    "rust_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "os_kernel": "Linux 6.18.65 x86_64 GNU/Linux",
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.10GHz",
+    "logical_cpus": 4,
+    "total_memory_bytes": 16787316736,
+    "cargo_profile": "release",
+    "competitor_versions": {
+      "memcached": "memcached 1.6.24",
+      "redis-server": "Redis server v=7.0.15 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=9d5b9ad0902a17d6",
+      "valkey-server": "Server v=7.2.14 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=f00e43c83b3025b1"
+    },
+    "authoritative_performance_result": false,
+    "non_authoritative_reasons": [
+      "cpuinfo reports hypervisor flag (virtualized host)",
+      "systemd-detect-virt=kvm",
+      "cpufreq scaling_governor unavailable",
+      "client and server share loopback host without disjoint CPU pinning"
+    ],
+    "timestamp_unix_s": 1798266341
+  },
+  "results": [
+    {
+      "cell_id": "raft-tcp-n3-rf3",
+      "system": "homekv-raft-tcp",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c4-bench/release/homekv --cluster_mode raft --host 127.0.0.1 --port 33553 --data_port 41143 --metrics_port 44585 --gossip_port 35953 --raft_node_id 1 --raft_peer_bind 127.0.0.1:36393 --raft_peers 1=127.0.0.1:36393,2=127.0.0.1:39415,3=127.0.0.1:35577 --raft_data_peers 1=127.0.0.1:41143,2=127.0.0.1:32927,3=127.0.0.1:42487 --placement_data_dir /tmp/hkv-raft-tcp-1071674-1798266341053640900/node-1 --placement_cluster_id homekv-raftv1001 --placement_shards 0-15",
+      "measured_ops": 107,
+      "errors": 14533,
+      "elapsed_ms": 2000.502386,
+      "ops_per_sec": 53.48656454939115,
+      "latency_us": {
+        "count": 107,
+        "min_us": 4024.809,
+        "mean_us": 26229.014859813084,
+        "p50_us": 8257.535,
+        "p95_us": 71303.167,
+        "p99_us": 135251.124,
+        "p999_us": 135251.124,
+        "max_us": 135251.124
+      },
+      "memory": {
+        "idle_rss_bytes": 42975232,
+        "post_preload_rss_bytes": 43159552,
+        "peak_rss_bytes": 45821952,
+        "rss_delta_bytes": 184320,
+        "rss_bytes_per_key": 45.0
+      },
+      "cpu": {
+        "cpu_utilization_pct": 78.36,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "linearizable_raft_read_index_quorum_write",
+        "durability_mode": "openraft_wal_fsync",
+        "replication_factor": 3,
+        "node_count": 3,
+        "az_count": 1,
+        "shard_count": 1024,
+        "pipeline_depth": 16,
+        "connections": 3,
+        "thread_count": 4,
+        "dataset_cardinality": 4096,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Multi-process OpenRaft TCP wire (HKRW), 1024 placement shards, fsync WAL"
+      },
+      "split_brain_count": 0
+    }
+  ],
+  "headline_cells": [
+    "actor-mem-n12-rf3",
+    "actor-wal-n12-rf3"
+  ],
+  "scaling_cells": [
+    "actor-mem",
+    "actor-wal",
+    "raft-tcp"
+  ]
+}

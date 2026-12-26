@@ -60,20 +60,20 @@ jobs:
         include:
           - name: single-node
             cargo_flags: --no-default-features
-            bin_flags: --bin homekv --bin hkvctl
-            bins: homekv hkvctl
+            bin_flags: --bin homekv --bin hkvctl --bin hkvwal --bin hkvv1bench
+            bins: homekv hkvctl hkvwal hkvv1bench
           - name: cluster-actor
             cargo_flags: --no-default-features --features cluster-actor
-            bin_flags: --bin homekv --bin hkvctl --bin hkvsim
-            bins: homekv hkvctl hkvsim
+            bin_flags: --bin homekv --bin hkvctl --bin hkvwal --bin hkvsim --bin hkvv1bench
+            bins: homekv hkvctl hkvwal hkvsim hkvv1bench
           - name: cluster-raft
             cargo_flags: --no-default-features --features cluster-raft
-            bin_flags: --bin homekv --bin hkvctl --bin hkvsim --bin hkvwal
-            bins: homekv hkvctl hkvsim hkvwal
+            bin_flags: --bin homekv --bin hkvctl --bin hkvwal --bin hkvsim --bin hkvv1bench
+            bins: homekv hkvctl hkvwal hkvsim hkvv1bench
           - name: combined
             cargo_flags: --all-features
-            bin_flags: --bin homekv --bin hkvctl --bin hkvsim --bin hkvwal
-            bins: homekv hkvctl hkvsim hkvwal
+            bin_flags: --bin homekv --bin hkvctl --bin hkvwal --bin hkvsim --bin hkvv1bench
+            bins: homekv hkvctl hkvwal hkvsim hkvv1bench
     env:
       CARGO_INCREMENTAL: "0"
     steps:
