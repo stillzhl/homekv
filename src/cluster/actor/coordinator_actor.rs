@@ -2767,6 +2767,19 @@ impl Actor for ClusterNodeActor {
                     });
                     return Ok(Control::Continue(state));
                 }
+                if state_bincode.is_empty() {
+                    reply_to.reply(SlotAcceptReplyWire {
+                        shard_id,
+                        from_node_id: self.cfg.self_info.node_id,
+                        ok: false,
+                        promised_fence: Ballot::ZERO,
+                        fence,
+                        seq,
+                        logical_clock_ms: 0,
+                        want_roster_lease: false,
+                    });
+                    return Ok(Control::Continue(state));
+                }
                 let state_value = match CommittedKeyState::decode_bincode(&state_bincode) {
                     Ok(v) => v,
                     Err(_) => {
@@ -2808,7 +2821,14 @@ impl Actor for ClusterNodeActor {
                 granted_lease_ms,
             }) => {
                 if shard_id < LOGICAL_SHARD_COUNT {
-                    if let Ok(state_value) = CommittedKeyState::decode_bincode(&state_bincode) {
+                    let state_value = if state_bincode.is_empty() {
+                        Some(None)
+                    } else {
+                        CommittedKeyState::decode_bincode(&state_bincode)
+                            .ok()
+                            .map(Some)
+                    };
+                    if let Some(state_value) = state_value {
                         state.touched_shards.insert(shard_id);
                         state.host.tell(HostEnvelope {
                             key: shard_id,

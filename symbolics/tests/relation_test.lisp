@@ -871,7 +871,7 @@
          (mem-cor (funcall t-find-row (axv:make-ax-str "memory") (axv:make-ax-str "corruption-and-torn-tail-matrix")))
          (disk-pass (funcall t-find-row (axv:make-ax-str "disk-fsync") (axv:make-ax-str "passivation-guard-and-fixed-metrics"))))
     (is (clj-= (axv:make-ax-int 10) (clj-count t-rows)))
-    (is (clj-= (axv:make-ax-int 25) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:make-ax-int 26) (clj-count hkv-models:*models*)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
     (is (clj-= (axv:make-ax-str "REQ-ACT-004/bodega-0rtt-and-dirty-hold") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "zero-rtt-backup-reads") (axv:make-ax-int 0)))))
     (is (clj-= (axv:make-ax-str "REQ-ACT-004/bodega-0rtt-and-dirty-hold") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "stale-read-observed") axv:+true+))))
@@ -1621,7 +1621,7 @@
                 (axv:kw "protected-modules-present") (axv:make-ax-int 16)
                 (axv:kw "pinned-requirements-matched") (axv:make-ax-int 4)))
          (t-rows (axv:ax-vec-of r-is r-bb)))
-    (is (clj-= (axv:make-ax-int 25) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:make-ax-int 26) (clj-count hkv-models:*models*)))
     (is (clj-= (axv:make-ax-int 2) (clj-count t-rows)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
     (is (clj-= (axv:kw "defer") (clj-kw-get (axv:kw "result") (axrel:check t-spec (axv:ax-vec-of r-is)))))
@@ -1639,3 +1639,69 @@
                (violated (axv:make-ax-str "tunable_consistency") (clj-assoc r-is (axv:kw "lock-package-count") (axv:make-ax-int 331)))))
     (is (clj-= (axv:make-ax-str "control/tunable-consistency-surface-separation")
                (violated (axv:make-ax-str "tunable_consistency") (clj-assoc r-is (axv:kw "report-digests-verified") axv:+true+))))))
+
+(deftest actor-write-amp-contracts
+  (let* ((t-spec (hkv-models:model "actor_write_amp"))
+         (r-mc (axv:ax-map-of
+                (axv:kw "surface") (axv:make-ax-str "memory-and-consensus")
+                (axv:kw "ephemeral-store-bounded-ok") axv:+true+
+                (axv:kw "slot-ref-commit-and-slim-state-ok") axv:+true+
+                (axv:kw "unified-fast-view-ok") axv:+true+
+                (axv:kw "actor-wal-mode-cli-ok") axv:+true+
+                (axv:kw "shared-wal-batch-and-gc-ok") axv:+false+
+                (axv:kw "shared-wal-r3-zero-mut-ok") axv:+false+
+                (axv:kw "default-per-stream-compat-ok") axv:+false+
+                (axv:kw "axl-macro-parity-ok") axv:+false+
+                (axv:kw "bench-jsons-count") (axv:make-ax-int 0)
+                (axv:kw "docs-and-roadmap-ok") axv:+false+
+                (axv:kw "cargo-version-100") axv:+true+
+                (axv:kw "lock-package-count") (axv:make-ax-int 330)
+                (axv:kw "parking-lot-count") (axv:make-ax-int 0)
+                (axv:kw "dp-series-count") (axv:make-ax-int 24)
+                (axv:kw "actor-series-count") (axv:make-ax-int 24)
+                (axv:kw "vopr-base-mutations-len") (axv:make-ax-int 6)
+                (axv:kw "formal-total") (axv:make-ax-int 72)
+                (axv:kw "protected-modules-present") (axv:make-ax-int 16)
+                (axv:kw "pinned-requirements-matched") (axv:make-ax-int 4)))
+         (r-sb (axv:ax-map-of
+                (axv:kw "surface") (axv:make-ax-str "shared-wal-and-boundaries")
+                (axv:kw "ephemeral-store-bounded-ok") axv:+false+
+                (axv:kw "slot-ref-commit-and-slim-state-ok") axv:+false+
+                (axv:kw "unified-fast-view-ok") axv:+false+
+                (axv:kw "actor-wal-mode-cli-ok") axv:+false+
+                (axv:kw "shared-wal-batch-and-gc-ok") axv:+true+
+                (axv:kw "shared-wal-r3-zero-mut-ok") axv:+true+
+                (axv:kw "default-per-stream-compat-ok") axv:+true+
+                (axv:kw "axl-macro-parity-ok") axv:+true+
+                (axv:kw "bench-jsons-count") (axv:make-ax-int 14)
+                (axv:kw "docs-and-roadmap-ok") axv:+true+
+                (axv:kw "cargo-version-100") axv:+true+
+                (axv:kw "lock-package-count") (axv:make-ax-int 330)
+                (axv:kw "parking-lot-count") (axv:make-ax-int 0)
+                (axv:kw "dp-series-count") (axv:make-ax-int 24)
+                (axv:kw "actor-series-count") (axv:make-ax-int 24)
+                (axv:kw "vopr-base-mutations-len") (axv:make-ax-int 6)
+                (axv:kw "formal-total") (axv:make-ax-int 72)
+                (axv:kw "protected-modules-present") (axv:make-ax-int 16)
+                (axv:kw "pinned-requirements-matched") (axv:make-ax-int 4)))
+         (t-rows (axv:ax-vec-of r-mc r-sb)))
+    (is (clj-= (axv:make-ax-int 26) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:make-ax-int 2) (clj-count t-rows)))
+    (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
+    (is (clj-= (axv:kw "defer") (clj-kw-get (axv:kw "result") (axrel:check t-spec (axv:ax-vec-of r-mc)))))
+    (is (clj-= (axv:make-ax-str "REQ-WA-001-004/memory-slot-ref-and-fast-view")
+               (violated (axv:make-ax-str "actor_write_amp") (clj-assoc r-mc (axv:kw "ephemeral-store-bounded-ok") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-WA-001-004/memory-slot-ref-and-fast-view")
+               (violated (axv:make-ax-str "actor_write_amp") (clj-assoc r-mc (axv:kw "slot-ref-commit-and-slim-state-ok") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-WA-001-004/memory-slot-ref-and-fast-view")
+               (violated (axv:make-ax-str "actor_write_amp") (clj-assoc r-mc (axv:kw "unified-fast-view-ok") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-WA-005-006/shared-wal-r3-parity-and-docs")
+               (violated (axv:make-ax-str "actor_write_amp") (clj-assoc r-sb (axv:kw "shared-wal-r3-zero-mut-ok") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-WA-005-006/shared-wal-r3-parity-and-docs")
+               (violated (axv:make-ax-str "actor_write_amp") (clj-assoc r-sb (axv:kw "axl-macro-parity-ok") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-WA-006/boundaries-and-invariants")
+               (violated (axv:make-ax-str "actor_write_amp") (clj-assoc r-sb (axv:kw "parking-lot-count") (axv:make-ax-int 1)))))
+    (is (clj-= (axv:make-ax-str "REQ-WA-006/boundaries-and-invariants")
+               (violated (axv:make-ax-str "actor_write_amp") (clj-assoc r-mc (axv:kw "lock-package-count") (axv:make-ax-int 331)))))
+    (is (clj-= (axv:make-ax-str "control/actor-write-amp-surface-separation")
+               (violated (axv:make-ax-str "actor_write_amp") (clj-assoc r-mc (axv:kw "shared-wal-r3-zero-mut-ok") axv:+true+))))))

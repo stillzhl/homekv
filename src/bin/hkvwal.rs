@@ -93,6 +93,10 @@ fn looks_like_actor_dir(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
+    let shared_dir = dir.join("shared_wal");
+    if std::fs::symlink_metadata(&shared_dir).is_ok_and(|m| m.is_dir()) {
+        return true;
+    }
     let streams_dir = dir.join("streams");
     if std::fs::symlink_metadata(&streams_dir).is_ok_and(|m| m.is_dir()) {
         return true;
@@ -101,6 +105,7 @@ fn looks_like_actor_dir(dir: &Path) -> bool {
         ("id.bin", b"HKVAID01"),
         ("meta.bin", b"HKVAMT01"),
         ("snapshot.dat", b"HKVASN01"),
+        ("gc_floor.bin", b"HKVAGF01"),
     ] {
         if file_starts_with_magic(&dir.join(name), magic) {
             return true;
@@ -112,7 +117,8 @@ fn looks_like_actor_dir(dir: &Path) -> bool {
             if let Some(s) = name.to_str() {
                 if s.starts_with("wal_")
                     && s.ends_with(".log")
-                    && file_starts_with_magic(&entry.path(), b"HKVAWL01")
+                    && (file_starts_with_magic(&entry.path(), b"HKVAWL01")
+                        || file_starts_with_magic(&entry.path(), b"HKVASW01"))
                 {
                     return true;
                 }
@@ -314,8 +320,30 @@ mod actor_cmd {
     fn print_plain(report: &ActorWalInspectionReport) {
         println!("directory={}", report.directory);
         println!("engine={}", report.engine);
+        println!("layout={}", report.layout);
         println!("status={}", status_str(report.status));
         println!("streams={}", report.streams.len());
+        if !report.shared_segments.is_empty() {
+            println!("shared_segments={}", report.shared_segments.len());
+            for seg in &report.shared_segments {
+                print!(
+                    "shared_segment file={} seg={} newest={} batches={} events={} size_bytes={} valid_bytes={} trailing_bytes={} checksum={}",
+                    seg.file_name,
+                    seg.segment_seq,
+                    seg.is_newest,
+                    seg.batch_count,
+                    seg.event_count,
+                    seg.size_bytes,
+                    seg.valid_bytes,
+                    seg.trailing_bytes,
+                    checksum_str(seg.checksum_status),
+                );
+                if let Some(detail) = &seg.detail {
+                    print!(" detail={detail:?}");
+                }
+                println!();
+            }
+        }
 
         for stream in &report.streams {
             println!(

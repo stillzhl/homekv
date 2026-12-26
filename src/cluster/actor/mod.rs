@@ -48,8 +48,8 @@ pub use node::{
 };
 pub use persistence::{
     shard_persistence_id, ActorPersistenceConfig, ActorPersistenceError, ActorWalConfig,
-    ActorWalStatsSnapshot, ActorWalStore, MeteredStore, ShardDurableSnapshot, ShardWalEvent,
-    SHARD_PERSISTENCE_ENTITY_TYPE,
+    ActorWalLayout, ActorWalStatsSnapshot, ActorWalStore, EphemeralMemoryStore, MeteredStore,
+    ShardDurableSnapshot, ShardWalEvent, SHARD_PERSISTENCE_ENTITY_TYPE,
 };
 pub use replication::{
     read_quorum_target, write_quorum_target, ReadConsistency, ReadLeaseScope, ReplicaStamp,

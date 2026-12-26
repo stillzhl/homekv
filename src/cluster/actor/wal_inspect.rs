@@ -18,7 +18,7 @@
 //!   symlinks inside the tree, duplicate `PersistenceId` across slots, or
 //!   corrupt `id.bin`/`meta.bin`/`snapshot.dat`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -28,8 +28,10 @@ use tellus::PersistenceId;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::cluster::actor::persistence::{
-    parse_wal_segment_file_name, HEADER_LEN, ID_FILE_NAME, ID_MAGIC, MAX_FRAME_BODY_BYTES,
-    META_FILE_NAME, META_MAGIC, SNAP_FILE_NAME, SNAP_MAGIC, STREAMS_DIR_NAME, WAL_MAGIC,
+    decode_gc_floor_bytes, decode_shared_batch_body, parse_wal_segment_file_name,
+    GC_FLOOR_FILE_NAME, GC_FLOOR_MAGIC, HEADER_LEN, ID_FILE_NAME, ID_MAGIC, MAX_FRAME_BODY_BYTES,
+    META_FILE_NAME, META_MAGIC, SHARED_WAL_DIR_NAME, SHARED_WAL_MAGIC, SNAP_FILE_NAME, SNAP_MAGIC,
+    STREAMS_DIR_NAME, WAL_MAGIC,
 };
 
 /// Overall verification status for an Actor WAL store or stream directory.
@@ -125,11 +127,19 @@ pub struct ActorWalStreamReport {
 pub struct ActorWalInspectionReport {
     pub directory: String,
     pub engine: String,
+    #[serde(default = "default_layout_per_stream")]
+    pub layout: String,
     pub status: ActorWalVerifyStatus,
     pub streams: Vec<ActorWalStreamReport>,
+    #[serde(default)]
+    pub shared_segments: Vec<ActorWalSegmentReport>,
     pub staging_files: Vec<String>,
     pub torn_tail_candidates: Vec<String>,
     pub corruption_findings: Vec<String>,
+}
+
+fn default_layout_per_stream() -> String {
+    "per_stream".to_string()
 }
 
 /// Fast read-only magic/layout probe detecting whether `path` looks like an
@@ -137,6 +147,10 @@ pub struct ActorWalInspectionReport {
 pub fn looks_like_actor_wal_dir(path: &Path) -> bool {
     if !path.is_dir() {
         return false;
+    }
+    let shared_dir = path.join(SHARED_WAL_DIR_NAME);
+    if fs::symlink_metadata(&shared_dir).is_ok_and(|m| m.is_dir()) {
+        return true;
     }
     let streams_dir = path.join(STREAMS_DIR_NAME);
     if fs::symlink_metadata(&streams_dir).is_ok_and(|m| m.is_dir()) {
@@ -146,6 +160,7 @@ pub fn looks_like_actor_wal_dir(path: &Path) -> bool {
         (ID_FILE_NAME, ID_MAGIC),
         (META_FILE_NAME, META_MAGIC),
         (SNAP_FILE_NAME, SNAP_MAGIC),
+        (GC_FLOOR_FILE_NAME, GC_FLOOR_MAGIC),
     ] {
         let candidate = path.join(file_name);
         if file_starts_with_magic(&candidate, magic) {
@@ -157,7 +172,8 @@ pub fn looks_like_actor_wal_dir(path: &Path) -> bool {
             let name = entry.file_name();
             if let Some(s) = name.to_str() {
                 if parse_wal_segment_file_name(s).is_some()
-                    && file_starts_with_magic(&entry.path(), WAL_MAGIC)
+                    && (file_starts_with_magic(&entry.path(), WAL_MAGIC)
+                        || file_starts_with_magic(&entry.path(), SHARED_WAL_MAGIC))
                 {
                     return true;
                 }
@@ -962,23 +978,64 @@ pub fn inspect_actor_wal_dir(path: impl AsRef<Path>) -> io::Result<ActorWalInspe
         return Ok(ActorWalInspectionReport {
             directory,
             engine: "actor".to_string(),
+            layout: "unknown".to_string(),
             status: ActorWalVerifyStatus::Corrupt,
             streams: Vec::new(),
+            shared_segments: Vec::new(),
             staging_files: Vec::new(),
             torn_tail_candidates: Vec::new(),
             corruption_findings: vec!["Actor WAL path is not a directory".to_string()],
         });
     }
 
+    let shared_dir = dir.join(SHARED_WAL_DIR_NAME);
+    let shared_meta = fs::symlink_metadata(&shared_dir).ok();
     let streams_root = dir.join(STREAMS_DIR_NAME);
     let streams_root_meta = fs::symlink_metadata(&streams_root).ok();
+
+    if let Some(ref smeta) = shared_meta {
+        if smeta.file_type().is_symlink() {
+            return Ok(ActorWalInspectionReport {
+                directory,
+                engine: "actor".to_string(),
+                layout: "shared_log".to_string(),
+                status: ActorWalVerifyStatus::Corrupt,
+                streams: Vec::new(),
+                shared_segments: Vec::new(),
+                staging_files: Vec::new(),
+                torn_tail_candidates: Vec::new(),
+                corruption_findings: vec![
+                    "shared_wal entry is a symlink (refusing to follow)".to_string(),
+                ],
+            });
+        }
+        if !smeta.file_type().is_dir() {
+            return Ok(ActorWalInspectionReport {
+                directory,
+                engine: "actor".to_string(),
+                layout: "shared_log".to_string(),
+                status: ActorWalVerifyStatus::Corrupt,
+                streams: Vec::new(),
+                shared_segments: Vec::new(),
+                staging_files: Vec::new(),
+                torn_tail_candidates: Vec::new(),
+                corruption_findings: vec![
+                    "shared_wal entry is not a directory".to_string(),
+                ],
+            });
+        }
+        return inspect_shared_wal_root(dir, &shared_dir, streams_root_meta.as_ref().map(|_| streams_root.as_path()));
+    }
+
     if let Some(meta) = streams_root_meta {
         if meta.file_type().is_symlink() {
             return Ok(ActorWalInspectionReport {
                 directory,
                 engine: "actor".to_string(),
+                layout: "per_stream".to_string(),
                 status: ActorWalVerifyStatus::Corrupt,
                 streams: Vec::new(),
+                shared_segments: Vec::new(),
                 staging_files: Vec::new(),
                 torn_tail_candidates: Vec::new(),
                 corruption_findings: vec![
@@ -1004,8 +1061,10 @@ pub fn inspect_actor_wal_dir(path: impl AsRef<Path>) -> io::Result<ActorWalInspe
     Ok(ActorWalInspectionReport {
         directory,
         engine: "actor".to_string(),
+        layout: "per_stream".to_string(),
         status,
         streams: vec![stream_report],
+        shared_segments: Vec::new(),
         staging_files,
         torn_tail_candidates,
         corruption_findings,
@@ -1155,8 +1214,539 @@ fn inspect_store_root(root_dir: &Path, streams_root: &Path) -> io::Result<ActorW
     Ok(ActorWalInspectionReport {
         directory,
         engine: "actor".to_string(),
+        layout: "per_stream".to_string(),
         status,
         streams,
+        shared_segments: Vec::new(),
+        staging_files,
+        torn_tail_candidates,
+        corruption_findings,
+    })
+}
+
+
+fn inspect_shared_wal_root(
+    root_dir: &Path,
+    shared_dir: &Path,
+    streams_root_opt: Option<&Path>,
+) -> io::Result<ActorWalInspectionReport> {
+    let directory = root_dir.display().to_string();
+    let mut streams: Vec<ActorWalStreamReport> = Vec::new();
+    let mut shared_segments: Vec<ActorWalSegmentReport> = Vec::new();
+    let mut staging_files: Vec<String> = Vec::new();
+    let mut torn_tail_candidates: Vec<String> = Vec::new();
+    let mut corruption_findings: Vec<String> = Vec::new();
+
+    // 1. Check root entries for non-UTF-8 / unexpected symlinks.
+    for root_item in fs::read_dir(root_dir)? {
+        let root_item = root_item?;
+        let rpath = root_item.path();
+        let raw_name = root_item.file_name();
+        let Some(name) = raw_name.to_str() else {
+            corruption_findings.push(format!(
+                "non-UTF-8 entry '{}' in {directory}",
+                raw_name.to_string_lossy()
+            ));
+            continue;
+        };
+        if name == SHARED_WAL_DIR_NAME || name == STREAMS_DIR_NAME {
+            continue;
+        }
+        let rmeta = fs::symlink_metadata(&rpath)?;
+        if rmeta.file_type().is_symlink() {
+            corruption_findings.push(format!("unexpected symlink '{name}' in {directory}"));
+        } else if name.ends_with(".tmp") {
+            staging_files.push(name.to_string());
+        } else {
+            corruption_findings.push(format!("unexpected entry '{name}' in {directory}"));
+        }
+    }
+
+    // 2. Scan shared_wal/ strictly read-only via symlink_metadata.
+    let mut wal_files: Vec<(u64, String, std::path::PathBuf)> = Vec::new();
+    let mut gc_floor_path: Option<std::path::PathBuf> = None;
+    for item in fs::read_dir(shared_dir)? {
+        let item = item?;
+        let path = item.path();
+        let meta = fs::symlink_metadata(&path)?;
+        let raw_name = item.file_name();
+        let Some(name) = raw_name.to_str() else {
+            corruption_findings.push(format!(
+                "non-UTF-8 entry '{}' in {}",
+                raw_name.to_string_lossy(),
+                shared_dir.display()
+            ));
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            corruption_findings.push(format!(
+                "unexpected symlink '{name}' in {}",
+                shared_dir.display()
+            ));
+            continue;
+        }
+        if !meta.file_type().is_file() {
+            corruption_findings.push(format!(
+                "unexpected non-file '{name}' in {}",
+                shared_dir.display()
+            ));
+            continue;
+        }
+        if name == GC_FLOOR_FILE_NAME {
+            gc_floor_path = Some(path);
+            continue;
+        }
+        if name == format!("{GC_FLOOR_FILE_NAME}.tmp") {
+            staging_files.push(format!("{SHARED_WAL_DIR_NAME}/{name}"));
+            continue;
+        }
+        if let Some(seg) = parse_wal_segment_file_name(name) {
+            wal_files.push((seg, name.to_string(), path));
+        } else {
+            corruption_findings.push(format!(
+                "unexpected or malformed file '{name}' in {}",
+                shared_dir.display()
+            ));
+        }
+    }
+    wal_files.sort_by_key(|(seg, _, _)| *seg);
+
+    // 3. Parse optional gc_floor.bin read-only.
+    let mut min_retained_segment = 0u64;
+    let mut stream_floors: BTreeMap<(String, String), u64> = BTreeMap::new();
+    if let Some(fp) = gc_floor_path {
+        match fs::read(&fp) {
+            Ok(bytes) => match decode_gc_floor_bytes(&bytes) {
+                Ok((min_seg, floors)) => {
+                    min_retained_segment = min_seg;
+                    stream_floors = floors;
+                }
+                Err(e) => corruption_findings.push(format!("corrupt gc_floor.bin: {e}")),
+            },
+            Err(e) => corruption_findings.push(format!("cannot read gc_floor.bin: {e}")),
+        }
+    }
+
+    // 4. Verify segment contiguity.
+    if let Some((first_seg, _, _)) = wal_files.first() {
+        if *first_seg != min_retained_segment {
+            corruption_findings.push(format!(
+                "shared WAL segment gap at start: expected {min_retained_segment}, found {first_seg}"
+            ));
+        }
+        for window in wal_files.windows(2) {
+            if window[0].0.checked_add(1) != Some(window[1].0) {
+                corruption_findings.push(format!(
+                    "shared WAL segment gap between {} and {}",
+                    window[0].0, window[1].0
+                ));
+            }
+        }
+    }
+
+    // 5. Inspect shared WAL segments read-only.
+    let mut slot_to_id: HashMap<u32, (String, String)> = HashMap::new();
+    let mut id_to_slot: HashMap<(String, String), u32> = HashMap::new();
+    let mut stream_heads: BTreeMap<(String, String), u64> = stream_floors.clone();
+
+    for (idx, (seg_seq, fname, seg_path)) in wal_files.iter().enumerate() {
+        let is_newest = idx + 1 == wal_files.len();
+        let mut file = File::open(seg_path)?;
+        let size_bytes = file.metadata()?.len();
+        let mut offset = 0u64;
+        let mut batch_count = 0u64;
+        let mut event_count = 0u64;
+        let mut first_seq: Option<u64> = None;
+        let mut last_next: Option<u64> = None;
+        let mut seg_status = ActorWalSegmentChecksumStatus::Ok;
+        let mut detail: Option<String> = None;
+
+        while offset < size_bytes {
+            let remaining = size_bytes - offset;
+            if remaining < HEADER_LEN as u64 {
+                let mut prefix = vec![0u8; remaining as usize];
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(&mut prefix)?;
+                let mlen = prefix.len().min(SHARED_WAL_MAGIC.len());
+                if is_newest && prefix[..mlen] == SHARED_WAL_MAGIC[..mlen] {
+                    seg_status = ActorWalSegmentChecksumStatus::TornTail;
+                    detail = Some(format!("truncated header prefix ({remaining}B) at EOF"));
+                    torn_tail_candidates.push(format!("{SHARED_WAL_DIR_NAME}/{fname}@{offset}"));
+                } else {
+                    seg_status = ActorWalSegmentChecksumStatus::Corrupt;
+                    let msg = format!(
+                        "corrupt trailing header (is_newest={is_newest}) at offset {offset} in {SHARED_WAL_DIR_NAME}/{fname}"
+                    );
+                    detail = Some(msg.clone());
+                    corruption_findings.push(msg);
+                }
+                break;
+            }
+            let mut header = [0u8; HEADER_LEN];
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut header)?;
+            if &header[0..8] != SHARED_WAL_MAGIC {
+                seg_status = ActorWalSegmentChecksumStatus::Corrupt;
+                let msg = format!("bad shared WAL magic at offset {offset} in {SHARED_WAL_DIR_NAME}/{fname}");
+                detail = Some(msg.clone());
+                corruption_findings.push(msg);
+                break;
+            }
+            let body_len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+            if body_len == 0 || body_len > MAX_FRAME_BODY_BYTES {
+                seg_status = ActorWalSegmentChecksumStatus::Corrupt;
+                let msg = format!(
+                    "invalid shared WAL body_len ({body_len}) at offset {offset} in {SHARED_WAL_DIR_NAME}/{fname}"
+                );
+                detail = Some(msg.clone());
+                corruption_findings.push(msg);
+                break;
+            }
+            let frame_total = HEADER_LEN as u64 + body_len as u64;
+            if remaining < frame_total {
+                if is_newest {
+                    seg_status = ActorWalSegmentChecksumStatus::TornTail;
+                    detail = Some(format!(
+                        "truncated frame body ({remaining}/{frame_total}B) at EOF"
+                    ));
+                    torn_tail_candidates.push(format!("{SHARED_WAL_DIR_NAME}/{fname}@{offset}"));
+                } else {
+                    seg_status = ActorWalSegmentChecksumStatus::Corrupt;
+                    let msg = format!(
+                        "truncated frame in sealed shared WAL segment {SHARED_WAL_DIR_NAME}/{fname} at offset {offset}"
+                    );
+                    detail = Some(msg.clone());
+                    corruption_findings.push(msg);
+                }
+                break;
+            }
+            let expected_crc = u64::from_le_bytes(header[12..20].try_into().unwrap());
+            let mut body = vec![0u8; body_len];
+            file.read_exact(&mut body)?;
+            if xxh3_64(&body) != expected_crc {
+                seg_status = ActorWalSegmentChecksumStatus::Corrupt;
+                let msg = format!(
+                    "shared WAL checksum mismatch at offset {offset} in {SHARED_WAL_DIR_NAME}/{fname}"
+                );
+                detail = Some(msg.clone());
+                corruption_findings.push(msg);
+                break;
+            }
+            match decode_shared_batch_body(&body) {
+                Ok((regs, appends)) => {
+                    let mut frame_bad = false;
+                    for (slot_id, pid) in regs {
+                        let key = (pid.entity_type().to_owned(), pid.entity_id().to_owned());
+                        if let Some(ex) = slot_to_id.get(&slot_id) {
+                            if ex != &key {
+                                frame_bad = true;
+                                corruption_findings.push(format!(
+                                    "conflicting slot_id {slot_id} registration in {SHARED_WAL_DIR_NAME}/{fname}"
+                                ));
+                            }
+                        } else if let Some(ex_slot) = id_to_slot.get(&key) {
+                            if *ex_slot != slot_id {
+                                frame_bad = true;
+                                corruption_findings.push(format!(
+                                    "conflicting PersistenceId {pid} slot in {SHARED_WAL_DIR_NAME}/{fname}"
+                                ));
+                            }
+                        } else {
+                            slot_to_id.insert(slot_id, key.clone());
+                            id_to_slot.insert(key, slot_id);
+                        }
+                    }
+                    for (slot_id, start_seq, events) in appends {
+                        let Some(key) = slot_to_id.get(&slot_id).cloned() else {
+                            frame_bad = true;
+                            corruption_findings.push(format!(
+                                "unregistered slot_id {slot_id} in {SHARED_WAL_DIR_NAME}/{fname}"
+                            ));
+                            continue;
+                        };
+                        let expected = stream_heads.get(&key).copied().unwrap_or(0);
+                        if start_seq != expected {
+                            frame_bad = true;
+                            corruption_findings.push(format!(
+                                "sequence mismatch for {}/{} in {SHARED_WAL_DIR_NAME}/{fname}: expected {expected}, got {start_seq}",
+                                key.0, key.1
+                            ));
+                            continue;
+                        }
+                        let cnt = events.len() as u64;
+                        let Some(end_seq) = start_seq.checked_add(cnt) else {
+                            frame_bad = true;
+                            corruption_findings.push("shared WAL sequence overflow".to_string());
+                            continue;
+                        };
+                        stream_heads.insert(key, end_seq);
+                        if first_seq.is_none() {
+                            first_seq = Some(start_seq);
+                        }
+                        last_next = Some(end_seq);
+                        event_count += cnt;
+                    }
+                    if frame_bad {
+                        seg_status = ActorWalSegmentChecksumStatus::Corrupt;
+                        break;
+                    }
+                    batch_count += 1;
+                    offset += frame_total;
+                }
+                Err(e) => {
+                    seg_status = ActorWalSegmentChecksumStatus::Corrupt;
+                    let msg = format!(
+                        "corrupt shared WAL body at offset {offset} in {SHARED_WAL_DIR_NAME}/{fname}: {e}"
+                    );
+                    detail = Some(msg.clone());
+                    corruption_findings.push(msg);
+                    break;
+                }
+            }
+        }
+
+        shared_segments.push(ActorWalSegmentReport {
+            file_name: fname.clone(),
+            segment_seq: *seg_seq,
+            is_newest,
+            obsolete: false,
+            first_seq,
+            next_seq: last_next,
+            batch_count,
+            event_count,
+            unacknowledged_events: 0,
+            size_bytes,
+            valid_bytes: offset,
+            trailing_bytes: size_bytes.saturating_sub(offset),
+            checksum_status: seg_status,
+            detail,
+        });
+    }
+
+    // 6. Inspect streams/ snapshot dirs (reject symlinks, mixed per-stream WALs, dup IDs, snap ahead).
+    let mut seen_ids: HashSet<(String, String)> = HashSet::new();
+    if let Some(streams_root) = streams_root_opt {
+        let sm = fs::symlink_metadata(streams_root)?;
+        if sm.file_type().is_symlink() || !sm.file_type().is_dir() {
+            corruption_findings.push("streams entry is a symlink or non-directory".to_string());
+        } else {
+            let mut bucket_paths = Vec::new();
+            for be in fs::read_dir(streams_root)? {
+                let be = be?;
+                let bpath = be.path();
+                let bmeta = fs::symlink_metadata(&bpath)?;
+                let raw_b = be.file_name();
+                let Some(bname) = raw_b.to_str() else {
+                    corruption_findings.push(format!(
+                        "non-UTF-8 bucket entry '{}' in {}",
+                        raw_b.to_string_lossy(),
+                        streams_root.display()
+                    ));
+                    continue;
+                };
+                if bmeta.file_type().is_symlink() || !bmeta.file_type().is_dir() {
+                    corruption_findings.push(format!(
+                        "unexpected bucket entry '{bname}' in {}",
+                        streams_root.display()
+                    ));
+                    continue;
+                }
+                if !is_lower_hex_byte_pair(bname) {
+                    corruption_findings.push(format!(
+                        "unexpected bucket directory name '{bname}' in {}",
+                        streams_root.display()
+                    ));
+                    continue;
+                }
+                bucket_paths.push((bname.to_string(), bpath));
+            }
+            bucket_paths.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for (bname, bpath) in bucket_paths {
+                let mut slot_paths = Vec::new();
+                for se in fs::read_dir(&bpath)? {
+                    let se = se?;
+                    let spath = se.path();
+                    let smeta = fs::symlink_metadata(&spath)?;
+                    let raw_s = se.file_name();
+                    let Some(sname) = raw_s.to_str() else {
+                        corruption_findings.push(format!(
+                            "non-UTF-8 slot entry '{}' in {}",
+                            raw_s.to_string_lossy(),
+                            bpath.display()
+                        ));
+                        continue;
+                    };
+                    if smeta.file_type().is_symlink() || !smeta.file_type().is_dir() {
+                        corruption_findings.push(format!(
+                            "unexpected slot entry '{sname}' in {}",
+                            bpath.display()
+                        ));
+                        continue;
+                    }
+                    slot_paths.push((sname.to_string(), spath));
+                }
+                slot_paths.sort_by(|a, b| a.0.cmp(&b.0));
+
+                for (sname, spath) in slot_paths {
+                    let mut slot_corrupt: Vec<String> = Vec::new();
+                    let mut slot_staging: Vec<String> = Vec::new();
+                    let mut has_id = false;
+                    let mut has_snap = false;
+                    for ie in fs::read_dir(&spath)? {
+                        let ie = ie?;
+                        let ipath = ie.path();
+                        let imeta = fs::symlink_metadata(&ipath)?;
+                        let raw_i = ie.file_name();
+                        let Some(iname) = raw_i.to_str() else {
+                            slot_corrupt.push(format!(
+                                "non-UTF-8 entry '{}' in {STREAMS_DIR_NAME}/{bname}/{sname}",
+                                raw_i.to_string_lossy()
+                            ));
+                            continue;
+                        };
+                        if imeta.file_type().is_symlink() || !imeta.file_type().is_file() {
+                            slot_corrupt.push(format!(
+                                "unexpected non-file or symlink '{iname}' in {STREAMS_DIR_NAME}/{bname}/{sname}"
+                            ));
+                            continue;
+                        }
+                        if iname == ID_FILE_NAME {
+                            has_id = true;
+                        } else if iname == SNAP_FILE_NAME {
+                            has_snap = true;
+                        } else if iname.ends_with(".tmp") {
+                            slot_staging.push(iname.to_string());
+                            staging_files.push(format!("{STREAMS_DIR_NAME}/{bname}/{sname}/{iname}"));
+                        } else if iname.starts_with("wal_") && iname.ends_with(".log") {
+                            slot_corrupt.push(format!(
+                                "mixed WAL root: unexpected per-stream WAL '{iname}' inside {STREAMS_DIR_NAME}/{bname}/{sname}"
+                            ));
+                        } else {
+                            slot_corrupt.push(format!(
+                                "unexpected file '{iname}' in shared-WAL stream dir {STREAMS_DIR_NAME}/{bname}/{sname}"
+                            ));
+                        }
+                    }
+                    let id_summary = if has_id {
+                        inspect_id_file(&spath.join(ID_FILE_NAME)).0
+                    } else {
+                        ActorWalIdentitySummary {
+                            exists: false,
+                            valid: false,
+                            entity_type: None,
+                            entity_id: None,
+                            size_bytes: 0,
+                            error: has_snap.then(|| "missing id.bin".to_string()),
+                        }
+                    };
+                    if has_snap && !has_id {
+                        slot_corrupt.push(format!(
+                            "stream dir {STREAMS_DIR_NAME}/{bname}/{sname} lacks id.bin"
+                        ));
+                    }
+                    if id_summary.exists && !id_summary.valid {
+                        slot_corrupt.push(format!(
+                            "corrupt id.bin in {STREAMS_DIR_NAME}/{bname}/{sname}: {}",
+                            id_summary.error.as_deref().unwrap_or("invalid")
+                        ));
+                    }
+                    let id_key = match (&id_summary.entity_type, &id_summary.entity_id) {
+                        (Some(t), Some(e)) if id_summary.valid => Some((t.clone(), e.clone())),
+                        _ => None,
+                    };
+                    if let Some(ref k) = id_key {
+                        if !seen_ids.insert(k.clone()) {
+                            slot_corrupt.push(format!(
+                                "duplicate stream directory for {}/{} at {STREAMS_DIR_NAME}/{bname}/{sname}",
+                                k.0, k.1
+                            ));
+                        }
+                    }
+                    let snap_summary = if has_snap {
+                        inspect_snapshot_file(&spath.join(SNAP_FILE_NAME))
+                    } else {
+                        ActorWalSnapshotSummary {
+                            exists: false,
+                            valid: true,
+                            size_bytes: 0,
+                            next_seq_no: None,
+                            manifest: None,
+                            schema_version: None,
+                            error: None,
+                        }
+                    };
+                    if snap_summary.exists && !snap_summary.valid {
+                        slot_corrupt.push(format!(
+                            "corrupt snapshot.dat in {STREAMS_DIR_NAME}/{bname}/{sname}: {}",
+                            snap_summary.error.as_deref().unwrap_or("invalid")
+                        ));
+                    }
+                    let recovered_head = id_key
+                        .as_ref()
+                        .and_then(|k| stream_heads.get(k).copied())
+                        .unwrap_or(0);
+                    if let (Some(snap_seq), true) = (snap_summary.next_seq_no, snap_summary.valid) {
+                        if recovered_head > 0 && snap_seq > recovered_head {
+                            slot_corrupt.push(format!(
+                                "snapshot next_seq_no ({snap_seq}) exceeds shared WAL head ({recovered_head}) in {STREAMS_DIR_NAME}/{bname}/{sname}"
+                            ));
+                        }
+                    }
+                    if !has_id && !has_snap && slot_corrupt.is_empty() {
+                        continue;
+                    }
+                    let s_status = if !slot_corrupt.is_empty() {
+                        ActorWalVerifyStatus::Corrupt
+                    } else {
+                        ActorWalVerifyStatus::Ok
+                    };
+                    corruption_findings.extend(slot_corrupt.iter().cloned());
+                    streams.push(ActorWalStreamReport {
+                        directory: spath.display().to_string(),
+                        status: s_status,
+                        identity: id_summary,
+                        metadata: ActorWalMetaSummary {
+                            exists: false,
+                            valid: true,
+                            size_bytes: 0,
+                            acked_next_seq_no: recovered_head,
+                            active_segment: wal_files.last().map_or(min_retained_segment, |(s, _, _)| *s),
+                            compacted_up_to_seq_no: id_key
+                                .as_ref()
+                                .and_then(|k| stream_floors.get(k).copied())
+                                .unwrap_or(0),
+                            error: None,
+                        },
+                        snapshot: snap_summary,
+                        recovered_head_seq_no: recovered_head,
+                        segments: Vec::new(),
+                        orphan_segments: Vec::new(),
+                        staging_files: slot_staging,
+                        torn_tail_candidates: Vec::new(),
+                        corruption_findings: slot_corrupt,
+                    });
+                }
+            }
+        }
+    }
+
+    staging_files.sort();
+    let status = if !corruption_findings.is_empty() {
+        ActorWalVerifyStatus::Corrupt
+    } else if !torn_tail_candidates.is_empty() {
+        ActorWalVerifyStatus::TornTail
+    } else {
+        ActorWalVerifyStatus::Ok
+    };
+
+    Ok(ActorWalInspectionReport {
+        directory,
+        engine: "actor".to_string(),
+        layout: "shared_log".to_string(),
+        status,
+        streams,
+        shared_segments,
         staging_files,
         torn_tail_candidates,
         corruption_findings,

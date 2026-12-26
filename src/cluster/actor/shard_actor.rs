@@ -2,7 +2,7 @@
 //!
 //! Supports two complementary replication engines per shard, both backed by
 //! durable `tellus::persistence` WAL + atomic snapshots (`ActorWalStore` or
-//! `InMemoryStore`):
+//! `EphemeralMemoryStore`):
 //! 1. **Strong consistency (`Linearizable`)**: per-shard epoch-fenced
 //!    single-writer primary ownership (1-RTT contention-free writes covering
 //!    `majority_quorum(RF) ∪ active_leased_roster`, zero dueling proposers)
@@ -20,7 +20,7 @@
 //! outward promises, client replies, and replication messages execute inside
 //! `Effect::then(...)` callbacks (durable-before-promise).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,7 +40,7 @@ use crate::cluster::actor::consensus::{
     LinearizableKeyState, ShardReconfigState, SlotId, DEFAULT_CLOCK_DRIFT_GUARD,
     DEFAULT_LEASE_DURATION,
 };
-use crate::cluster::actor::coordinator_actor::AsyncReplicationBatcher;
+use crate::cluster::actor::coordinator_actor::{AsyncReplicationBatcher, FxBuildHasher};
 use crate::cluster::actor::messages::{
     ActorClusterMetrics, BatchedReplicaEntryWire, ClusterWireMessage, ClusterWireReply,
     LeaseRenewReplyWire, PrimaryReadLeaseReplyWire, ReplicaAckWire, ReplicaEntryReadWire,
@@ -186,13 +186,79 @@ impl std::error::Error for ShardActorFault {}
 /// (both `now_ms` and `valid_until_ms` are floored monotonic ms from `origin`,
 /// guaranteeing zero wall-clock jump risk and zero drift slack). Any violation
 /// falls back immediately to the shard actor mailbox.
+struct SeqlockWriteGuard<'a> {
+    seq: &'a AtomicU64,
+}
+
+impl<'a> SeqlockWriteGuard<'a> {
+    #[inline]
+    fn enter(seq: &'a AtomicU64) -> Self {
+        // AcqRel prevents subsequent writes from hoisting above the odd bump.
+        seq.fetch_add(1, Ordering::AcqRel);
+        Self { seq }
+    }
+}
+
+impl Drop for SeqlockWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.seq.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Shared single-copy `ShardData` backing shared between [`ShardDurableState`]
+/// and [`ShardReadFastView`]. Clones deep-copy into a detached handle
+/// (`seqlock: None`) to preserve value isolation.
+#[derive(Debug)]
+struct SharedShardData {
+    inner: Arc<RwLock<ShardData>>,
+    seqlock: Option<Arc<AtomicU64>>,
+}
+
+impl Clone for SharedShardData {
+    fn clone(&self) -> Self {
+        let cloned = self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Self {
+            inner: Arc::new(RwLock::new(cloned)),
+            seqlock: None,
+        }
+    }
+}
+
+impl SharedShardData {
+    fn new(data: ShardData) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(data)),
+            seqlock: None,
+        }
+    }
+
+    #[inline]
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, ShardData> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[inline]
+    fn with_write<R>(&mut self, f: impl FnOnce(&mut ShardData) -> R) -> R {
+        let _seq_guard = self.seqlock.as_deref().map(SeqlockWriteGuard::enter);
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let out = f(&mut guard);
+        drop(guard);
+        out
+    }
+}
+
 pub struct ShardReadFastView {
     origin: Instant,
     epoch: AtomicU64,
     valid_until_ms: AtomicU64,
     dirty_count: AtomicU64,
     inflight_persist_ops: AtomicU64,
-    seq: AtomicU64,
+    seq: Arc<AtomicU64>,
     hlc_floor_ms: AtomicU64,
     synced_data_rev: AtomicU64,
     has_snapshot: AtomicBool,
@@ -207,7 +273,7 @@ pub struct ShardReadFastView {
     mirrored_promised_node: AtomicU64,
     mirrored_in_reconfig: AtomicBool,
     local_one_enabled: AtomicBool,
-    data: RwLock<Option<ShardData>>,
+    data: RwLock<Option<Arc<RwLock<ShardData>>>>,
 }
 
 impl Default for ShardReadFastView {
@@ -224,7 +290,7 @@ impl ShardReadFastView {
             valid_until_ms: AtomicU64::new(0),
             dirty_count: AtomicU64::new(0),
             inflight_persist_ops: AtomicU64::new(0),
-            seq: AtomicU64::new(0),
+            seq: Arc::new(AtomicU64::new(0)),
             hlc_floor_ms: AtomicU64::new(0),
             synced_data_rev: AtomicU64::new(0),
             has_snapshot: AtomicBool::new(false),
@@ -425,23 +491,34 @@ impl ShardReadFastView {
         std::sync::atomic::fence(Ordering::SeqCst);
     }
 
+    /// Attach `data` to this fast view so reads share the single `Arc<RwLock<ShardData>>`
+    /// allocation and mutations bump `self.seq` odd/even. Does not set `has_snapshot = true`;
+    /// only `publish_from_actor` publishes snapshot readiness.
+    fn attach_data(&self, data: &mut SharedShardData) {
+        let mut guard = self.data.write().unwrap_or_else(|e| e.into_inner());
+        let _seq_guard = SeqlockWriteGuard::enter(&self.seq);
+        data.seqlock = Some(Arc::clone(&self.seq));
+        *guard = Some(Arc::clone(&data.inner));
+    }
+
     pub(crate) fn reset_and_clear(&self) {
         let mut guard = self.data.write().unwrap_or_else(|e| e.into_inner());
-        self.seq.fetch_add(1, Ordering::Release);
-        self.mirrored_in_reconfig.store(true, Ordering::Release);
-        self.mirrored_epoch.store(0, Ordering::Release);
-        self.mirrored_promised_round.store(0, Ordering::Release);
-        self.mirrored_promised_node.store(0, Ordering::Release);
-        self.primary_lease_active.store(false, Ordering::Release);
-        self.eligible.store(false, Ordering::Release);
-        self.valid_until_ms.store(0, Ordering::Release);
-        self.epoch.store(0, Ordering::Release);
-        self.dirty_count.store(0, Ordering::Release);
-        self.hlc_floor_ms.store(0, Ordering::Release);
-        self.synced_data_rev.store(0, Ordering::Release);
-        self.has_snapshot.store(false, Ordering::Release);
-        *guard = None;
-        self.seq.fetch_add(1, Ordering::Release);
+        {
+            let _seq_guard = SeqlockWriteGuard::enter(&self.seq);
+            self.mirrored_in_reconfig.store(true, Ordering::Release);
+            self.mirrored_epoch.store(0, Ordering::Release);
+            self.mirrored_promised_round.store(0, Ordering::Release);
+            self.mirrored_promised_node.store(0, Ordering::Release);
+            self.primary_lease_active.store(false, Ordering::Release);
+            self.eligible.store(false, Ordering::Release);
+            self.valid_until_ms.store(0, Ordering::Release);
+            self.epoch.store(0, Ordering::Release);
+            self.dirty_count.store(0, Ordering::Release);
+            self.hlc_floor_ms.store(0, Ordering::Release);
+            self.synced_data_rev.store(0, Ordering::Release);
+            self.has_snapshot.store(false, Ordering::Release);
+            *guard = None;
+        }
         std::sync::atomic::fence(Ordering::SeqCst);
     }
 
@@ -450,37 +527,20 @@ impl ShardReadFastView {
         self.eligible.load(Ordering::Acquire) && self.has_snapshot.load(Ordering::Acquire)
     }
 
-    fn publish_data_snapshot(
-        &self,
-        state: &ShardDurableState,
-        force_full: bool,
-        updated_key: Option<&[u8]>,
-    ) {
-        let mut guard = self.data.write().unwrap_or_else(|e| e.into_inner());
-        self.seq.fetch_add(1, Ordering::Release);
-        let prev_rev = self.synced_data_rev.load(Ordering::Acquire);
-        let need_full = force_full
-            || guard.is_none()
-            || (updated_key.is_none() && prev_rev != state.data_rev)
-            || (updated_key.is_some()
-                && prev_rev != state.data_rev
-                && prev_rev.saturating_add(1) != state.data_rev);
-        if need_full {
-            *guard = Some(state.data.clone());
-        } else if let Some(key) = updated_key {
-            if prev_rev != state.data_rev {
-                if let Some(ref mut d) = *guard {
-                    let rec = state.data.entries.get(key).cloned();
-                    d.sync_entry_record(state.data.logical_clock_ms, key.to_vec(), rec);
-                }
-            }
-        }
-        if let Some(ref mut d) = *guard {
-            d.logical_clock_ms = d.logical_clock_ms.max(state.data.logical_clock_ms);
+    fn ensure_shared_attached(&self, state: &ShardDurableState) {
+        let needs_attach = self
+            .data
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_none_or(|arc| !Arc::ptr_eq(arc, &state.data.inner));
+        if needs_attach {
+            let mut guard = self.data.write().unwrap_or_else(|e| e.into_inner());
+            let _seq_guard = SeqlockWriteGuard::enter(&self.seq);
+            *guard = Some(Arc::clone(&state.data.inner));
         }
         self.synced_data_rev.store(state.data_rev, Ordering::Release);
         self.has_snapshot.store(true, Ordering::Release);
-        self.seq.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn publish_from_actor(
@@ -491,8 +551,8 @@ impl ShardReadFastView {
         hlc_floor_ms: u64,
         eligible: bool,
         state: &ShardDurableState,
-        force_full: bool,
-        updated_key: Option<&[u8]>,
+        _force_full: bool,
+        _updated_key: Option<&[u8]>,
     ) {
         self.hlc_floor_ms.fetch_max(hlc_floor_ms, Ordering::Release);
         if !eligible {
@@ -501,7 +561,7 @@ impl ShardReadFastView {
             self.dirty_count.store(dirty_count, Ordering::Release);
             self.epoch.store(epoch, Ordering::Release);
             if self.local_one_enabled.load(Ordering::Acquire) {
-                self.publish_data_snapshot(state, force_full, updated_key);
+                self.ensure_shared_attached(state);
             }
             return;
         }
@@ -511,7 +571,7 @@ impl ShardReadFastView {
             self.dirty_count.store(dirty_count, Ordering::Release);
             self.epoch.store(epoch, Ordering::Release);
             if self.local_one_enabled.load(Ordering::Acquire) {
-                self.publish_data_snapshot(state, force_full, updated_key);
+                self.ensure_shared_attached(state);
             }
             return;
         };
@@ -522,17 +582,13 @@ impl ShardReadFastView {
             self.dirty_count.store(dirty_count, Ordering::Release);
             self.epoch.store(epoch, Ordering::Release);
             if self.local_one_enabled.load(Ordering::Acquire) {
-                self.publish_data_snapshot(state, force_full, updated_key);
+                self.ensure_shared_attached(state);
             }
             return;
         }
 
-        // Wait-free fast path for pure lease renewals: when data_rev is unchanged
-        // and the fast-view is already eligible with a live snapshot, extend
-        // valid_until_ms monotonically without blocking concurrent 0-RTT readers.
-        if !force_full
-            && updated_key.is_none()
-            && self.eligible.load(Ordering::Acquire)
+        // Wait-free fast path for pure lease renewals.
+        if self.eligible.load(Ordering::Acquire)
             && self.has_snapshot.load(Ordering::Acquire)
             && self.synced_data_rev.load(Ordering::Acquire) == state.data_rev
             && self.epoch.load(Ordering::Acquire) == epoch
@@ -542,35 +598,11 @@ impl ShardReadFastView {
             return;
         }
 
-        let mut guard = self.data.write().unwrap_or_else(|e| e.into_inner());
-        self.seq.fetch_add(1, Ordering::Release);
-        let prev_rev = self.synced_data_rev.load(Ordering::Acquire);
-        let need_full = force_full
-            || guard.is_none()
-            || (updated_key.is_none() && prev_rev != state.data_rev)
-            || (updated_key.is_some()
-                && prev_rev != state.data_rev
-                && prev_rev.saturating_add(1) != state.data_rev);
-        if need_full {
-            *guard = Some(state.data.clone());
-        } else if let Some(key) = updated_key {
-            if prev_rev != state.data_rev {
-                if let Some(ref mut d) = *guard {
-                    let rec = state.data.entries.get(key).cloned();
-                    d.sync_entry_record(state.data.logical_clock_ms, key.to_vec(), rec);
-                }
-            }
-        }
-        if let Some(ref mut d) = *guard {
-            d.logical_clock_ms = d.logical_clock_ms.max(state.data.logical_clock_ms);
-        }
-        self.synced_data_rev.store(state.data_rev, Ordering::Release);
-        self.has_snapshot.store(true, Ordering::Release);
+        self.ensure_shared_attached(state);
         self.epoch.store(epoch, Ordering::Release);
         self.dirty_count.store(dirty_count, Ordering::Release);
         self.valid_until_ms.store(deadline_ms, Ordering::Release);
         self.eligible.store(true, Ordering::Release);
-        self.seq.fetch_add(1, Ordering::Release);
     }
 
     /// Execute a linearizable read directly in memory if the lease, epoch,
@@ -604,8 +636,9 @@ impl ShardReadFastView {
         if now_ms >= self.valid_until_ms.load(Ordering::Acquire) {
             return None;
         }
-        let guard = self.data.try_read().ok()?;
-        let data = guard.as_ref()?;
+        let outer = self.data.try_read().ok()?;
+        let arc = outer.as_ref()?;
+        let data = arc.try_read().ok()?;
         if self.seq.load(Ordering::Acquire) != s1
             || !self.eligible.load(Ordering::Acquire)
             || self.epoch.load(Ordering::Acquire) != expected_epoch
@@ -620,7 +653,8 @@ impl ShardReadFastView {
             .max(data.logical_clock_ms)
             .max(self.hlc_floor_ms.load(Ordering::Acquire));
         let outcome = data.read_at(ts_ms, op);
-        drop(guard);
+        drop(data);
+        drop(outer);
         if self.seq.load(Ordering::Acquire) != s1
             || !self.eligible.load(Ordering::Acquire)
             || self.epoch.load(Ordering::Acquire) != expected_epoch
@@ -647,8 +681,9 @@ impl ShardReadFastView {
         if s1 & 1 != 0 {
             return None;
         }
-        let guard = self.data.try_read().ok()?;
-        let data = guard.as_ref()?;
+        let outer = self.data.try_read().ok()?;
+        let arc = outer.as_ref()?;
+        let data = arc.try_read().ok()?;
         if self.seq.load(Ordering::Acquire) != s1 || !self.has_snapshot.load(Ordering::Acquire) {
             return None;
         }
@@ -657,7 +692,8 @@ impl ShardReadFastView {
             .max(data.logical_clock_ms)
             .max(self.hlc_floor_ms.load(Ordering::Acquire));
         let outcome = data.read_at(ts_ms, op);
-        drop(guard);
+        drop(data);
+        drop(outer);
         if self.seq.load(Ordering::Acquire) != s1 || !self.has_snapshot.load(Ordering::Acquire) {
             return None;
         }
@@ -686,8 +722,9 @@ impl ShardReadFastView {
         {
             return None;
         }
-        let guard = self.data.try_read().ok()?;
-        let data = guard.as_ref()?;
+        let outer = self.data.try_read().ok()?;
+        let arc = outer.as_ref()?;
+        let data = arc.try_read().ok()?;
         let start_len = out.len();
         let found = match data.entries.get(key) {
             None => false,
@@ -719,7 +756,8 @@ impl ShardReadFastView {
                 }
             }
         };
-        drop(guard);
+        drop(data);
+        drop(outer);
         // Single post-read monotonic check: by monotonicity, if now < valid_until_ms
         // strictly after copying bytes, the read occurred strictly inside the lease.
         if self.seq.load(Ordering::Acquire) != s1
@@ -752,8 +790,9 @@ impl ShardReadFastView {
         if s1 & 1 != 0 {
             return None;
         }
-        let guard = self.data.try_read().ok()?;
-        let data = guard.as_ref()?;
+        let outer = self.data.try_read().ok()?;
+        let arc = outer.as_ref()?;
+        let data = arc.try_read().ok()?;
         let start_len = out.len();
         let found = match data.entries.get(key) {
             None => false,
@@ -785,7 +824,8 @@ impl ShardReadFastView {
                 }
             }
         };
-        drop(guard);
+        drop(data);
+        drop(outer);
         if self.seq.load(Ordering::Acquire) != s1 || !self.has_snapshot.load(Ordering::Acquire) {
             out.truncate(start_len);
             return None;
@@ -908,7 +948,7 @@ pub enum ShardReplicaCommand {
         fence: Ballot,
         seq: u64,
         key: Vec<u8>,
-        state_value: CommittedKeyState,
+        state_value: Option<CommittedKeyState>,
         granted_lease_ms: u64,
     },
     /// Handle a 1-RTT fallback linearizable read / lease grant request on the primary.
@@ -1232,25 +1272,23 @@ struct PendingBackupReadRpc {
 /// [`EventSourced::apply`].
 #[derive(Clone, Debug)]
 pub struct ShardDurableState {
-    data: ShardData,
+    data: SharedShardData,
     origin_seq: u64,
     max_stamp: ReplicaStamp,
     /// Per-key highest applied [`ReplicaStamp`], retained even for deleted
     /// keys (tombstones) so delayed stale writes/snapshots cannot resurrect deletes.
-    key_stamps: BTreeMap<Vec<u8>, ReplicaStamp>,
+    key_stamps: HashMap<Box<[u8]>, ReplicaStamp, FxBuildHasher>,
     epoch: u64,
     /// Acceptor monotonic fence ballot promised on this replica.
     promised_fence: Ballot,
     next_slot_seq: u64,
     committed_seq: u64,
-    /// Per-key linearizable slot metadata.
-    lin_keys: BTreeMap<Vec<u8>, LinearizableKeyState>,
+    /// Per-key linearizable slot metadata (committed values live in `data.entries`).
+    lin_keys: HashMap<Box<[u8]>, LinearizableKeyState, FxBuildHasher>,
     /// Optional dynamic joint-quorum membership reconfiguration state.
     reconfig_state: Option<ShardReconfigState>,
     persisted_event_count: u64,
-    /// Monotonic in-memory mutation counter for `data.entries` (not persisted
-    /// or hashed into `state_digest`). Used by [`ShardReadFastView`] to apply
-    /// O(log N) single-key deltas safely and fall back to full clone otherwise.
+    /// Monotonic in-memory mutation counter for `data.entries`.
     data_rev: u64,
 }
 
@@ -1263,23 +1301,23 @@ impl Default for ShardDurableState {
 impl ShardDurableState {
     pub fn new() -> Self {
         Self {
-            data: ShardData::new(),
+            data: SharedShardData::new(ShardData::new()),
             origin_seq: 0,
             max_stamp: ReplicaStamp::default(),
-            key_stamps: BTreeMap::new(),
+            key_stamps: HashMap::with_hasher(FxBuildHasher),
             epoch: 0,
             promised_fence: Ballot::ZERO,
             next_slot_seq: 0,
             committed_seq: 0,
-            lin_keys: BTreeMap::new(),
+            lin_keys: HashMap::with_hasher(FxBuildHasher),
             reconfig_state: None,
             persisted_event_count: 0,
             data_rev: 0,
         }
     }
 
-    pub fn data(&self) -> &ShardData {
-        &self.data
+    pub fn data(&self) -> std::sync::RwLockReadGuard<'_, ShardData> {
+        self.data.read()
     }
 
     pub fn promised_fence(&self) -> Ballot {
@@ -1310,11 +1348,11 @@ impl ShardDurableState {
         self.max_stamp
     }
 
-    pub(crate) fn key_stamps(&self) -> &BTreeMap<Vec<u8>, ReplicaStamp> {
+    pub(crate) fn key_stamps(&self) -> &HashMap<Box<[u8]>, ReplicaStamp, FxBuildHasher> {
         &self.key_stamps
     }
 
-    pub(crate) fn lin_keys(&self) -> &BTreeMap<Vec<u8>, LinearizableKeyState> {
+    pub(crate) fn lin_keys(&self) -> &HashMap<Box<[u8]>, LinearizableKeyState, FxBuildHasher> {
         &self.lin_keys
     }
 
@@ -1325,24 +1363,34 @@ impl ShardDurableState {
     /// Canonical deterministic XXH3-64 digest over durable replica state
     /// (excluding `persisted_event_count` so snapshot+tail parity matches full replay).
     pub fn state_digest(&self) -> u64 {
+        let data = self.data.read();
+        let mut sorted_stamps: Vec<(&[u8], ReplicaStamp)> = self
+            .key_stamps
+            .iter()
+            .map(|(k, &v)| (k.as_ref(), v))
+            .collect();
+        sorted_stamps.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let mut sorted_lin: Vec<_> = self
+            .lin_keys
+            .iter()
+            .map(|(k, v)| v.to_snapshot(&data, k.to_vec()))
+            .collect();
+        sorted_lin.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         let mut payload = bincode::serialize(&(
-            self.data.logical_clock_ms,
-            &self.data.entries,
-            &self.data.dedup,
+            data.logical_clock_ms,
+            &data.entries,
+            &data.dedup,
             self.origin_seq,
             self.max_stamp,
-            &self.key_stamps,
+            &sorted_stamps,
             self.epoch,
             self.promised_fence,
             self.next_slot_seq,
             self.committed_seq,
-            &self
-                .lin_keys
-                .iter()
-                .map(|(k, v)| v.to_snapshot(k.clone()))
-                .collect::<Vec<_>>(),
+            &sorted_lin,
         ))
         .expect("ShardDurableState digest serialization");
+        drop(data);
         if let Some(rc) = &self.reconfig_state {
             payload.extend_from_slice(RECONFIG_ENVELOPE_MAGIC);
             payload.extend_from_slice(&rc.encode_bincode());
@@ -1351,24 +1399,32 @@ impl ShardDurableState {
     }
 
     pub(crate) fn build_snapshot(&self) -> ShardReplicaSnapshot {
-        let mut entries = Vec::with_capacity(self.key_stamps.len());
-        for (key, &stamp) in &self.key_stamps {
-            let record = self.data.entries.get(key).cloned();
-            entries.push((key.clone(), stamp, record));
+        let data = self.data.read();
+        let mut sorted_keys: Vec<(&[u8], ReplicaStamp)> = self
+            .key_stamps
+            .iter()
+            .map(|(k, &v)| (k.as_ref(), v))
+            .collect();
+        sorted_keys.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let mut entries = Vec::with_capacity(sorted_keys.len());
+        for (key, stamp) in sorted_keys {
+            let record = data.entries.get(key).cloned();
+            entries.push((key.to_vec(), stamp, record));
         }
-        let linearizable_keys = self
+        let mut linearizable_keys: Vec<_> = self
             .lin_keys
             .iter()
-            .map(|(k, v)| v.to_snapshot(k.clone()))
+            .map(|(k, v)| v.to_snapshot(&data, k.to_vec()))
             .collect();
+        linearizable_keys.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         ShardReplicaSnapshot {
-            logical_clock_ms: self.data.logical_clock_ms,
+            logical_clock_ms: data.logical_clock_ms,
             max_stamp: self.max_stamp,
             entries,
             fence_ballot: self.promised_fence,
             committed_seq: self.committed_seq,
             linearizable_keys,
-            dedup: self.data.dedup.clone(),
+            dedup: data.dedup.clone(),
         }
     }
 
@@ -1412,6 +1468,7 @@ impl ShardDurableState {
         }
         state
             .data
+            .read()
             .validate_structural()
             .map_err(|e| ShardActorFault(format!("invalid recovered ShardData: {e:?}")))?;
         Ok(state)
@@ -1423,13 +1480,22 @@ impl ShardDurableState {
         stamp: ReplicaStamp,
         record: Option<EntryRecord>,
     ) -> bool {
-        if self.key_stamps.get(&key).is_some_and(|cur| stamp <= *cur) {
+        if self
+            .key_stamps
+            .get(key.as_slice())
+            .is_some_and(|cur| stamp <= *cur)
+        {
             return false;
         }
-        self.data
-            .sync_entry_record(stamp.hlc_ts_ms, key.clone(), record);
+        self.data.with_write(|d| {
+            d.sync_entry_record(stamp.hlc_ts_ms, key.clone(), record);
+        });
         self.data_rev = self.data_rev.saturating_add(1);
-        self.key_stamps.insert(key, stamp);
+        if let Some(cur) = self.key_stamps.get_mut(key.as_slice()) {
+            *cur = stamp;
+        } else {
+            self.key_stamps.insert(key.into_boxed_slice(), stamp);
+        }
         self.max_stamp = self.max_stamp.max(stamp);
         true
     }
@@ -1445,56 +1511,80 @@ impl ShardDurableState {
         }
         let prev_committed = self
             .lin_keys
-            .get(&key)
+            .get(key.as_slice())
             .map_or(SlotId::ZERO, |k| k.committed_slot);
         if slot < prev_committed {
             return false;
         }
         let advanced = slot > prev_committed;
-        let entry = self.lin_keys.entry(key.clone()).or_default();
-        if slot >= entry.committed_slot {
-            entry.committed_slot = slot;
-            entry.committed_state = committed.clone();
-        }
-        if slot >= entry.accepted_slot {
-            entry.accepted_slot = slot;
-            entry.accepted_state = committed.clone();
+        if let Some(entry) = self.lin_keys.get_mut(key.as_slice()) {
+            if entry
+                .pending_accepted
+                .as_deref()
+                .is_some_and(|(s, _)| *s <= slot)
+            {
+                entry.pending_accepted = None;
+            }
+            if slot >= entry.committed_slot {
+                entry.committed_slot = slot;
+                entry.committed_stamp = committed.stamp;
+                entry.recent_tokens = if committed.recent_tokens.is_empty() {
+                    None
+                } else {
+                    Some(Box::new(committed.recent_tokens.clone()))
+                };
+            }
+        } else {
+            self.lin_keys.insert(
+                key.clone().into_boxed_slice(),
+                LinearizableKeyState {
+                    committed_slot: slot,
+                    committed_stamp: committed.stamp,
+                    recent_tokens: if committed.recent_tokens.is_empty() {
+                        None
+                    } else {
+                        Some(Box::new(committed.recent_tokens.clone()))
+                    },
+                    pending_accepted: None,
+                },
+            );
         }
         if !advanced {
             return false;
         }
 
-        for rec in &committed.recent_tokens {
-            if matches!(
-                self.data.dedup.lookup(rec.token, rec.command_hash),
-                DedupLookup::Miss
-            ) {
-                let _ = self.data.dedup.record(
-                    rec.token,
-                    rec.command_hash,
-                    rec.outcome.clone(),
-                    &self.data.limits,
-                );
+        let stamp = committed.stamp;
+        let record = committed.record;
+        let recent_tokens = committed.recent_tokens;
+        self.data.with_write(|d| {
+            let limits = d.limits;
+            for rec in &recent_tokens {
+                if matches!(d.dedup.lookup(rec.token, rec.command_hash), DedupLookup::Miss) {
+                    let _ = d.dedup.record(rec.token, rec.command_hash, rec.outcome.clone(), &limits);
+                }
             }
-        }
-        self.data
-            .sync_entry_record(committed.stamp.hlc_ts_ms, key.clone(), committed.record);
+            d.sync_entry_record(stamp.hlc_ts_ms, key.clone(), record);
+        });
         self.data_rev = self.data_rev.saturating_add(1);
-        if committed.stamp > ReplicaStamp::default() {
-            if self
-                .key_stamps
-                .get(&key)
-                .is_none_or(|cur| committed.stamp >= *cur)
-            {
-                self.key_stamps.insert(key, committed.stamp);
+        if stamp > ReplicaStamp::default() {
+            if let Some(cur) = self.key_stamps.get_mut(key.as_slice()) {
+                if stamp >= *cur {
+                    *cur = stamp;
+                }
+            } else {
+                self.key_stamps.insert(key.into_boxed_slice(), stamp);
             }
-            self.max_stamp = self.max_stamp.max(committed.stamp);
+            self.max_stamp = self.max_stamp.max(stamp);
         }
         true
     }
 
     pub(crate) fn install_snapshot_data(&mut self, snapshot: ShardReplicaSnapshot) {
-        self.data.logical_clock_ms = self.data.logical_clock_ms.max(snapshot.logical_clock_ms);
+        self.data.with_write(|d| {
+            d.logical_clock_ms = d.logical_clock_ms.max(snapshot.logical_clock_ms);
+            let limits = d.limits;
+            merge_dedup_table(&mut d.dedup, &snapshot.dedup, &limits);
+        });
         self.max_stamp = self.max_stamp.max(snapshot.max_stamp);
         if snapshot.fence_ballot > self.promised_fence {
             self.promised_fence = snapshot.fence_ballot;
@@ -1503,16 +1593,31 @@ impl ShardDurableState {
         } else if snapshot.fence_ballot == self.promised_fence {
             self.committed_seq = self.committed_seq.max(snapshot.committed_seq);
         }
-        merge_dedup_table(&mut self.data.dedup, &snapshot.dedup, &self.data.limits);
         for (key, stamp, record) in snapshot.entries {
             let _ = self.apply_lww_entry(key, stamp, record);
         }
         for lk in snapshot.linearizable_keys {
             let key = lk.key;
-            let entry = self.lin_keys.entry(key.clone()).or_default();
-            if lk.accepted_slot > entry.accepted_slot {
-                entry.accepted_slot = lk.accepted_slot;
-                entry.accepted_state = lk.accepted_state;
+            if lk.accepted_slot > lk.committed_slot {
+                if let Some(entry) = self.lin_keys.get_mut(key.as_slice()) {
+                    if lk.accepted_slot > entry.committed_slot
+                        && entry
+                            .pending_accepted
+                            .as_deref()
+                            .is_none_or(|(s, _)| lk.accepted_slot >= *s)
+                    {
+                        entry.pending_accepted =
+                            Some(Box::new((lk.accepted_slot, lk.accepted_state)));
+                    }
+                } else {
+                    self.lin_keys.insert(
+                        key.clone().into_boxed_slice(),
+                        LinearizableKeyState {
+                            pending_accepted: Some(Box::new((lk.accepted_slot, lk.accepted_state))),
+                            ..LinearizableKeyState::default()
+                        },
+                    );
+                }
             }
             if !lk.committed_slot.is_zero() {
                 let _ = self.commit_linearizable_key(key, lk.committed_slot, lk.committed_state);
@@ -1521,11 +1626,12 @@ impl ShardDurableState {
     }
 
     pub(crate) fn base_key_state(&self, key: &[u8]) -> CommittedKeyState {
+        let data = self.data.read();
         if let Some(lk) = self.lin_keys.get(key) {
-            return lk.committed_state.clone();
+            return lk.reconstruct_committed(&data, key);
         }
         let stamp = self.key_stamps.get(key).copied().unwrap_or_default();
-        let record = self.data.entries.get(key).cloned();
+        let record = data.entries.get(key).cloned();
         CommittedKeyState {
             stamp,
             record,
@@ -1534,10 +1640,11 @@ impl ShardDurableState {
     }
 
     pub(crate) fn has_any_data(&self) -> bool {
-        !self.key_stamps.is_empty()
-            || !self.data.entries.is_empty()
-            || !self.lin_keys.is_empty()
-            || !self.data.dedup.active.is_empty()
+        if !self.key_stamps.is_empty() || !self.lin_keys.is_empty() {
+            return true;
+        }
+        let data = self.data.read();
+        !data.entries.is_empty() || !data.dedup.active.is_empty()
     }
 
     pub(crate) fn apply_event(mut self, event: ShardWalEvent) -> Self {
@@ -1548,7 +1655,9 @@ impl ShardDurableState {
                 as_of_ts_ms,
             } => {
                 self.epoch = self.epoch.max(epoch);
-                self.data.logical_clock_ms = self.data.logical_clock_ms.max(as_of_ts_ms);
+                self.data.with_write(|d| {
+                    d.logical_clock_ms = d.logical_clock_ms.max(as_of_ts_ms);
+                });
                 if fence > self.promised_fence {
                     self.promised_fence = fence;
                     self.next_slot_seq = 0;
@@ -1566,7 +1675,9 @@ impl ShardDurableState {
                 state_bincode,
             } => {
                 self.epoch = self.epoch.max(epoch);
-                self.data.logical_clock_ms = self.data.logical_clock_ms.max(as_of_ts_ms);
+                self.data.with_write(|d| {
+                    d.logical_clock_ms = d.logical_clock_ms.max(as_of_ts_ms);
+                });
                 if fence > self.promised_fence {
                     self.promised_fence = fence;
                     self.next_slot_seq = 0;
@@ -1577,12 +1688,27 @@ impl ShardDurableState {
                 if fence == self.promised_fence {
                     self.next_slot_seq = self.next_slot_seq.max(seq);
                 }
-                if let Ok(state_value) = CommittedKeyState::decode_bincode(&state_bincode) {
-                    let slot_id = SlotId { fence, seq };
-                    let lk = self.lin_keys.entry(key).or_default();
-                    if slot_id >= lk.accepted_slot {
-                        lk.accepted_slot = slot_id;
-                        lk.accepted_state = state_value;
+                if !state_bincode.is_empty() {
+                    if let Ok(state_value) = CommittedKeyState::decode_bincode(&state_bincode) {
+                        let slot_id = SlotId { fence, seq };
+                        if let Some(lk) = self.lin_keys.get_mut(key.as_slice()) {
+                            if slot_id > lk.committed_slot
+                                && lk
+                                    .pending_accepted
+                                    .as_deref()
+                                    .is_none_or(|(s, _)| slot_id >= *s)
+                            {
+                                lk.pending_accepted = Some(Box::new((slot_id, state_value)));
+                            }
+                        } else {
+                            self.lin_keys.insert(
+                                key.into_boxed_slice(),
+                                LinearizableKeyState {
+                                    pending_accepted: Some(Box::new((slot_id, state_value))),
+                                    ..LinearizableKeyState::default()
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -1597,7 +1723,9 @@ impl ShardDurableState {
                 state_bincode,
             } => {
                 self.epoch = self.epoch.max(epoch);
-                self.data.logical_clock_ms = self.data.logical_clock_ms.max(as_of_ts_ms);
+                self.data.with_write(|d| {
+                    d.logical_clock_ms = d.logical_clock_ms.max(as_of_ts_ms);
+                });
                 if fence > self.promised_fence {
                     self.promised_fence = fence;
                     self.next_slot_seq = 0;
@@ -1605,12 +1733,53 @@ impl ShardDurableState {
                 }
                 self.origin_seq = self.origin_seq.max(origin_seq);
                 self.max_stamp = self.max_stamp.max(max_stamp);
-                if fence == self.promised_fence {
-                    self.next_slot_seq = self.next_slot_seq.max(seq);
-                    self.committed_seq = self.committed_seq.max(seq);
-                }
-                if let Ok(state_value) = CommittedKeyState::decode_bincode(&state_bincode) {
-                    let _ = self.commit_linearizable_key(key, SlotId { fence, seq }, state_value);
+                let slot_id = SlotId { fence, seq };
+                if state_bincode.is_empty() {
+                    // Never invoke CommittedKeyState::decode_bincode on empty bytes!
+                    enum EmptyHintAction {
+                        Promote(CommittedKeyState),
+                        Noop,
+                        Unknown,
+                    }
+                    let action = match self.lin_keys.get_mut(key.as_slice()) {
+                        Some(lk)
+                            if lk
+                                .pending_accepted
+                                .as_deref()
+                                .is_some_and(|(s, _)| *s == slot_id) =>
+                        {
+                            let (_, accepted) = *lk.pending_accepted.take().expect("matched");
+                            EmptyHintAction::Promote(accepted)
+                        }
+                        Some(lk) if lk.committed_slot >= slot_id => EmptyHintAction::Noop,
+                        _ => EmptyHintAction::Unknown,
+                    };
+                    match action {
+                        EmptyHintAction::Promote(state_value) => {
+                            if fence == self.promised_fence {
+                                self.next_slot_seq = self.next_slot_seq.max(seq);
+                                self.committed_seq = self.committed_seq.max(seq);
+                            }
+                            let _ = self.commit_linearizable_key(key, slot_id, state_value);
+                        }
+                        EmptyHintAction::Noop => {
+                            if fence == self.promised_fence {
+                                self.next_slot_seq = self.next_slot_seq.max(seq);
+                                self.committed_seq = self.committed_seq.max(seq);
+                            }
+                        }
+                        EmptyHintAction::Unknown => {
+                            // Do not advance committed_seq or synthesize a tombstone.
+                        }
+                    }
+                } else {
+                    if fence == self.promised_fence {
+                        self.next_slot_seq = self.next_slot_seq.max(seq);
+                        self.committed_seq = self.committed_seq.max(seq);
+                    }
+                    if let Ok(state_value) = CommittedKeyState::decode_bincode(&state_bincode) {
+                        let _ = self.commit_linearizable_key(key, slot_id, state_value);
+                    }
                 }
             }
             ShardWalEvent::FenceRecovered {
@@ -1620,7 +1789,9 @@ impl ShardDurableState {
                 snapshot_bincode,
             } => {
                 self.epoch = self.epoch.max(epoch);
-                self.data.logical_clock_ms = self.data.logical_clock_ms.max(max_clock_ms);
+                self.data.with_write(|d| {
+                    d.logical_clock_ms = d.logical_clock_ms.max(max_clock_ms);
+                });
                 if fence > self.promised_fence {
                     self.promised_fence = fence;
                     self.next_slot_seq = 0;
@@ -1640,26 +1811,26 @@ impl ShardDurableState {
                 token_record_bincode,
             } => {
                 self.epoch = self.epoch.max(epoch);
-                self.data.logical_clock_ms = self
-                    .data
-                    .logical_clock_ms
-                    .max(as_of_ts_ms.max(stamp.hlc_ts_ms));
-                self.origin_seq = self.origin_seq.max(origin_seq);
-                if let Some(tok_bytes) = token_record_bincode {
-                    if let Ok(rec) = bincode::deserialize::<CommittedTokenRecord>(&tok_bytes) {
-                        if matches!(
-                            self.data.dedup.lookup(rec.token, rec.command_hash),
-                            DedupLookup::Miss
-                        ) {
-                            let _ = self.data.dedup.record(
-                                rec.token,
-                                rec.command_hash,
-                                rec.outcome,
-                                &self.data.limits,
-                            );
+                self.data.with_write(|d| {
+                    d.logical_clock_ms = d.logical_clock_ms.max(as_of_ts_ms.max(stamp.hlc_ts_ms));
+                    if let Some(tok_bytes) = token_record_bincode {
+                        if let Ok(rec) = bincode::deserialize::<CommittedTokenRecord>(&tok_bytes) {
+                            if matches!(
+                                d.dedup.lookup(rec.token, rec.command_hash),
+                                DedupLookup::Miss
+                            ) {
+                                let limits = d.limits;
+                                let _ = d.dedup.record(
+                                    rec.token,
+                                    rec.command_hash,
+                                    rec.outcome,
+                                    &limits,
+                                );
+                            }
                         }
                     }
-                }
+                });
+                self.origin_seq = self.origin_seq.max(origin_seq);
                 if let Some(rec_bytes) = record_bincode {
                     if let Ok(record) = bincode::deserialize::<Option<EntryRecord>>(&rec_bytes) {
                         let _ = self.apply_lww_entry(key, stamp, record);
@@ -1826,7 +1997,7 @@ impl ShardEphemeralRuntime {
             epoch,
             valid_until,
             dirty_count,
-            self.hlc.last_stamped_ms().max(state.data.logical_clock_ms),
+            self.hlc.last_stamped_ms().max(state.data().logical_clock_ms),
             eligible,
             state,
             force_full,
@@ -2103,12 +2274,12 @@ impl ShardReplicaActor {
         };
         for h in holds {
             let effective_ts = state
-                .data
+                .data()
                 .logical_clock_ms
                 .max(h.as_of_ts_ms)
                 .max(rt.hlc.last_stamped_ms());
             let _ = rt.hlc.observe_floor(effective_ts);
-            let outcome = state.data.read_at(effective_ts, &h.op);
+            let outcome = state.data().read_at(effective_ts, &h.op);
             match h.target {
                 HeldReadTarget::Client { reply_to } => {
                     metrics
@@ -2153,7 +2324,7 @@ impl ShardReplicaActor {
                         active_fence: fence,
                         committed_seq: state.committed_seq,
                         granted_lease_ms: grant_ms,
-                        logical_clock_ms: state.data.logical_clock_ms.max(effective_ts),
+                        logical_clock_ms: state.data().logical_clock_ms.max(effective_ts),
                         reply: ClusterWireReply::from_data_result(&outcome),
                         sync_snapshot_bincode,
                     });
@@ -2241,7 +2412,7 @@ impl ShardReplicaActor {
         };
         let ts_ms = rt
             .hlc
-            .stamp(self.clock.as_ref(), state.data.logical_clock_ms);
+            .stamp(self.clock.as_ref(), state.data().logical_clock_ms);
         let rpc_seq = rt.next_rpc_seq()?;
 
         let mut reply_handlers = Vec::with_capacity(siblings.len());
@@ -2288,7 +2459,7 @@ impl ShardReplicaActor {
                         needed_total: majority_quorum(rf),
                         replies,
                         max_guard_wait_ms: self_guard_wait_ms,
-                        max_clock_ms: new_state.data.logical_clock_ms.max(ts_ms),
+                        max_clock_ms: new_state.data().logical_clock_ms.max(ts_ms),
                         siblings,
                         deadline,
                     });
@@ -2323,7 +2494,7 @@ impl ShardReplicaActor {
     ) -> Result<Effect<Self>, ShardActorFault> {
         let ts_ms = rt
             .hlc
-            .stamp(self.clock.as_ref(), state.data.logical_clock_ms);
+            .stamp(self.clock.as_ref(), state.data().logical_clock_ms);
         let rpc_seq = rt.next_rpc_seq()?;
 
         let mut reply_handlers = Vec::with_capacity(siblings.len());
@@ -2663,7 +2834,7 @@ impl ShardReplicaActor {
 
         let ts_ms = rt
             .hlc
-            .stamp(self.clock.as_ref(), state.data.logical_clock_ms);
+            .stamp(self.clock.as_ref(), state.data().logical_clock_ms);
         // Audit bug #10: checked arithmetic on protocol sequence numbers.
         let seq = state
             .next_slot_seq
@@ -2683,8 +2854,8 @@ impl ShardReplicaActor {
         .ok_or_else(|| ShardActorFault("hlc timestamp overflow".into()))?;
         let (proposed_state, outcome) = eval_command_on_key_state(
             &base,
-            &state.data.dedup,
-            state.data.limits,
+            &state.data().dedup,
+            state.data().limits,
             ts_ms,
             next_stamp,
             token,
@@ -2843,7 +3014,7 @@ impl ShardReplicaActor {
         let key = op.key().to_vec();
         let ts_ms = rt
             .hlc
-            .stamp(self.clock.as_ref(), state.data.logical_clock_ms);
+            .stamp(self.clock.as_ref(), state.data().logical_clock_ms);
         if rt.primary_dirty_keys.contains_key(&key) {
             self.metrics
                 .held_reads_total
@@ -2865,7 +3036,7 @@ impl ShardReplicaActor {
         if !self.fast_view.is_fast_ready() {
             rt.sync_fast_view(&self.fast_view, state, false, None);
         }
-        let outcome = state.data.read_at(ts_ms, &op);
+        let outcome = state.data().read_at(ts_ms, &op);
         self.metrics
             .local_lease_reads_total
             .fetch_add(1, Ordering::Relaxed);
@@ -2898,7 +3069,7 @@ impl ShardReplicaActor {
                 active_fence: Ballot::ZERO,
                 committed_seq: 0,
                 granted_lease_ms: 0,
-                logical_clock_ms: state.data.logical_clock_ms,
+                logical_clock_ms: state.data().logical_clock_ms,
                 reply: ClusterWireReply::quorum_timeout(),
                 sync_snapshot_bincode: Vec::new(),
             });
@@ -2906,7 +3077,7 @@ impl ShardReplicaActor {
         };
         let _ = rt.hlc.observe_floor(as_of_ts_ms);
         let effective_ts = state
-            .data
+            .data()
             .logical_clock_ms
             .max(as_of_ts_ms)
             .max(rt.hlc.last_stamped_ms());
@@ -2935,7 +3106,7 @@ impl ShardReplicaActor {
             return;
         }
 
-        let outcome = state.data.read_at(effective_ts, &op);
+        let outcome = state.data().read_at(effective_ts, &op);
         // Audit bug #2: single Instant::now() capture for grant_ms and roster_guards.
         let now = Instant::now();
         let (grant_ms, sync_snapshot_bincode) = if want_roster_lease && rt.inflight_slots.is_empty()
@@ -2968,7 +3139,7 @@ impl ShardReplicaActor {
             active_fence: fence,
             committed_seq: state.committed_seq,
             granted_lease_ms: grant_ms,
-            logical_clock_ms: state.data.logical_clock_ms.max(effective_ts),
+            logical_clock_ms: state.data().logical_clock_ms.max(effective_ts),
             reply: ClusterWireReply::from_data_result(&outcome),
             sync_snapshot_bincode,
         });
@@ -2996,9 +3167,23 @@ impl ShardReplicaActor {
             return Effect::none();
         }
         let slot = rt.inflight_slots.remove(&seq).expect("checked ready");
+        let slot_id = SlotId {
+            fence: slot.fence,
+            seq: slot.seq,
+        };
+        let has_local_accept = state
+            .lin_keys
+            .get(slot.key.as_slice())
+            .and_then(|lk| lk.pending_accepted.as_deref())
+            .is_some_and(|(s, _)| *s == slot_id);
         let state_bincode = slot.proposed_state.encode_bincode();
+        let local_state_bincode = if has_local_accept {
+            Vec::new()
+        } else {
+            state_bincode.clone()
+        };
         let ts_ms = state
-            .data
+            .data()
             .logical_clock_ms
             .max(slot.proposed_state.stamp.hlc_ts_ms);
         let event = ShardWalEvent::LinearizableSlotCommitted {
@@ -3009,7 +3194,7 @@ impl ShardReplicaActor {
             max_stamp: slot.proposed_state.stamp,
             key: slot.key.clone(),
             as_of_ts_ms: ts_ms,
-            state_bincode: state_bincode.clone(),
+            state_bincode: local_state_bincode,
         };
         let persist_guard = self.fast_view.begin_persist();
         let fast_view = self.fast_view.clone();
@@ -3047,7 +3232,12 @@ impl ShardReplicaActor {
                     } else {
                         0
                     };
-                    sib_msgs.push((sib.node_ref.clone(), sib_grant));
+                    let sib_state = if slot.acked_nodes.contains(&sib.node_id) {
+                        Vec::new()
+                    } else {
+                        state_bincode.clone()
+                    };
+                    sib_msgs.push((sib.node_ref.clone(), sib_grant, sib_state));
                 }
                 let became_clean = if let Some(seqs) = rt.primary_dirty_keys.get_mut(&slot.key) {
                     seqs.remove(&slot.seq);
@@ -3068,14 +3258,14 @@ impl ShardReplicaActor {
                 rt.sync_fast_view(&fast_view, new_state, false, Some(&slot.key));
             }
             persist_guard.release();
-            for (sib_ref, sib_grant) in sib_msgs {
+            for (sib_ref, sib_grant, sib_state) in sib_msgs {
                 sib_ref.tell(ClusterWireMessage::LinearizableSlotCommit {
                     shard_id,
                     epoch: slot.epoch,
                     fence: slot.fence,
                     seq: slot.seq,
                     key: slot.key.clone(),
-                    state_bincode: state_bincode.clone(),
+                    state_bincode: sib_state,
                     granted_lease_ms: sib_grant,
                 });
             }
@@ -3236,7 +3426,7 @@ impl ShardReplicaActor {
                                 active_fence: Ballot::ZERO,
                                 committed_seq: 0,
                                 granted_lease_ms: 0,
-                                logical_clock_ms: state.data.logical_clock_ms,
+                                logical_clock_ms: state.data().logical_clock_ms,
                                 reply: ClusterWireReply::quorum_timeout(),
                                 sync_snapshot_bincode: Vec::new(),
                             });
@@ -3275,7 +3465,7 @@ impl ShardReplicaActor {
                                 active_fence: Ballot::ZERO,
                                 committed_seq: 0,
                                 granted_lease_ms: 0,
-                                logical_clock_ms: state.data.logical_clock_ms,
+                                logical_clock_ms: state.data().logical_clock_ms,
                                 reply: ClusterWireReply::quorum_timeout(),
                                 sync_snapshot_bincode: Vec::new(),
                             });
@@ -3334,7 +3524,7 @@ impl ShardReplicaActor {
         if let Some((win_stamp, win_record)) = best {
             let need_local_apply = state
                 .key_stamps
-                .get(&pending.key)
+                .get(pending.key.as_slice())
                 .is_none_or(|cur| win_stamp > *cur);
             let record_bincode = ReplicaEntryReadWire::encode_record(&win_record);
             let mut repairs = Vec::new();
@@ -3385,7 +3575,7 @@ impl ShardReplicaActor {
                             .read_repairs_sent_total
                             .fetch_add(1, Ordering::Relaxed);
                     }
-                    let outcome = new_state.data.read_at(pending.as_of_ts_ms, &pending.op);
+                    let outcome = new_state.data().read_at(pending.as_of_ts_ms, &pending.op);
                     metrics
                         .quorum_reads_completed
                         .fetch_add(1, Ordering::Relaxed);
@@ -3410,7 +3600,7 @@ impl ShardReplicaActor {
             }
         }
 
-        let outcome = state.data.read_at(pending.as_of_ts_ms, &pending.op);
+        let outcome = state.data().read_at(pending.as_of_ts_ms, &pending.op);
         self.metrics
             .quorum_reads_completed
             .fetch_add(1, Ordering::Relaxed);
@@ -3455,7 +3645,7 @@ impl EventSourced for ShardReplicaActor {
     fn recovered(
         &self,
         _context: &ActorContext<Self::Command, Self::Timers, Self::Stash>,
-        state: Self::State,
+        mut state: Self::State,
     ) -> Result<Self::State, Self::Error> {
         self.metrics
             .shard_spawns_total
@@ -3478,8 +3668,9 @@ impl EventSourced for ShardReplicaActor {
             )
         });
         self.fast_view.reset_and_clear();
+        self.fast_view.attach_data(&mut state.data);
         let mut rt = self.runtime.lock().expect("shard runtime lock poisoned");
-        *rt = ShardEphemeralRuntime::new(state.data.logical_clock_ms, post_recovery_guard);
+        *rt = ShardEphemeralRuntime::new(state.data().logical_clock_ms, post_recovery_guard);
         Ok(state)
     }
 
@@ -3696,7 +3887,7 @@ impl EventSourced for ShardReplicaActor {
                     let deadline = Instant::now() + timeout;
                     let ts_ms = rt
                         .hlc
-                        .stamp(self.clock.as_ref(), state.data.logical_clock_ms);
+                        .stamp(self.clock.as_ref(), state.data().logical_clock_ms);
 
                     if is_primary {
                         if !has_quorum_capacity(
@@ -3817,7 +4008,7 @@ impl EventSourced for ShardReplicaActor {
                             if !self.fast_view.is_fast_ready() {
                                 rt.sync_fast_view(&self.fast_view, state, false, None);
                             }
-                            let outcome = state.data.read_at(ts_ms, &op);
+                            let outcome = state.data().read_at(ts_ms, &op);
                             self.metrics
                                 .local_lease_reads_total
                                 .fetch_add(1, Ordering::Relaxed);
@@ -3884,7 +4075,7 @@ impl EventSourced for ShardReplicaActor {
                 // --- Tunable HLC LWW Read / Write Paths ---
                 let ts_ms = rt
                     .hlc
-                    .stamp(self.clock.as_ref(), state.data.logical_clock_ms);
+                    .stamp(self.clock.as_ref(), state.data().logical_clock_ms);
 
                 if op.is_read_only() {
                     self.metrics
@@ -3895,7 +4086,7 @@ impl EventSourced for ShardReplicaActor {
                         read_quorum_target(replication.read_consistency, rf, local_region_replicas);
                     let needed_siblings = required_total.saturating_sub(1);
                     if needed_siblings == 0 {
-                        let outcome = state.data.read_at(ts_ms, &op);
+                        let outcome = state.data().read_at(ts_ms, &op);
                         if self.fast_view.is_local_one_enabled() {
                             rt.sync_fast_view(&self.fast_view, state, false, None);
                         }
@@ -3937,8 +4128,8 @@ impl EventSourced for ShardReplicaActor {
                     samples.insert(
                         self.node_id,
                         ReadSample {
-                            stamp: state.key_stamps.get(&key).copied(),
-                            record: state.data.entries.get(&key).cloned(),
+                            stamp: state.key_stamps.get(key.as_slice()).copied(),
+                            record: state.data().entries.get(&key).cloned(),
                         },
                     );
                     let mut sibling_refs = BTreeMap::new();
@@ -4012,13 +4203,13 @@ impl EventSourced for ShardReplicaActor {
                 let command_hash = op.command_hash();
                 let is_dedup_miss = match token {
                     Some(tok) => matches!(
-                        state.data.dedup.lookup(tok, command_hash),
+                        state.data().dedup.lookup(tok, command_hash),
                         DedupLookup::Miss
                     ),
                     None => false,
                 };
-                let prev_entry = state.data.entries.get(&key).cloned();
-                let cur_stamp = state.key_stamps.get(&key).copied().unwrap_or_default();
+                let prev_entry = state.data().entries.get(&key).cloned();
+                let cur_stamp = state.key_stamps.get(key.as_slice()).copied().unwrap_or_default();
                 let next_seq = state
                     .origin_seq
                     .checked_add(1)
@@ -4032,8 +4223,8 @@ impl EventSourced for ShardReplicaActor {
                 };
                 let (next_state, outcome) = eval_command_on_key_state(
                     &base,
-                    &state.data.dedup,
-                    state.data.limits,
+                    &state.data().dedup,
+                    state.data().limits,
                     stamp.hlc_ts_ms,
                     stamp,
                     token,
@@ -4203,7 +4394,7 @@ impl EventSourced for ShardReplicaActor {
                         });
                     }
                     Effect::none()
-                } else if state.key_stamps.get(&key).is_some_and(|cur| stamp <= *cur) {
+                } else if state.key_stamps.get(key.as_slice()).is_some_and(|cur| stamp <= *cur) {
                     self.metrics
                         .replica_stale_syncs_ignored_total
                         .fetch_add(1, Ordering::Relaxed);
@@ -4260,11 +4451,11 @@ impl EventSourced for ShardReplicaActor {
                 as_of_ts_ms,
                 reply_to,
             } => {
-                let effective_ts = state.data.logical_clock_ms.max(as_of_ts_ms);
+                let effective_ts = state.data().logical_clock_ms.max(as_of_ts_ms);
                 let _ = rt.hlc.observe_floor(effective_ts);
-                let stamp = state.key_stamps.get(&key).copied();
+                let stamp = state.key_stamps.get(key.as_slice()).copied();
                 let record = state
-                    .data
+                    .data()
                     .entries
                     .get(&key)
                     .cloned()
@@ -4296,7 +4487,7 @@ impl EventSourced for ShardReplicaActor {
                         ok: false,
                         promised_fence: state.promised_fence,
                         guard_wait_ms: 0,
-                        logical_clock_ms: state.data.logical_clock_ms.max(as_of_ts_ms),
+                        logical_clock_ms: state.data().logical_clock_ms.max(as_of_ts_ms),
                         snapshot_bincode: Vec::new(),
                     });
                     return Ok(self.maybe_finish_with_passivation(
@@ -4364,7 +4555,7 @@ impl EventSourced for ShardReplicaActor {
                         ok: true,
                         promised_fence: new_state.promised_fence,
                         guard_wait_ms,
-                        logical_clock_ms: new_state.data.logical_clock_ms,
+                        logical_clock_ms: new_state.data().logical_clock_ms,
                         snapshot_bincode,
                     });
                     self_ref.tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
@@ -4388,7 +4579,7 @@ impl EventSourced for ShardReplicaActor {
                         from_node_id: self.node_id,
                         ok: false,
                         promised_fence: state.promised_fence,
-                        logical_clock_ms: state.data.logical_clock_ms.max(as_of_ts_ms),
+                        logical_clock_ms: state.data().logical_clock_ms.max(as_of_ts_ms),
                     });
                     return Ok(self.maybe_finish_with_passivation(
                         context,
@@ -4407,7 +4598,7 @@ impl EventSourced for ShardReplicaActor {
                         from_node_id: self.node_id,
                         ok: true,
                         promised_fence: state.promised_fence,
-                        logical_clock_ms: state.data.logical_clock_ms.max(as_of_ts_ms),
+                        logical_clock_ms: state.data().logical_clock_ms.max(as_of_ts_ms),
                     });
                     return Ok(self.maybe_finish_with_passivation(
                         context,
@@ -4442,7 +4633,7 @@ impl EventSourced for ShardReplicaActor {
                         from_node_id,
                         ok: true,
                         promised_fence: new_state.promised_fence,
-                        logical_clock_ms: new_state.data.logical_clock_ms,
+                        logical_clock_ms: new_state.data().logical_clock_ms,
                     });
                     self_ref.tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
                 })
@@ -4470,7 +4661,7 @@ impl EventSourced for ShardReplicaActor {
                         promised_fence: state.promised_fence,
                         fence,
                         seq,
-                        logical_clock_ms: state.data.logical_clock_ms.max(as_of_ts_ms),
+                        logical_clock_ms: state.data().logical_clock_ms.max(as_of_ts_ms),
                         want_roster_lease: false,
                     });
                     return Ok(self.maybe_finish_with_passivation(
@@ -4528,7 +4719,7 @@ impl EventSourced for ShardReplicaActor {
                         promised_fence: new_state.promised_fence,
                         fence,
                         seq,
-                        logical_clock_ms: new_state.data.logical_clock_ms,
+                        logical_clock_ms: new_state.data().logical_clock_ms,
                         want_roster_lease,
                     });
                     self_ref.tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
@@ -4550,14 +4741,110 @@ impl EventSourced for ShardReplicaActor {
                         Effect::none(),
                     ));
                 }
-                let state_bincode = state_value.encode_bincode();
-                let ts_ms = state.data.logical_clock_ms.max(state_value.stamp.hlc_ts_ms);
+                let slot_id = SlotId { fence, seq };
+                let matching_pending_stamp = state
+                    .lin_keys
+                    .get(key.as_slice())
+                    .and_then(|lk| lk.pending_accepted.as_deref())
+                    .filter(|(s, _)| *s == slot_id)
+                    .map(|(_, st)| st.stamp);
+                let already_committed = state
+                    .lin_keys
+                    .get(key.as_slice())
+                    .is_some_and(|lk| lk.committed_slot >= slot_id);
+                let (event_stamp, state_bincode) = match state_value {
+                    Some(sv) => {
+                        let stamp = sv.stamp;
+                        let bytes = if matching_pending_stamp.is_some() {
+                            Vec::new()
+                        } else {
+                            sv.encode_bincode()
+                        };
+                        (stamp, bytes)
+                    }
+                    None => {
+                        if let Some(stamp) = matching_pending_stamp {
+                            (stamp, Vec::new())
+                        } else if already_committed {
+                            // Idempotent no-op empty hint: keep runtime ooo/dirty/lease state advancing.
+                            self.metrics
+                                .replica_syncs_applied_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            if rt.backup_lease_fence < fence {
+                                rt.reset_backup_lease_state(fence);
+                            }
+                            if rt.backup_lease_fence == fence {
+                                rt.backup_lease_epoch = rt.backup_lease_epoch.max(epoch);
+                            }
+                            let became_clean =
+                                if let Some(seqs) = rt.backup_dirty_slots.get_mut(&key) {
+                                    seqs.remove(&seq);
+                                    if seqs.is_empty() {
+                                        rt.backup_dirty_slots.remove(&key);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    true
+                                };
+                            if became_clean {
+                                Self::answer_held_reads_for_key_in(
+                                    self.shard_id,
+                                    &self.metrics,
+                                    state,
+                                    &mut rt,
+                                    &key,
+                                );
+                            }
+                            if rt.backup_lease_fence == fence && seq > rt.contiguous_committed_seq {
+                                rt.out_of_order_committed.insert(seq);
+                                while let Some(next) = rt.contiguous_committed_seq.checked_add(1) {
+                                    if rt.out_of_order_committed.remove(&next) {
+                                        rt.contiguous_committed_seq = next;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            let t0 = rt.ack_sent_instants.remove(&seq);
+                            if granted_lease_ms > 0
+                                && rt.backup_lease_fence == fence
+                                && rt.contiguous_committed_seq >= seq
+                                && rt.out_of_order_committed.is_empty()
+                            {
+                                if let Some(req_t0) = t0 {
+                                    let valid_until =
+                                        compute_grantee_valid_until(req_t0, granted_lease_ms);
+                                    rt.roster_lease_until = Some(
+                                        rt.roster_lease_until
+                                            .map_or(valid_until, |cur| cur.max(valid_until)),
+                                    );
+                                }
+                            }
+                            rt.sync_fast_view(&self.fast_view, state, false, Some(&key));
+                            return Ok(self.maybe_finish_with_passivation(
+                                context,
+                                &mut rt,
+                                Effect::none(),
+                            ));
+                        } else {
+                            // Unknown or out-of-order empty hint: safely ignore without mutating state.
+                            return Ok(self.maybe_finish_with_passivation(
+                                context,
+                                &mut rt,
+                                Effect::none(),
+                            ));
+                        }
+                    }
+                };
+                let ts_ms = state.data().logical_clock_ms.max(event_stamp.hlc_ts_ms);
                 let event = ShardWalEvent::LinearizableSlotCommitted {
                     epoch: state.epoch.max(epoch),
                     fence,
                     seq,
-                    origin_seq: state_value.stamp.origin_seq,
-                    max_stamp: state_value.stamp,
+                    origin_seq: event_stamp.origin_seq,
+                    max_stamp: event_stamp,
                     key: key.clone(),
                     as_of_ts_ms: ts_ms,
                     state_bincode,
@@ -4657,7 +4944,7 @@ impl EventSourced for ShardReplicaActor {
                         active_fence: Ballot::ZERO,
                         committed_seq: 0,
                         granted_lease_ms: 0,
-                        logical_clock_ms: state.data.logical_clock_ms,
+                        logical_clock_ms: state.data().logical_clock_ms,
                         reply: ClusterWireReply::quorum_timeout(),
                         sync_snapshot_bincode: Vec::new(),
                     });
@@ -4893,10 +5180,12 @@ impl EventSourced for ShardReplicaActor {
                 let mut merged = state.clone();
                 let mut lin_snaps = Vec::with_capacity(replies.len());
                 for snap in replies.values() {
-                    merged.data.logical_clock_ms =
-                        merged.data.logical_clock_ms.max(snap.logical_clock_ms);
+                    merged.data.with_write(|d| {
+                        d.logical_clock_ms = d.logical_clock_ms.max(snap.logical_clock_ms);
+                        let limits = d.limits;
+                        merge_dedup_table(&mut d.dedup, &snap.dedup, &limits);
+                    });
                     merged.max_stamp = merged.max_stamp.max(snap.max_stamp);
-                    merge_dedup_table(&mut merged.data.dedup, &snap.dedup, &merged.data.limits);
                     for (k, stamp, rec) in &snap.entries {
                         let _ = merged.apply_lww_entry(k.clone(), *stamp, rec.clone());
                     }
@@ -4907,7 +5196,10 @@ impl EventSourced for ShardReplicaActor {
                     let _ =
                         merged.commit_linearizable_key(key, SlotId { fence, seq: 0 }, rec_state);
                 }
-                merged.data.logical_clock_ms = merged.data.logical_clock_ms.max(max_clock_ms);
+                let merged_clock_ms = merged.data.with_write(|d| {
+                    d.logical_clock_ms = d.logical_clock_ms.max(max_clock_ms);
+                    d.logical_clock_ms
+                });
                 merged.promised_fence = fence;
                 merged.next_slot_seq = 0;
                 merged.committed_seq = 0;
@@ -4916,7 +5208,7 @@ impl EventSourced for ShardReplicaActor {
                 let snapshot_bincode =
                     bincode::serialize(&recovery_snap).expect("ShardReplicaSnapshot serializes");
                 let guard_activate_at = Instant::now() + Duration::from_millis(max_guard_wait_ms);
-                let _ = rt.hlc.observe_floor(merged.data.logical_clock_ms);
+                let _ = rt.hlc.observe_floor(merged_clock_ms);
 
                 let is_joint = state
                     .reconfig_state
@@ -4945,7 +5237,7 @@ impl EventSourced for ShardReplicaActor {
                 let event = ShardWalEvent::FenceRecovered {
                     epoch,
                     fence,
-                    max_clock_ms: merged.data.logical_clock_ms,
+                    max_clock_ms: merged_clock_ms,
                     snapshot_bincode: snapshot_bincode.clone(),
                 };
                 Effect::persist(event).then(move |new_state: &ShardDurableState| {

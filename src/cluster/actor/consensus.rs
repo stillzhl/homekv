@@ -181,22 +181,55 @@ impl CommittedKeyState {
 }
 
 /// Per-key linearizable slot state maintained by every shard replica actor.
+///
+/// Committed values live solely in [`ShardData::entries`] to avoid duplicating
+/// every value across both `ShardData` and `lin_keys`; only uncommitted phase-1
+/// accepts allocate `pending_accepted`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LinearizableKeyState {
     pub committed_slot: SlotId,
-    pub committed_state: CommittedKeyState,
-    pub accepted_slot: SlotId,
-    pub accepted_state: CommittedKeyState,
+    pub committed_stamp: ReplicaStamp,
+    pub recent_tokens: Option<Box<Vec<CommittedTokenRecord>>>,
+    pub pending_accepted: Option<Box<(SlotId, CommittedKeyState)>>,
 }
 
 impl LinearizableKeyState {
-    pub fn to_snapshot(&self, key: Vec<u8>) -> LinearizableKeySnapshot {
+    /// Reconstruct the committed [`CommittedKeyState`] from `ShardData`.
+    ///
+    /// Returns [`CommittedKeyState::default()`] when `committed_slot.is_zero()`
+    /// so an LWW key that only received an uncommitted accept never exposes its
+    /// LWW entry as a committed linearizable state.
+    pub fn reconstruct_committed(
+        &self,
+        data: &crate::data_model::ShardData,
+        key: &[u8],
+    ) -> CommittedKeyState {
+        if self.committed_slot.is_zero() {
+            return CommittedKeyState::default();
+        }
+        CommittedKeyState {
+            stamp: self.committed_stamp,
+            record: data.entries.get(key).cloned(),
+            recent_tokens: self.recent_tokens.as_deref().cloned().unwrap_or_default(),
+        }
+    }
+
+    pub fn to_snapshot(
+        &self,
+        data: &crate::data_model::ShardData,
+        key: Vec<u8>,
+    ) -> LinearizableKeySnapshot {
+        let committed_state = self.reconstruct_committed(data, &key);
+        let (accepted_slot, accepted_state) = match self.pending_accepted.as_deref() {
+            Some((slot, state)) => (*slot, state.clone()),
+            None => (self.committed_slot, committed_state.clone()),
+        };
         LinearizableKeySnapshot {
             key,
             committed_slot: self.committed_slot,
-            committed_state: self.committed_state.clone(),
-            accepted_slot: self.accepted_slot,
-            accepted_state: self.accepted_state.clone(),
+            committed_state,
+            accepted_slot,
+            accepted_state,
         }
     }
 }
