@@ -254,6 +254,33 @@ pub trait RequestHandlerV2: Send + Sync + 'static {
     fn try_handle_v2_fast(&self, request: RequestV2) -> Result<HandlerResponseV2, RequestV2> {
         Err(request)
     }
+
+    /// Optional zero-allocation synchronous GET fast path that copies live
+    /// bytes directly into `out` (appending without clearing). Returns `None`
+    /// to fall back cleanly to [`Self::try_handle_v2_fast`] / [`Self::handle_v2`].
+    fn try_handle_v2_get_into(
+        &self,
+        _shard_id: u16,
+        _key: &[u8],
+        _out: &mut Vec<u8>,
+    ) -> Option<Result<bool, Status>> {
+        None
+    }
+
+    /// Optional variant of [`Self::try_handle_v2_get_into`] allowing the runtime
+    /// to defer per-op handler metrics until end-of-batch via
+    /// [`Self::flush_fast_get_metrics`]. Returns `(res, deferred_count)`.
+    fn try_handle_v2_get_into_batched(
+        &self,
+        shard_id: u16,
+        key: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Option<Result<bool, Status>> {
+        self.try_handle_v2_get_into(shard_id, key, out)
+    }
+
+    /// Flushes deferred counters accumulated by [`Self::try_handle_v2_get_into_batched`].
+    fn flush_fast_get_metrics(&self, _completed_reads: u64) {}
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -1216,56 +1243,246 @@ where
 }
 
 const PIPELINE_IO_BUF_BYTES: usize = 64 * 1024;
-const LOCAL_ACTIVE_IDS_INLINE_CAP: usize = 32;
+const LOCAL_ACTIVE_IDS_INLINE_CAP: usize = 128;
+
+#[derive(Default)]
+struct BatchV2Metrics {
+    v2_frames_accepted: u64,
+    requests_accepted: u64,
+    v2_data_completed: u64,
+    v2_topology_completed: u64,
+    redirects_sent: u64,
+    domain_errors: u64,
+    overload_responses: u64,
+    closed_responses: u64,
+    malformed_errors: u64,
+    unsupported_version_errors: u64,
+    bytes_read: u64,
+    bytes_written: u64,
+    handler_latency_ns_total: u64,
+    batch_peak_in_flight: usize,
+}
+
+impl BatchV2Metrics {
+    #[inline]
+    fn record_status(&mut self, status: Status) {
+        match status {
+            Status::Ok | Status::NotFound | Status::WrongShard => {}
+            Status::Overloaded => self.overload_responses += 1,
+            Status::ClosedOrUnavailable => self.closed_responses += 1,
+            Status::StaleRouteOrNotOwner => self.redirects_sent += 1,
+            Status::DomainError => self.domain_errors += 1,
+            Status::MalformedRequest => self.malformed_errors += 1,
+            Status::UnsupportedVersion => self.unsupported_version_errors += 1,
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self, metrics: &DataPlaneV2Metrics) {
+        if self.v2_frames_accepted != 0 {
+            metrics
+                .v2_frames_accepted
+                .fetch_add(self.v2_frames_accepted, Ordering::Relaxed);
+            self.v2_frames_accepted = 0;
+        }
+        if self.requests_accepted != 0 {
+            metrics
+                .requests_accepted
+                .fetch_add(self.requests_accepted, Ordering::Relaxed);
+            self.requests_accepted = 0;
+        }
+        if self.v2_data_completed != 0 {
+            metrics
+                .v2_data_completed
+                .fetch_add(self.v2_data_completed, Ordering::Relaxed);
+            self.v2_data_completed = 0;
+        }
+        if self.v2_topology_completed != 0 {
+            metrics
+                .v2_topology_completed
+                .fetch_add(self.v2_topology_completed, Ordering::Relaxed);
+            self.v2_topology_completed = 0;
+        }
+        if self.redirects_sent != 0 {
+            metrics
+                .redirects_sent
+                .fetch_add(self.redirects_sent, Ordering::Relaxed);
+            self.redirects_sent = 0;
+        }
+        if self.domain_errors != 0 {
+            metrics
+                .domain_errors
+                .fetch_add(self.domain_errors, Ordering::Relaxed);
+            self.domain_errors = 0;
+        }
+        if self.overload_responses != 0 {
+            metrics
+                .overload_responses
+                .fetch_add(self.overload_responses, Ordering::Relaxed);
+            self.overload_responses = 0;
+        }
+        if self.closed_responses != 0 {
+            metrics
+                .closed_responses
+                .fetch_add(self.closed_responses, Ordering::Relaxed);
+            self.closed_responses = 0;
+        }
+        if self.malformed_errors != 0 {
+            metrics
+                .malformed_errors
+                .fetch_add(self.malformed_errors, Ordering::Relaxed);
+            self.malformed_errors = 0;
+        }
+        if self.unsupported_version_errors != 0 {
+            metrics
+                .unsupported_version_errors
+                .fetch_add(self.unsupported_version_errors, Ordering::Relaxed);
+            self.unsupported_version_errors = 0;
+        }
+        if self.bytes_read != 0 {
+            metrics
+                .bytes_read
+                .fetch_add(self.bytes_read, Ordering::Relaxed);
+            self.bytes_read = 0;
+        }
+        if self.bytes_written != 0 {
+            metrics
+                .bytes_written
+                .fetch_add(self.bytes_written, Ordering::Relaxed);
+            self.bytes_written = 0;
+        }
+        if self.handler_latency_ns_total != 0 {
+            metrics
+                .handler_latency_ns_total
+                .fetch_add(self.handler_latency_ns_total, Ordering::Relaxed);
+            self.handler_latency_ns_total = 0;
+        }
+        if self.batch_peak_in_flight != 0 {
+            metrics
+                .peak_in_flight_requests
+                .fetch_max(self.batch_peak_in_flight, Ordering::Relaxed);
+            self.batch_peak_in_flight = 0;
+        }
+    }
+}
 
 struct LocalActiveIds {
-    inline: Vec<u64>,
+    table: [u64; 256],
+    count: usize,
     overflow: Option<HashSet<u64>>,
 }
 
 impl LocalActiveIds {
-    fn new(max_in_flight: usize) -> Self {
+    fn new(_max_in_flight: usize) -> Self {
         Self {
-            inline: Vec::with_capacity(max_in_flight.min(LOCAL_ACTIVE_IDS_INLINE_CAP)),
+            table: [0u64; 256],
+            count: 0,
             overflow: None,
         }
     }
 
+    #[inline]
+    fn slot(request_id: u64) -> usize {
+        (request_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize
+    }
+
+    #[inline]
     fn len(&self) -> usize {
         match &self.overflow {
             Some(set) => set.len(),
-            None => self.inline.len(),
+            None => self.count,
         }
     }
 
+    #[inline]
     fn insert(&mut self, request_id: u64) -> bool {
         if let Some(set) = &mut self.overflow {
             return set.insert(request_id);
         }
-        if self.inline.contains(&request_id) {
-            return false;
+        if self.count < LOCAL_ACTIVE_IDS_INLINE_CAP && request_id != 0 {
+            let mut idx = Self::slot(request_id);
+            let mut first_empty = None;
+            for _ in 0..256 {
+                let entry = self.table[idx];
+                if entry == request_id {
+                    return false;
+                }
+                if entry == 0 {
+                    if first_empty.is_none() {
+                        first_empty = Some(idx);
+                    }
+                    break;
+                }
+                idx = (idx + 1) & 255;
+            }
+            if let Some(pos) = first_empty {
+                self.table[pos] = request_id;
+                self.count += 1;
+                return true;
+            }
         }
-        if self.inline.len() < LOCAL_ACTIVE_IDS_INLINE_CAP {
-            self.inline.push(request_id);
-            return true;
+        let mut set = HashSet::with_capacity(self.count * 2 + 16);
+        for &id in &self.table {
+            if id != 0 {
+                set.insert(id);
+            }
         }
-        let mut set = HashSet::with_capacity(self.inline.len() * 2);
-        for id in self.inline.drain(..) {
-            set.insert(id);
-        }
-        set.insert(request_id);
+        let inserted = set.insert(request_id);
         self.overflow = Some(set);
-        true
+        inserted
     }
 
+    #[inline]
     fn remove(&mut self, request_id: u64) {
         if let Some(set) = &mut self.overflow {
             set.remove(&request_id);
             return;
         }
-        if let Some(pos) = self.inline.iter().position(|&id| id == request_id) {
-            self.inline.swap_remove(pos);
+        let mut idx = Self::slot(request_id);
+        for _ in 0..256 {
+            let entry = self.table[idx];
+            if entry == request_id {
+                self.table[idx] = 0;
+                self.count -= 1;
+                // Backshift subsequent entries in the probe chain.
+                let mut hole = idx;
+                let mut scan = (idx + 1) & 255;
+                loop {
+                    let next = self.table[scan];
+                    if next == 0 {
+                        break;
+                    }
+                    let home = Self::slot(next);
+                    let dist_next = scan.wrapping_sub(home) & 255;
+                    let dist_hole = scan.wrapping_sub(hole) & 255;
+                    if dist_next >= dist_hole {
+                        self.table[hole] = next;
+                        self.table[scan] = 0;
+                        hole = scan;
+                    }
+                    scan = (scan + 1) & 255;
+                }
+                return;
+            }
+            if entry == 0 {
+                return;
+            }
+            idx = (idx + 1) & 255;
         }
+    }
+
+    #[inline]
+    fn clear_all_fast(&mut self) {
+        if self.overflow.is_none() && self.count == 0 {
+            return;
+        }
+        if let Some(set) = &mut self.overflow {
+            set.clear();
+            return;
+        }
+        self.table = [0u64; 256];
+        self.count = 0;
     }
 }
 
@@ -1277,11 +1494,101 @@ struct AsyncV2Completion {
     elapsed_ns: u64,
 }
 
+#[inline]
+fn write_v2_prefix_and_header(
+    out: &mut Vec<u8>,
+    payload_len: u32,
+    request_id: u64,
+    status: Status,
+    payload_kind: u8,
+) {
+    out.extend_from_slice(&MAGIC.to_be_bytes());
+    out.push(VERSION_V2);
+    out.push(FrameKind::Response as u8);
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&payload_len.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&request_id.to_be_bytes());
+    out.extend_from_slice(&(status as u16).to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.push(payload_kind);
+}
+
+/// Fast zero-alloc parser for plain `VERSION_V2` `DataCommand::Get` frames with
+/// zero flags (no idempotency token). Returns `(request_id, shard_id, key)`.
+#[inline]
+fn try_parse_v2_plain_get<'a>(
+    frame: &'a [u8],
+    payload_len: usize,
+    codec_limits: CodecLimitsV2,
+) -> Option<(u64, u16, &'a [u8])> {
+    if payload_len < 18 || frame.len() < 30 {
+        return None;
+    }
+    if frame[22] != 0 || frame[23] != 0 || frame[24] != 1 || frame[25] != 0x01 {
+        return None;
+    }
+    let klen = u32::from_be_bytes([frame[26], frame[27], frame[28], frame[29]]) as usize;
+    if klen == 0 || klen > codec_limits.base.max_key || 18usize.checked_add(klen)? != payload_len {
+        return None;
+    }
+    let request_id = u64::from_be_bytes([
+        frame[12], frame[13], frame[14], frame[15], frame[16], frame[17], frame[18], frame[19],
+    ]);
+    let shard_id = u16::from_be_bytes([frame[20], frame[21]]);
+    if request_id == 0 || shard_id >= 1024 {
+        return None;
+    }
+    Some((request_id, shard_id, &frame[30..30 + klen]))
+}
+
+#[inline]
 fn encode_v2_response_into(
     response: &ResponseV2,
     codec_limits: CodecLimitsV2,
     out: &mut Vec<u8>,
 ) -> Status {
+    if response.request_id != 0 {
+        match (response.status, &response.payload) {
+            (Status::Ok, ResponsePayloadV2::Data(DataResponse::OptBytes(None))) => {
+                write_v2_prefix_and_header(out, 15, response.request_id, Status::Ok, 1);
+                out.extend_from_slice(&[0x01, 0x00]);
+                return Status::Ok;
+            }
+            (Status::Ok, ResponsePayloadV2::Data(DataResponse::OptBytes(Some(bytes))))
+                if bytes.len() <= codec_limits.base.max_value
+                    && FRAME_PREFIX_LEN + 19 + bytes.len() <= codec_limits.base.max_frame =>
+            {
+                let payload_len = (19 + bytes.len()) as u32;
+                out.reserve(FRAME_PREFIX_LEN + payload_len as usize);
+                write_v2_prefix_and_header(out, payload_len, response.request_id, Status::Ok, 1);
+                out.extend_from_slice(&[0x01, 0x01]);
+                out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                out.extend_from_slice(bytes);
+                return Status::Ok;
+            }
+            (
+                Status::Ok,
+                ResponsePayloadV2::Data(DataResponse::Mutation(m)),
+            ) if m.prev_value.is_none() => {
+                write_v2_prefix_and_header(out, 24, response.request_id, Status::Ok, 1);
+                out.push(0x04);
+                out.push(u8::from(m.applied));
+                out.extend_from_slice(&m.version.to_be_bytes());
+                out.push(0);
+                return Status::Ok;
+            }
+            (status, ResponsePayloadV2::Empty)
+                if status != Status::Ok
+                    && status != Status::DomainError
+                    && status != Status::StaleRouteOrNotOwner =>
+            {
+                write_v2_prefix_and_header(out, 13, response.request_id, status, 0);
+                return status;
+            }
+            _ => {}
+        }
+    }
     match encode_response_v2(response, codec_limits) {
         Ok(encoded) => {
             out.extend_from_slice(&encoded);
@@ -1398,12 +1705,17 @@ where
     let mut active_ids = LocalActiveIds::new(runtime_limits.max_in_flight);
     let mut batch_fast_ids = Vec::with_capacity(runtime_limits.max_in_flight.min(64));
     let mut async_inflight: tokio::task::JoinSet<AsyncV2Completion> = tokio::task::JoinSet::new();
+    let mut batch_metrics = BatchV2Metrics::default();
     let mut eof = false;
+    let mut single_batch_counter: u64 = 0;
     let mut exit_result: Result<(), RuntimeError> = Ok(());
 
     'conn: loop {
         let mut hit_inflight_limit = false;
         let mut need_more_bytes = false;
+        let mut batch_started: Option<Instant> = None;
+        let mut batch_fast_completed: u64 = 0;
+        let mut batch_fast_get_reads: u64 = 0;
 
         while !eof {
             if active_ids.len() >= runtime_limits.max_in_flight {
@@ -1420,6 +1732,7 @@ where
             let decoded = match decode_prefix_versioned(&prefix, codec_limits.base) {
                 Ok(decoded) => decoded,
                 Err(error) => {
+                    batch_metrics.flush(&metrics);
                     metrics.record_frame_rejected_version(prefix_version_hint(&prefix));
                     metrics.record_codec_error(&error);
                     exit_result = Err(RuntimeError::Codec(error));
@@ -1427,6 +1740,7 @@ where
                 }
             };
             if decoded.version != VERSION_V2 {
+                batch_metrics.flush(&metrics);
                 metrics.record_frame_rejected_version(Some(decoded.version));
                 metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
                 metrics
@@ -1438,14 +1752,17 @@ where
                 break 'conn;
             }
             if decoded.kind != FrameKind::Request {
+                batch_metrics.flush(&metrics);
                 metrics.record_frame_rejected_version(Some(VERSION_V2));
                 metrics.malformed_errors.fetch_add(1, Ordering::Relaxed);
                 exit_result = Err(RuntimeError::UnexpectedFrameKind(decoded.kind));
                 break 'conn;
             }
-            let total = match FRAME_PREFIX_LEN.checked_add(decoded.payload_len as usize) {
+            let payload_len = decoded.payload_len as usize;
+            let total = match FRAME_PREFIX_LEN.checked_add(payload_len) {
                 Some(total) => total,
                 None => {
+                    batch_metrics.flush(&metrics);
                     metrics.record_frame_rejected_version(Some(VERSION_V2));
                     metrics.malformed_errors.fetch_add(1, Ordering::Relaxed);
                     exit_result = Err(RuntimeError::Codec(CodecError::LengthOverflow));
@@ -1467,12 +1784,146 @@ where
 
             let frame_slice = &read_buf[read_pos..read_pos + total];
             read_pos += total;
+
+            // Zero-alloc inline fast path for plain VERSION_V2 GET frames.
+            if let Some((request_id, shard_id, key)) =
+                try_parse_v2_plain_get(frame_slice, payload_len, codec_limits)
+            {
+                let solo_fast =
+                    async_inflight.is_empty() && batch_fast_ids.is_empty() && read_pos == read_end;
+                if !solo_fast && !active_ids.insert(request_id) {
+                    metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
+                    metrics
+                        .duplicate_inflight_rejections
+                        .fetch_add(1, Ordering::Relaxed);
+                    let duplicate = ResponseV2 {
+                        request_id,
+                        status: Status::DuplicateInflightRequestId,
+                        payload: ResponsePayloadV2::Empty,
+                    };
+                    batch_metrics.v2_frames_accepted += 1;
+                    encode_v2_response_into(&duplicate, codec_limits, &mut write_buf);
+                    if write_buf.len() >= PIPELINE_IO_BUF_BYTES {
+                        batch_metrics.flush(&metrics);
+                        flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics)
+                            .await;
+                    }
+                    continue;
+                }
+                let hdr_start = write_buf.len();
+                // Reserve 31 bytes: 12 prefix + 8 req_id + 2 status + 2 flags + 1 kind + 1 optbytes + 1 some + 4 vlen
+                write_buf.reserve(31 + 128);
+                write_buf.resize(hdr_start + 31, 0);
+                if let Some(get_res) =
+                    handler.try_handle_v2_get_into_batched(shard_id, key, &mut write_buf)
+                {
+                    if !solo_fast || (single_batch_counter & 15) == 0 {
+                        let _ = batch_started.get_or_insert_with(Instant::now);
+                    }
+                    if solo_fast {
+                        single_batch_counter = single_batch_counter.wrapping_add(1);
+                    }
+                    batch_metrics.v2_frames_accepted += 1;
+                    batch_metrics.requests_accepted += 1;
+                    let inflight_now = if solo_fast { 1 } else { active_ids.len() };
+                    if inflight_now > batch_metrics.batch_peak_in_flight {
+                        batch_metrics.batch_peak_in_flight = inflight_now;
+                    }
+                    if !solo_fast {
+                        batch_fast_ids.push(request_id);
+                    }
+                    batch_fast_completed += 1;
+                    batch_metrics.v2_data_completed += 1;
+                    match get_res {
+                        Ok(true) => {
+                            batch_fast_get_reads += 1;
+                            let vlen = write_buf.len() - (hdr_start + 31);
+                            if vlen <= codec_limits.base.max_value
+                                && FRAME_PREFIX_LEN + 19 + vlen <= codec_limits.base.max_frame
+                            {
+                                let resp_payload_len = (19 + vlen) as u32;
+                                let hdr = &mut write_buf[hdr_start..hdr_start + 31];
+                                hdr[0..2].copy_from_slice(&MAGIC.to_be_bytes());
+                                hdr[2] = VERSION_V2;
+                                hdr[3] = FrameKind::Response as u8;
+                                hdr[4..6].copy_from_slice(&0u16.to_be_bytes());
+                                hdr[6..10].copy_from_slice(&resp_payload_len.to_be_bytes());
+                                hdr[10..12].copy_from_slice(&0u16.to_be_bytes());
+                                hdr[12..20].copy_from_slice(&request_id.to_be_bytes());
+                                hdr[20..22].copy_from_slice(&(Status::Ok as u16).to_be_bytes());
+                                hdr[22..24].copy_from_slice(&0u16.to_be_bytes());
+                                hdr[24] = 1; // RESP_PAYLOAD_DATA
+                                hdr[25] = 0x01; // OptBytes
+                                hdr[26] = 0x01; // Some
+                                hdr[27..31].copy_from_slice(&(vlen as u32).to_be_bytes());
+                            } else {
+                                write_buf.truncate(hdr_start);
+                                write_v2_prefix_and_header(
+                                    &mut write_buf,
+                                    13,
+                                    request_id,
+                                    Status::InternalError,
+                                    0,
+                                );
+                                batch_metrics.record_status(Status::InternalError);
+                            }
+                        }
+                        Ok(false) => {
+                            batch_fast_get_reads += 1;
+                            write_buf.truncate(hdr_start);
+                            write_v2_prefix_and_header(
+                                &mut write_buf,
+                                15,
+                                request_id,
+                                Status::Ok,
+                                1,
+                            );
+                            write_buf.extend_from_slice(&[0x01, 0x00]);
+                        }
+                        Err(status) => {
+                            write_buf.truncate(hdr_start);
+                            write_v2_prefix_and_header(
+                                &mut write_buf,
+                                13,
+                                request_id,
+                                status,
+                                0,
+                            );
+                            batch_metrics.record_status(status);
+                        }
+                    }
+                    if write_buf.len() >= PIPELINE_IO_BUF_BYTES {
+                        if let Some(t0) = batch_started.take() {
+                            if batch_fast_completed > 0 {
+                                batch_metrics.handler_latency_ns_total +=
+                                    t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                                batch_fast_completed = 0;
+                            }
+                        }
+                        if batch_fast_get_reads > 0 {
+                            handler.flush_fast_get_metrics(batch_fast_get_reads);
+                            batch_fast_get_reads = 0;
+                        }
+                        batch_metrics.flush(&metrics);
+                        flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics)
+                            .await;
+                    }
+                    continue;
+                }
+                // Handler declined zero-alloc fast path; undo reservation and active_id.
+                write_buf.truncate(hdr_start);
+                if !solo_fast {
+                    active_ids.remove(request_id);
+                }
+            }
+
             let request = match decode_request_v2(frame_slice, codec_limits) {
                 Ok(request) => {
-                    metrics.v2_frames_accepted.fetch_add(1, Ordering::Relaxed);
+                    batch_metrics.v2_frames_accepted += 1;
                     request
                 }
                 Err(error) => {
+                    batch_metrics.flush(&metrics);
                     metrics.record_frame_rejected_version(Some(VERSION_V2));
                     metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
                     metrics.record_codec_error(&error);
@@ -1504,6 +1955,7 @@ where
 
             let request_id = request.request_id;
             if !active_ids.insert(request_id) {
+                batch_metrics.flush(&metrics);
                 metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
                 metrics
                     .duplicate_inflight_rejections
@@ -1522,25 +1974,46 @@ where
             }
 
             let is_topology = matches!(request.payload, RequestPayloadV2::TopologyQuery { .. });
-            metrics.request_started();
-            let started = Instant::now();
             match handler.try_handle_v2_fast(request) {
                 Ok(handler_response) => {
+                    let started_batch = batch_started.get_or_insert_with(Instant::now);
+                    let _ = started_batch;
+                    batch_metrics.requests_accepted += 1;
+                    let inflight_now = active_ids.len();
+                    if inflight_now > batch_metrics.batch_peak_in_flight {
+                        batch_metrics.batch_peak_in_flight = inflight_now;
+                    }
                     batch_fast_ids.push(request_id);
+                    batch_fast_completed += 1;
                     let response = ResponseV2 {
                         request_id,
                         status: handler_response.status,
                         payload: handler_response.payload,
                     };
                     let status = encode_v2_response_into(&response, codec_limits, &mut write_buf);
-                    let elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    metrics.record_v2_completion(is_topology, status, elapsed_ns);
+                    if is_topology {
+                        batch_metrics.v2_topology_completed += 1;
+                    } else {
+                        batch_metrics.v2_data_completed += 1;
+                    }
+                    batch_metrics.record_status(status);
                     if write_buf.len() >= PIPELINE_IO_BUF_BYTES {
+                        if let Some(t0) = batch_started.take() {
+                            if batch_fast_completed > 0 {
+                                batch_metrics.handler_latency_ns_total +=
+                                    t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                                batch_fast_completed = 0;
+                            }
+                        }
+                        batch_metrics.flush(&metrics);
                         flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics)
                             .await;
                     }
                 }
                 Err(request) => {
+                    batch_metrics.flush(&metrics);
+                    metrics.request_started();
+                    let started = Instant::now();
                     let handler = handler.clone();
                     async_inflight.spawn(async move {
                         let handler_response = handler.handle_v2(request).await;
@@ -1574,12 +2047,28 @@ where
             }
         }
 
+        if let Some(t0) = batch_started.take() {
+            if batch_fast_completed > 0 {
+                batch_metrics.handler_latency_ns_total +=
+                    t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            }
+        }
+        if batch_fast_get_reads > 0 {
+            handler.flush_fast_get_metrics(batch_fast_get_reads);
+        }
+        batch_metrics.flush(&metrics);
+
         // Release completed inline fast-path request IDs only after the batch
         // parse window finishes so duplicate IDs within the same batch are
         // rejected fail-closed.
         let released_fast = !batch_fast_ids.is_empty();
-        for id in batch_fast_ids.drain(..) {
-            active_ids.remove(id);
+        if async_inflight.is_empty() && batch_fast_ids.len() > 16 {
+            batch_fast_ids.clear();
+            active_ids.clear_all_fast();
+        } else {
+            for id in batch_fast_ids.drain(..) {
+                active_ids.remove(id);
+            }
         }
         flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics).await;
 
@@ -1651,7 +2140,7 @@ where
                 eof = true;
             }
             Ok(n) => {
-                metrics.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
+                batch_metrics.bytes_read += n as u64;
                 read_end += n;
             }
             Err(error) => {
@@ -1660,6 +2149,8 @@ where
             }
         }
     }
+
+    batch_metrics.flush(&metrics);
 
     for id in batch_fast_ids.drain(..) {
         active_ids.remove(id);

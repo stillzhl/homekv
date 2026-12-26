@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "suite": "v1-tier4-failover",
+  "authoritative_performance_result": false,
+  "host": {
+    "git_commit": "1544b90dade8a7dcfbf36360c1be66169854819e",
+    "rust_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "os_kernel": "Linux 6.18.65 x86_64 GNU/Linux",
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.10GHz",
+    "logical_cpus": 4,
+    "total_memory_bytes": 16787316736,
+    "cargo_profile": "release",
+    "competitor_versions": {
+      "memcached": "memcached 1.6.24",
+      "redis-server": "Redis server v=7.0.15 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=9d5b9ad0902a17d6",
+      "valkey-server": "Server v=7.2.14 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=f00e43c83b3025b1"
+    },
+    "authoritative_performance_result": false,
+    "non_authoritative_reasons": [
+      "cpuinfo reports hypervisor flag (virtualized host)",
+      "systemd-detect-virt=kvm",
+      "cpufreq scaling_governor unavailable",
+      "client and server share loopback host without disjoint CPU pinning"
+    ],
+    "timestamp_unix_s": 1798266323
+  },
+  "events": [
+    {
+      "event": "live_reconfig_n3_to_n5",
+      "engine": "cluster-actor",
+      "initial_nodes": 3,
+      "target_nodes": 5,
+      "duration_ms": 526.36771,
+      "max_outage_gap_ms": 0.0,
+      "probe_ok": 42,
+      "probe_errors": 0,
+      "lost_keys": 0,
+      "split_brain_count": 0,
+      "p99_during_event_us": 7705.219,
+      "notes": "converged=true live nodes=3 -> 5"
+    },
+    {
+      "event": "primary_sigkill_failover",
+      "engine": "cluster-actor",
+      "initial_nodes": 5,
+      "target_nodes": 4,
+      "duration_ms": 13966.379746999999,
+      "max_outage_gap_ms": 13966.379746999999,
+      "probe_ok": 1,
+      "probe_errors": 0,
+      "lost_keys": 0,
+      "split_brain_count": 0,
+      "p99_during_event_us": 13964401.792,
+      "notes": "SIGKILL primary node index 1, recovered=true"
+    }
+  ]
+}

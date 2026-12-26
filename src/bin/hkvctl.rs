@@ -102,7 +102,7 @@ struct OutputOpts {
 #[command(
     name = "hkvctl",
     version,
-    about = "HomeKV v0.4.0 CLI & REPL over Compact Data Plane v2",
+    about = "HomeKV v1.0.0 CLI & REPL over Compact Data Plane v2",
     disable_help_flag = true
 )]
 struct Args {

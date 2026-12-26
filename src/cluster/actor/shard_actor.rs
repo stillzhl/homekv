@@ -196,6 +196,15 @@ pub struct ShardReadFastView {
     synced_data_rev: AtomicU64,
     has_snapshot: AtomicBool,
     eligible: AtomicBool,
+    primary_epoch: AtomicU64,
+    primary_fence_round: AtomicU64,
+    primary_fence_node: AtomicU64,
+    primary_guard_until_ms: AtomicU64,
+    primary_lease_active: AtomicBool,
+    mirrored_epoch: AtomicU64,
+    mirrored_promised_round: AtomicU64,
+    mirrored_promised_node: AtomicU64,
+    mirrored_in_reconfig: AtomicBool,
     data: RwLock<Option<ShardData>>,
 }
 
@@ -218,7 +227,156 @@ impl ShardReadFastView {
             synced_data_rev: AtomicU64::new(0),
             has_snapshot: AtomicBool::new(false),
             eligible: AtomicBool::new(false),
+            primary_epoch: AtomicU64::new(0),
+            primary_fence_round: AtomicU64::new(0),
+            primary_fence_node: AtomicU64::new(0),
+            primary_guard_until_ms: AtomicU64::new(0),
+            primary_lease_active: AtomicBool::new(false),
+            mirrored_epoch: AtomicU64::new(0),
+            mirrored_promised_round: AtomicU64::new(0),
+            mirrored_promised_node: AtomicU64::new(0),
+            mirrored_in_reconfig: AtomicBool::new(true),
             data: RwLock::new(None),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_mirrored_fence_state(
+        &self,
+        epoch: u64,
+        promised: Ballot,
+        in_reconfig: bool,
+    ) {
+        self.mirrored_epoch.store(epoch, Ordering::Release);
+        self.mirrored_promised_round
+            .store(promised.round, Ordering::Release);
+        self.mirrored_promised_node
+            .store(promised.node_id, Ordering::Release);
+        self.mirrored_in_reconfig
+            .store(in_reconfig, Ordering::Release);
+    }
+
+    /// Lock-free grantor fast path for same-fence `BatchLeaseRenew`.
+    /// Uses Dekker-style store-load ordering against `invalidate()` in
+    /// `HandleShardFenceReq`: writes `guard_until` before re-checking
+    /// `mirrored_in_reconfig` / `mirrored_promised_*`, ensuring a concurrent
+    /// higher fence either sees this guard and waits `L + DELTA` or forces us
+    /// to return `None` and fall back cleanly to `HandlePrimaryLeaseRenew`.
+    #[inline]
+    pub(crate) fn try_grant_same_fence_lease(
+        &self,
+        shard_id: u16,
+        from_node_id: u64,
+        epoch: u64,
+        fence: Ballot,
+        as_of_ts_ms: u64,
+    ) -> Option<LeaseRenewReplyWire> {
+        if fence.is_zero() || self.mirrored_in_reconfig.load(Ordering::Acquire) {
+            return None;
+        }
+        if self.mirrored_epoch.load(Ordering::Acquire) < epoch
+            || self.mirrored_promised_round.load(Ordering::Acquire) != fence.round
+            || self.mirrored_promised_node.load(Ordering::Acquire) != fence.node_id
+        {
+            return None;
+        }
+        let guard_deadline = compute_grantor_guard_until(
+            Instant::now(),
+            DEFAULT_LEASE_DURATION,
+            DEFAULT_CLOCK_DRIFT_GUARD,
+        );
+        self.advance_guard_until(guard_deadline);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.mirrored_in_reconfig.load(Ordering::Acquire)
+            || self.mirrored_epoch.load(Ordering::Acquire) < epoch
+            || self.mirrored_promised_round.load(Ordering::Acquire) != fence.round
+            || self.mirrored_promised_node.load(Ordering::Acquire) != fence.node_id
+        {
+            return None;
+        }
+        let hlc = self
+            .hlc_floor_ms
+            .fetch_max(as_of_ts_ms, Ordering::Release)
+            .max(as_of_ts_ms);
+        Some(LeaseRenewReplyWire {
+            shard_id,
+            from_node_id,
+            ok: true,
+            promised_fence: fence,
+            logical_clock_ms: hlc,
+        })
+    }
+
+    /// Lock-free primary fast path extending `valid_until_ms` after a
+    /// quorum-confirmed `BatchLeaseRenew` round-trip when shard state is clean
+    /// and non-reconfiguring. Returns `false` to fall back to
+    /// `ShardReplicaCommand::ApplyPrimaryLeaseRenew`.
+    #[inline]
+    pub(crate) fn try_extend_primary_lease_fast(
+        &self,
+        expected_epoch: u64,
+        expected_fence: Ballot,
+        t_send: Instant,
+    ) -> bool {
+        if self.mirrored_in_reconfig.load(Ordering::Acquire)
+            || !self.primary_lease_active.load(Ordering::Acquire)
+            || !self.eligible.load(Ordering::Acquire)
+            || !self.has_snapshot.load(Ordering::Acquire)
+            || self.primary_epoch.load(Ordering::Acquire) != expected_epoch
+            || self.primary_fence_round.load(Ordering::Acquire) != expected_fence.round
+            || self.primary_fence_node.load(Ordering::Acquire) != expected_fence.node_id
+            || self.dirty_count.load(Ordering::Acquire) != 0
+            || self.inflight_persist_ops.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        let new_until = t_send + DEFAULT_LEASE_DURATION;
+        let deadline_ms = self.instant_to_floor_ms(new_until);
+        self.valid_until_ms.fetch_max(deadline_ms, Ordering::Release);
+        true
+    }
+
+    #[inline]
+    pub(crate) fn set_primary_lease_meta(&self, epoch: u64, fence: Ballot, active: bool) {
+        if active && epoch > 0 && !fence.is_zero() {
+            self.primary_epoch.store(epoch, Ordering::Release);
+            self.primary_fence_round.store(fence.round, Ordering::Release);
+            self.primary_fence_node.store(fence.node_id, Ordering::Release);
+            self.primary_lease_active.store(true, Ordering::Release);
+        } else {
+            self.primary_lease_active.store(false, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn primary_renew_candidate(&self) -> Option<(u64, Ballot, u64)> {
+        if !self.primary_lease_active.load(Ordering::Acquire) {
+            return None;
+        }
+        let epoch = self.primary_epoch.load(Ordering::Acquire);
+        let round = self.primary_fence_round.load(Ordering::Acquire);
+        let node_id = self.primary_fence_node.load(Ordering::Acquire);
+        if epoch == 0 || (round == 0 && node_id == 0) {
+            return None;
+        }
+        let hlc = self.hlc_floor_ms.load(Ordering::Acquire);
+        Some((epoch, Ballot { round, node_id }, hlc))
+    }
+
+    #[inline]
+    pub(crate) fn advance_guard_until(&self, deadline: Instant) {
+        let dur = deadline.saturating_duration_since(self.origin);
+        let ceil_ms = ceil_duration_ms(dur);
+        self.primary_guard_until_ms.fetch_max(ceil_ms, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn guard_until(&self) -> Option<Instant> {
+        let ms = self.primary_guard_until_ms.load(Ordering::Acquire);
+        if ms == 0 {
+            None
+        } else {
+            Some(self.origin + Duration::from_millis(ms))
         }
     }
 
@@ -245,13 +403,21 @@ impl ShardReadFastView {
 
     #[inline]
     pub(crate) fn invalidate(&self) {
+        self.mirrored_in_reconfig.store(true, Ordering::Release);
+        self.primary_lease_active.store(false, Ordering::Release);
         self.eligible.store(false, Ordering::Release);
         self.valid_until_ms.store(0, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
     }
 
     pub(crate) fn reset_and_clear(&self) {
         let mut guard = self.data.write().unwrap_or_else(|e| e.into_inner());
         self.seq.fetch_add(1, Ordering::Release);
+        self.mirrored_in_reconfig.store(true, Ordering::Release);
+        self.mirrored_epoch.store(0, Ordering::Release);
+        self.mirrored_promised_round.store(0, Ordering::Release);
+        self.mirrored_promised_node.store(0, Ordering::Release);
+        self.primary_lease_active.store(false, Ordering::Release);
         self.eligible.store(false, Ordering::Release);
         self.valid_until_ms.store(0, Ordering::Release);
         self.epoch.store(0, Ordering::Release);
@@ -261,6 +427,7 @@ impl ShardReadFastView {
         self.has_snapshot.store(false, Ordering::Release);
         *guard = None;
         self.seq.fetch_add(1, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
     }
 
     #[inline]
@@ -300,6 +467,21 @@ impl ShardReadFastView {
             self.valid_until_ms.store(0, Ordering::Release);
             self.dirty_count.store(dirty_count, Ordering::Release);
             self.epoch.store(epoch, Ordering::Release);
+            return;
+        }
+
+        // Wait-free fast path for pure lease renewals: when data_rev is unchanged
+        // and the fast-view is already eligible with a live snapshot, extend
+        // valid_until_ms monotonically without blocking concurrent 0-RTT readers.
+        if !force_full
+            && updated_key.is_none()
+            && self.eligible.load(Ordering::Acquire)
+            && self.has_snapshot.load(Ordering::Acquire)
+            && self.synced_data_rev.load(Ordering::Acquire) == state.data_rev
+            && self.epoch.load(Ordering::Acquire) == epoch
+        {
+            self.dirty_count.store(dirty_count, Ordering::Release);
+            self.valid_until_ms.fetch_max(deadline_ms, Ordering::Release);
             return;
         }
 
@@ -361,7 +543,8 @@ impl ShardReadFastView {
         if self.inflight_persist_ops.load(Ordering::Acquire) != 0 {
             return None;
         }
-        if self.monotonic_now_ms() >= self.valid_until_ms.load(Ordering::Acquire) {
+        let now_ms = self.monotonic_now_ms();
+        if now_ms >= self.valid_until_ms.load(Ordering::Acquire) {
             return None;
         }
         let guard = self.data.try_read().ok()?;
@@ -371,7 +554,7 @@ impl ShardReadFastView {
             || self.epoch.load(Ordering::Acquire) != expected_epoch
             || self.dirty_count.load(Ordering::Acquire) != 0
             || self.inflight_persist_ops.load(Ordering::Acquire) != 0
-            || self.monotonic_now_ms() >= self.valid_until_ms.load(Ordering::Acquire)
+            || now_ms >= self.valid_until_ms.load(Ordering::Acquire)
         {
             return None;
         }
@@ -391,6 +574,77 @@ impl ShardReadFastView {
             return None;
         }
         Some(outcome)
+    }
+
+    /// Zero-allocation linearizable Bytes GET directly into `out` (appending).
+    /// Returns `Some(true)` if live bytes appended, `Some(false)` if missing/expired,
+    /// or `None` to fall back cleanly (lease invalid, dirty, WrongType, or contention).
+    #[inline]
+    pub fn try_read_bytes_into(
+        &self,
+        expected_epoch: u64,
+        clock: &dyn Clock,
+        key: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Option<bool> {
+        if !self.eligible.load(Ordering::Acquire) {
+            return None;
+        }
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 & 1 != 0
+            || self.epoch.load(Ordering::Acquire) != expected_epoch
+            || self.dirty_count.load(Ordering::Acquire) != 0
+            || self.inflight_persist_ops.load(Ordering::Acquire) != 0
+        {
+            return None;
+        }
+        let guard = self.data.try_read().ok()?;
+        let data = guard.as_ref()?;
+        let start_len = out.len();
+        let found = match data.entries.get(key) {
+            None => false,
+            Some(record) => {
+                if record.expires_at_ms.is_some() {
+                    let ts_ms = clock
+                        .now_ms()
+                        .max(data.logical_clock_ms)
+                        .max(self.hlc_floor_ms.load(Ordering::Acquire));
+                    if record.is_expired(ts_ms) {
+                        false
+                    } else {
+                        match &record.value {
+                            crate::data_model::DataValue::Bytes(bytes) => {
+                                out.extend_from_slice(bytes);
+                                true
+                            }
+                            _ => return None,
+                        }
+                    }
+                } else {
+                    match &record.value {
+                        crate::data_model::DataValue::Bytes(bytes) => {
+                            out.extend_from_slice(bytes);
+                            true
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        };
+        drop(guard);
+        // Single post-read monotonic check: by monotonicity, if now < valid_until_ms
+        // strictly after copying bytes, the read occurred strictly inside the lease.
+        if self.seq.load(Ordering::Acquire) != s1
+            || !self.eligible.load(Ordering::Acquire)
+            || self.epoch.load(Ordering::Acquire) != expected_epoch
+            || self.dirty_count.load(Ordering::Acquire) != 0
+            || self.inflight_persist_ops.load(Ordering::Acquire) != 0
+            || self.monotonic_now_ms() >= self.valid_until_ms.load(Ordering::Acquire)
+        {
+            out.truncate(start_len);
+            return None;
+        }
+        Some(found)
     }
 
     pub fn snapshot_fence_state(&self) -> (u64, u64, u64, bool) {
@@ -547,6 +801,15 @@ pub enum ShardReplicaCommand {
     LeaseRenewResponded {
         rpc_seq: u64,
         reply: LeaseRenewReplyWire,
+    },
+    /// Coalesced node-level heartbeat lease extension validated strictly per shard
+    /// (preserving `primary_fence`, `primary_placement_epoch`, and joint quorum).
+    ApplyPrimaryLeaseRenew {
+        epoch: u64,
+        fence: Ballot,
+        t_send: Instant,
+        ok_nodes: BTreeSet<ClusterNodeId>,
+        rf: usize,
     },
     /// Internal callback from a sibling during 1-RTT linearizable slot accept.
     SlotAcceptResponded {
@@ -1364,7 +1627,6 @@ impl ShardEphemeralRuntime {
             + self.out_of_order_committed.len()) as u64;
         if self.primary_fence.is_some()
             && self.fence_phase.is_none()
-            && self.lease_renew.is_none()
             && self.primary_lease_until.is_some()
             && self.primary_placement_epoch > 0
         {
@@ -1400,6 +1662,20 @@ impl ShardEphemeralRuntime {
         updated_key: Option<&[u8]>,
     ) {
         let (eligible, epoch, valid_until, dirty_count) = self.fast_view_projection(state);
+        let in_reconfig = state
+            .reconfig_state
+            .as_ref()
+            .is_some_and(ShardReconfigState::is_joint);
+        view.set_mirrored_fence_state(state.epoch, state.promised_fence, in_reconfig);
+        if let Some(fence) = self.primary_fence {
+            let active = self.fence_phase.is_none()
+                && self.primary_placement_epoch > 0
+                && state.promised_fence == fence
+                && state.epoch >= self.primary_placement_epoch;
+            view.set_primary_lease_meta(self.primary_placement_epoch, fence, active);
+        } else {
+            view.set_primary_lease_meta(0, Ballot::ZERO, false);
+        }
         view.publish_from_actor(
             epoch,
             valid_until,
@@ -1900,6 +2176,36 @@ impl ShardReplicaActor {
                 Hosted::Message(ShardReplicaCommand::LeaseRenewResponded { rpc_seq, reply })
             });
             reply_handlers.push((sib.node_ref.clone(), reply));
+        }
+
+        let already_persisted = state.promised_fence >= fence && state.epoch >= epoch;
+        if already_persisted {
+            let send_now = Instant::now();
+            rt.fence_guard_until = Some(compute_grantor_guard_until(
+                send_now,
+                DEFAULT_LEASE_DURATION,
+                DEFAULT_CLOCK_DRIFT_GUARD,
+            ));
+            let mut ok_nodes = BTreeSet::new();
+            ok_nodes.insert(self.node_id);
+            rt.lease_renew = Some(LeaseRenewState {
+                rpc_seq,
+                fence,
+                rf,
+                t_send: send_now,
+                ok_nodes,
+                deadline,
+            });
+            for (sib_ref, reply) in reply_handlers {
+                sib_ref.tell(ClusterWireMessage::PrimaryLeaseRenew {
+                    shard_id: self.shard_id,
+                    epoch,
+                    fence,
+                    as_of_ts_ms: ts_ms,
+                    reply_to: reply,
+                });
+            }
+            return Ok(Effect::none());
         }
 
         self.fast_view.invalidate();
@@ -3827,8 +4133,12 @@ impl EventSourced for ShardReplicaActor {
                 // past ANY non-zero promised fence, including same-node_id restarts,
                 // or any active reconfiguration lease guard.
                 let guard_wait_ms = {
+                    let effective_guard = match (rt.fence_guard_until, self.fast_view.guard_until()) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
                     let mut wait_ms = if !pre_promised.is_zero() && fence > pre_promised {
-                        rt.fence_guard_until
+                        effective_guard
                             .map_or(0, |u| ceil_duration_ms(u.saturating_duration_since(now)))
                     } else {
                         0
@@ -3895,6 +4205,25 @@ impl EventSourced for ShardReplicaActor {
                         shard_id: self.shard_id,
                         from_node_id: self.node_id,
                         ok: false,
+                        promised_fence: state.promised_fence,
+                        logical_clock_ms: state.data.logical_clock_ms.max(as_of_ts_ms),
+                    });
+                    return Ok(self.maybe_finish_with_passivation(
+                        context,
+                        &mut rt,
+                        Effect::none(),
+                    ));
+                }
+                if state.promised_fence == fence && state.epoch >= epoch {
+                    rt.fence_guard_until = Some(compute_grantor_guard_until(
+                        Instant::now(),
+                        DEFAULT_LEASE_DURATION,
+                        DEFAULT_CLOCK_DRIFT_GUARD,
+                    ));
+                    reply_to.reply(LeaseRenewReplyWire {
+                        shard_id: self.shard_id,
+                        from_node_id: self.node_id,
+                        ok: true,
                         promised_fence: state.promised_fence,
                         logical_clock_ms: state.data.logical_clock_ms.max(as_of_ts_ms),
                     });
@@ -4598,6 +4927,45 @@ impl EventSourced for ShardReplicaActor {
                     rt.primary_lease_until = Some(renew.t_send + DEFAULT_LEASE_DURATION);
                     rt.sync_fast_view(&self.fast_view, state, false, None);
                     self.drain_one_pending_primary_action(context, state, &mut rt)?
+                }
+            }
+
+            ShardReplicaCommand::ApplyPrimaryLeaseRenew {
+                epoch,
+                fence,
+                t_send,
+                ok_nodes,
+                rf,
+            } => {
+                if rt.primary_fence == Some(fence)
+                    && rt.primary_placement_epoch == epoch
+                    && rt.fence_phase.is_none()
+                    && state.promised_fence == fence
+                    && state.epoch >= epoch
+                    && quorum_satisfied(state.reconfig_state.as_ref(), rf, &ok_nodes)
+                {
+                    let new_guard = compute_grantor_guard_until(
+                        t_send,
+                        DEFAULT_LEASE_DURATION,
+                        DEFAULT_CLOCK_DRIFT_GUARD,
+                    );
+                    rt.fence_guard_until = Some(
+                        rt.fence_guard_until
+                            .map_or(new_guard, |old| old.max(new_guard)),
+                    );
+                    let new_until = t_send + DEFAULT_LEASE_DURATION;
+                    rt.primary_lease_until = Some(
+                        rt.primary_lease_until
+                            .map_or(new_until, |old| old.max(new_until)),
+                    );
+                    rt.sync_fast_view(&self.fast_view, state, false, None);
+                    if !rt.pending_primary_actions.is_empty() {
+                        self.drain_one_pending_primary_action(context, state, &mut rt)?
+                    } else {
+                        Effect::none()
+                    }
+                } else {
+                    Effect::none()
                 }
             }
 

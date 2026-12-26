@@ -1,0 +1,1007 @@
+{
+  "schema_version": 1,
+  "suite": "v1-single-node",
+  "authoritative_performance_result": false,
+  "host": {
+    "git_commit": "1544b90dade8a7dcfbf36360c1be66169854819e",
+    "rust_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "os_kernel": "Linux 6.18.65 x86_64 GNU/Linux",
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.10GHz",
+    "logical_cpus": 4,
+    "total_memory_bytes": 16787316736,
+    "cargo_profile": "release",
+    "competitor_versions": {
+      "memcached": "memcached 1.6.24",
+      "redis-server": "Redis server v=7.0.15 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=9d5b9ad0902a17d6",
+      "valkey-server": "Server v=7.2.14 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=f00e43c83b3025b1"
+    },
+    "authoritative_performance_result": false,
+    "non_authoritative_reasons": [
+      "cpuinfo reports hypervisor flag (virtualized host)",
+      "systemd-detect-virt=kvm",
+      "cpufreq scaling_governor unavailable",
+      "client and server share loopback host without disjoint CPU pinning"
+    ],
+    "timestamp_unix_s": 1798267011
+  },
+  "results": [
+    {
+      "cell_id": "compact-p1-get",
+      "system": "homekv-compact",
+      "command_line": "/tmp/hkv-target-c4-bench/release/homekv --cluster_mode single --host 127.0.0.1 --port 39437 --data_port 44745 --resp_port 36181 --resp_mode direct --metrics_port 41607 --gossip_port 40863",
+      "measured_ops": 419945,
+      "errors": 0,
+      "elapsed_ms": 3000.996974,
+      "ops_per_sec": 139935.1627603474,
+      "latency_us": {
+        "count": 419945,
+        "min_us": 7.57,
+        "mean_us": 113.53144127921514,
+        "p50_us": 108.543,
+        "p95_us": 188.415,
+        "p99_us": 286.719,
+        "p999_us": 745.471,
+        "max_us": 5059.029
+      },
+      "memory": {
+        "idle_rss_bytes": 15790080,
+        "post_preload_rss_bytes": 31076352,
+        "peak_rss_bytes": 31354880,
+        "rss_delta_bytes": 15286272,
+        "rss_bytes_per_key": 305.72544
+      },
+      "cpu": {
+        "cpu_utilization_pct": 38.57,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "single_node_linearizable_memory",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 1,
+        "node_count": 1,
+        "az_count": 1,
+        "shard_count": 1024,
+        "pipeline_depth": 1,
+        "connections": 16,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_request",
+        "notes": "VERSION_V2 binary framing, zero-spawn inline fast path"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "resp3-p1-get",
+      "system": "homekv-resp3",
+      "command_line": "/tmp/hkv-target-c4-bench/release/homekv --cluster_mode single --host 127.0.0.1 --port 39437 --data_port 44745 --resp_port 36181 --resp_mode direct --metrics_port 41607 --gossip_port 40863",
+      "measured_ops": 432934,
+      "errors": 0,
+      "elapsed_ms": 3001.024008,
+      "ops_per_sec": 144262.09148807317,
+      "latency_us": {
+        "count": 432934,
+        "min_us": 10.734,
+        "mean_us": 110.17391454124648,
+        "p50_us": 105.471,
+        "p95_us": 178.175,
+        "p99_us": 262.143,
+        "p999_us": 1023.999,
+        "max_us": 6573.394
+      },
+      "memory": {
+        "idle_rss_bytes": 15790080,
+        "post_preload_rss_bytes": 31076352,
+        "peak_rss_bytes": 33382400,
+        "rss_delta_bytes": 15286272,
+        "rss_bytes_per_key": 305.72544
+      },
+      "cpu": {
+        "cpu_utilization_pct": 38.65,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "single_node_linearizable_memory",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 1,
+        "node_count": 1,
+        "az_count": 1,
+        "shard_count": 1024,
+        "pipeline_depth": 1,
+        "connections": 16,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "resp3",
+        "latency_granularity": "per_request",
+        "notes": "HELLO 3 apples-to-apples direct ShardStore fast path"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "compact-p64-get",
+      "system": "homekv-compact",
+      "command_line": "/tmp/hkv-target-c4-bench/release/homekv --cluster_mode single --host 127.0.0.1 --port 39437 --data_port 44745 --resp_port 36181 --resp_mode direct --metrics_port 41607 --gossip_port 40863",
+      "measured_ops": 6170560,
+      "errors": 0,
+      "elapsed_ms": 3000.9891199999997,
+      "ops_per_sec": 2056175.3985965801,
+      "latency_us": {
+        "count": 6170560,
+        "min_us": 37.08,
+        "mean_us": 492.95471087486385,
+        "p50_us": 425.983,
+        "p95_us": 1064.959,
+        "p99_us": 1376.255,
+        "p999_us": 2719.743,
+        "max_us": 6179.169
+      },
+      "memory": {
+        "idle_rss_bytes": 15790080,
+        "post_preload_rss_bytes": 31076352,
+        "peak_rss_bytes": 33849344,
+        "rss_delta_bytes": 15286272,
+        "rss_bytes_per_key": 305.72544
+      },
+      "cpu": {
+        "cpu_utilization_pct": 64.31,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "single_node_linearizable_memory",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 1,
+        "node_count": 1,
+        "az_count": 1,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 16,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "VERSION_V2 binary framing, zero-spawn inline fast path"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "resp3-p64-get",
+      "system": "homekv-resp3",
+      "command_line": "/tmp/hkv-target-c4-bench/release/homekv --cluster_mode single --host 127.0.0.1 --port 39437 --data_port 44745 --resp_port 36181 --resp_mode direct --metrics_port 41607 --gossip_port 40863",
+      "measured_ops": 6096448,
+      "errors": 0,
+      "elapsed_ms": 3001.144601,
+      "ops_per_sec": 2031374.2956499415,
+      "latency_us": {
+        "count": 6096448,
+        "min_us": 41.124,
+        "mean_us": 496.9196986153249,
+        "p50_us": 425.983,
+        "p95_us": 1081.343,
+        "p99_us": 1425.407,
+        "p999_us": 3473.407,
+        "max_us": 6965.795
+      },
+      "memory": {
+        "idle_rss_bytes": 15790080,
+        "post_preload_rss_bytes": 31076352,
+        "peak_rss_bytes": 34938880,
+        "rss_delta_bytes": 15286272,
+        "rss_bytes_per_key": 305.72544
+      },
+      "cpu": {
+        "cpu_utilization_pct": 65.39,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "single_node_linearizable_memory",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 1,
+        "node_count": 1,
+        "az_count": 1,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 16,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "resp3",
+        "latency_granularity": "per_batch",
+        "notes": "HELLO 3 apples-to-apples direct ShardStore fast path"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "compact-p64-80-20",
+      "system": "homekv-compact",
+      "command_line": "/tmp/hkv-target-c4-bench/release/homekv --cluster_mode single --host 127.0.0.1 --port 39437 --data_port 44745 --resp_port 36181 --resp_mode direct --metrics_port 41607 --gossip_port 40863",
+      "measured_ops": 5108480,
+      "errors": 0,
+      "elapsed_ms": 3000.974201,
+      "ops_per_sec": 1702273.8810276096,
+      "latency_us": {
+        "count": 5108480,
+        "min_us": 58.534,
+        "mean_us": 594.2159524179403,
+        "p50_us": 520.191,
+        "p95_us": 1261.567,
+        "p99_us": 1851.391,
+        "p999_us": 4030.463,
+        "max_us": 7277.66
+      },
+      "memory": {
+        "idle_rss_bytes": 15790080,
+        "post_preload_rss_bytes": 31076352,
+        "peak_rss_bytes": 34832384,
+        "rss_delta_bytes": 15286272,
+        "rss_bytes_per_key": 305.72544
+      },
+      "cpu": {
+        "cpu_utilization_pct": 67.56,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "single_node_linearizable_memory",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 1,
+        "node_count": 1,
+        "az_count": 1,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 16,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "VERSION_V2 binary framing, zero-spawn inline fast path"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "resp3-p64-80-20",
+      "system": "homekv-resp3",
+      "command_line": "/tmp/hkv-target-c4-bench/release/homekv --cluster_mode single --host 127.0.0.1 --port 39437 --data_port 44745 --resp_port 36181 --resp_mode direct --metrics_port 41607 --gossip_port 40863",
+      "measured_ops": 5145792,
+      "errors": 0,
+      "elapsed_ms": 3002.477131,
+      "ops_per_sec": 1713848.857288765,
+      "latency_us": {
+        "count": 5145792,
+        "min_us": 54.312,
+        "mean_us": 589.3531180801712,
+        "p50_us": 520.191,
+        "p95_us": 1310.719,
+        "p99_us": 1638.399,
+        "p999_us": 3538.943,
+        "max_us": 7352.619
+      },
+      "memory": {
+        "idle_rss_bytes": 15790080,
+        "post_preload_rss_bytes": 31076352,
+        "peak_rss_bytes": 34955264,
+        "rss_delta_bytes": 15286272,
+        "rss_bytes_per_key": 305.72544
+      },
+      "cpu": {
+        "cpu_utilization_pct": 68.69,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "single_node_linearizable_memory",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 1,
+        "node_count": 1,
+        "az_count": 1,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 16,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "resp3",
+        "latency_granularity": "per_batch",
+        "notes": "HELLO 3 apples-to-apples direct ShardStore fast path"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "grpc-p1-get",
+      "system": "homekv-grpc",
+      "command_line": "/tmp/hkv-target-c4-bench/release/homekv --cluster_mode single --host 127.0.0.1 --port 39437 --data_port 44745 --resp_port 36181 --resp_mode direct --metrics_port 41607 --gossip_port 40863",
+      "measured_ops": 38323,
+      "errors": 0,
+      "elapsed_ms": 1501.043433,
+      "ops_per_sec": 25530.906806212315,
+      "latency_us": {
+        "count": 38323,
+        "min_us": 91.178,
+        "mean_us": 625.344201628265,
+        "p50_us": 589.823,
+        "p95_us": 1048.575,
+        "p99_us": 1343.487,
+        "p999_us": 2326.527,
+        "max_us": 5438.426
+      },
+      "memory": {
+        "idle_rss_bytes": 15790080,
+        "post_preload_rss_bytes": 31076352,
+        "peak_rss_bytes": 38588416,
+        "rss_delta_bytes": 15286272,
+        "rss_bytes_per_key": 305.72544
+      },
+      "cpu": {
+        "cpu_utilization_pct": 39.97,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "single_node_linearizable_memory",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 1,
+        "node_count": 1,
+        "az_count": 1,
+        "shard_count": 1024,
+        "pipeline_depth": 1,
+        "connections": 16,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "grpc_v1",
+        "latency_granularity": "per_request",
+        "notes": "Reference HTTP/2 Tonic homekv.v1 API overhead column"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "resp3-p1-get",
+      "system": "redis-7.0.15",
+      "command_line": "redis-server --bind 127.0.0.1 --port 46815 --daemonize no --protected-mode no --save  --appendonly no",
+      "measured_ops": 426984,
+      "errors": 0,
+      "elapsed_ms": 3001.720994,
+      "ops_per_sec": 142246.39826735345,
+      "latency_us": {
+        "count": 426984,
+        "min_us": 11.946,
+        "mean_us": 111.737098504862,
+        "p50_us": 104.447,
+        "p95_us": 192.511,
+        "p99_us": 303.103,
+        "p999_us": 794.623,
+        "max_us": 6009.943
+      },
+      "memory": {
+        "idle_rss_bytes": 8908800,
+        "post_preload_rss_bytes": 17817600,
+        "peak_rss_bytes": 18006016,
+        "rss_delta_bytes": 8908800,
+        "rss_bytes_per_key": 178.176
+      },
+      "cpu": {
+        "cpu_utilization_pct": 31.07,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "single_node_memory",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 1,
+        "node_count": 1,
+        "az_count": 1,
+        "shard_count": 1,
+        "pipeline_depth": 1,
+        "connections": 16,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "resp3",
+        "latency_granularity": "per_request",
+        "notes": "Persistence disabled (--save \"\" --appendonly no), HELLO 3"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "resp3-p64-get",
+      "system": "redis-7.0.15",
+      "command_line": "redis-server --bind 127.0.0.1 --port 46815 --daemonize no --protected-mode no --save  --appendonly no",
+      "measured_ops": 2995968,
+      "errors": 0,
+      "elapsed_ms": 3001.2095099999997,
+      "ops_per_sec": 998253.5341226478,
+      "latency_us": {
+        "count": 2995968,
+        "min_us": 159.012,
+        "mean_us": 1016.3966004016064,
+        "p50_us": 983.039,
+        "p95_us": 1228.799,
+        "p99_us": 1802.239,
+        "p999_us": 3473.407,
+        "max_us": 4387.953
+      },
+      "memory": {
+        "idle_rss_bytes": 8908800,
+        "post_preload_rss_bytes": 17817600,
+        "peak_rss_bytes": 18173952,
+        "rss_delta_bytes": 8908800,
+        "rss_bytes_per_key": 178.176
+      },
+      "cpu": {
+        "cpu_utilization_pct": 32.82,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "single_node_memory",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 1,
+        "node_count": 1,
+        "az_count": 1,
+        "shard_count": 1,
+        "pipeline_depth": 64,
+        "connections": 16,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "resp3",
+        "latency_granularity": "per_batch",
+        "notes": "Persistence disabled (--save \"\" --appendonly no), HELLO 3"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "resp3-p64-80-20",
+      "system": "redis-7.0.15",
+      "command_line": "redis-server --bind 127.0.0.1 --port 46815 --daemonize no --protected-mode no --save  --appendonly no",
+      "measured_ops": 2616256,
+      "errors": 0,
+      "elapsed_ms": 3000.9746,
+      "ops_per_sec": 871802.113886602,
+      "latency_us": {
+        "count": 2616256,
+        "min_us": 162.942,
+        "mean_us": 1162.9984532155875,
+        "p50_us": 1130.495,
+        "p95_us": 1490.943,
+        "p99_us": 1949.695,
+        "p999_us": 4128.767,
+        "max_us": 5154.875
+      },
+      "memory": {
+        "idle_rss_bytes": 8908800,
+        "post_preload_rss_bytes": 17817600,
+        "peak_rss_bytes": 18247680,
+        "rss_delta_bytes": 8908800,
+        "rss_bytes_per_key": 178.176
+      },
+      "cpu": {
+        "cpu_utilization_pct": 32.66,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "single_node_memory",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 1,
+        "node_count": 1,
+        "az_count": 1,
+        "shard_count": 1,
+        "pipeline_depth": 64,
+        "connections": 16,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "resp3",
+        "latency_granularity": "per_batch",
+        "notes": "Persistence disabled (--save \"\" --appendonly no), HELLO 3"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "resp3-p1-get",
+      "system": "valkey-7.2.14-1t",
+      "command_line": "valkey-server --bind 127.0.0.1 --port 44171 --daemonize no --protected-mode no --save  --appendonly no",
+      "measured_ops": 418113,
+      "errors": 0,
+      "elapsed_ms": 3001.026665,
+      "ops_per_sec": 139323.3205410389,
+      "latency_us": {
+        "count": 418113,
+        "min_us": 12.97,
+        "mean_us": 114.09688378739719,
+        "p50_us": 103.423,
+        "p95_us": 190.463,
+        "p99_us": 319.487,
+        "p999_us": 2047.999,
+        "max_us": 14031.131
+      },
+      "memory": {
+        "idle_rss_bytes": 9207808,
+        "post_preload_rss_bytes": 17985536,
+        "peak_rss_bytes": 18165760,
+        "rss_delta_bytes": 8777728,
+        "rss_bytes_per_key": 175.55456
+      },
+      "cpu": {
+        "cpu_utilization_pct": 30.66,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "single_node_memory",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 1,
+        "node_count": 1,
+        "az_count": 1,
+        "shard_count": 1,
+        "pipeline_depth": 1,
+        "connections": 16,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "resp3",
+        "latency_granularity": "per_request",
+        "notes": "Persistence disabled (--save \"\" --appendonly no), HELLO 3"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "resp3-p64-get",
+      "system": "valkey-7.2.14-1t",
+      "command_line": "valkey-server --bind 127.0.0.1 --port 44171 --daemonize no --protected-mode no --save  --appendonly no",
+      "measured_ops": 2853952,
+      "errors": 0,
+      "elapsed_ms": 3001.35505,
+      "ops_per_sec": 950887.8331472313,
+      "latency_us": {
+        "count": 2853952,
+        "min_us": 142.09,
+        "mean_us": 1067.2032773753729,
+        "p50_us": 1023.999,
+        "p95_us": 1343.487,
+        "p99_us": 1835.007,
+        "p999_us": 5177.343,
+        "max_us": 9059.911
+      },
+      "memory": {
+        "idle_rss_bytes": 9207808,
+        "post_preload_rss_bytes": 17985536,
+        "peak_rss_bytes": 18329600,
+        "rss_delta_bytes": 8777728,
+        "rss_bytes_per_key": 175.55456
+      },
+      "cpu": {
+        "cpu_utilization_pct": 32.82,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "single_node_memory",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 1,
+        "node_count": 1,
+        "az_count": 1,
+        "shard_count": 1,
+        "pipeline_depth": 64,
+        "connections": 16,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "resp3",
+        "latency_granularity": "per_batch",
+        "notes": "Persistence disabled (--save \"\" --appendonly no), HELLO 3"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "resp3-p64-80-20",
+      "system": "valkey-7.2.14-1t",
+      "command_line": "valkey-server --bind 127.0.0.1 --port 44171 --daemonize no --protected-mode no --save  --appendonly no",
+      "measured_ops": 2841920,
+      "errors": 0,
+      "elapsed_ms": 3001.0677339999997,
+      "ops_per_sec": 946969.6294432255,
+      "latency_us": {
+        "count": 2841920,
+        "min_us": 223.617,
+        "mean_us": 1070.930169935818,
+        "p50_us": 1064.959,
+        "p95_us": 1245.183,
+        "p99_us": 1474.559,
+        "p999_us": 2047.999,
+        "max_us": 2383.789
+      },
+      "memory": {
+        "idle_rss_bytes": 9207808,
+        "post_preload_rss_bytes": 17985536,
+        "peak_rss_bytes": 18464768,
+        "rss_delta_bytes": 8777728,
+        "rss_bytes_per_key": 175.55456
+      },
+      "cpu": {
+        "cpu_utilization_pct": 33.07,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "single_node_memory",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 1,
+        "node_count": 1,
+        "az_count": 1,
+        "shard_count": 1,
+        "pipeline_depth": 64,
+        "connections": 16,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "resp3",
+        "latency_granularity": "per_batch",
+        "notes": "Persistence disabled (--save \"\" --appendonly no), HELLO 3"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "resp3-p1-get",
+      "system": "valkey-7.2.14-4t",
+      "command_line": "valkey-server --bind 127.0.0.1 --port 38477 --daemonize no --protected-mode no --io-threads 4 --io-threads-do-reads yes --save  --appendonly no",
+      "measured_ops": 117828,
+      "errors": 0,
+      "elapsed_ms": 3000.9844989999997,
+      "ops_per_sec": 39263.11516746025,
+      "latency_us": {
+        "count": 117828,
+        "min_us": 9.673,
+        "mean_us": 406.64846689241944,
+        "p50_us": 192.511,
+        "p95_us": 991.231,
+        "p99_us": 4587.519,
+        "p999_us": 16121.855,
+        "max_us": 22237.619
+      },
+      "memory": {
+        "idle_rss_bytes": 9076736,
+        "post_preload_rss_bytes": 17879040,
+        "peak_rss_bytes": 18608128,
+        "rss_delta_bytes": 8802304,
+        "rss_bytes_per_key": 176.04608
+      },
+      "cpu": {
+        "cpu_utilization_pct": 102.13,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "single_node_memory",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 1,
+        "node_count": 1,
+        "az_count": 1,
+        "shard_count": 1,
+        "pipeline_depth": 1,
+        "connections": 16,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "resp3",
+        "latency_granularity": "per_request",
+        "notes": "Persistence disabled (--save \"\" --appendonly no), HELLO 3"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "resp3-p64-get",
+      "system": "valkey-7.2.14-4t",
+      "command_line": "valkey-server --bind 127.0.0.1 --port 38477 --daemonize no --protected-mode no --io-threads 4 --io-threads-do-reads yes --save  --appendonly no",
+      "measured_ops": 1907648,
+      "errors": 0,
+      "elapsed_ms": 3001.1536269999997,
+      "ops_per_sec": 635638.2368559103,
+      "latency_us": {
+        "count": 1907648,
+        "min_us": 187.716,
+        "mean_us": 1599.922356292146,
+        "p50_us": 1294.335,
+        "p95_us": 3768.319,
+        "p99_us": 5963.775,
+        "p999_us": 17563.647,
+        "max_us": 23390.288
+      },
+      "memory": {
+        "idle_rss_bytes": 9076736,
+        "post_preload_rss_bytes": 17879040,
+        "peak_rss_bytes": 18812928,
+        "rss_delta_bytes": 8802304,
+        "rss_bytes_per_key": 176.04608
+      },
+      "cpu": {
+        "cpu_utilization_pct": 115.62,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "single_node_memory",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 1,
+        "node_count": 1,
+        "az_count": 1,
+        "shard_count": 1,
+        "pipeline_depth": 64,
+        "connections": 16,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "resp3",
+        "latency_granularity": "per_batch",
+        "notes": "Persistence disabled (--save \"\" --appendonly no), HELLO 3"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "resp3-p64-80-20",
+      "system": "valkey-7.2.14-4t",
+      "command_line": "valkey-server --bind 127.0.0.1 --port 38477 --daemonize no --protected-mode no --io-threads 4 --io-threads-do-reads yes --save  --appendonly no",
+      "measured_ops": 1958528,
+      "errors": 0,
+      "elapsed_ms": 3001.826275,
+      "ops_per_sec": 652445.4850406025,
+      "latency_us": {
+        "count": 1958528,
+        "min_us": 226.717,
+        "mean_us": 1558.4397311286846,
+        "p50_us": 1327.103,
+        "p95_us": 3112.959,
+        "p99_us": 5177.343,
+        "p999_us": 17301.503,
+        "max_us": 23880.927
+      },
+      "memory": {
+        "idle_rss_bytes": 9076736,
+        "post_preload_rss_bytes": 17879040,
+        "peak_rss_bytes": 19386368,
+        "rss_delta_bytes": 8802304,
+        "rss_bytes_per_key": 176.04608
+      },
+      "cpu": {
+        "cpu_utilization_pct": 116.51,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "single_node_memory",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 1,
+        "node_count": 1,
+        "az_count": 1,
+        "shard_count": 1,
+        "pipeline_depth": 64,
+        "connections": 16,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "resp3",
+        "latency_granularity": "per_batch",
+        "notes": "Persistence disabled (--save \"\" --appendonly no), HELLO 3"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "memcached_ascii-p1-get-16x64-uniform",
+      "system": "memcached-1.6.24",
+      "command_line": "memcached -l 127.0.0.1 -p 46873 -t 4 -m 2048",
+      "measured_ops": 293787,
+      "errors": 0,
+      "elapsed_ms": 3000.9763390000003,
+      "ops_per_sec": 97897.13973482947,
+      "latency_us": {
+        "count": 293787,
+        "min_us": 9.626,
+        "mean_us": 162.6585368277017,
+        "p50_us": 163.839,
+        "p95_us": 278.527,
+        "p99_us": 364.543,
+        "p999_us": 1228.799,
+        "max_us": 6220.029
+      },
+      "memory": {
+        "idle_rss_bytes": 3194880,
+        "post_preload_rss_bytes": 12247040,
+        "peak_rss_bytes": 12369920,
+        "rss_delta_bytes": 9052160,
+        "rss_bytes_per_key": 181.0432
+      },
+      "cpu": {
+        "cpu_utilization_pct": 31.82,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "single_node_memory",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 1,
+        "node_count": 1,
+        "az_count": 1,
+        "shard_count": 1,
+        "pipeline_depth": 1,
+        "connections": 16,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "memcached_ascii",
+        "latency_granularity": "per_request",
+        "notes": "Memcached ASCII -t 4 -m 2048"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "memcached_ascii-p64-get-16x64-uniform",
+      "system": "memcached-1.6.24",
+      "command_line": "memcached -l 127.0.0.1 -p 46873 -t 4 -m 2048",
+      "measured_ops": 2645696,
+      "errors": 0,
+      "elapsed_ms": 3004.7518379999997,
+      "ops_per_sec": 880503.9958844016,
+      "latency_us": {
+        "count": 2645696,
+        "min_us": 191.125,
+        "mean_us": 1152.5610284960933,
+        "p50_us": 761.855,
+        "p95_us": 4653.055,
+        "p99_us": 6750.207,
+        "p999_us": 12320.767,
+        "max_us": 20137.72
+      },
+      "memory": {
+        "idle_rss_bytes": 3194880,
+        "post_preload_rss_bytes": 12247040,
+        "peak_rss_bytes": 12492800,
+        "rss_delta_bytes": 9052160,
+        "rss_bytes_per_key": 181.0432
+      },
+      "cpu": {
+        "cpu_utilization_pct": 94.27,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "single_node_memory",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 1,
+        "node_count": 1,
+        "az_count": 1,
+        "shard_count": 1,
+        "pipeline_depth": 64,
+        "connections": 16,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "memcached_ascii",
+        "latency_granularity": "per_batch",
+        "notes": "Memcached ASCII -t 4 -m 2048"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "memcached_ascii-p64-80-20-16x64-uniform",
+      "system": "memcached-1.6.24",
+      "command_line": "memcached -l 127.0.0.1 -p 46873 -t 4 -m 2048",
+      "measured_ops": 2520064,
+      "errors": 0,
+      "elapsed_ms": 3001.016732,
+      "ops_per_sec": 839736.7375957703,
+      "latency_us": {
+        "count": 2520064,
+        "min_us": 156.096,
+        "mean_us": 1209.9326534691183,
+        "p50_us": 901.119,
+        "p95_us": 2818.047,
+        "p99_us": 4784.127,
+        "p999_us": 7602.175,
+        "max_us": 14878.131
+      },
+      "memory": {
+        "idle_rss_bytes": 3194880,
+        "post_preload_rss_bytes": 12247040,
+        "peak_rss_bytes": 12533760,
+        "rss_delta_bytes": 9052160,
+        "rss_bytes_per_key": 181.0432
+      },
+      "cpu": {
+        "cpu_utilization_pct": 85.47,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "single_node_memory",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 1,
+        "node_count": 1,
+        "az_count": 1,
+        "shard_count": 1,
+        "pipeline_depth": 64,
+        "connections": 16,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "memcached_ascii",
+        "latency_granularity": "per_batch",
+        "notes": "Memcached ASCII -t 4 -m 2048"
+      },
+      "split_brain_count": 0
+    }
+  ],
+  "headline_cells": [
+    "compact-p1-get",
+    "compact-p64-get",
+    "compact-p64-80-20",
+    "resp3-p1-get",
+    "resp3-p64-get",
+    "resp3-p64-80-20"
+  ],
+  "scaling_cells": []
+}

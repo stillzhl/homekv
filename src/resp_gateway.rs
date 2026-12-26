@@ -328,9 +328,11 @@ pub async fn serve_resp_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut read_buf = Vec::with_capacity(RESP_IO_BUFFER_BYTES);
-    let mut chunk = vec![0u8; RESP_IO_BUFFER_BYTES];
+    let mut read_buf = vec![0u8; RESP_IO_BUFFER_BYTES];
+    let mut read_pos = 0usize;
+    let mut read_end = 0usize;
     let mut write_buf = Vec::with_capacity(RESP_IO_BUFFER_BYTES);
+    let mut val_scratch = Vec::with_capacity(256);
     let mut session = SessionState {
         proto: RespProto::Resp2,
         role: initial_peer_role,
@@ -340,36 +342,65 @@ where
     let mut itoa_buf = ItoaBuffer::new();
 
     loop {
-        let n = stream.read(&mut chunk).await?;
+        if read_end == read_buf.len() {
+            if read_pos > 0 {
+                read_buf.copy_within(read_pos..read_end, 0);
+                read_end -= read_pos;
+                read_pos = 0;
+            } else if read_buf.len() >= MAX_RESP_BUFFER_BYTES {
+                write_error(
+                    &mut write_buf,
+                    "ERR Protocol error: buffered request exceeds maximum limit",
+                );
+                let _ = stream.write_all(&write_buf).await;
+                let _ = stream.flush().await;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "resp read buffer cap exceeded",
+                ));
+            } else {
+                let next = (read_buf.len() * 2).min(MAX_RESP_BUFFER_BYTES);
+                read_buf.resize(next, 0);
+            }
+        }
+        let n = stream.read(&mut read_buf[read_end..]).await?;
         if n == 0 {
             break;
         }
-        if read_buf.len().saturating_add(n) > MAX_RESP_BUFFER_BYTES {
-            write_error(
-                &mut write_buf,
-                "ERR Protocol error: buffered request exceeds maximum limit",
-            );
-            let _ = stream.write_all(&write_buf).await;
-            let _ = stream.flush().await;
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "resp read buffer cap exceeded",
-            ));
-        }
-        read_buf.extend_from_slice(&chunk[..n]);
+        read_end += n;
 
-        let mut cursor = 0usize;
         let mut protocol_error: Option<&'static str> = None;
 
-        while cursor < read_buf.len() {
-            match parse_command(&read_buf[cursor..], &config) {
+        while read_pos < read_end {
+            // Zero-alloc inline fast path for direct unauthenticated plain GET.
+            if !config.require_auth {
+                if let RespBackend::Store { store, .. } = &backend {
+                    if let Some((key, consumed)) =
+                        try_parse_fast_get(&read_buf[read_pos..read_end], &config)
+                    {
+                        val_scratch.clear();
+                        if let Some(res) = store.get_fast_v2_bytes_into(key, &mut val_scratch) {
+                            read_pos += consumed;
+                            match res {
+                                Ok(true) => write_bulk(&mut write_buf, &val_scratch, &mut itoa_buf),
+                                Ok(false) => write_null(&mut write_buf, session.proto),
+                                Err(err) => {
+                                    write_error(&mut write_buf, &format!("ERR storage error: {err:?}"));
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            match parse_command(&read_buf[read_pos..read_end], &config) {
                 ParseResult::Incomplete => break,
                 ParseResult::Error(msg) => {
                     protocol_error = Some(msg);
                     break;
                 }
                 ParseResult::Complete { args, consumed } => {
-                    cursor += consumed;
+                    read_pos += consumed;
                     if args.is_empty() {
                         continue;
                     }
@@ -411,20 +442,51 @@ where
             break;
         }
 
-        if cursor > 0 {
-            let remaining = read_buf.len() - cursor;
-            if remaining == 0 {
-                read_buf.clear();
-            } else {
-                read_buf.copy_within(cursor.., 0);
-                read_buf.truncate(remaining);
+        if read_pos == read_end {
+            read_pos = 0;
+            read_end = 0;
+            if read_buf.len() > RESP_IO_BUFFER_BYTES * 8 {
+                read_buf.truncate(RESP_IO_BUFFER_BYTES);
+                read_buf.shrink_to_fit();
             }
-            if read_buf.is_empty() && read_buf.capacity() > RESP_IO_BUFFER_BYTES * 8 {
-                read_buf.shrink_to(RESP_IO_BUFFER_BYTES);
-            }
+        } else if read_pos >= read_buf.len() / 2 {
+            read_buf.copy_within(read_pos..read_end, 0);
+            read_end -= read_pos;
+            read_pos = 0;
         }
     }
     Ok(())
+}
+
+/// Zero-alloc fast parser for `*2\r\n$3\r\nGET\r\n$<len>\r\n<key>\r\n`.
+#[inline]
+fn try_parse_fast_get<'a>(buf: &'a [u8], cfg: &RespGatewayConfig) -> Option<(&'a [u8], usize)> {
+    const PREFIX: &[u8] = b"*2\r\n$3\r\nGET\r\n$";
+    if buf.len() < PREFIX.len() + 5 {
+        return None;
+    }
+    if !buf.starts_with(PREFIX) {
+        // Also support lowercase `get`
+        if !buf.starts_with(b"*2\r\n$3\r\nget\r\n$") {
+            return None;
+        }
+    }
+    let rest = &buf[PREFIX.len()..];
+    let len_end = find_crlf(rest)?;
+    if len_end > 16 {
+        return None;
+    }
+    let klen = parse_non_negative_usize(&rest[..len_end])?;
+    if klen > cfg.max_bulk_bytes {
+        return None;
+    }
+    let key_start = PREFIX.len() + len_end + 2;
+    let key_end = key_start.checked_add(klen)?;
+    let frame_end = key_end.checked_add(2)?;
+    if buf.len() < frame_end || buf[key_end] != b'\r' || buf[key_end + 1] != b'\n' {
+        return None;
+    }
+    Some((&buf[key_start..key_end], frame_end))
 }
 
 struct SessionState {

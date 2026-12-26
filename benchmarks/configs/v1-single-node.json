@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "suite": "v1-single-node",
+  "seed": 20261226,
+  "dataset_cardinality": 50000,
+  "schedule_length": 131072,
+  "zipf_exponent": 0.99,
+  "concurrency_connections": 16,
+  "client_threads": 4,
+  "warmup_ms": 1000,
+  "measured_ms": 3000,
+  "key_value_shapes": [
+    { "key_size": 16, "value_size": 64 },
+    { "key_size": 16, "value_size": 256 },
+    { "key_size": 32, "value_size": 1024 }
+  ],
+  "headline_shape": { "key_size": 16, "value_size": 64 },
+  "pipeline_depths": [1, 16, 64],
+  "workloads": ["get", "set", "read80_write20", "read95_write5"],
+  "distributions": ["uniform", "zipf"],
+  "competitors": [
+    { "id": "redis-7.0.15", "kind": "redis", "args": ["--save", "", "--appendonly", "no"] },
+    { "id": "valkey-7.2.14-1t", "kind": "valkey", "args": ["--save", "", "--appendonly", "no"] },
+    { "id": "valkey-7.2.14-4t", "kind": "valkey", "args": ["--io-threads", "4", "--io-threads-do-reads", "yes", "--save", "", "--appendonly", "no"] },
+    { "id": "memcached-1.6.24", "kind": "memcached", "args": ["-t", "4", "-m", "2048"] }
+  ],
+  "headline_cells": [
+    "compact-p1-get",
+    "compact-p64-get",
+    "compact-p64-80-20",
+    "resp3-p1-get",
+    "resp3-p64-get",
+    "resp3-p64-80-20"
+  ]
+}

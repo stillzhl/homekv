@@ -1,0 +1,242 @@
+{
+  "schema_version": 1,
+  "suite": "v1-cluster-scaling",
+  "authoritative_performance_result": false,
+  "host": {
+    "git_commit": "1544b90dade8a7dcfbf36360c1be66169854819e",
+    "rust_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "os_kernel": "Linux 6.18.65 x86_64 GNU/Linux",
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.10GHz",
+    "logical_cpus": 4,
+    "total_memory_bytes": 16787316736,
+    "cargo_profile": "release",
+    "competitor_versions": {
+      "memcached": "memcached 1.6.24",
+      "redis-server": "Redis server v=7.0.15 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=9d5b9ad0902a17d6",
+      "valkey-server": "Server v=7.2.14 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=f00e43c83b3025b1"
+    },
+    "authoritative_performance_result": false,
+    "non_authoritative_reasons": [
+      "cpuinfo reports hypervisor flag (virtualized host)",
+      "systemd-detect-virt=kvm",
+      "cpufreq scaling_governor unavailable",
+      "client and server share loopback host without disjoint CPU pinning"
+    ],
+    "timestamp_unix_s": 1798266108
+  },
+  "results": [
+    {
+      "cell_id": "redis-cluster-n6",
+      "system": "redis-cluster",
+      "command_line": "redis-server --bind 127.0.0.1 --port 38461 --protected-mode no --daemonize no --save  --appendonly no --cluster-enabled yes --cluster-config-file /tmp/redis-cluster-n6-1069801-1798266108760438147/n-0/nodes.conf --cluster-node-timeout 5000 --dir /tmp/redis-cluster-n6-1069801-1798266108760438147/n-0",
+      "measured_ops": 6630592,
+      "errors": 0,
+      "elapsed_ms": 3001.088824,
+      "ops_per_sec": 2209395.452401978,
+      "latency_us": {
+        "count": 6630592,
+        "min_us": 34.895,
+        "mean_us": 167.36811339439978,
+        "p50_us": 141.311,
+        "p95_us": 315.391,
+        "p99_us": 454.655,
+        "p999_us": 1572.863,
+        "max_us": 8828.734
+      },
+      "memory": {
+        "idle_rss_bytes": 58896384,
+        "post_preload_rss_bytes": 72617984,
+        "peak_rss_bytes": 72953856,
+        "rss_delta_bytes": 13721600,
+        "rss_bytes_per_key": 274.432
+      },
+      "cpu": {
+        "cpu_utilization_pct": 76.64,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "async_primary_replica_eventual_failover",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 2,
+        "node_count": 6,
+        "az_count": 1,
+        "shard_count": 16384,
+        "pipeline_depth": 64,
+        "connections": 6,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "resp3_cluster",
+        "latency_granularity": "per_batch",
+        "notes": "6 nodes = 3 primaries + 3 async replicas; --save \"\" --appendonly no; eventual consistency on failover"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "redis-cluster-n12",
+      "system": "redis-cluster",
+      "command_line": "redis-server --bind 127.0.0.1 --port 42079 --protected-mode no --daemonize no --save  --appendonly no --cluster-enabled yes --cluster-config-file /tmp/redis-cluster-n12-1069801-1798266115396051170/n-0/nodes.conf --cluster-node-timeout 5000 --dir /tmp/redis-cluster-n12-1069801-1798266115396051170/n-0",
+      "measured_ops": 7347584,
+      "errors": 0,
+      "elapsed_ms": 3000.779865,
+      "ops_per_sec": 2448558.151732333,
+      "latency_us": {
+        "count": 7347584,
+        "min_us": 37.904,
+        "mean_us": 306.4004022524955,
+        "p50_us": 270.335,
+        "p95_us": 638.975,
+        "p99_us": 1146.879,
+        "p999_us": 2457.599,
+        "max_us": 4941.693
+      },
+      "memory": {
+        "idle_rss_bytes": 117985280,
+        "post_preload_rss_bytes": 133935104,
+        "peak_rss_bytes": 134492160,
+        "rss_delta_bytes": 15949824,
+        "rss_bytes_per_key": 318.99648
+      },
+      "cpu": {
+        "cpu_utilization_pct": 83.15,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "async_primary_replica_eventual_failover",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 2,
+        "node_count": 12,
+        "az_count": 1,
+        "shard_count": 16384,
+        "pipeline_depth": 64,
+        "connections": 12,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "resp3_cluster",
+        "latency_granularity": "per_batch",
+        "notes": "12 nodes = 6 primaries + 6 async replicas; --save \"\" --appendonly no; eventual consistency on failover"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "valkey-cluster-n6",
+      "system": "valkey-cluster",
+      "command_line": "valkey-server --bind 127.0.0.1 --port 34863 --protected-mode no --daemonize no --save  --appendonly no --cluster-enabled yes --cluster-config-file /tmp/valkey-cluster-n6-1069801-1798266122106992291/n-0/nodes.conf --cluster-node-timeout 5000 --dir /tmp/valkey-cluster-n6-1069801-1798266122106992291/n-0",
+      "measured_ops": 6647488,
+      "errors": 0,
+      "elapsed_ms": 3000.966821,
+      "ops_per_sec": 2215115.4599519647,
+      "latency_us": {
+        "count": 6647488,
+        "min_us": 41.252,
+        "mean_us": 166.9556097701869,
+        "p50_us": 141.311,
+        "p95_us": 319.487,
+        "p99_us": 450.559,
+        "p999_us": 1081.343,
+        "max_us": 5493.588
+      },
+      "memory": {
+        "idle_rss_bytes": 59568128,
+        "post_preload_rss_bytes": 73179136,
+        "peak_rss_bytes": 73379840,
+        "rss_delta_bytes": 13611008,
+        "rss_bytes_per_key": 272.22016
+      },
+      "cpu": {
+        "cpu_utilization_pct": 77.06,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "async_primary_replica_eventual_failover",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 2,
+        "node_count": 6,
+        "az_count": 1,
+        "shard_count": 16384,
+        "pipeline_depth": 64,
+        "connections": 6,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "resp3_cluster",
+        "latency_granularity": "per_batch",
+        "notes": "6 nodes = 3 primaries + 3 async replicas; --save \"\" --appendonly no; eventual consistency on failover"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "valkey-cluster-n12",
+      "system": "valkey-cluster",
+      "command_line": "valkey-server --bind 127.0.0.1 --port 39081 --protected-mode no --daemonize no --save  --appendonly no --cluster-enabled yes --cluster-config-file /tmp/valkey-cluster-n12-1069801-1798266128769067661/n-0/nodes.conf --cluster-node-timeout 5000 --dir /tmp/valkey-cluster-n12-1069801-1798266128769067661/n-0",
+      "measured_ops": 7297344,
+      "errors": 0,
+      "elapsed_ms": 3000.604219,
+      "ops_per_sec": 2431958.188218491,
+      "latency_us": {
+        "count": 7297344,
+        "min_us": 42.891,
+        "mean_us": 308.40000465703685,
+        "p50_us": 235.519,
+        "p95_us": 737.279,
+        "p99_us": 1589.247,
+        "p999_us": 3702.783,
+        "max_us": 10657.434
+      },
+      "memory": {
+        "idle_rss_bytes": 118824960,
+        "post_preload_rss_bytes": 135696384,
+        "peak_rss_bytes": 135589888,
+        "rss_delta_bytes": 16871424,
+        "rss_bytes_per_key": 337.42848
+      },
+      "cpu": {
+        "cpu_utilization_pct": 84.65,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "async_primary_replica_eventual_failover",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 2,
+        "node_count": 12,
+        "az_count": 1,
+        "shard_count": 16384,
+        "pipeline_depth": 64,
+        "connections": 12,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "get",
+        "distribution": "uniform",
+        "protocol": "resp3_cluster",
+        "latency_granularity": "per_batch",
+        "notes": "12 nodes = 6 primaries + 6 async replicas; --save \"\" --appendonly no; eventual consistency on failover"
+      },
+      "split_brain_count": 0
+    }
+  ],
+  "headline_cells": [
+    "actor-mem-n12-rf3",
+    "actor-wal-n12-rf3"
+  ],
+  "scaling_cells": [
+    "actor-mem",
+    "actor-wal",
+    "raft-tcp"
+  ]
+}

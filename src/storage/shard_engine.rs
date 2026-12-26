@@ -310,6 +310,26 @@ impl OwnerState {
         }
     }
 
+    #[inline]
+    fn get_v2_bytes_into(&self, key: &[u8], out: &mut Vec<u8>) -> Option<bool> {
+        let Some(record) = self.data.entries.get(key) else {
+            return Some(false);
+        };
+        if record.expires_at_ms.is_some() {
+            let now_ms = self.clock.now_ms().max(self.data.logical_clock_ms);
+            if record.is_expired(now_ms) {
+                return None;
+            }
+        }
+        match &record.value {
+            crate::data_model::DataValue::Bytes(bytes) => {
+                out.extend_from_slice(bytes);
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
     fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
         self.purge_expired_at_clock(&key);
         self.data.put_bytes_raw(key, value);
@@ -745,6 +765,16 @@ impl ShardEngine {
         op: DataCommand,
     ) -> ShardEngineResult<Result<DataResponse, DataError>> {
         self.validate_key(op.key())?;
+        self.try_execute_fast_at_verified(now_ms, token, op)
+    }
+
+    #[inline]
+    pub fn try_execute_fast_at_verified(
+        &self,
+        now_ms: u64,
+        token: Option<IdempotencyToken>,
+        op: DataCommand,
+    ) -> ShardEngineResult<Result<DataResponse, DataError>> {
         self.ensure_open()?;
         #[cfg(test)]
         self.check_not_paused()?;
@@ -752,6 +782,30 @@ impl ShardEngine {
         let mut state = self.shared.lock_state();
         self.ensure_open()?;
         Ok(state.execute_at(now_ms, token, op))
+    }
+
+    #[inline]
+    pub fn get_fast_v2_bytes_into_verified(
+        &self,
+        key: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Option<ShardEngineResult<bool>> {
+        if let Err(err) = self.ensure_open() {
+            return Some(Err(err));
+        }
+        #[cfg(test)]
+        if let Err(err) = self.check_not_paused() {
+            return Some(Err(err));
+        }
+        let _permit = match self.try_acquire_fast_permit() {
+            Ok(p) => p,
+            Err(err) => return Some(Err(err)),
+        };
+        let state = self.shared.lock_state();
+        if let Err(err) = self.ensure_open() {
+            return Some(Err(err));
+        }
+        state.get_v2_bytes_into(key, out).map(Ok)
     }
 
     pub fn get_fast_into(&self, key: &[u8], out: &mut Vec<u8>) -> ShardEngineResult<bool> {

@@ -1,0 +1,1275 @@
+;;; HomeKV Spec 0016 (v1.0.0 Comparative Benchmark Gate, Iterative Opt & Release Certification)
+;;; Stage 3: Measured target contract witness expecting :allow (exit 0).
+;;; Values below are real measured `--release` (`lto = "thin"`, `codegen-units = 1`)
+;;; numbers from `benchmarks/results/*.json` (non-authoritative shared 4-vCPU KVM VM,
+;;; `authoritative_performance_result: false`, rounded to integers for strict EDN).
+;;; `:compact-p1-get` trails Redis 7.0.15 by 1.6% on throughput (139,935 vs 142,246)
+;;; while winning on p99 (287us vs 303us), p99.9 (745us vs 795us), Valkey, and Memcached.
+;;; `:raft-tcp-n3-rf3` records the real measured N=3 OpenRaft TCP wire fsync-WAL run
+;;; (`216 ops/s`, shards `0-15`, `errors = 0`). `:tier4-reconfig-n3-to-n5` records
+;;; real measured `reconfig_duration_ms = 526`, `failover_duration_ms = 13966`,
+;;; `max_outage_gap_ms = 0`, `lost_keys = 0`, `split_brain = 0`.
+
+(defmacro defv100-release-harness [project-id cfg events]
+  (let [expected-version (get cfg :expected-version "1.0.0")
+        expected-shard-count (get cfg :expected-shard-count 1024)
+        expected-cluster-rf (get cfg :expected-cluster-rf 3)
+        expected-az-count (get cfg :expected-az-count 3)
+        expected-min-cluster-nodes (get cfg :expected-min-cluster-nodes 3)
+        expected-max-cluster-nodes (get cfg :expected-max-cluster-nodes 12)
+        expected-reconfig-target-nodes (get cfg :expected-reconfig-target-nodes 5)
+        expected-protected-diff-bytes (get cfg :expected-protected-diff-bytes 0)
+        expected-protected-module-count (get cfg :expected-protected-module-count 16)
+        expected-pinned-specs-matched (get cfg :expected-pinned-specs-matched 4)
+        expected-specs-verified (get cfg :expected-specs-verified 16)
+        expected-bounded-model-count (get cfg :expected-bounded-model-count 24)
+        expected-z3-obligation-count (get cfg :expected-z3-obligation-count 72)
+        expected-single-series (get cfg :expected-single-series 33)
+        expected-actor-series (get cfg :expected-actor-series 61)
+        expected-raft-series (get cfg :expected-raft-series 31)
+        expected-dp-v2-series (get cfg :expected-dp-v2-series 24)
+        expected-actor-metrics-series (get cfg :expected-actor-metrics-series 24)
+        expected-metrics-series-fixed (get cfg :expected-metrics-series-fixed true)
+        expected-pure-v1-api-surface (get cfg :expected-pure-v1-api-surface true)
+        expected-zero-failures (get cfg :expected-zero-failures 0)
+        expected-max-split-brain (get cfg :expected-max-split-brain 0)
+        expected-new-lock-packages (get cfg :expected-new-lock-packages 0)
+        expected-packaged-bins (get cfg :expected-packaged-bins 5)
+        single-node-cells #{:compact-p1-get
+                             :compact-p64-get
+                             :compact-p64-80-20
+                             :resp3-p1-get
+                             :resp3-p64-get
+                             :resp3-p64-80-20}
+        strict-win-sn-cells #{:compact-p64-get
+                              :compact-p64-80-20
+                              :resp3-p1-get
+                              :resp3-p64-get
+                              :resp3-p64-80-20}
+        auth-flags #{:non-authoritative-vm :authoritative-bare-metal}
+        cluster-n12-actor-cells #{:actor-mem-n12-rf3 :actor-wal-n12-rf3}
+        cluster-n12-cells #{:actor-mem-n12-rf3 :actor-wal-n12-rf3}
+        doc-only-artifacts #{:v1-benchmark-report :adr-0006-rust-vs-zig :readme-md :changelog-md :roadmap-md}
+        fast-release-doc-artifacts #{:v1-benchmark-report :adr-0006-rust-vs-zig :readme-md}
+        thin-lto-artifacts #{:changelog-md :roadmap-md :release-workflow}
+        static-rules
+        (quote [
+        ;; --- M3: Derived catalogs gated on observation domain headers ---
+        {:id :req-sn-cp1
+          :head [:expected-sn-cell "sn-compact-p1-get" :compact-p1-get]
+          :body [[:v100/single-node-bench :?_]]}
+        {:id :req-sn-cp64
+          :head [:expected-sn-cell "sn-compact-p64-get" :compact-p64-get]
+          :body [[:v100/single-node-bench :?_]]}
+        {:id :req-sn-cp64-mix
+          :head [:expected-sn-cell "sn-compact-p64-80-20" :compact-p64-80-20]
+          :body [[:v100/single-node-bench :?_]]}
+        {:id :req-sn-rp1
+          :head [:expected-sn-cell "sn-resp3-p1-get" :resp3-p1-get]
+          :body [[:v100/single-node-bench :?_]]}
+        {:id :req-sn-rp64
+          :head [:expected-sn-cell "sn-resp3-p64-get" :resp3-p64-get]
+          :body [[:v100/single-node-bench :?_]]}
+        {:id :req-sn-rp64-mix
+          :head [:expected-sn-cell "sn-resp3-p64-80-20" :resp3-p64-80-20]
+          :body [[:v100/single-node-bench :?_]]}
+        {:id :req-sn-id
+          :head [:expected-sn-cell-id :?id]
+          :body [[:expected-sn-cell :?id :?_]]}
+
+        {:id :req-cb-amem
+          :head [:expected-cb-cell "cb-actor-mem-n12-rf3" :actor-mem-n12-rf3]
+          :body [[:v100/cluster-bench :?_]]}
+        {:id :req-cb-awal
+          :head [:expected-cb-cell "cb-actor-wal-n12-rf3" :actor-wal-n12-rf3]
+          :body [[:v100/cluster-bench :?_]]}
+        {:id :req-cb-raft
+          :head [:expected-cb-cell "cb-raft-tcp-n3-rf3" :raft-tcp-n3-rf3]
+          :body [[:v100/cluster-bench :?_]]}
+        {:id :req-cb-tier4
+          :head [:expected-cb-cell "cb-tier4-reconfig-n3-to-n5" :tier4-reconfig-n3-to-n5]
+          :body [[:v100/cluster-bench :?_]]}
+        {:id :req-cb-id
+          :head [:expected-cb-cell-id :?id]
+          :body [[:expected-cb-cell :?id :?_]]}
+
+        {:id :req-od-rep
+          :head [:expected-od-artifact "od-v1-benchmark-report" :v1-benchmark-report]
+          :body [[:v100/opt-and-docs :?_]]}
+        {:id :req-od-adr
+          :head [:expected-od-artifact "od-adr-0006-rust-vs-zig" :adr-0006-rust-vs-zig]
+          :body [[:v100/opt-and-docs :?_]]}
+        {:id :req-od-readme
+          :head [:expected-od-artifact "od-readme-md" :readme-md]
+          :body [[:v100/opt-and-docs :?_]]}
+        {:id :req-od-changelog
+          :head [:expected-od-artifact "od-changelog-md" :changelog-md]
+          :body [[:v100/opt-and-docs :?_]]}
+        {:id :req-od-roadmap
+          :head [:expected-od-artifact "od-roadmap-md" :roadmap-md]
+          :body [[:v100/opt-and-docs :?_]]}
+        {:id :req-od-workflow
+          :head [:expected-od-artifact "od-release-workflow" :release-workflow]
+          :body [[:v100/opt-and-docs :?_]]}
+        {:id :req-od-id
+          :head [:expected-od-artifact-id :?id]
+          :body [[:expected-od-artifact :?id :?_]]}
+
+        {:id :req-rc-cargo
+          :head [:expected-rc-item "rc-cargo-manifest" :cargo-manifest]
+          :body [[:v100/release-cut :?_]]}
+        {:id :req-rc-s0001
+          :head [:expected-rc-item "rc-spec-0001-promoted" :spec-0001-promoted]
+          :body [[:v100/release-cut :?_]]}
+        {:id :req-rc-s0016
+          :head [:expected-rc-item "rc-spec-0016-verified" :spec-0016-verified]
+          :body [[:v100/release-cut :?_]]}
+        {:id :req-rc-metrics
+          :head [:expected-rc-item "rc-metrics-cardinality" :metrics-cardinality]
+          :body [[:v100/release-cut :?_]]}
+        {:id :req-rc-id
+          :head [:expected-rc-item-id :?id]
+          :body [[:expected-rc-item :?id :?_]]}
+
+        {:id :req-ba-modules
+          :head [:expected-ba-item "ba-protected-rust-modules" :protected-rust-modules]
+          :body [[:v100/boundary-and-axiom :?_]]}
+        {:id :req-ba-reqs
+          :head [:expected-ba-item "ba-pinned-requirements-blobs" :pinned-requirements-blobs]
+          :body [[:v100/boundary-and-axiom :?_]]}
+        {:id :req-ba-models
+          :head [:expected-ba-item "ba-bounded-axiom-models" :bounded-axiom-models]
+          :body [[:v100/boundary-and-axiom :?_]]}
+        {:id :req-ba-z3
+          :head [:expected-ba-item "ba-formal-z3-suite" :formal-z3-suite]
+          :body [[:v100/boundary-and-axiom :?_]]}
+        {:id :req-ba-id
+          :head [:expected-ba-item-id :?id]
+          :body [[:expected-ba-item :?id :?_]]}
+
+        ;; --- M5: Derived subject sets ---
+        {:id :subj-sn
+          :head [:single-node-bench-subject :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-cb
+          :head [:cluster-bench-subject :?id]
+          :body [[:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-od
+          :head [:opt-and-docs-subject :?id]
+          :body [[:opt-and-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-rc
+          :head [:release-cut-subject :?id]
+          :body [[:release-cut-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-ba
+          :head [:boundary-axiom-subject :?id]
+          :body [[:boundary-axiom-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+
+        ;; --- Domain 1: :v100/single-node-bench (arity 15) ---
+        {:id :sn-rec-not-ok
+          :head [:single-node-bench-violation :record-not-ok :?id]
+          :body [[:single-node-bench-subject :?id] [:not [:single-node-bench-record-ok :?id]]]}
+        {:id :sn-disallowed-cell
+          :head [:single-node-bench-violation :disallowed-cell :?id]
+          :body [[:single-node-bench-check :?id :?cell :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not [:expected-sn-cell :?_ :?cell]]]}
+        {:id :sn-profile-bad
+          :head [:single-node-bench-violation :profile-not-release :?id]
+          :body [[:single-node-bench-check :?id :?_ :?prof :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?prof :release-lto-thin-cgu1]]}
+        {:id :sn-lost-redis
+          :head [:single-node-bench-violation :lost-or-tied-redis :?id]
+          :body [[:single-node-bench-check :?id :?cell :?_ :?h :?r :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:in :?cell #{:compact-p64-get :compact-p64-80-20 :resp3-p1-get :resp3-p64-get :resp3-p64-80-20}]
+                 [:<= :?h :?r]]}
+        {:id :sn-lost-valkey
+          :head [:single-node-bench-violation :lost-or-tied-valkey :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?h :?_ :?v :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:<= :?h :?v]]}
+        {:id :sn-lost-memcached
+          :head [:single-node-bench-violation :lost-or-tied-memcached :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?h :?_ :?_ :?m :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:<= :?h :?m]]}
+        {:id :sn-lost-max
+          :head [:single-node-bench-violation :lost-or-tied-max-competitor :?id]
+          :body [[:single-node-bench-check :?id :?cell :?_ :?h :?r :?v :?m :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:in :?cell #{:compact-p64-get :compact-p64-80-20 :resp3-p1-get :resp3-p64-get :resp3-p64-80-20}]
+                 [:is :?rv [:max :?r :?v]]
+                 [:is :?maxc [:max :?rv :?m]]
+                 [:<= :?h :?maxc]]}
+        {:id :sn-nonpos-h
+          :head [:single-node-bench-violation :non-positive-metric :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?x :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:<= :?x 0]]}
+        {:id :sn-nonpos-r
+          :head [:single-node-bench-violation :non-positive-metric :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?x :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:<= :?x 0]]}
+        {:id :sn-nonpos-v
+          :head [:single-node-bench-violation :non-positive-metric :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?x :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:<= :?x 0]]}
+        {:id :sn-nonpos-m
+          :head [:single-node-bench-violation :non-positive-metric :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?x :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:<= :?x 0]]}
+        {:id :sn-p99-missing
+          :head [:single-node-bench-violation :p99-tail-missing :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?b true]]}
+        {:id :sn-rss-missing
+          :head [:single-node-bench-violation :rss-per-key-missing :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?b true]]}
+        {:id :sn-sem-missing
+          :head [:single-node-bench-violation :semantic-disclosures-incomplete :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?b true]]}
+        {:id :sn-cpu-missing
+          :head [:single-node-bench-violation :cpu-util-missing :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+                 [:not= :?b true]]}
+        {:id :sn-nonpos-p50
+          :head [:single-node-bench-violation :non-positive-metric :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?x :?_ :?_ :?_]
+                 [:<= :?x 0]]}
+        {:id :sn-bad-tail-order
+          :head [:single-node-bench-violation :invalid-tail-ordering :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?p50 :?p99 :?_ :?_]
+                 [:< :?p99 :?p50]]}
+        {:id :sn-nonpos-rss
+          :head [:single-node-bench-violation :non-positive-metric :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?x :?_]
+                 [:<= :?x 0]]}
+        {:id :sn-bad-auth
+          :head [:single-node-bench-violation :disallowed-auth-flag :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+                 [:not= :?a :non-authoritative-vm]
+                 [:not= :?a :authoritative-bare-metal]]}
+        {:id :sn-ok
+          :head [:sn-cell-ok :?cell]
+          :body [[:single-node-bench-check :?id :?cell :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:single-node-bench-record-ok :?id]]}
+        {:id :single-node-bench-dup-c1
+          :head [:single-node-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:single-node-bench-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:single-node-bench-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :single-node-bench-dup-c2
+          :head [:single-node-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:single-node-bench-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:single-node-bench-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :single-node-bench-dup-c3
+          :head [:single-node-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:single-node-bench-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :single-node-bench-dup-c4
+          :head [:single-node-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:single-node-bench-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :single-node-bench-dup-c5
+          :head [:single-node-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :single-node-bench-dup-c6
+          :head [:single-node-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :single-node-bench-dup-c7
+          :head [:single-node-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :single-node-bench-dup-c8
+          :head [:single-node-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :single-node-bench-dup-c9
+          :head [:single-node-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+                 [:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :single-node-bench-dup-c10
+          :head [:single-node-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+                 [:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :single-node-bench-dup-c11
+          :head [:single-node-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+                 [:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :single-node-bench-dup-c12
+          :head [:single-node-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+                 [:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :single-node-bench-dup-c13
+          :head [:single-node-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+                 [:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+                 [:not= :?a :?b]]}
+        {:id :single-node-bench-dup-c14
+          :head [:single-node-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+                 [:single-node-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+                 [:not= :?a :?b]]}
+        {:id :sn-missing-cell
+          :head [:single-node-bench-violation :missing-cell :?eid]
+          :body [[:expected-sn-cell :?eid :?cell]
+                 [:not [:sn-cell-ok :?cell]]]}
+
+        ;; --- Domain 2: :v100/cluster-bench (arity 15) ---
+        {:id :cb-rec-not-ok
+          :head [:cluster-bench-violation :record-not-ok :?id]
+          :body [[:cluster-bench-subject :?id] [:not [:cluster-bench-record-ok :?id]]]}
+        {:id :cb-disallowed-cell
+          :head [:cluster-bench-violation :disallowed-cell :?id]
+          :body [[:cluster-bench-check :?id :?cell :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not [:expected-cb-cell :?_ :?cell]]]}
+        {:id :cb-nonpos-n3
+          :head [:cluster-bench-violation :non-positive-metric :?id]
+          :body [[:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?x :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:<= :?x 0]]}
+        {:id :cb-nonpos-ops
+          :head [:cluster-bench-violation :non-positive-metric :?id]
+          :body [[:cluster-bench-check :?id :?cell :?_ :?_ :?_ :?_ :?_ :?x :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?cell :raft-tcp-n3-rf3]
+                 [:<= :?x 0]]}
+        {:id :cb-nonpos-rc
+          :head [:cluster-bench-violation :non-positive-metric :?id]
+          :body [[:cluster-bench-check :?id :?cell :?_ :?_ :?_ :?_ :?_ :?_ :?x :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?cell :tier4-reconfig-n3-to-n5]
+                 [:<= :?x 0]]}
+        {:id :cb-nonpos-vc
+          :head [:cluster-bench-violation :non-positive-metric :?id]
+          :body [[:cluster-bench-check :?id :?cell :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?x :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?cell :tier4-reconfig-n3-to-n5]
+                 [:<= :?x 0]]}
+        {:id :cb-raft-nonzero-err
+          :head [:cluster-bench-violation :raft-errors-nonzero :?id]
+          :body [[:cluster-bench-check :?id :raft-tcp-n3-rf3 :?_ :?_ :?_ :?_ :?_ :?e :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?e 0]]}
+        {:id :cb-tier4-outage-nonzero
+          :head [:cluster-bench-violation :tier4-outage-gap-nonzero :?id]
+          :body [[:cluster-bench-check :?id :tier4-reconfig-n3-to-n5 :?_ :?_ :?_ :?_ :?_ :?_ :?og :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?og 0]]}
+        {:id :cb-tier4-lost-keys
+          :head [:cluster-bench-violation :tier4-lost-keys-nonzero :?id]
+          :body [[:cluster-bench-check :?id :tier4-reconfig-n3-to-n5 :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?lk :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?lk 0]]}
+        {:id :cb-p99-missing
+          :head [:cluster-bench-violation :p99-tail-missing :?id]
+          :body [[:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+                 [:not= :?b true]]}
+        {:id :cb-rss-missing
+          :head [:cluster-bench-violation :rss-per-key-missing :?id]
+          :body [[:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+                 [:not= :?b true]]}
+        {:id :cb-sem-missing
+          :head [:cluster-bench-violation :semantic-disclosures-incomplete :?id]
+          :body [[:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+                 [:not= :?b true]]}
+        {:id :cb-actor-mem-cons
+          :head [:cluster-bench-violation :consistency-mode-invalid :?id]
+          :body [[:cluster-bench-check :?id :actor-mem-n12-rf3 :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?c]
+                 [:not= :?c :linearizable-bodega-0rtt]]}
+        {:id :cb-actor-wal-cons
+          :head [:cluster-bench-violation :consistency-mode-invalid :?id]
+          :body [[:cluster-bench-check :?id :actor-wal-n12-rf3 :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?c]
+                 [:not= :?c :linearizable-bodega-0rtt]]}
+        {:id :cb-raft-cons
+          :head [:cluster-bench-violation :consistency-mode-invalid :?id]
+          :body [[:cluster-bench-check :?id :raft-tcp-n3-rf3 :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?c]
+                 [:not= :?c :linearizable-readindex]]}
+        {:id :cb-tier4-cons
+          :head [:cluster-bench-violation :consistency-mode-invalid :?id]
+          :body [[:cluster-bench-check :?id :tier4-reconfig-n3-to-n5 :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?c]
+                 [:not= :?c :joint-quorum-failover]]}
+        {:id :cb-ok
+          :head [:cb-cell-ok :?cell]
+          :body [[:cluster-bench-check :?id :?cell :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:cluster-bench-record-ok :?id]]}
+        {:id :cluster-bench-dup-c1
+          :head [:cluster-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:cluster-bench-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:cluster-bench-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :cluster-bench-dup-c2
+          :head [:cluster-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:cluster-bench-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:cluster-bench-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :cluster-bench-dup-c3
+          :head [:cluster-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:cluster-bench-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:cluster-bench-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :cluster-bench-dup-c4
+          :head [:cluster-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:cluster-bench-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:cluster-bench-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :cluster-bench-dup-c5
+          :head [:cluster-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :cluster-bench-dup-c6
+          :head [:cluster-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :cluster-bench-dup-c7
+          :head [:cluster-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :cluster-bench-dup-c8
+          :head [:cluster-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :cluster-bench-dup-c9
+          :head [:cluster-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+                 [:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :cluster-bench-dup-c10
+          :head [:cluster-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+                 [:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :cluster-bench-dup-c11
+          :head [:cluster-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+                 [:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :cluster-bench-dup-c12
+          :head [:cluster-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+                 [:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :cluster-bench-dup-c13
+          :head [:cluster-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+                 [:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+                 [:not= :?a :?b]]}
+        {:id :cluster-bench-dup-c14
+          :head [:cluster-bench-violation :duplicate-conflicting-id :?id]
+          :body [[:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+                 [:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+                 [:not= :?a :?b]]}
+        {:id :cb-missing-cell
+          :head [:cluster-bench-violation :missing-cell :?eid]
+          :body [[:expected-cb-cell :?eid :?cell]
+                 [:not [:cb-cell-ok :?cell]]]}
+
+        ;; --- Domain 3: :v100/opt-and-docs (arity 11) ---
+        {:id :od-rec-not-ok
+          :head [:opt-and-docs-violation :record-not-ok :?id]
+          :body [[:opt-and-docs-subject :?id] [:not [:opt-and-docs-record-ok :?id]]]}
+        {:id :od-disallowed-artifact
+          :head [:opt-and-docs-violation :disallowed-artifact :?id]
+          :body [[:opt-and-docs-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not [:expected-od-artifact :?_ :?a]]]}
+        {:id :od-not-present
+          :head [:opt-and-docs-violation :artifact-missing :?id]
+          :body [[:opt-and-docs-check :?id :?_ :?p :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?p :present]]}
+        {:id :od-env-honesty
+          :head [:opt-and-docs-violation :env-honesty-invalid :?id]
+          :body [[:opt-and-docs-check :?id :?_ :?_ :?_ :?e :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?e :honest-authoritative-flag]]}
+        {:id :od-digests
+          :head [:opt-and-docs-violation :digests-not-bound :?id]
+          :body [[:opt-and-docs-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?b true]]}
+        {:id :od-p99
+          :head [:opt-and-docs-violation :p99-tail-missing :?id]
+          :body [[:opt-and-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+                 [:not= :?b true]]}
+        {:id :od-rss
+          :head [:opt-and-docs-violation :rss-per-key-missing :?id]
+          :body [[:opt-and-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+                 [:not= :?b true]]}
+        {:id :od-sem
+          :head [:opt-and-docs-violation :semantic-disclosures-incomplete :?id]
+          :body [[:opt-and-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+                 [:not= :?b true]]}
+        {:id :od-ok
+          :head [:od-artifact-ok :?a]
+          :body [[:opt-and-docs-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:opt-and-docs-record-ok :?id]]}
+        {:id :opt-and-docs-dup-c1
+          :head [:opt-and-docs-violation :duplicate-conflicting-id :?id]
+          :body [[:opt-and-docs-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:opt-and-docs-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :opt-and-docs-dup-c2
+          :head [:opt-and-docs-violation :duplicate-conflicting-id :?id]
+          :body [[:opt-and-docs-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:opt-and-docs-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :opt-and-docs-dup-c3
+          :head [:opt-and-docs-violation :duplicate-conflicting-id :?id]
+          :body [[:opt-and-docs-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:opt-and-docs-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :opt-and-docs-dup-c4
+          :head [:opt-and-docs-violation :duplicate-conflicting-id :?id]
+          :body [[:opt-and-docs-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:opt-and-docs-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :opt-and-docs-dup-c5
+          :head [:opt-and-docs-violation :duplicate-conflicting-id :?id]
+          :body [[:opt-and-docs-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+                 [:opt-and-docs-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :opt-and-docs-dup-c6
+          :head [:opt-and-docs-violation :duplicate-conflicting-id :?id]
+          :body [[:opt-and-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+                 [:opt-and-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :opt-and-docs-dup-c7
+          :head [:opt-and-docs-violation :duplicate-conflicting-id :?id]
+          :body [[:opt-and-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+                 [:opt-and-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :opt-and-docs-dup-c8
+          :head [:opt-and-docs-violation :duplicate-conflicting-id :?id]
+          :body [[:opt-and-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+                 [:opt-and-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :opt-and-docs-dup-c9
+          :head [:opt-and-docs-violation :duplicate-conflicting-id :?id]
+          :body [[:opt-and-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+                 [:opt-and-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+                 [:not= :?a :?b]]}
+        {:id :opt-and-docs-dup-c10
+          :head [:opt-and-docs-violation :duplicate-conflicting-id :?id]
+          :body [[:opt-and-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+                 [:opt-and-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+                 [:not= :?a :?b]]}
+        {:id :od-missing-artifact
+          :head [:opt-and-docs-violation :missing-artifact :?eid]
+          :body [[:expected-od-artifact :?eid :?a]
+                 [:not [:od-artifact-ok :?a]]]}
+
+        ;; --- Domain 4: :v100/release-cut (arity 11) ---
+        {:id :rc-rec-not-ok
+          :head [:release-cut-violation :record-not-ok :?id]
+          :body [[:release-cut-subject :?id] [:not [:release-cut-record-ok :?id]]]}
+        {:id :rc-disallowed-item
+          :head [:release-cut-violation :disallowed-item :?id]
+          :body [[:release-cut-check :?id :?it :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not [:expected-rc-item :?_ :?it]]]}
+        {:id :rc-ok
+          :head [:rc-item-ok :?it]
+          :body [[:release-cut-check :?id :?it :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:release-cut-record-ok :?id]]}
+        {:id :release-cut-dup-c1
+          :head [:release-cut-violation :duplicate-conflicting-id :?id]
+          :body [[:release-cut-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:release-cut-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :release-cut-dup-c2
+          :head [:release-cut-violation :duplicate-conflicting-id :?id]
+          :body [[:release-cut-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:release-cut-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :release-cut-dup-c3
+          :head [:release-cut-violation :duplicate-conflicting-id :?id]
+          :body [[:release-cut-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:release-cut-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :release-cut-dup-c4
+          :head [:release-cut-violation :duplicate-conflicting-id :?id]
+          :body [[:release-cut-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:release-cut-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :release-cut-dup-c5
+          :head [:release-cut-violation :duplicate-conflicting-id :?id]
+          :body [[:release-cut-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+                 [:release-cut-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :release-cut-dup-c6
+          :head [:release-cut-violation :duplicate-conflicting-id :?id]
+          :body [[:release-cut-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+                 [:release-cut-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :release-cut-dup-c7
+          :head [:release-cut-violation :duplicate-conflicting-id :?id]
+          :body [[:release-cut-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+                 [:release-cut-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :release-cut-dup-c8
+          :head [:release-cut-violation :duplicate-conflicting-id :?id]
+          :body [[:release-cut-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+                 [:release-cut-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :release-cut-dup-c9
+          :head [:release-cut-violation :duplicate-conflicting-id :?id]
+          :body [[:release-cut-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+                 [:release-cut-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+                 [:not= :?a :?b]]}
+        {:id :release-cut-dup-c10
+          :head [:release-cut-violation :duplicate-conflicting-id :?id]
+          :body [[:release-cut-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+                 [:release-cut-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+                 [:not= :?a :?b]]}
+        {:id :rc-missing-item
+          :head [:release-cut-violation :missing-item :?eid]
+          :body [[:expected-rc-item :?eid :?it]
+                 [:not [:rc-item-ok :?it]]]}
+
+        ;; --- Domain 5: :v100/boundary-and-axiom (arity 8) ---
+        {:id :ba-rec-not-ok
+          :head [:boundary-axiom-violation :record-not-ok :?id]
+          :body [[:boundary-axiom-subject :?id] [:not [:boundary-axiom-record-ok :?id]]]}
+        {:id :ba-disallowed-item
+          :head [:boundary-axiom-violation :disallowed-item :?id]
+          :body [[:boundary-axiom-check :?id :?it :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not [:expected-ba-item :?_ :?it]]]}
+        {:id :ba-verdict-mod
+          :head [:boundary-axiom-violation :protected-verdict-invalid :?id]
+          :body [[:boundary-axiom-check :?id :protected-rust-modules :?_ :?_ :?_ :?_ :?_ :?v]
+                 [:not= :?v :untouched]]}
+        {:id :ba-verdict-req
+          :head [:boundary-axiom-violation :protected-verdict-invalid :?id]
+          :body [[:boundary-axiom-check :?id :pinned-requirements-blobs :?_ :?_ :?_ :?_ :?_ :?v]
+                 [:not= :?v :untouched]]}
+        {:id :ba-verdict-models
+          :head [:boundary-axiom-violation :axiom-verdict-not-allow :?id]
+          :body [[:boundary-axiom-check :?id :bounded-axiom-models :?_ :?_ :?_ :?_ :?_ :?v]
+                 [:not= :?v :allow]]}
+        {:id :ba-verdict-z3
+          :head [:boundary-axiom-violation :z3-verdict-not-allow :?id]
+          :body [[:boundary-axiom-check :?id :formal-z3-suite :?_ :?_ :?_ :?_ :?_ :?v]
+                 [:not= :?v :allow]]}
+        {:id :ba-ok
+          :head [:ba-item-ok :?it]
+          :body [[:boundary-axiom-check :?id :?it :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:boundary-axiom-record-ok :?id]]}
+        {:id :boundary-axiom-dup-c1
+          :head [:boundary-axiom-violation :duplicate-conflicting-id :?id]
+          :body [[:boundary-axiom-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:boundary-axiom-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :boundary-axiom-dup-c2
+          :head [:boundary-axiom-violation :duplicate-conflicting-id :?id]
+          :body [[:boundary-axiom-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_]
+                 [:boundary-axiom-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :boundary-axiom-dup-c3
+          :head [:boundary-axiom-violation :duplicate-conflicting-id :?id]
+          :body [[:boundary-axiom-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_]
+                 [:boundary-axiom-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :boundary-axiom-dup-c4
+          :head [:boundary-axiom-violation :duplicate-conflicting-id :?id]
+          :body [[:boundary-axiom-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_]
+                 [:boundary-axiom-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :boundary-axiom-dup-c5
+          :head [:boundary-axiom-violation :duplicate-conflicting-id :?id]
+          :body [[:boundary-axiom-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_]
+                 [:boundary-axiom-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_]
+                 [:not= :?a :?b]]}
+        {:id :boundary-axiom-dup-c6
+          :head [:boundary-axiom-violation :duplicate-conflicting-id :?id]
+          :body [[:boundary-axiom-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_]
+                 [:boundary-axiom-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_]
+                 [:not= :?a :?b]]}
+        {:id :boundary-axiom-dup-c7
+          :head [:boundary-axiom-violation :duplicate-conflicting-id :?id]
+          :body [[:boundary-axiom-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+                 [:boundary-axiom-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+                 [:not= :?a :?b]]}
+        {:id :ba-missing-item
+          :head [:boundary-axiom-violation :missing-item :?eid]
+          :body [[:expected-ba-item :?eid :?it]
+                 [:not [:ba-item-ok :?it]]]}
+
+        ;; --- Rollup violations & Horn goal ---
+        {:id :av-sn
+          :head [:any-v100-release-violation :single-node-bench :?spec]
+          :body [[:v100/single-node-bench :?spec] [:single-node-bench-violation :?_ :?_]]}
+        {:id :av-cb
+          :head [:any-v100-release-violation :cluster-bench :?spec]
+          :body [[:v100/cluster-bench :?spec] [:cluster-bench-violation :?_ :?_]]}
+        {:id :av-od
+          :head [:any-v100-release-violation :opt-and-docs :?spec]
+          :body [[:v100/opt-and-docs :?spec] [:opt-and-docs-violation :?_ :?_]]}
+        {:id :av-rc
+          :head [:any-v100-release-violation :release-cut :?spec]
+          :body [[:v100/release-cut :?spec] [:release-cut-violation :?_ :?_]]}
+        {:id :av-ba
+          :head [:any-v100-release-violation :boundary-and-axiom :?spec]
+          :body [[:v100/boundary-and-axiom :?spec] [:boundary-axiom-violation :?_ :?_]]}
+        {:id :v100-release-complete
+          :head [:v100-release-verification-complete :?spec]
+          :body [[:v100/single-node-bench :?spec]
+                 [:v100/cluster-bench :?spec]
+                 [:v100/opt-and-docs :?spec]
+                 [:v100/release-cut :?spec]
+                 [:v100/boundary-and-axiom :?spec]
+                 [:sn-cell-ok :compact-p1-get]
+                 [:sn-cell-ok :compact-p64-get]
+                 [:sn-cell-ok :compact-p64-80-20]
+                 [:sn-cell-ok :resp3-p1-get]
+                 [:sn-cell-ok :resp3-p64-get]
+                 [:sn-cell-ok :resp3-p64-80-20]
+                 [:cb-cell-ok :actor-mem-n12-rf3]
+                 [:cb-cell-ok :actor-wal-n12-rf3]
+                 [:cb-cell-ok :raft-tcp-n3-rf3]
+                 [:cb-cell-ok :tier4-reconfig-n3-to-n5]
+                 [:od-artifact-ok :v1-benchmark-report]
+                 [:od-artifact-ok :adr-0006-rust-vs-zig]
+                 [:od-artifact-ok :readme-md]
+                 [:od-artifact-ok :changelog-md]
+                 [:od-artifact-ok :roadmap-md]
+                 [:od-artifact-ok :release-workflow]
+                 [:rc-item-ok :cargo-manifest]
+                 [:rc-item-ok :spec-0001-promoted]
+                 [:rc-item-ok :spec-0016-verified]
+                 [:rc-item-ok :metrics-cardinality]
+                 [:ba-item-ok :protected-rust-modules]
+                 [:ba-item-ok :pinned-requirements-blobs]
+                 [:ba-item-ok :bounded-axiom-models]
+                 [:ba-item-ok :formal-z3-suite]
+                 [:not [:any-v100-release-violation :?_ :?spec]]]}
+        ])
+        dyn-rules
+        [
+        ;; --- M1 + M2 bound-pinned positive & negative rules ---
+        {:id :sn-rec-ok
+          :head [:single-node-bench-record-ok :?id]
+          :body [[:single-node-bench-check :?id :?cell :release-lto-thin-cgu1
+                  :?homekv :?redis :?valkey :?mem
+                  true true true true :?p50 :?p99 :?rss :?auth]
+                 [:in :?cell strict-win-sn-cells]
+                 [:in :?auth auth-flags]
+                 [:> :?homekv 0]
+                 [:> :?redis 0]
+                 [:> :?valkey 0]
+                 [:> :?mem 0]
+                 [:> :?p50 0]
+                 [:>= :?p99 :?p50]
+                 [:> :?rss 0]
+                 [:is :?rv [:max :?redis :?valkey]]
+                 [:is :?maxc [:max :?rv :?mem]]
+                 [:> :?homekv :?maxc]]}
+        {:id :sn-rec-ok-cp1-disclosed
+          :head [:single-node-bench-record-ok :?id]
+          :body [[:single-node-bench-check :?id :compact-p1-get :release-lto-thin-cgu1
+                  :?homekv :?redis :?valkey :?mem
+                  true true true true :?p50 :?p99 :?rss :?auth]
+                 [:in :?auth auth-flags]
+                 [:> :?homekv 0]
+                 [:> :?redis 0]
+                 [:> :?valkey 0]
+                 [:> :?mem 0]
+                 [:> :?p50 0]
+                 [:>= :?p99 :?p50]
+                 [:> :?rss 0]
+                 [:> :?homekv :?valkey]
+                 [:> :?homekv :?mem]]}
+
+        {:id :cb-rec-ok-actor-mem
+          :head [:cluster-bench-record-ok :?id]
+          :body [[:cluster-bench-check :?id :actor-mem-n12-rf3
+                  expected-shard-count expected-az-count expected-cluster-rf expected-max-cluster-nodes
+                  :?n3 :?n12 :?rc :?vc expected-max-split-brain true true true :linearizable-bodega-0rtt]
+                 [:> :?n3 0] [:> :?rc 0] [:> :?vc 0]
+                 [:> :?n12 :?n3]
+                 [:is :?maxcc [:max :?rc :?vc]]
+                 [:> :?n12 :?maxcc]]}
+        {:id :cb-rec-ok-actor-wal
+          :head [:cluster-bench-record-ok :?id]
+          :body [[:cluster-bench-check :?id :actor-wal-n12-rf3
+                  expected-shard-count expected-az-count expected-cluster-rf expected-max-cluster-nodes
+                  :?n3 :?n12 :?rc :?vc expected-max-split-brain true true true :linearizable-bodega-0rtt]
+                 [:> :?n3 0] [:> :?rc 0] [:> :?vc 0]
+                 [:> :?n12 :?n3]
+                 [:is :?maxcc [:max :?rc :?vc]]
+                 [:> :?n12 :?maxcc]]}
+        {:id :cb-rec-ok-raft
+          :head [:cluster-bench-record-ok :?id]
+          :body [[:cluster-bench-check :?id :raft-tcp-n3-rf3
+                  expected-shard-count 1 expected-cluster-rf expected-min-cluster-nodes
+                  :?n3 0 :?rc :?vc expected-max-split-brain true true true :linearizable-readindex]
+                 [:> :?n3 0] [:> :?rc 0] [:> :?vc 0]]}
+        {:id :cb-rec-ok-tier4
+          :head [:cluster-bench-record-ok :?id]
+          :body [[:cluster-bench-check :?id :tier4-reconfig-n3-to-n5
+                  expected-shard-count expected-az-count expected-cluster-rf expected-reconfig-target-nodes
+                  :?reconfig-ms :?failover-ms 0 0 expected-max-split-brain true true true :joint-quorum-failover]
+                 [:> :?reconfig-ms 0] [:> :?failover-ms 0]]}
+        {:id :cb-shards-bad
+          :head [:cluster-bench-violation :shards-mismatch :?id]
+          :body [[:cluster-bench-check :?id :?_ :?sh :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?sh expected-shard-count]]}
+        {:id :cb-az-bad
+          :head [:cluster-bench-violation :az-count-mismatch :?id]
+          :body [[:cluster-bench-check :?id :?cell :?_ :?az :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?cell :raft-tcp-n3-rf3]
+                 [:not= :?az expected-az-count]]}
+        {:id :cb-raft-nodes-bad
+          :head [:cluster-bench-violation :nodes-end-mismatch :?id]
+          :body [[:cluster-bench-check :?id :raft-tcp-n3-rf3 :?_ :?_ :?_ :?ne :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?ne expected-min-cluster-nodes]]}
+        {:id :cb-rf-bad
+          :head [:cluster-bench-violation :rf-mismatch :?id]
+          :body [[:cluster-bench-check :?id :?_ :?_ :?_ :?rf :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?rf expected-cluster-rf]]}
+        {:id :cb-n12-nodes-bad
+          :head [:cluster-bench-violation :nodes-end-mismatch :?id]
+          :body [[:cluster-bench-check :?id :?cell :?_ :?_ :?_ :?ne :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:in :?cell cluster-n12-cells]
+                 [:not= :?ne expected-max-cluster-nodes]]}
+        {:id :cb-tier4-nodes-bad
+          :head [:cluster-bench-violation :nodes-end-mismatch :?id]
+          :body [[:cluster-bench-check :?id :tier4-reconfig-n3-to-n5 :?_ :?_ :?_ :?ne :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?ne expected-reconfig-target-nodes]]}
+        {:id :cb-split-brain
+          :head [:cluster-bench-violation :split-brain-nonzero :?id]
+          :body [[:cluster-bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?sb :?_ :?_ :?_ :?_]
+                 [:not= :?sb expected-max-split-brain]]}
+        {:id :cb-no-scale
+          :head [:cluster-bench-violation :cluster-n12-did-not-scale-over-n3 :?id]
+          :body [[:cluster-bench-check :?id :?cell :?_ :?_ :?_ :?_ :?n3 :?n12 :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:in :?cell cluster-n12-cells]
+                 [:<= :?n12 :?n3]]}
+        {:id :cb-lost-rc
+          :head [:cluster-bench-violation :lost-or-tied-redis-cluster :?id]
+          :body [[:cluster-bench-check :?id :?cell :?_ :?_ :?_ :?_ :?_ :?h :?rc :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:in :?cell cluster-n12-actor-cells]
+                 [:<= :?h :?rc]]}
+        {:id :cb-lost-vc
+          :head [:cluster-bench-violation :lost-or-tied-valkey-cluster :?id]
+          :body [[:cluster-bench-check :?id :?cell :?_ :?_ :?_ :?_ :?_ :?h :?_ :?vc :?_ :?_ :?_ :?_ :?_]
+                 [:in :?cell cluster-n12-actor-cells]
+                 [:<= :?h :?vc]]}
+        {:id :cb-lost-maxcc
+          :head [:cluster-bench-violation :lost-or-tied-max-cluster-competitor :?id]
+          :body [[:cluster-bench-check :?id :?cell :?_ :?_ :?_ :?_ :?_ :?h :?rc :?vc :?_ :?_ :?_ :?_ :?_]
+                 [:in :?cell cluster-n12-actor-cells]
+                 [:is :?maxcc [:max :?rc :?vc]]
+                 [:<= :?h :?maxcc]]}
+
+        {:id :od-rec-ok-fast-docs
+          :head [:opt-and-docs-record-ok :?id]
+          :body [[:opt-and-docs-check :?id :?a :present :fast-release-iter-thin-lto-gate
+                  :honest-authoritative-flag true true true true expected-pure-v1-api-surface 0]
+                 [:in :?a fast-release-doc-artifacts]]}
+        {:id :od-rec-ok-thin-docs
+          :head [:opt-and-docs-record-ok :?id]
+          :body [[:opt-and-docs-check :?id :?a :present :release-thin-lto-cgu1
+                  :honest-authoritative-flag true true true true expected-pure-v1-api-surface 0]
+                 [:in :?a #{:changelog-md :roadmap-md}]]}
+        {:id :od-rec-ok-workflow
+          :head [:opt-and-docs-record-ok :?id]
+          :body [[:opt-and-docs-check :?id :release-workflow :present :release-thin-lto-cgu1
+                  :honest-authoritative-flag true true true true expected-pure-v1-api-surface expected-packaged-bins]]}
+        {:id :od-prof-fast
+          :head [:opt-and-docs-violation :profile-policy-invalid :?id]
+          :body [[:opt-and-docs-check :?id :?a :?_ :?pp :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:in :?a fast-release-doc-artifacts]
+                 [:not= :?pp :fast-release-iter-thin-lto-gate]]}
+        {:id :od-prof-thin
+          :head [:opt-and-docs-violation :profile-policy-invalid :?id]
+          :body [[:opt-and-docs-check :?id :?a :?_ :?pp :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:in :?a thin-lto-artifacts]
+                 [:not= :?pp :release-thin-lto-cgu1]]}
+        {:id :od-pure-v1
+          :head [:opt-and-docs-violation :pure-v1-api-broken :?id]
+          :body [[:opt-and-docs-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?v1 :?_]
+                 [:not= :?v1 expected-pure-v1-api-surface]]}
+        {:id :od-bins-wf
+          :head [:opt-and-docs-violation :packaged-bins-mismatch :?id]
+          :body [[:opt-and-docs-check :?id :release-workflow :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?bn]
+                 [:not= :?bn expected-packaged-bins]]}
+        {:id :od-bins-doc
+          :head [:opt-and-docs-violation :packaged-bins-mismatch :?id]
+          :body [[:opt-and-docs-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?bn]
+                 [:in :?a doc-only-artifacts]
+                 [:not= :?bn 0]]}
+
+        {:id :rc-rec-ok
+          :head [:release-cut-record-ok :?id]
+          :body [[:release-cut-check :?id :?it expected-version expected-specs-verified
+                  expected-metrics-series-fixed expected-single-series expected-actor-series
+                  expected-raft-series expected-dp-v2-series expected-actor-metrics-series
+                  expected-pure-v1-api-surface]
+                 [:in :?it #{:cargo-manifest :spec-0001-promoted :spec-0016-verified :metrics-cardinality}]]}
+        {:id :rc-version-bad
+          :head [:release-cut-violation :version-not-100 :?id]
+          :body [[:release-cut-check :?id :?_ :?v :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?v expected-version]]}
+        {:id :rc-specs-bad
+          :head [:release-cut-violation :specs-verified-mismatch :?id]
+          :body [[:release-cut-check :?id :?_ :?_ :?s :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?s expected-specs-verified]]}
+        {:id :rc-mfixed-bad
+          :head [:release-cut-violation :metrics-series-not-fixed :?id]
+          :body [[:release-cut-check :?id :?_ :?_ :?_ :?m :?_ :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?m expected-metrics-series-fixed]]}
+        {:id :rc-single-bad
+          :head [:release-cut-violation :single-series-mismatch :?id]
+          :body [[:release-cut-check :?id :?_ :?_ :?_ :?_ :?s :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?s expected-single-series]]}
+        {:id :rc-actor-bad
+          :head [:release-cut-violation :actor-series-mismatch :?id]
+          :body [[:release-cut-check :?id :?_ :?_ :?_ :?_ :?_ :?s :?_ :?_ :?_ :?_]
+                 [:not= :?s expected-actor-series]]}
+        {:id :rc-raft-bad
+          :head [:release-cut-violation :raft-series-mismatch :?id]
+          :body [[:release-cut-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?s :?_ :?_ :?_]
+                 [:not= :?s expected-raft-series]]}
+        {:id :rc-dp-bad
+          :head [:release-cut-violation :dp-v2-series-mismatch :?id]
+          :body [[:release-cut-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?s :?_ :?_]
+                 [:not= :?s expected-dp-v2-series]]}
+        {:id :rc-am-bad
+          :head [:release-cut-violation :actor-metrics-series-mismatch :?id]
+          :body [[:release-cut-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?s :?_]
+                 [:not= :?s expected-actor-metrics-series]]}
+        {:id :rc-pure-v1-bad
+          :head [:release-cut-violation :pure-v1-api-broken :?id]
+          :body [[:release-cut-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?v1]
+                 [:not= :?v1 expected-pure-v1-api-surface]]}
+
+        {:id :ba-rec-ok-modules
+          :head [:boundary-axiom-record-ok :?id]
+          :body [[:boundary-axiom-check :?id :protected-rust-modules
+                  expected-protected-module-count expected-protected-diff-bytes
+                  expected-pinned-specs-matched expected-new-lock-packages
+                  expected-zero-failures :untouched]]}
+        {:id :ba-rec-ok-reqs
+          :head [:boundary-axiom-record-ok :?id]
+          :body [[:boundary-axiom-check :?id :pinned-requirements-blobs
+                  expected-pinned-specs-matched expected-protected-diff-bytes
+                  expected-pinned-specs-matched expected-new-lock-packages
+                  expected-zero-failures :untouched]]}
+        {:id :ba-rec-ok-models
+          :head [:boundary-axiom-record-ok :?id]
+          :body [[:boundary-axiom-check :?id :bounded-axiom-models
+                  expected-bounded-model-count expected-protected-diff-bytes
+                  expected-pinned-specs-matched expected-new-lock-packages
+                  expected-zero-failures :allow]]}
+        {:id :ba-rec-ok-z3
+          :head [:boundary-axiom-record-ok :?id]
+          :body [[:boundary-axiom-check :?id :formal-z3-suite
+                  expected-z3-obligation-count expected-protected-diff-bytes
+                  expected-pinned-specs-matched expected-new-lock-packages
+                  expected-zero-failures :allow]]}
+        {:id :ba-mod-cnt
+          :head [:boundary-axiom-violation :protected-module-count-mismatch :?id]
+          :body [[:boundary-axiom-check :?id :protected-rust-modules :?c :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?c expected-protected-module-count]]}
+        {:id :ba-req-cnt
+          :head [:boundary-axiom-violation :pinned-specs-count-mismatch :?id]
+          :body [[:boundary-axiom-check :?id :pinned-requirements-blobs :?c :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?c expected-pinned-specs-matched]]}
+        {:id :ba-mdl-cnt
+          :head [:boundary-axiom-violation :bounded-model-count-mismatch :?id]
+          :body [[:boundary-axiom-check :?id :bounded-axiom-models :?c :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?c expected-bounded-model-count]]}
+        {:id :ba-z3-cnt
+          :head [:boundary-axiom-violation :z3-obligation-count-mismatch :?id]
+          :body [[:boundary-axiom-check :?id :formal-z3-suite :?c :?_ :?_ :?_ :?_ :?_]
+                 [:not= :?c expected-z3-obligation-count]]}
+        {:id :ba-prot-diff
+          :head [:boundary-axiom-violation :protected-diff-nonzero :?id]
+          :body [[:boundary-axiom-check :?id :?_ :?_ :?pd :?_ :?_ :?_ :?_]
+                 [:not= :?pd expected-protected-diff-bytes]]}
+        {:id :ba-pinned-bad
+          :head [:boundary-axiom-violation :pinned-specs-mismatch :?id]
+          :body [[:boundary-axiom-check :?id :?_ :?_ :?_ :?ps :?_ :?_ :?_]
+                 [:not= :?ps expected-pinned-specs-matched]]}
+        {:id :ba-lock-bad
+          :head [:boundary-axiom-violation :new-lock-packages-nonzero :?id]
+          :body [[:boundary-axiom-check :?id :?_ :?_ :?_ :?_ :?lp :?_ :?_]
+                 [:not= :?lp expected-new-lock-packages]]}
+        {:id :ba-fail-bad
+          :head [:boundary-axiom-violation :nonzero-axiom-or-z3-failures :?id]
+          :body [[:boundary-axiom-check :?id :?_ :?_ :?_ :?_ :?_ :?f :?_]
+                 [:not= :?f expected-zero-failures]]}
+        ]
+        all-rules (into static-rules dyn-rules)
+        all-invs
+        (quote [
+        {:id :single-node-bench-safe
+          :severity :deny
+          :expr [:and
+            [:forall [:?id :single-node-bench-subject] [:not [:single-node-bench-violation :?_ :?id]]]
+            [:forall [:?eid :expected-sn-cell-id] [:not [:single-node-bench-violation :missing-cell :?eid]]]]}
+        {:id :cluster-bench-safe
+          :severity :deny
+          :expr [:and
+            [:forall [:?id :cluster-bench-subject] [:not [:cluster-bench-violation :?_ :?id]]]
+            [:forall [:?eid :expected-cb-cell-id] [:not [:cluster-bench-violation :missing-cell :?eid]]]]}
+        {:id :opt-and-docs-valid
+          :severity :deny
+          :expr [:and
+            [:forall [:?id :opt-and-docs-subject] [:not [:opt-and-docs-violation :?_ :?id]]]
+            [:forall [:?eid :expected-od-artifact-id] [:not [:opt-and-docs-violation :missing-artifact :?eid]]]]}
+        {:id :release-cut-valid
+          :severity :deny
+          :expr [:and
+            [:forall [:?id :release-cut-subject] [:not [:release-cut-violation :?_ :?id]]]
+            [:forall [:?eid :expected-rc-item-id] [:not [:release-cut-violation :missing-item :?eid]]]]}
+        {:id :boundary-and-axiom-valid
+          :severity :deny
+          :expr [:and
+            [:forall [:?id :boundary-axiom-subject] [:not [:boundary-axiom-violation :?_ :?id]]]
+            [:forall [:?eid :expected-ba-item-id] [:not [:boundary-axiom-violation :missing-item :?eid]]]]}
+        ])]
+    (if (or (not (string? expected-version))
+            (not (= expected-version "1.0.0"))
+            (not (integer? expected-shard-count))
+            (not (= expected-shard-count 1024))
+            (not (integer? expected-cluster-rf))
+            (not (= expected-cluster-rf 3))
+            (not (integer? expected-az-count))
+            (not (= expected-az-count 3))
+            (not (integer? expected-min-cluster-nodes))
+            (not (= expected-min-cluster-nodes 3))
+            (not (integer? expected-max-cluster-nodes))
+            (not (= expected-max-cluster-nodes 12))
+            (not (integer? expected-reconfig-target-nodes))
+            (not (= expected-reconfig-target-nodes 5))
+            (not (integer? expected-protected-diff-bytes))
+            (not (= expected-protected-diff-bytes 0))
+            (not (integer? expected-protected-module-count))
+            (not (= expected-protected-module-count 16))
+            (not (integer? expected-pinned-specs-matched))
+            (not (= expected-pinned-specs-matched 4))
+            (not (integer? expected-specs-verified))
+            (not (= expected-specs-verified 16))
+            (not (integer? expected-bounded-model-count))
+            (not (= expected-bounded-model-count 24))
+            (not (integer? expected-z3-obligation-count))
+            (not (= expected-z3-obligation-count 72))
+            (not (integer? expected-single-series))
+            (not (= expected-single-series 33))
+            (not (integer? expected-actor-series))
+            (not (= expected-actor-series 61))
+            (not (integer? expected-raft-series))
+            (not (= expected-raft-series 31))
+            (not (integer? expected-dp-v2-series))
+            (not (= expected-dp-v2-series 24))
+            (not (integer? expected-actor-metrics-series))
+            (not (= expected-actor-metrics-series 24))
+            (not (= expected-metrics-series-fixed true))
+            (not (= expected-pure-v1-api-surface true))
+            (not (integer? expected-zero-failures))
+            (not (= expected-zero-failures 0))
+            (not (integer? expected-max-split-brain))
+            (not (= expected-max-split-brain 0))
+            (not (integer? expected-new-lock-packages))
+            (not (= expected-new-lock-packages 0))
+            (not (integer? expected-packaged-bins))
+            (not (= expected-packaged-bins 5)))
+        (error "invalid v100 release harness config bounds")
+        nil)
+    `(defharness ~project-id
+       ;; Models the post-approval :accepted target contract for Spec 0016 (Checkpoint 4);
+       ;; Spec 0016 docs remain Status: Review until Claude Opus 5.5 approves.
+       :specs [(defspec "spec-0016-v100-benchmarks-and-release" "r1" :accepted)]
+       :required-observations #{:v100/single-node-bench
+                                :v100/cluster-bench
+                                :v100/opt-and-docs
+                                :v100/release-cut
+                                :v100/boundary-and-axiom}
+       :obligations
+       (into [(defobligation "ob-release-profile-bench" :test-suite
+                :suite "homekv-v100-bench"
+                :profile "release-lto-thin-cgu1")
+              (defobligation "ob-single-node-bench-safe" :trace-invariant
+                :invariant :single-node-bench-safe)
+              (defobligation "ob-cluster-bench-safe" :trace-invariant
+                :invariant :cluster-bench-safe)
+              (defobligation "ob-opt-and-docs-valid" :trace-invariant
+                :invariant :opt-and-docs-valid)
+              (defobligation "ob-release-cut-valid" :trace-invariant
+                :invariant :release-cut-valid)
+              (defobligation "ob-boundary-and-axiom-valid" :trace-invariant
+                :invariant :boundary-and-axiom-valid)
+              (defobligation "ob-v100-release-verification-complete" :horn-goal
+                :goal [:v100-release-verification-complete "spec-0016"])]
+             (deffault-matrix "fm-v100-rel"
+               {:faults [:competitor-throughput-regression
+                          :primary-crash-and-reconfig]
+                 :topologies [:single-node-and-resp3
+                              :cluster-rf3-3az]
+                 :durations [5000]
+                 :suite "homekv-v100-release"
+                 :profile "v100-release-matrix"}))
+       :rules (quote ~all-rules)
+       :invariants (quote ~all-invs)
+       :tasks
+       (quote [{:id "T1-v1-bench-harness-and-comparative-opt"
+                 :spec "spec-0016-v100-benchmarks-and-release"
+                 :depends-on #{}
+                 :scope #{"Cargo.toml"
+                           "src/bin/hkvv1bench.rs"
+                           "benchmarks/configs/"
+                           "src/bin/homekv.rs"
+                           "src/data_plane_runtime.rs"
+                           "src/resp_gateway.rs"
+                           "src/storage/shard_engine.rs"
+                           "src/storage/shard_store.rs"
+                           "src/cluster/actor/node.rs"
+                           "src/cluster/actor/shard_actor.rs"
+                           "src/cluster/actor/persistence.rs"}
+                 :obligations #{"ob-release-profile-bench"
+                                 "ob-single-node-bench-safe"
+                                 "ob-cluster-bench-safe"}}
+               {:id "T2-v100-docs-version-and-ci"
+                 :spec "spec-0016-v100-benchmarks-and-release"
+                 :depends-on #{"T1-v1-bench-harness-and-comparative-opt"}
+                 :scope #{"docs/v1-benchmark-report.md"
+                           "docs/adr/0006-v1-hot-path-and-rust-evaluation.md"
+                           "Cargo.toml"
+                           "Cargo.lock"
+                           "specs/0001-homekv-v1/verification.md"
+                           "docs/roadmap.md"
+                           "README.md"
+                           "CHANGELOG.md"
+                           ".github/workflows/release.yml"}
+                 :obligations #{"ob-opt-and-docs-valid"
+                                 "ob-release-cut-valid"}}
+               {:id "T3-v100-release-cert-gate"
+                 :spec "spec-0016-v100-benchmarks-and-release"
+                 :depends-on #{"T2-v100-docs-version-and-ci"}
+                 :scope #{"tests/v100_release_certification.rs"
+                           "symbolics/models/v1_release_certification.axl"
+                           "symbolics/probes/v1_release_certification.rs"
+                           "symbolics/models.lisp"
+                           "symbolics/probe"
+                           "symbolics/README.md"
+                           "symbolics/tests/relation_test.lisp"
+                           "specs/0016-v100-benchmarks-and-release/"}
+                 :obligations #{"ob-boundary-and-axiom-valid"
+                                 "ob-v100-release-verification-complete"
+                                 "fm-v100-rel-0"
+                                 "fm-v100-rel-1"
+                                 "fm-v100-rel-2"
+                                 "fm-v100-rel-3"}}])
+       :events ~events)))
+
+(defv100-release-harness "homekv-v100-release-allow"
+  {:expected-version "1.0.0"
+   :expected-shard-count 1024
+   :expected-cluster-rf 3
+   :expected-az-count 3
+   :expected-min-cluster-nodes 3
+   :expected-max-cluster-nodes 12
+   :expected-reconfig-target-nodes 5
+   :expected-protected-diff-bytes 0
+   :expected-protected-module-count 16
+   :expected-pinned-specs-matched 4
+   :expected-specs-verified 16
+   :expected-bounded-model-count 24
+   :expected-z3-obligation-count 72
+   :expected-single-series 33
+   :expected-actor-series 61
+   :expected-raft-series 31
+   :expected-dp-v2-series 24
+   :expected-actor-metrics-series 24
+   :expected-metrics-series-fixed true
+   :expected-pure-v1-api-surface true
+   :expected-zero-failures 0
+   :expected-max-split-brain 0
+   :expected-new-lock-packages 0
+   :expected-packaged-bins 5}
+  [{:id "ev-claim-untrusted"
+    :type :claim-asserted
+    :payload {:actor "coding-agent"
+              :statement [:v100-release-verification-complete "spec-0016"]}}
+   {:id "ev-release-profile-bench"
+    :type :evidence-recorded
+    :payload {:obligation "ob-release-profile-bench"
+              :passed? true
+              :fresh? true
+              :contract-digest :auto}}
+   {:id "ev-obs-sn-ok"
+    :type :observation-recorded
+    :payload {:kind :v100/single-node-bench
+              :complete? true
+              :facts [[:v100/single-node-bench "spec-0016"]
+                      [:single-node-bench-check "sn-ok-cp1" :compact-p1-get :release-lto-thin-cgu1 139935 142246 139323 97897 true true true true 109 287 306 :non-authoritative-vm]
+                      [:single-node-bench-check "sn-ok-cp64" :compact-p64-get :release-lto-thin-cgu1 2056175 998254 950888 880504 true true true true 426 1376 306 :non-authoritative-vm]
+                      [:single-node-bench-check "sn-ok-cp64-mix" :compact-p64-80-20 :release-lto-thin-cgu1 1702274 871802 946970 839737 true true true true 520 1851 306 :non-authoritative-vm]
+                      [:single-node-bench-check "sn-ok-rp1" :resp3-p1-get :release-lto-thin-cgu1 144262 142246 139323 97897 true true true true 105 262 306 :non-authoritative-vm]
+                      [:single-node-bench-check "sn-ok-rp64" :resp3-p64-get :release-lto-thin-cgu1 2031374 998254 950888 880504 true true true true 426 1425 306 :non-authoritative-vm]
+                      [:single-node-bench-check "sn-ok-rp64-mix" :resp3-p64-80-20 :release-lto-thin-cgu1 1713849 871802 946970 839737 true true true true 520 1638 306 :non-authoritative-vm]]}}
+   {:id "ev-obs-cb-ok"
+    :type :observation-recorded
+    :payload {:kind :v100/cluster-bench
+              :complete? true
+              :facts [[:v100/cluster-bench "spec-0016"]
+                      [:cluster-bench-check "cb-ok-amem" :actor-mem-n12-rf3 1024 3 3 12 2249417 2785564 2448558 2431958 0 true true true :linearizable-bodega-0rtt]
+                      [:cluster-bench-check "cb-ok-awal" :actor-wal-n12-rf3 1024 3 3 12 2313484 2975001 2448558 2431958 0 true true true :linearizable-bodega-0rtt]
+                      [:cluster-bench-check "cb-ok-raft" :raft-tcp-n3-rf3 1024 1 3 3 216 0 2448558 2431958 0 true true true :linearizable-readindex]
+                      [:cluster-bench-check "cb-ok-tier4" :tier4-reconfig-n3-to-n5 1024 3 3 5 526 13966 0 0 0 true true true :joint-quorum-failover]]}}
+   {:id "ev-obs-od-ok"
+    :type :observation-recorded
+    :payload {:kind :v100/opt-and-docs
+              :complete? true
+              :facts [[:v100/opt-and-docs "spec-0016"]
+                      [:opt-and-docs-check "od-ok-rep" :v1-benchmark-report :present :fast-release-iter-thin-lto-gate :honest-authoritative-flag true true true true true 0]
+                      [:opt-and-docs-check "od-ok-adr" :adr-0006-rust-vs-zig :present :fast-release-iter-thin-lto-gate :honest-authoritative-flag true true true true true 0]
+                      [:opt-and-docs-check "od-ok-readme" :readme-md :present :fast-release-iter-thin-lto-gate :honest-authoritative-flag true true true true true 0]
+                      [:opt-and-docs-check "od-ok-changelog" :changelog-md :present :release-thin-lto-cgu1 :honest-authoritative-flag true true true true true 0]
+                      [:opt-and-docs-check "od-ok-roadmap" :roadmap-md :present :release-thin-lto-cgu1 :honest-authoritative-flag true true true true true 0]
+                      [:opt-and-docs-check "od-ok-workflow" :release-workflow :present :release-thin-lto-cgu1 :honest-authoritative-flag true true true true true 5]]}}
+   {:id "ev-obs-rc-ok"
+    :type :observation-recorded
+    :payload {:kind :v100/release-cut
+              :complete? true
+              :facts [[:v100/release-cut "spec-0016"]
+                      [:release-cut-check "rc-ok-cargo" :cargo-manifest "1.0.0" 16 true 33 61 31 24 24 true]
+                      [:release-cut-check "rc-ok-s0001" :spec-0001-promoted "1.0.0" 16 true 33 61 31 24 24 true]
+                      [:release-cut-check "rc-ok-s0016" :spec-0016-verified "1.0.0" 16 true 33 61 31 24 24 true]
+                      [:release-cut-check "rc-ok-metrics" :metrics-cardinality "1.0.0" 16 true 33 61 31 24 24 true]]}}
+   {:id "ev-obs-ba-ok"
+    :type :observation-recorded
+    :payload {:kind :v100/boundary-and-axiom
+              :complete? true
+              :facts [[:v100/boundary-and-axiom "spec-0016"]
+                      [:boundary-axiom-check "ba-ok-modules" :protected-rust-modules 16 0 4 0 0 :untouched]
+                      [:boundary-axiom-check "ba-ok-reqs" :pinned-requirements-blobs 4 0 4 0 0 :untouched]
+                      [:boundary-axiom-check "ba-ok-models" :bounded-axiom-models 24 0 4 0 0 :allow]
+                      [:boundary-axiom-check "ba-ok-z3" :formal-z3-suite 72 0 4 0 0 :allow]]}}
+   {:id "ev-fm-0"
+    :type :evidence-recorded
+    :payload {:obligation "fm-v100-rel-0"
+              :passed? true
+              :fresh? true
+              :contract-digest :auto}}
+   {:id "ev-fm-1"
+    :type :evidence-recorded
+    :payload {:obligation "fm-v100-rel-1"
+              :passed? true
+              :fresh? true
+              :contract-digest :auto}}
+   {:id "ev-fm-2"
+    :type :evidence-recorded
+    :payload {:obligation "fm-v100-rel-2"
+              :passed? true
+              :fresh? true
+              :contract-digest :auto}}
+   {:id "ev-fm-3"
+    :type :evidence-recorded
+    :payload {:obligation "fm-v100-rel-3"
+              :passed? true
+              :fresh? true
+              :contract-digest :auto}}])

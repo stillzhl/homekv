@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "suite": "v1-smoke",
+  "seed": 42,
+  "dataset_cardinality": 256,
+  "schedule_length": 1024,
+  "key_size": 16,
+  "value_size": 64,
+  "concurrency_connections": 4,
+  "client_threads": 2,
+  "pipeline_depth": 8,
+  "warmup_ms": 100,
+  "measured_ms": 300,
+  "workloads": ["get", "set", "read80_write20"],
+  "distributions": ["uniform"]
+}

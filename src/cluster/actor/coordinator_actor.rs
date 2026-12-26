@@ -29,9 +29,9 @@ use tokio::sync::watch;
 
 use crate::cluster::actor::consensus::{Ballot, CommittedKeyState};
 use crate::cluster::actor::messages::{
-    ActorClusterMetrics, ActorRoutingPolicy, ClusterWireMessage, ClusterWireReply,
-    LeaseRenewReplyWire, PrimaryReadLeaseReplyWire, ReplicaAckWire, ShardFenceReplyWire,
-    SlotAcceptReplyWire,
+    ActorClusterMetrics, ActorRoutingPolicy, BatchLeaseRenewReplyWire, ClusterWireMessage,
+    ClusterWireReply, LeaseRenewReplyWire, PrimaryReadLeaseReplyWire, ReplicaAckWire,
+    ShardFenceReplyWire, SlotAcceptReplyWire,
 };
 use crate::cluster::actor::replication::{
     ReplicationConfig, ShardReplicaSnapshot, WriteConsistency,
@@ -797,6 +797,108 @@ impl Actor for ClusterNodeActor {
                         as_of_ts_ms,
                         reply_to,
                     },
+                });
+            }
+
+            Incoming::Message(ClusterWireMessage::BatchLeaseRenew { entries, reply_to }) => {
+                let self_id = self.cfg.self_info.node_id;
+                let mut fast_replies = Vec::with_capacity(entries.len());
+                let mut slow_entries = Vec::new();
+                for entry in entries {
+                    if entry.shard_id >= LOGICAL_SHARD_COUNT {
+                        fast_replies.push(LeaseRenewReplyWire {
+                            shard_id: entry.shard_id,
+                            from_node_id: self_id,
+                            ok: false,
+                            promised_fence: Ballot::ZERO,
+                            logical_clock_ms: 0,
+                        });
+                    } else if let Some(rep) = self.cfg.read_views[entry.shard_id as usize]
+                        .try_grant_same_fence_lease(
+                            entry.shard_id,
+                            self_id,
+                            entry.epoch,
+                            entry.fence,
+                            entry.as_of_ts_ms,
+                        )
+                    {
+                        fast_replies.push(rep);
+                    } else {
+                        state.touched_shards.insert(entry.shard_id);
+                        slow_entries.push(entry);
+                    }
+                }
+                if slow_entries.is_empty() {
+                    reply_to.reply(BatchLeaseRenewReplyWire {
+                        from_node_id: self_id,
+                        replies: fast_replies,
+                    });
+                    return Ok(Control::Continue(state));
+                }
+                let host = state.host.clone();
+                tokio::spawn(async move {
+                    use std::future::Future;
+                    let ask_timeout = Duration::from_millis(80);
+                    let mut pending: Vec<_> = slow_entries
+                        .into_iter()
+                        .map(|entry| {
+                            let host = host.clone();
+                            Box::pin(async move {
+                                match host
+                                    .ask(ask_timeout, |r| HostEnvelope {
+                                        key: entry.shard_id,
+                                        message: ShardReplicaCommand::HandlePrimaryLeaseRenew {
+                                            epoch: entry.epoch,
+                                            fence: entry.fence,
+                                            as_of_ts_ms: entry.as_of_ts_ms,
+                                            reply_to: r,
+                                        },
+                                    })
+                                    .await
+                                {
+                                    Ok(rep) => rep,
+                                    Err(_) => LeaseRenewReplyWire {
+                                        shard_id: entry.shard_id,
+                                        from_node_id: self_id,
+                                        ok: false,
+                                        promised_fence: Ballot::ZERO,
+                                        logical_clock_ms: 0,
+                                    },
+                                }
+                            })
+                        })
+                        .collect();
+                    let mut replies = fast_replies;
+                    replies.reserve(pending.len());
+                    while !pending.is_empty() {
+                        let done = std::future::poll_fn(|cx| {
+                            let mut idx = 0;
+                            let mut progressed = false;
+                            while idx < pending.len() {
+                                match pending[idx].as_mut().poll(cx) {
+                                    std::task::Poll::Ready(rep) => {
+                                        replies.push(rep);
+                                        let _ = pending.swap_remove(idx);
+                                        progressed = true;
+                                    }
+                                    std::task::Poll::Pending => {
+                                        idx += 1;
+                                    }
+                                }
+                            }
+                            if progressed || pending.is_empty() {
+                                std::task::Poll::Ready(())
+                            } else {
+                                std::task::Poll::Pending
+                            }
+                        })
+                        .await;
+                        let _ = done;
+                    }
+                    reply_to.reply(BatchLeaseRenewReplyWire {
+                        from_node_id: self_id,
+                        replies,
+                    });
                 });
             }
 

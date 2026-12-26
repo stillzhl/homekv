@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tellus::{
@@ -18,14 +18,18 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::cluster::actor::consensus::reconfig_guard_wait_ms;
+use crate::cluster::actor::consensus::{
+    compute_grantor_guard_until, reconfig_guard_wait_ms, Ballot, DEFAULT_CLOCK_DRIFT_GUARD,
+    DEFAULT_LEASE_DURATION,
+};
 use crate::cluster::actor::coordinator_actor::{
     ClusterNodeActor, ClusterNodeActorConfig, NodeShardDirectory, ShardHostSpawner,
     TouchedShardBitmap,
 };
 use crate::cluster::actor::messages::{
     ActorClusterMetrics, ActorClusterMetricsSnapshot, ActorNodeError, ActorRoutingPolicy,
-    ClusterWireMessage, ShardOutcome, REPLY_OK_DATA, REPLY_PEER_ACK, REPLY_SNAPSHOT,
+    ClusterWireMessage, LeaseRenewEntryWire, ShardOutcome, REPLY_OK_DATA, REPLY_PEER_ACK,
+    REPLY_SNAPSHOT,
 };
 use crate::cluster::actor::persistence::{
     ActorPersistenceConfig, ActorWalStatsSnapshot, ActorWalStore, MeteredStore,
@@ -597,6 +601,74 @@ impl RequestHandlerV2 for ActorDataPlaneHandler {
         }
     }
 
+    fn try_handle_v2_get_into(
+        &self,
+        shard_id: u16,
+        key: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Option<Result<bool, Status>> {
+        let res = self.try_handle_v2_get_into_batched(shard_id, key, out)?;
+        if res.is_ok() {
+            self.flush_fast_get_metrics(1);
+        }
+        Some(res)
+    }
+
+    fn try_handle_v2_get_into_batched(
+        &self,
+        shard_id: u16,
+        key: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Option<Result<bool, Status>> {
+        if shard_id >= LOGICAL_SHARD_COUNT || shard_for_key(key).as_u16() != shard_id {
+            return None;
+        }
+        let borrowed = self.directory_rx.borrow();
+        let dir = borrowed.as_ref()?;
+        let ReadConsistency::Linearizable { lease_scope, .. } = dir.replication.read_consistency
+        else {
+            return None;
+        };
+        if !matches!(lease_scope, ReadLeaseScope::AllReplicas) {
+            let primary_id = dir.placement.primary_replica_for(shard_id);
+            let is_primary = primary_id == Some(self.node_id);
+            if !is_primary && !dir.placement.is_replica(shard_id, self.node_id) {
+                return None;
+            }
+            let primary_same_region = primary_id
+                .and_then(|pid| dir.peers.get(&pid))
+                .is_some_and(|p| p.info.location.cloud_region == self.location.cloud_region);
+            if !is_primary && !primary_same_region {
+                return None;
+            }
+        }
+        let found = dir.read_views[shard_id as usize].try_read_bytes_into(
+            dir.placement.epoch(),
+            dir.clock.as_ref(),
+            key,
+            out,
+        )?;
+        Some(Ok(found))
+    }
+
+    fn flush_fast_get_metrics(&self, completed_reads: u64) {
+        if completed_reads == 0 {
+            return;
+        }
+        let borrowed = self.directory_rx.borrow();
+        if let Some(dir) = borrowed.as_ref() {
+            dir.metrics
+                .coordinated_reads_total
+                .fetch_add(completed_reads, Ordering::Relaxed);
+            dir.metrics
+                .local_lease_reads_total
+                .fetch_add(completed_reads, Ordering::Relaxed);
+            dir.metrics
+                .quorum_reads_completed
+                .fetch_add(completed_reads, Ordering::Relaxed);
+        }
+    }
+
     async fn handle_v1(&self, request: Request) -> HandlerResponse {
         <Self as RequestHandler>::handle(self, request).await
     }
@@ -659,6 +731,7 @@ pub struct ActorClusterNode {
     wal_store: Option<ActorWalStore>,
     system: Mutex<Option<ActorSystem<ClusterWireMessage>>>,
     quic: Mutex<Option<TellusQuicCluster>>,
+    lease_heartbeat: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ActorClusterNode {
@@ -811,6 +884,11 @@ impl ActorClusterNode {
             None
         };
 
+        let lease_heartbeat_task = spawn_node_lease_heartbeat(
+            config.node_id,
+            directory_rx.clone(),
+        );
+
         Ok(Self {
             node_id: config.node_id,
             data_endpoint: config.data_endpoint,
@@ -826,6 +904,7 @@ impl ActorClusterNode {
             wal_store,
             system: Mutex::new(Some(system)),
             quic: Mutex::new(quic),
+            lease_heartbeat: Mutex::new(Some(lease_heartbeat_task)),
         })
     }
 
@@ -1417,6 +1496,10 @@ impl ActorClusterNode {
     /// Stop this node cleanly (leaving QUIC cluster first if enabled), causing
     /// all watchers to receive `tellus` `Incoming::Terminated` signals.
     pub async fn shutdown(&self) -> Result<(), ActorNodeError> {
+        if let Some(hb) = self.lease_heartbeat.lock().await.take() {
+            hb.abort();
+            let _ = hb.await;
+        }
         let quic = self.quic.lock().await.take();
         if let Some(quic) = quic {
             quic.leave_and_stop().await;
@@ -1431,6 +1514,156 @@ impl ActorClusterNode {
         }
         Ok(())
     }
+}
+
+/// Coalesced per-`(primary, peer)` Bodega Roster Lease heartbeat.
+///
+/// Every `35ms` (well inside `DEFAULT_LEASE_DURATION = 120ms`), gathers all
+/// already-fenced primary shards on this node and sends ONE `BatchLeaseRenew`
+/// RPC per sibling peer instead of 1,024 independent per-shard RPCs.
+/// Strictly linearizable:
+/// - Advances local `ShardReadFastView::guard_until` to `t_send + L + DELTA`
+///   BEFORE outbound wire send (preserving `t_p_send <= t_a_recv`).
+/// - Applies returned acks through `ShardReplicaCommand::ApplyPrimaryLeaseRenew`,
+///   enforcing exact per-shard `(epoch, fence)` and joint-quorum checks.
+fn spawn_node_lease_heartbeat(
+    self_id: ClusterNodeId,
+    directory_rx: watch::Receiver<Option<Arc<NodeShardDirectory>>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(55));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            if directory_rx.has_changed().is_err() {
+                break;
+            }
+            let Some(dir) = directory_rx.borrow().clone() else {
+                continue;
+            };
+            if !matches!(
+                dir.replication.read_consistency,
+                ReadConsistency::Linearizable { .. }
+            ) {
+                continue;
+            }
+            let rf = dir.replication.replication_factor.max(1);
+            if rf <= 1 || dir.peers.is_empty() {
+                continue;
+            }
+
+            let mut per_peer: BTreeMap<ClusterNodeId, Vec<LeaseRenewEntryWire>> = BTreeMap::new();
+            let mut candidates: BTreeMap<u16, (u64, Ballot)> = BTreeMap::new();
+            for sid in 0..LOGICAL_SHARD_COUNT {
+                if dir.placement.primary_replica_for(sid) != Some(self_id) {
+                    continue;
+                }
+                let Some((epoch, fence, hlc)) =
+                    dir.read_views[sid as usize].primary_renew_candidate()
+                else {
+                    continue;
+                };
+                if dir.placement.epoch() != epoch {
+                    continue;
+                }
+                let entry = LeaseRenewEntryWire {
+                    shard_id: sid,
+                    epoch,
+                    fence,
+                    as_of_ts_ms: hlc,
+                };
+                let mut any_peer = false;
+                for &peer_id in dir.placement.replicas_for(sid) {
+                    if peer_id != self_id && dir.peers.contains_key(&peer_id) {
+                        per_peer.entry(peer_id).or_default().push(entry.clone());
+                        any_peer = true;
+                    }
+                }
+                if any_peer {
+                    candidates.insert(sid, (epoch, fence));
+                }
+            }
+            if per_peer.is_empty() {
+                continue;
+            }
+
+            let t_send = Instant::now();
+            let guard_deadline = compute_grantor_guard_until(
+                t_send,
+                DEFAULT_LEASE_DURATION,
+                DEFAULT_CLOCK_DRIFT_GUARD,
+            );
+            for &sid in candidates.keys() {
+                dir.read_views[sid as usize].advance_guard_until(guard_deadline);
+            }
+
+            let mut join = JoinSet::new();
+            let ask_timeout = Duration::from_millis(80);
+            for (peer_id, entries) in per_peer {
+                let Some(peer) = dir.peers.get(&peer_id) else {
+                    continue;
+                };
+                let peer_ref = peer.node_ref.clone();
+                join.spawn(async move {
+                    peer_ref
+                        .ask(ask_timeout, |reply_to| ClusterWireMessage::BatchLeaseRenew {
+                            entries,
+                            reply_to,
+                        })
+                        .await
+                        .ok()
+                });
+            }
+
+            let mut acks: BTreeMap<u16, BTreeSet<ClusterNodeId>> = BTreeMap::new();
+            for &sid in candidates.keys() {
+                let mut set = BTreeSet::new();
+                set.insert(self_id);
+                acks.insert(sid, set);
+            }
+            while let Some(res) = join.join_next().await {
+                let Ok(Some(batch_reply)) = res else {
+                    continue;
+                };
+                let from = batch_reply.from_node_id;
+                for rep in batch_reply.replies {
+                    if rep.ok {
+                        if let Some(&(epoch, fence)) = candidates.get(&rep.shard_id) {
+                            if rep.promised_fence == fence && epoch > 0 {
+                                if let Some(set) = acks.get_mut(&rep.shard_id) {
+                                    set.insert(from);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let needed_majority = rf / 2 + 1;
+            for (sid, (epoch, fence)) in candidates {
+                if let Some(ok_nodes) = acks.remove(&sid) {
+                    if ok_nodes.len() >= needed_majority
+                        && dir.read_views[sid as usize]
+                            .try_extend_primary_lease_fast(epoch, fence, t_send)
+                    {
+                        continue;
+                    }
+                    if ok_nodes.len() > 1 {
+                        dir.host.tell(HostEnvelope {
+                            key: sid,
+                            message: ShardReplicaCommand::ApplyPrimaryLeaseRenew {
+                                epoch,
+                                fence,
+                                t_send,
+                                ok_nodes,
+                                rf,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+    })
 }
 
 #[async_trait]

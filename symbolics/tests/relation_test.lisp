@@ -871,7 +871,7 @@
          (mem-cor (funcall t-find-row (axv:make-ax-str "memory") (axv:make-ax-str "corruption-and-torn-tail-matrix")))
          (disk-pass (funcall t-find-row (axv:make-ax-str "disk-fsync") (axv:make-ax-str "passivation-guard-and-fixed-metrics"))))
     (is (clj-= (axv:make-ax-int 10) (clj-count t-rows)))
-    (is (clj-= (axv:make-ax-int 23) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:make-ax-int 24) (clj-count hkv-models:*models*)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
     (is (clj-= (axv:make-ax-str "REQ-ACT-004/bodega-0rtt-and-dirty-hold") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "zero-rtt-backup-reads") (axv:make-ax-int 0)))))
     (is (clj-= (axv:make-ax-str "REQ-ACT-004/bodega-0rtt-and-dirty-hold") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "stale-read-observed") axv:+true+))))
@@ -1448,3 +1448,118 @@
                (violated (axv:make-ax-str "gateway_and_admin_ops") (clj-assoc r-aw (axv:kw "pinned-requirements-matched") (axv:make-ax-int 3)))))
     (is (clj-= (axv:make-ax-str "control/gateway-admin-surface-separation")
                (violated (axv:make-ax-str "gateway_and_admin_ops") (clj-assoc r-gw (axv:kw "wal-torn-tail-status-ok") axv:+true+))))))
+
+(deftest v1-release-certification-contracts
+  (let* ((t-spec (hkv-models:model "v1_release_certification"))
+         (r-bd (axv:ax-map-of
+                (axv:kw "surface") (axv:make-ax-str "bench-and-docs")
+                (axv:kw "all-json-non-authoritative") axv:+true+
+                (axv:kw "single-p64-wins-all") axv:+true+
+                (axv:kw "resp3-p1-wins-all") axv:+true+
+                (axv:kw "compact-p1-disclosed-tail-win") axv:+true+
+                (axv:kw "single-telemetry-ok") axv:+true+
+                (axv:kw "actor-mem-scaling-n3-n6-n9-n12") axv:+true+
+                (axv:kw "actor-wal-scaling-n3-n6-n9-n12") axv:+true+
+                (axv:kw "actor-n12-wins-cluster") axv:+true+
+                (axv:kw "cluster-telemetry-ok") axv:+true+
+                (axv:kw "cluster-8020-and-raft-ok") axv:+true+
+                (axv:kw "tier4-reconfig-ms-pos") axv:+true+
+                (axv:kw "tier4-failover-ms-pos") axv:+true+
+                (axv:kw "tier4-lost-keys") (axv:make-ax-int 0)
+                (axv:kw "tier4-split-brain") (axv:make-ax-int 0)
+                (axv:kw "report-digests-verified") axv:+true+
+                (axv:kw "adr-0006-present") axv:+true+
+                (axv:kw "roadmap-six-tracks-verified") axv:+true+
+                (axv:kw "readme-and-changelog-v100") axv:+true+
+                (axv:kw "release-profile-thin-lto") axv:+true+
+                (axv:kw "fast-release-profile-present") axv:+true+
+                (axv:kw "release-workflow-bins") (axv:make-ax-int 5)
+                (axv:kw "cargo-version-100") axv:+false+
+                (axv:kw "lock-version-100") axv:+false+
+                (axv:kw "lock-package-count") (axv:make-ax-int 0)
+                (axv:kw "specs-verified-count") (axv:make-ax-int 0)
+                (axv:kw "live-healthz-v100") axv:+false+
+                (axv:kw "live-single-series") (axv:make-ax-int 0)
+                (axv:kw "live-v1-crud-ok") axv:+false+
+                (axv:kw "live-v2-status") (axv:make-ax-int 0)
+                (axv:kw "hkvv1bench-help-ok") axv:+false+
+                (axv:kw "dp-series-count") (axv:make-ax-int 24)
+                (axv:kw "actor-series-count") (axv:make-ax-int 24)
+                (axv:kw "vopr-base-mutations-len") (axv:make-ax-int 6)
+                (axv:kw "formal-proofs") (axv:make-ax-int 55)
+                (axv:kw "formal-witnesses") (axv:make-ax-int 6)
+                (axv:kw "formal-mutants") (axv:make-ax-int 11)
+                (axv:kw "formal-total") (axv:make-ax-int 72)
+                (axv:kw "protected-modules-present") (axv:make-ax-int 16)
+                (axv:kw "client-rs-present") (axv:make-ax-int 1)
+                (axv:kw "pinned-requirements-matched") (axv:make-ax-int 4)))
+         (r-rb (axv:ax-map-of
+                (axv:kw "surface") (axv:make-ax-str "release-and-boundaries")
+                (axv:kw "all-json-non-authoritative") axv:+false+
+                (axv:kw "single-p64-wins-all") axv:+false+
+                (axv:kw "resp3-p1-wins-all") axv:+false+
+                (axv:kw "compact-p1-disclosed-tail-win") axv:+false+
+                (axv:kw "single-telemetry-ok") axv:+false+
+                (axv:kw "actor-mem-scaling-n3-n6-n9-n12") axv:+false+
+                (axv:kw "actor-wal-scaling-n3-n6-n9-n12") axv:+false+
+                (axv:kw "actor-n12-wins-cluster") axv:+false+
+                (axv:kw "cluster-telemetry-ok") axv:+false+
+                (axv:kw "cluster-8020-and-raft-ok") axv:+false+
+                (axv:kw "tier4-reconfig-ms-pos") axv:+false+
+                (axv:kw "tier4-failover-ms-pos") axv:+false+
+                (axv:kw "tier4-lost-keys") (axv:make-ax-int 0)
+                (axv:kw "tier4-split-brain") (axv:make-ax-int 0)
+                (axv:kw "report-digests-verified") axv:+false+
+                (axv:kw "adr-0006-present") axv:+false+
+                (axv:kw "roadmap-six-tracks-verified") axv:+false+
+                (axv:kw "readme-and-changelog-v100") axv:+false+
+                (axv:kw "release-profile-thin-lto") axv:+false+
+                (axv:kw "fast-release-profile-present") axv:+false+
+                (axv:kw "release-workflow-bins") (axv:make-ax-int 0)
+                (axv:kw "cargo-version-100") axv:+true+
+                (axv:kw "lock-version-100") axv:+true+
+                (axv:kw "lock-package-count") (axv:make-ax-int 330)
+                (axv:kw "specs-verified-count") (axv:make-ax-int 16)
+                (axv:kw "live-healthz-v100") axv:+true+
+                (axv:kw "live-single-series") (axv:make-ax-int 33)
+                (axv:kw "live-v1-crud-ok") axv:+true+
+                (axv:kw "live-v2-status") (axv:make-ax-int 404)
+                (axv:kw "hkvv1bench-help-ok") axv:+true+
+                (axv:kw "dp-series-count") (axv:make-ax-int 24)
+                (axv:kw "actor-series-count") (axv:make-ax-int 24)
+                (axv:kw "vopr-base-mutations-len") (axv:make-ax-int 6)
+                (axv:kw "formal-proofs") (axv:make-ax-int 55)
+                (axv:kw "formal-witnesses") (axv:make-ax-int 6)
+                (axv:kw "formal-mutants") (axv:make-ax-int 11)
+                (axv:kw "formal-total") (axv:make-ax-int 72)
+                (axv:kw "protected-modules-present") (axv:make-ax-int 16)
+                (axv:kw "client-rs-present") (axv:make-ax-int 1)
+                (axv:kw "pinned-requirements-matched") (axv:make-ax-int 4)))
+         (t-rows (axv:ax-vec-of r-bd r-rb)))
+    (is (clj-= (axv:make-ax-int 2) (clj-count t-rows)))
+    (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
+    (is (clj-= (axv:kw "defer") (clj-kw-get (axv:kw "result") (axrel:check t-spec (axv:ax-vec-of r-bd)))))
+    (is (clj-= (axv:make-ax-str "REQ-C4-001-003/benchmark-victories-telemetry-and-honesty")
+               (violated (axv:make-ax-str "v1_release_certification") (clj-assoc r-bd (axv:kw "all-json-non-authoritative") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C4-001-003/benchmark-victories-telemetry-and-honesty")
+               (violated (axv:make-ax-str "v1_release_certification") (clj-assoc r-bd (axv:kw "actor-mem-scaling-n3-n6-n9-n12") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C4-001-003/benchmark-victories-telemetry-and-honesty")
+               (violated (axv:make-ax-str "v1_release_certification") (clj-assoc r-bd (axv:kw "tier4-split-brain") (axv:make-ax-int 1)))))
+    (is (clj-= (axv:make-ax-str "REQ-C4-001-003/benchmark-victories-telemetry-and-honesty")
+               (violated (axv:make-ax-str "v1_release_certification") (clj-assoc r-bd (axv:kw "tier4-lost-keys") (axv:make-ax-int 1)))))
+    (is (clj-= (axv:make-ax-str "REQ-C4-005/docs-digests-and-release-workflow")
+               (violated (axv:make-ax-str "v1_release_certification") (clj-assoc r-bd (axv:kw "report-digests-verified") axv:+false+))))
+    (is (clj-= (axv:make-ax-str "REQ-C4-005/docs-digests-and-release-workflow")
+               (violated (axv:make-ax-str "v1_release_certification") (clj-assoc r-bd (axv:kw "release-workflow-bins") (axv:make-ax-int 4)))))
+    (is (clj-= (axv:make-ax-str "REQ-C4-006/live-v100-api-and-specs-verified")
+               (violated (axv:make-ax-str "v1_release_certification") (clj-assoc r-rb (axv:kw "specs-verified-count") (axv:make-ax-int 15)))))
+    (is (clj-= (axv:make-ax-str "REQ-C4-006/live-v100-api-and-specs-verified")
+               (violated (axv:make-ax-str "v1_release_certification") (clj-assoc r-rb (axv:kw "live-v2-status") (axv:make-ax-int 200)))))
+    (is (clj-= (axv:make-ax-str "REQ-C4-006/live-v100-api-and-specs-verified")
+               (violated (axv:make-ax-str "v1_release_certification") (clj-assoc r-rb (axv:kw "lock-package-count") (axv:make-ax-int 331)))))
+    (is (clj-= (axv:make-ax-str "REQ-C4-007/series-formal-and-boundaries")
+               (violated (axv:make-ax-str "v1_release_certification") (clj-assoc r-rb (axv:kw "dp-series-count") (axv:make-ax-int 23)))))
+    (is (clj-= (axv:make-ax-str "REQ-C4-007/series-formal-and-boundaries")
+               (violated (axv:make-ax-str "v1_release_certification") (clj-assoc r-bd (axv:kw "pinned-requirements-matched") (axv:make-ax-int 3)))))
+    (is (clj-= (axv:make-ax-str "control/v1-release-surface-separation")
+               (violated (axv:make-ax-str "v1_release_certification") (clj-assoc r-bd (axv:kw "live-healthz-v100") axv:+true+))))))

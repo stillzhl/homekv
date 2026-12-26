@@ -223,12 +223,36 @@ impl<R: RouteHintProvider> ShardRequestHandler<R> {
         }
 
         let now_ms = self.clock.now_ms();
-        let response = match self.store.try_execute_fast_at(now_ms, request.token, op) {
+        let response = match self
+            .store
+            .try_execute_fast_at_on_shard(request.shard_id, now_ms, request.token, op)
+        {
             Ok(Ok(response)) => HandlerResponseV2::ok_data(response),
             Ok(Err(error)) => HandlerResponseV2::domain_error(error),
             Err(error) => HandlerResponseV2::empty(status_for_engine_error(&error)),
         };
         Ok(response)
+    }
+
+    fn try_execute_v2_get_into(
+        &self,
+        shard_id: u16,
+        key: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Option<Result<bool, Status>> {
+        if self.route_judge.is_some() {
+            return None;
+        }
+        if shard_for_key(key).as_u16() != shard_id {
+            return Some(Err(Status::WrongShard));
+        }
+        if self.route_hints.disposition(shard_id) == RouteDisposition::AdvisoryNotOwner {
+            return Some(Err(Status::StaleRouteOrNotOwner));
+        }
+        match self.store.get_fast_v2_bytes_into_on_shard(shard_id, key, out)? {
+            Ok(found) => Some(Ok(found)),
+            Err(error) => Some(Err(status_for_engine_error(&error))),
+        }
     }
 }
 
@@ -251,6 +275,15 @@ impl<R: RouteHintProvider> RequestHandlerV2 for ShardRequestHandler<R> {
 
     fn try_handle_v2_fast(&self, request: RequestV2) -> Result<HandlerResponseV2, RequestV2> {
         self.try_execute_v2_fast(request)
+    }
+
+    fn try_handle_v2_get_into(
+        &self,
+        shard_id: u16,
+        key: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Option<Result<bool, Status>> {
+        self.try_execute_v2_get_into(shard_id, key, out)
     }
 }
 
