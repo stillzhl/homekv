@@ -1,0 +1,1706 @@
+{
+  "schema_version": 1,
+  "suite": "v1-cluster-scaling",
+  "authoritative_performance_result": false,
+  "host": {
+    "git_commit": "5d8487de7359e5f931fb21b9877902939956d1be",
+    "rust_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "os_kernel": "Linux 6.18.65 x86_64 GNU/Linux",
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.10GHz",
+    "logical_cpus": 4,
+    "total_memory_bytes": 16787316736,
+    "cargo_profile": "release",
+    "competitor_versions": {
+      "memcached": "memcached 1.6.24",
+      "redis-server": "Redis server v=7.0.15 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=9d5b9ad0902a17d6",
+      "valkey-server": "Server v=7.2.14 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=f00e43c83b3025b1"
+    },
+    "authoritative_performance_result": false,
+    "non_authoritative_reasons": [
+      "cpuinfo reports hypervisor flag (virtualized host)",
+      "systemd-detect-virt=kvm",
+      "cpufreq scaling_governor unavailable",
+      "client and server share loopback host without disjoint CPU pinning"
+    ],
+    "timestamp_unix_s": 1798303275
+  },
+  "results": [
+    {
+      "cell_id": "actor-strong-mem-n3-rf3",
+      "system": "homekv-actor-strong-mem",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 39661 --data_port 42785 --metrics_port 45015 --gossip_port 39629 --actor_node_id 1 --actor_bind 127.0.0.1:36269 --actor_seeds 127.0.0.1:36269,127.0.0.1:44021,127.0.0.1:43575 --actor_min_nodes 3 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency strong --actor_ephemeral_memory",
+      "measured_ops": 221248,
+      "errors": 0,
+      "elapsed_ms": 3002.8766060000003,
+      "ops_per_sec": 73678.68515074109,
+      "latency_us": {
+        "count": 221248,
+        "min_us": 1698.255,
+        "mean_us": 5199.785890945906,
+        "p50_us": 4915.199,
+        "p95_us": 8191.999,
+        "p99_us": 10223.615,
+        "p999_us": 21495.807,
+        "max_us": 36512.092
+      },
+      "memory": {
+        "idle_rss_bytes": 46362624,
+        "post_preload_rss_bytes": 453910528,
+        "peak_rss_bytes": 690253824,
+        "rss_delta_bytes": 407547904,
+        "rss_bytes_per_key": 8150.95808
+      },
+      "cpu": {
+        "cpu_utilization_pct": 108.73,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "linearizable_bodega_lease_0rtt_read_1rtt_write",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 3,
+        "node_count": 3,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 6,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor, 3 AZs, 1024 shards, RF=3, 0-RTT Bodega lease reads, coalesced BatchLeaseRenew"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "strong",
+        "replica_syncs_applied_total": 234578,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 273067,
+        "coordinated_reads_total": 273319,
+        "coordinated_writes_total": 117289,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-strong-mem-n6-rf3",
+      "system": "homekv-actor-strong-mem",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 38761 --data_port 39545 --metrics_port 44223 --gossip_port 39023 --actor_node_id 1 --actor_bind 127.0.0.1:32817 --actor_seeds 127.0.0.1:32817,127.0.0.1:45901,127.0.0.1:45601,127.0.0.1:35845,127.0.0.1:45687,127.0.0.1:41339 --actor_min_nodes 6 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency strong --actor_ephemeral_memory",
+      "measured_ops": 264704,
+      "errors": 0,
+      "elapsed_ms": 3003.0022289999997,
+      "ops_per_sec": 88146.45471913168,
+      "latency_us": {
+        "count": 264704,
+        "min_us": 1459.625,
+        "mean_us": 8691.694452852998,
+        "p50_us": 8060.927,
+        "p95_us": 16515.071,
+        "p99_us": 20185.087,
+        "p999_us": 25690.111,
+        "max_us": 33108.278
+      },
+      "memory": {
+        "idle_rss_bytes": 95199232,
+        "post_preload_rss_bytes": 507211776,
+        "peak_rss_bytes": 782954496,
+        "rss_delta_bytes": 412012544,
+        "rss_bytes_per_key": 8240.25088
+      },
+      "cpu": {
+        "cpu_utilization_pct": 129.62,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "linearizable_bodega_lease_0rtt_read_1rtt_write",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 3,
+        "node_count": 6,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 12,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor, 3 AZs, 1024 shards, RF=3, 0-RTT Bodega lease reads, coalesced BatchLeaseRenew"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "strong",
+        "replica_syncs_applied_total": 256948,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 318458,
+        "coordinated_reads_total": 318710,
+        "coordinated_writes_total": 128474,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-strong-mem-n9-rf3",
+      "system": "homekv-actor-strong-mem",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 37635 --data_port 37517 --metrics_port 45877 --gossip_port 36305 --actor_node_id 1 --actor_bind 127.0.0.1:39709 --actor_seeds 127.0.0.1:39709,127.0.0.1:45345,127.0.0.1:46411,127.0.0.1:35935,127.0.0.1:38039,127.0.0.1:40855,127.0.0.1:45227,127.0.0.1:40551,127.0.0.1:39919 --actor_min_nodes 9 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency strong --actor_ephemeral_memory",
+      "measured_ops": 241664,
+      "errors": 0,
+      "elapsed_ms": 3000.5787339999997,
+      "ops_per_sec": 80539.12975575998,
+      "latency_us": {
+        "count": 241664,
+        "min_us": 2147.935,
+        "mean_us": 14267.96848940678,
+        "p50_us": 12713.983,
+        "p95_us": 27262.975,
+        "p99_us": 36700.159,
+        "p999_us": 49807.359,
+        "max_us": 57711.741
+      },
+      "memory": {
+        "idle_rss_bytes": 146599936,
+        "post_preload_rss_bytes": 563232768,
+        "peak_rss_bytes": 817770496,
+        "rss_delta_bytes": 416632832,
+        "rss_bytes_per_key": 8332.65664
+      },
+      "cpu": {
+        "cpu_utilization_pct": 136.64,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "linearizable_bodega_lease_0rtt_read_1rtt_write",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 3,
+        "node_count": 9,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 18,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor, 3 AZs, 1024 shards, RF=3, 0-RTT Bodega lease reads, coalesced BatchLeaseRenew"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "strong",
+        "replica_syncs_applied_total": 244774,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 293632,
+        "coordinated_reads_total": 293885,
+        "coordinated_writes_total": 122387,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-strong-mem-n12-rf3",
+      "system": "homekv-actor-strong-mem",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 46171 --data_port 36931 --metrics_port 38545 --gossip_port 39095 --actor_node_id 1 --actor_bind 127.0.0.1:44725 --actor_seeds 127.0.0.1:44725,127.0.0.1:35579,127.0.0.1:35335,127.0.0.1:35251,127.0.0.1:34453,127.0.0.1:33979,127.0.0.1:39725,127.0.0.1:42677,127.0.0.1:36727,127.0.0.1:40667,127.0.0.1:46771,127.0.0.1:40039 --actor_min_nodes 12 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency strong --actor_ephemeral_memory",
+      "measured_ops": 254717,
+      "errors": 3,
+      "elapsed_ms": 3001.206865,
+      "ops_per_sec": 84871.52384279249,
+      "latency_us": {
+        "count": 254717,
+        "min_us": 3078.668,
+        "mean_us": 18080.204621525063,
+        "p50_us": 17301.503,
+        "p95_us": 30146.559,
+        "p99_us": 40370.175,
+        "p999_us": 54525.951,
+        "max_us": 57579.525
+      },
+      "memory": {
+        "idle_rss_bytes": 202571776,
+        "post_preload_rss_bytes": 623280128,
+        "peak_rss_bytes": 892981248,
+        "rss_delta_bytes": 420708352,
+        "rss_bytes_per_key": 8414.16704
+      },
+      "cpu": {
+        "cpu_utilization_pct": 141.36,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "linearizable_bodega_lease_0rtt_read_1rtt_write",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 3,
+        "node_count": 12,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 24,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor, 3 AZs, 1024 shards, RF=3, 0-RTT Bodega lease reads, coalesced BatchLeaseRenew"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "strong",
+        "replica_syncs_applied_total": 253208,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 310469,
+        "coordinated_reads_total": 310724,
+        "coordinated_writes_total": 126604,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-mem-n3-rf3",
+      "system": "homekv-actor-eventual-mem",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 44493 --data_port 42285 --metrics_port 42827 --gossip_port 43087 --actor_node_id 1 --actor_bind 127.0.0.1:35385 --actor_seeds 127.0.0.1:35385,127.0.0.1:41635,127.0.0.1:39587 --actor_min_nodes 3 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --actor_ephemeral_memory",
+      "measured_ops": 9131520,
+      "errors": 0,
+      "elapsed_ms": 3001.031123,
+      "ops_per_sec": 3042794.168316261,
+      "latency_us": {
+        "count": 9131520,
+        "min_us": 15.651,
+        "mean_us": 121.4720391365293,
+        "p50_us": 95.231,
+        "p95_us": 274.431,
+        "p99_us": 516.095,
+        "p999_us": 1114.111,
+        "max_us": 5091.819
+      },
+      "memory": {
+        "idle_rss_bytes": 48164864,
+        "post_preload_rss_bytes": 85585920,
+        "peak_rss_bytes": 86384640,
+        "rss_delta_bytes": 37421056,
+        "rss_bytes_per_key": 748.42112
+      },
+      "cpu": {
+        "cpu_utilization_pct": 76.72,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 3,
+        "node_count": 3,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 6,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=3, Compact v2, ephemeral_memory"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 3726418,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 10821432,
+        "coordinated_writes_total": 2719640,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-mem-n6-rf3",
+      "system": "homekv-actor-eventual-mem",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 44481 --data_port 43781 --metrics_port 43207 --gossip_port 34027 --actor_node_id 1 --actor_bind 127.0.0.1:34521 --actor_seeds 127.0.0.1:34521,127.0.0.1:35673,127.0.0.1:45625,127.0.0.1:35927,127.0.0.1:42857,127.0.0.1:34005 --actor_min_nodes 6 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --actor_ephemeral_memory",
+      "measured_ops": 10856256,
+      "errors": 0,
+      "elapsed_ms": 3001.02272,
+      "ops_per_sec": 3617518.7637366503,
+      "latency_us": {
+        "count": 10856256,
+        "min_us": 18.991,
+        "mean_us": 207.87381299777752,
+        "p50_us": 133.119,
+        "p95_us": 614.399,
+        "p99_us": 1048.575,
+        "p999_us": 2228.223,
+        "max_us": 5535.697
+      },
+      "memory": {
+        "idle_rss_bytes": 99692544,
+        "post_preload_rss_bytes": 137846784,
+        "peak_rss_bytes": 140881920,
+        "rss_delta_bytes": 38154240,
+        "rss_bytes_per_key": 763.0848
+      },
+      "cpu": {
+        "cpu_utilization_pct": 96.3,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 3,
+        "node_count": 6,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 12,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=3, Compact v2, ephemeral_memory"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 5557441,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 12667169,
+        "coordinated_writes_total": 3174959,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-mem-n9-rf3",
+      "system": "homekv-actor-eventual-mem",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 43409 --data_port 37353 --metrics_port 35893 --gossip_port 42945 --actor_node_id 1 --actor_bind 127.0.0.1:46033 --actor_seeds 127.0.0.1:46033,127.0.0.1:44777,127.0.0.1:46391,127.0.0.1:35685,127.0.0.1:37671,127.0.0.1:42953,127.0.0.1:42665,127.0.0.1:35719,127.0.0.1:34895 --actor_min_nodes 9 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --actor_ephemeral_memory",
+      "measured_ops": 10713408,
+      "errors": 0,
+      "elapsed_ms": 3000.1004500000004,
+      "ops_per_sec": 3571016.430466519,
+      "latency_us": {
+        "count": 10713408,
+        "min_us": 16.819,
+        "mean_us": 317.95772601659525,
+        "p50_us": 210.943,
+        "p95_us": 901.119,
+        "p99_us": 1490.943,
+        "p999_us": 2850.815,
+        "max_us": 6603.657
+      },
+      "memory": {
+        "idle_rss_bytes": 154652672,
+        "post_preload_rss_bytes": 194383872,
+        "peak_rss_bytes": 198914048,
+        "rss_delta_bytes": 39731200,
+        "rss_bytes_per_key": 794.624
+      },
+      "cpu": {
+        "cpu_utilization_pct": 107.83,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 3,
+        "node_count": 9,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 18,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=3, Compact v2, ephemeral_memory"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 5414876,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 12556247,
+        "coordinated_writes_total": 3145145,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-mem-n12-rf3",
+      "system": "homekv-actor-eventual-mem",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 45593 --data_port 45249 --metrics_port 41955 --gossip_port 45735 --actor_node_id 1 --actor_bind 127.0.0.1:40349 --actor_seeds 127.0.0.1:40349,127.0.0.1:37721,127.0.0.1:44751,127.0.0.1:46309,127.0.0.1:46499,127.0.0.1:34671,127.0.0.1:46025,127.0.0.1:38873,127.0.0.1:34931,127.0.0.1:46237,127.0.0.1:39379,127.0.0.1:43219 --actor_min_nodes 12 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --actor_ephemeral_memory",
+      "measured_ops": 9504960,
+      "errors": 0,
+      "elapsed_ms": 3001.50329,
+      "ops_per_sec": 3166733.160569016,
+      "latency_us": {
+        "count": 9504960,
+        "min_us": 19.678,
+        "mean_us": 479.8579756590243,
+        "p50_us": 364.543,
+        "p95_us": 1261.567,
+        "p99_us": 2064.383,
+        "p999_us": 4259.839,
+        "max_us": 19405.213
+      },
+      "memory": {
+        "idle_rss_bytes": 213598208,
+        "post_preload_rss_bytes": 255750144,
+        "peak_rss_bytes": 260988928,
+        "rss_delta_bytes": 42151936,
+        "rss_bytes_per_key": 843.03872
+      },
+      "cpu": {
+        "cpu_utilization_pct": 115.19,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 3,
+        "node_count": 12,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 24,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=3, Compact v2, ephemeral_memory"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 4748086,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 11485419,
+        "coordinated_writes_total": 2882341,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-mem-rf2-n3-rf2",
+      "system": "homekv-actor-eventual-mem-rf2",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 43547 --data_port 37583 --metrics_port 34437 --gossip_port 33445 --actor_node_id 1 --actor_bind 127.0.0.1:40051 --actor_seeds 127.0.0.1:40051,127.0.0.1:35247,127.0.0.1:44393 --actor_min_nodes 3 --actor_rf 2 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --actor_ephemeral_memory",
+      "measured_ops": 9638208,
+      "errors": 0,
+      "elapsed_ms": 3001.09497,
+      "ops_per_sec": 3211563.8113245047,
+      "latency_us": {
+        "count": 9638208,
+        "min_us": 12.93,
+        "mean_us": 114.98148078646986,
+        "p50_us": 92.159,
+        "p95_us": 247.807,
+        "p99_us": 483.327,
+        "p999_us": 1589.247,
+        "max_us": 5229.159
+      },
+      "memory": {
+        "idle_rss_bytes": 48943104,
+        "post_preload_rss_bytes": 74227712,
+        "peak_rss_bytes": 74878976,
+        "rss_delta_bytes": 25284608,
+        "rss_bytes_per_key": 505.69216
+      },
+      "cpu": {
+        "cpu_utilization_pct": 74.89,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 2,
+        "node_count": 3,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 6,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=2, Compact v2, ephemeral_memory"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 2258811,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 11670368,
+        "coordinated_writes_total": 2929136,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-mem-rf2-n6-rf2",
+      "system": "homekv-actor-eventual-mem-rf2",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 39517 --data_port 41123 --metrics_port 34101 --gossip_port 35869 --actor_node_id 1 --actor_bind 127.0.0.1:41383 --actor_seeds 127.0.0.1:41383,127.0.0.1:42677,127.0.0.1:40839,127.0.0.1:43607,127.0.0.1:45297,127.0.0.1:35911 --actor_min_nodes 6 --actor_rf 2 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --actor_ephemeral_memory",
+      "measured_ops": 12263936,
+      "errors": 0,
+      "elapsed_ms": 3000.631807,
+      "ops_per_sec": 4087117.910098191,
+      "latency_us": {
+        "count": 12263936,
+        "min_us": 13.5,
+        "mean_us": 183.8085,
+        "p50_us": 118.783,
+        "p95_us": 524.287,
+        "p99_us": 933.887,
+        "p999_us": 2228.223,
+        "max_us": 7366.176
+      },
+      "memory": {
+        "idle_rss_bytes": 99885056,
+        "post_preload_rss_bytes": 126263296,
+        "peak_rss_bytes": 128790528,
+        "rss_delta_bytes": 26378240,
+        "rss_bytes_per_key": 527.5648
+      },
+      "cpu": {
+        "cpu_utilization_pct": 95.48,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 2,
+        "node_count": 6,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 12,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=2, Compact v2, ephemeral_memory"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 3173342,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 14550454,
+        "coordinated_writes_total": 3639706,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-mem-rf2-n9-rf2",
+      "system": "homekv-actor-eventual-mem-rf2",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 42457 --data_port 38553 --metrics_port 45319 --gossip_port 36083 --actor_node_id 1 --actor_bind 127.0.0.1:44473 --actor_seeds 127.0.0.1:44473,127.0.0.1:39575,127.0.0.1:46095,127.0.0.1:34857,127.0.0.1:40419,127.0.0.1:35635,127.0.0.1:38255,127.0.0.1:41279,127.0.0.1:38807 --actor_min_nodes 9 --actor_rf 2 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --actor_ephemeral_memory",
+      "measured_ops": 12118592,
+      "errors": 0,
+      "elapsed_ms": 3000.887714,
+      "ops_per_sec": 4038335.704286202,
+      "latency_us": {
+        "count": 12118592,
+        "min_us": 18.284,
+        "mean_us": 280.6238900466325,
+        "p50_us": 184.319,
+        "p95_us": 802.815,
+        "p99_us": 1490.943,
+        "p999_us": 3604.479,
+        "max_us": 13843.597
+      },
+      "memory": {
+        "idle_rss_bytes": 154824704,
+        "post_preload_rss_bytes": 182657024,
+        "peak_rss_bytes": 186146816,
+        "rss_delta_bytes": 27832320,
+        "rss_bytes_per_key": 556.6464
+      },
+      "cpu": {
+        "cpu_utilization_pct": 104.39,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 2,
+        "node_count": 9,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 18,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=2, Compact v2, ephemeral_memory"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 3201764,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 14224598,
+        "coordinated_writes_total": 3556730,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-mem-rf2-n12-rf2",
+      "system": "homekv-actor-eventual-mem-rf2",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 35263 --data_port 43399 --metrics_port 41989 --gossip_port 38183 --actor_node_id 1 --actor_bind 127.0.0.1:41957 --actor_seeds 127.0.0.1:41957,127.0.0.1:37885,127.0.0.1:35081,127.0.0.1:39421,127.0.0.1:39807,127.0.0.1:37093,127.0.0.1:38091,127.0.0.1:42729,127.0.0.1:42933,127.0.0.1:43299,127.0.0.1:36791,127.0.0.1:38759 --actor_min_nodes 12 --actor_rf 2 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --actor_ephemeral_memory",
+      "measured_ops": 11126080,
+      "errors": 0,
+      "elapsed_ms": 3001.106413,
+      "ops_per_sec": 3707326.055419015,
+      "latency_us": {
+        "count": 11126080,
+        "min_us": 18.439,
+        "mean_us": 409.4529579970664,
+        "p50_us": 294.911,
+        "p95_us": 1130.495,
+        "p99_us": 1884.159,
+        "p999_us": 3440.639,
+        "max_us": 6526.569
+      },
+      "memory": {
+        "idle_rss_bytes": 212586496,
+        "post_preload_rss_bytes": 242151424,
+        "peak_rss_bytes": 246476800,
+        "rss_delta_bytes": 29564928,
+        "rss_bytes_per_key": 591.29856
+      },
+      "cpu": {
+        "cpu_utilization_pct": 111.13,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 2,
+        "node_count": 12,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 24,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=2, Compact v2, ephemeral_memory"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 2834530,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 13075747,
+        "coordinated_writes_total": 3273965,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-mem-resp3-n3-rf3",
+      "system": "homekv-actor-eventual-mem-resp3",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 36509 --data_port 37529 --metrics_port 33465 --gossip_port 44401 --actor_node_id 1 --actor_bind 127.0.0.1:33305 --actor_seeds 127.0.0.1:33305,127.0.0.1:43149,127.0.0.1:32959 --actor_min_nodes 3 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --resp_port 36149 --resp_mode cluster --actor_ephemeral_memory",
+      "measured_ops": 8951168,
+      "errors": 0,
+      "elapsed_ms": 3000.7263900000003,
+      "ops_per_sec": 2983000.392781562,
+      "latency_us": {
+        "count": 8951168,
+        "min_us": 16.562,
+        "mean_us": 124.01643141096224,
+        "p50_us": 97.279,
+        "p95_us": 286.719,
+        "p99_us": 540.671,
+        "p999_us": 1097.727,
+        "max_us": 2743.736
+      },
+      "memory": {
+        "idle_rss_bytes": 48840704,
+        "post_preload_rss_bytes": 85860352,
+        "peak_rss_bytes": 87289856,
+        "rss_delta_bytes": 37019648,
+        "rss_bytes_per_key": 740.39296
+      },
+      "cpu": {
+        "cpu_utilization_pct": 78.06,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 3,
+        "node_count": 3,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 6,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "resp3_cluster",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=3, RESP3 Cluster (--resp_mode cluster), ephemeral_memory"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 3876544,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 10434997,
+        "coordinated_writes_total": 2624603,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-mem-resp3-n6-rf3",
+      "system": "homekv-actor-eventual-mem-resp3",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 34917 --data_port 43421 --metrics_port 38781 --gossip_port 33895 --actor_node_id 1 --actor_bind 127.0.0.1:34363 --actor_seeds 127.0.0.1:34363,127.0.0.1:36387,127.0.0.1:44861,127.0.0.1:36067,127.0.0.1:43209,127.0.0.1:44045 --actor_min_nodes 6 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --resp_port 42239 --resp_mode cluster --actor_ephemeral_memory",
+      "measured_ops": 10562176,
+      "errors": 0,
+      "elapsed_ms": 3000.842436,
+      "ops_per_sec": 3519736.9489612216,
+      "latency_us": {
+        "count": 10562176,
+        "min_us": 16.771,
+        "mean_us": 213.46319843789763,
+        "p50_us": 135.167,
+        "p95_us": 630.783,
+        "p99_us": 1081.343,
+        "p999_us": 2097.151,
+        "max_us": 4811.965
+      },
+      "memory": {
+        "idle_rss_bytes": 101089280,
+        "post_preload_rss_bytes": 139202560,
+        "peak_rss_bytes": 143675392,
+        "rss_delta_bytes": 38113280,
+        "rss_bytes_per_key": 762.2656
+      },
+      "cpu": {
+        "cpu_utilization_pct": 98.72,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 3,
+        "node_count": 6,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 12,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "resp3_cluster",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=3, RESP3 Cluster (--resp_mode cluster), ephemeral_memory"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 5053830,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 12184015,
+        "coordinated_writes_total": 3055873,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-mem-resp3-n9-rf3",
+      "system": "homekv-actor-eventual-mem-resp3",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 40057 --data_port 34707 --metrics_port 36067 --gossip_port 44933 --actor_node_id 1 --actor_bind 127.0.0.1:40703 --actor_seeds 127.0.0.1:40703,127.0.0.1:36891,127.0.0.1:35389,127.0.0.1:43631,127.0.0.1:37673,127.0.0.1:41351,127.0.0.1:38003,127.0.0.1:37163,127.0.0.1:41617 --actor_min_nodes 9 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --resp_port 33341 --resp_mode cluster --actor_ephemeral_memory",
+      "measured_ops": 10076672,
+      "errors": 0,
+      "elapsed_ms": 3001.22276,
+      "ops_per_sec": 3357522.1853908636,
+      "latency_us": {
+        "count": 10076672,
+        "min_us": 19.924,
+        "mean_us": 338.27812118286676,
+        "p50_us": 217.087,
+        "p95_us": 1007.615,
+        "p99_us": 1753.087,
+        "p999_us": 3276.799,
+        "max_us": 11649.597
+      },
+      "memory": {
+        "idle_rss_bytes": 155602944,
+        "post_preload_rss_bytes": 195555328,
+        "peak_rss_bytes": 203083776,
+        "rss_delta_bytes": 39952384,
+        "rss_bytes_per_key": 799.04768
+      },
+      "cpu": {
+        "cpu_utilization_pct": 107.29,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 3,
+        "node_count": 9,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 18,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "resp3_cluster",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=3, RESP3 Cluster (--resp_mode cluster), ephemeral_memory"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 5304020,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 11846507,
+        "coordinated_writes_total": 2970661,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-mem-resp3-n12-rf3",
+      "system": "homekv-actor-eventual-mem-resp3",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 39763 --data_port 34861 --metrics_port 33825 --gossip_port 41727 --actor_node_id 1 --actor_bind 127.0.0.1:43057 --actor_seeds 127.0.0.1:43057,127.0.0.1:42531,127.0.0.1:45227,127.0.0.1:36969,127.0.0.1:37745,127.0.0.1:36013,127.0.0.1:36261,127.0.0.1:36687,127.0.0.1:40861,127.0.0.1:39435,127.0.0.1:45403,127.0.0.1:40241 --actor_min_nodes 12 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --resp_port 44283 --resp_mode cluster --actor_ephemeral_memory",
+      "measured_ops": 9910976,
+      "errors": 0,
+      "elapsed_ms": 3000.565729,
+      "ops_per_sec": 3303035.7922880882,
+      "latency_us": {
+        "count": 9910976,
+        "min_us": 17.474,
+        "mean_us": 460.279555085594,
+        "p50_us": 364.543,
+        "p95_us": 1179.647,
+        "p99_us": 1900.543,
+        "p999_us": 3276.799,
+        "max_us": 9798.349
+      },
+      "memory": {
+        "idle_rss_bytes": 214556672,
+        "post_preload_rss_bytes": 256684032,
+        "peak_rss_bytes": 264458240,
+        "rss_delta_bytes": 42127360,
+        "rss_bytes_per_key": 842.5472
+      },
+      "cpu": {
+        "cpu_utilization_pct": 115.06,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 3,
+        "node_count": 12,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 24,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "resp3_cluster",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=3, RESP3 Cluster (--resp_mode cluster), ephemeral_memory"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 5001664,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 11902470,
+        "coordinated_writes_total": 2985098,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-mem-rf2-resp3-n3-rf2",
+      "system": "homekv-actor-eventual-mem-rf2-resp3",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 41975 --data_port 35461 --metrics_port 42635 --gossip_port 34751 --actor_node_id 1 --actor_bind 127.0.0.1:37087 --actor_seeds 127.0.0.1:37087,127.0.0.1:33285,127.0.0.1:32849 --actor_min_nodes 3 --actor_rf 2 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --resp_port 44685 --resp_mode cluster --actor_ephemeral_memory",
+      "measured_ops": 9712640,
+      "errors": 0,
+      "elapsed_ms": 3000.9928769999997,
+      "ops_per_sec": 3236475.5259630694,
+      "latency_us": {
+        "count": 9712640,
+        "min_us": 16.538,
+        "mean_us": 114.12333711122827,
+        "p50_us": 92.159,
+        "p95_us": 251.903,
+        "p99_us": 511.999,
+        "p999_us": 1032.191,
+        "max_us": 3311.58
+      },
+      "memory": {
+        "idle_rss_bytes": 49041408,
+        "post_preload_rss_bytes": 74289152,
+        "peak_rss_bytes": 75509760,
+        "rss_delta_bytes": 25247744,
+        "rss_bytes_per_key": 504.95488
+      },
+      "cpu": {
+        "cpu_utilization_pct": 72.64,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 2,
+        "node_count": 3,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 6,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "resp3_cluster",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=2, RESP3 Cluster (--resp_mode cluster), ephemeral_memory"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 2084794,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 11672834,
+        "coordinated_writes_total": 2929806,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-mem-rf2-resp3-n6-rf2",
+      "system": "homekv-actor-eventual-mem-rf2-resp3",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 43833 --data_port 46375 --metrics_port 36479 --gossip_port 38897 --actor_node_id 1 --actor_bind 127.0.0.1:39247 --actor_seeds 127.0.0.1:39247,127.0.0.1:38959,127.0.0.1:44267,127.0.0.1:35611,127.0.0.1:41521,127.0.0.1:46023 --actor_min_nodes 6 --actor_rf 2 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --resp_port 44265 --resp_mode cluster --actor_ephemeral_memory",
+      "measured_ops": 12153088,
+      "errors": 0,
+      "elapsed_ms": 3000.5282420000003,
+      "ops_per_sec": 4050316.1509652603,
+      "latency_us": {
+        "count": 12153088,
+        "min_us": 16.471,
+        "mean_us": 185.43068452594107,
+        "p50_us": 124.927,
+        "p95_us": 532.479,
+        "p99_us": 917.503,
+        "p999_us": 2129.919,
+        "max_us": 8046.167
+      },
+      "memory": {
+        "idle_rss_bytes": 100483072,
+        "post_preload_rss_bytes": 126943232,
+        "peak_rss_bytes": 130531328,
+        "rss_delta_bytes": 26460160,
+        "rss_bytes_per_key": 529.2032
+      },
+      "cpu": {
+        "cpu_utilization_pct": 95.07,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 2,
+        "node_count": 6,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 12,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "resp3_cluster",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=2, RESP3 Cluster (--resp_mode cluster), ephemeral_memory"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 3365492,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 14942645,
+        "coordinated_writes_total": 3733787,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-mem-rf2-resp3-n9-rf2",
+      "system": "homekv-actor-eventual-mem-rf2-resp3",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 34709 --data_port 39163 --metrics_port 35063 --gossip_port 33635 --actor_node_id 1 --actor_bind 127.0.0.1:36437 --actor_seeds 127.0.0.1:36437,127.0.0.1:36435,127.0.0.1:39283,127.0.0.1:34489,127.0.0.1:34475,127.0.0.1:46873,127.0.0.1:44889,127.0.0.1:37951,127.0.0.1:41323 --actor_min_nodes 9 --actor_rf 2 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --resp_port 41413 --resp_mode cluster --actor_ephemeral_memory",
+      "measured_ops": 12209792,
+      "errors": 0,
+      "elapsed_ms": 3000.834198,
+      "ops_per_sec": 4068799.2719283183,
+      "latency_us": {
+        "count": 12209792,
+        "min_us": 19.253,
+        "mean_us": 278.5900435951734,
+        "p50_us": 182.271,
+        "p95_us": 786.431,
+        "p99_us": 1343.487,
+        "p999_us": 3112.959,
+        "max_us": 13998.08
+      },
+      "memory": {
+        "idle_rss_bytes": 155414528,
+        "post_preload_rss_bytes": 183508992,
+        "peak_rss_bytes": 188968960,
+        "rss_delta_bytes": 28094464,
+        "rss_bytes_per_key": 561.88928
+      },
+      "cpu": {
+        "cpu_utilization_pct": 106.39,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 2,
+        "node_count": 9,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 18,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "resp3_cluster",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=2, RESP3 Cluster (--resp_mode cluster), ephemeral_memory"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 3242428,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 14442768,
+        "coordinated_writes_total": 3610176,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-mem-rf2-resp3-n12-rf2",
+      "system": "homekv-actor-eventual-mem-rf2-resp3",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 41155 --data_port 43905 --metrics_port 37947 --gossip_port 41609 --actor_node_id 1 --actor_bind 127.0.0.1:43531 --actor_seeds 127.0.0.1:43531,127.0.0.1:35755,127.0.0.1:39227,127.0.0.1:33115,127.0.0.1:45281,127.0.0.1:45333,127.0.0.1:41999,127.0.0.1:41311,127.0.0.1:35241,127.0.0.1:38937,127.0.0.1:40065,127.0.0.1:44095 --actor_min_nodes 12 --actor_rf 2 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --resp_port 41353 --resp_mode cluster --actor_ephemeral_memory",
+      "measured_ops": 11879552,
+      "errors": 0,
+      "elapsed_ms": 3000.379232,
+      "ops_per_sec": 3959350.1625730493,
+      "latency_us": {
+        "count": 11879552,
+        "min_us": 17.721,
+        "mean_us": 383.64080548761433,
+        "p50_us": 270.335,
+        "p95_us": 1064.959,
+        "p99_us": 1785.855,
+        "p999_us": 3768.319,
+        "max_us": 9317.046
+      },
+      "memory": {
+        "idle_rss_bytes": 215719936,
+        "post_preload_rss_bytes": 245030912,
+        "peak_rss_bytes": 251912192,
+        "rss_delta_bytes": 29310976,
+        "rss_bytes_per_key": 586.21952
+      },
+      "cpu": {
+        "cpu_utilization_pct": 111.4,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 2,
+        "node_count": 12,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 24,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "resp3_cluster",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=2, RESP3 Cluster (--resp_mode cluster), ephemeral_memory"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 2948138,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 13917150,
+        "coordinated_writes_total": 3482546,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-wal-n3-rf3",
+      "system": "homekv-actor-eventual-wal",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 37501 --data_port 44355 --metrics_port 45185 --gossip_port 41523 --actor_node_id 1 --actor_bind 127.0.0.1:44299 --actor_seeds 127.0.0.1:44299,127.0.0.1:39843,127.0.0.1:42933 --actor_min_nodes 3 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --actor_data_dir /tmp/hkv-actor-wal-1245495-1798303445812355282/node-1 --actor_no_fsync",
+      "measured_ops": 45568,
+      "errors": 0,
+      "elapsed_ms": 3001.804623,
+      "ops_per_sec": 15180.201819550599,
+      "latency_us": {
+        "count": 45568,
+        "min_us": 8565.675,
+        "mean_us": 25140.229139044943,
+        "p50_us": 22544.383,
+        "p95_us": 40894.463,
+        "p99_us": 46661.631,
+        "p999_us": 60060.441,
+        "max_us": 60060.441
+      },
+      "memory": {
+        "idle_rss_bytes": 46075904,
+        "post_preload_rss_bytes": 215572480,
+        "peak_rss_bytes": 221585408,
+        "rss_delta_bytes": 169496576,
+        "rss_bytes_per_key": 3389.93152
+      },
+      "cpu": {
+        "cpu_utilization_pct": 67.38,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "wal_no_fsync",
+        "replication_factor": 3,
+        "node_count": 3,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 6,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=3, Compact v2, wal_no_fsync"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 127420,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 55794,
+        "coordinated_writes_total": 63710,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-wal-n6-rf3",
+      "system": "homekv-actor-eventual-wal",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 41647 --data_port 35711 --metrics_port 41661 --gossip_port 45035 --actor_node_id 1 --actor_bind 127.0.0.1:42395 --actor_seeds 127.0.0.1:42395,127.0.0.1:41607,127.0.0.1:34933,127.0.0.1:35395,127.0.0.1:40727,127.0.0.1:36055 --actor_min_nodes 6 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --actor_data_dir /tmp/hkv-actor-wal-1245495-1798303466927910078/node-1 --actor_no_fsync",
+      "measured_ops": 46144,
+      "errors": 0,
+      "elapsed_ms": 3000.7008800000003,
+      "ops_per_sec": 15377.74068303669,
+      "latency_us": {
+        "count": 46144,
+        "min_us": 23498.224,
+        "mean_us": 50218.05207905687,
+        "p50_us": 49807.359,
+        "p95_us": 75497.471,
+        "p99_us": 92274.687,
+        "p999_us": 106814.245,
+        "max_us": 106814.245
+      },
+      "memory": {
+        "idle_rss_bytes": 95174656,
+        "post_preload_rss_bytes": 268644352,
+        "peak_rss_bytes": 277401600,
+        "rss_delta_bytes": 173469696,
+        "rss_bytes_per_key": 3469.39392
+      },
+      "cpu": {
+        "cpu_utilization_pct": 75.23,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "wal_no_fsync",
+        "replication_factor": 3,
+        "node_count": 6,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 12,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=3, Compact v2, wal_no_fsync"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 127770,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 57091,
+        "coordinated_writes_total": 63885,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-wal-n9-rf3",
+      "system": "homekv-actor-eventual-wal",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 37751 --data_port 40299 --metrics_port 44307 --gossip_port 39427 --actor_node_id 1 --actor_bind 127.0.0.1:36689 --actor_seeds 127.0.0.1:36689,127.0.0.1:39419,127.0.0.1:34989,127.0.0.1:35577,127.0.0.1:44891,127.0.0.1:35623,127.0.0.1:44429,127.0.0.1:38703,127.0.0.1:35141 --actor_min_nodes 9 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --actor_data_dir /tmp/hkv-actor-wal-1245495-1798303489605658537/node-1 --actor_no_fsync",
+      "measured_ops": 44800,
+      "errors": 0,
+      "elapsed_ms": 3001.810147,
+      "ops_per_sec": 14924.328257325995,
+      "latency_us": {
+        "count": 44800,
+        "min_us": 32993.91,
+        "mean_us": 77021.52496142857,
+        "p50_us": 82837.503,
+        "p95_us": 121634.815,
+        "p99_us": 138412.031,
+        "p999_us": 167879.76,
+        "max_us": 167879.76
+      },
+      "memory": {
+        "idle_rss_bytes": 146477056,
+        "post_preload_rss_bytes": 325316608,
+        "peak_rss_bytes": 337829888,
+        "rss_delta_bytes": 178839552,
+        "rss_bytes_per_key": 3576.79104
+      },
+      "cpu": {
+        "cpu_utilization_pct": 83.78,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "wal_no_fsync",
+        "replication_factor": 3,
+        "node_count": 9,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 18,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=3, Compact v2, wal_no_fsync"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 127512,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 56004,
+        "coordinated_writes_total": 63756,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "actor-eventual-wal-n12-rf3",
+      "system": "homekv-actor-eventual-wal",
+      "command_line": "TOKIO_WORKER_THREADS=1 /tmp/hkv-target-c5-impl/release/homekv --cluster_mode actor --host 127.0.0.1 --port 38247 --data_port 38431 --metrics_port 39823 --gossip_port 34719 --actor_node_id 1 --actor_bind 127.0.0.1:41831 --actor_seeds 127.0.0.1:41831,127.0.0.1:37809,127.0.0.1:38119,127.0.0.1:35895,127.0.0.1:35607,127.0.0.1:37445,127.0.0.1:33011,127.0.0.1:38799,127.0.0.1:35297,127.0.0.1:42477,127.0.0.1:35817,127.0.0.1:41101 --actor_min_nodes 12 --actor_rf 3 --actor_region local --actor_zone az-a --actor_insecure_dev_tls --actor_cluster_id homekv-v1bench01 --actor_snapshot_interval 4096 --consistency eventual --actor_data_dir /tmp/hkv-actor-wal-1245495-1798303514262803778/node-1 --actor_no_fsync",
+      "measured_ops": 45376,
+      "errors": 0,
+      "elapsed_ms": 3001.4466679999996,
+      "ops_per_sec": 15118.0430702892,
+      "latency_us": {
+        "count": 45376,
+        "min_us": 45721.385,
+        "mean_us": 101188.22886036671,
+        "p50_us": 106954.751,
+        "p95_us": 165675.007,
+        "p99_us": 178257.919,
+        "p999_us": 229480.893,
+        "max_us": 229480.893
+      },
+      "memory": {
+        "idle_rss_bytes": 201502720,
+        "post_preload_rss_bytes": 388030464,
+        "peak_rss_bytes": 407326720,
+        "rss_delta_bytes": 186527744,
+        "rss_bytes_per_key": 3730.55488
+      },
+      "cpu": {
+        "cpu_utilization_pct": 88.79,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "eventual_one_local_one_async_batch",
+        "durability_mode": "wal_no_fsync",
+        "replication_factor": 3,
+        "node_count": 12,
+        "az_count": 3,
+        "shard_count": 1024,
+        "pipeline_depth": 64,
+        "connections": 24,
+        "thread_count": 1,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "compact_v2",
+        "latency_granularity": "per_batch",
+        "notes": "Symmetric leaderless cluster-actor (--consistency eventual: One/LocalOne + AsyncReplicationBatcher 256/2ms), 3 AZs, 1024 shards, RF=3, Compact v2, wal_no_fsync"
+      },
+      "split_brain_count": 0,
+      "actor_verification": {
+        "admin_consistency": "eventual",
+        "replica_syncs_applied_total": 128040,
+        "replica_stale_syncs_ignored_total": 0,
+        "local_lease_reads_total": 0,
+        "coordinated_reads_total": 57082,
+        "coordinated_writes_total": 64022,
+        "convergence_checked_keys": 128,
+        "convergence_mismatches": 0
+      }
+    },
+    {
+      "cell_id": "redis-cluster-n6",
+      "system": "redis-cluster",
+      "command_line": "redis-server --bind 127.0.0.1 --port 35455 --protected-mode no --daemonize no --save  --appendonly no --cluster-enabled yes --cluster-config-file /tmp/redis-cluster-n6-1245495-1798303539868052845/n-0/nodes.conf --cluster-node-timeout 5000 --dir /tmp/redis-cluster-n6-1245495-1798303539868052845/n-0",
+      "measured_ops": 7341888,
+      "errors": 0,
+      "elapsed_ms": 3000.948159,
+      "ops_per_sec": 2446522.769139245,
+      "latency_us": {
+        "count": 7341888,
+        "min_us": 45.329,
+        "mean_us": 152.15716090901958,
+        "p50_us": 125.951,
+        "p95_us": 282.623,
+        "p99_us": 438.271,
+        "p999_us": 1687.551,
+        "max_us": 7329.417
+      },
+      "memory": {
+        "idle_rss_bytes": 59019264,
+        "post_preload_rss_bytes": 72675328,
+        "peak_rss_bytes": 87683072,
+        "rss_delta_bytes": 13656064,
+        "rss_bytes_per_key": 273.12128
+      },
+      "cpu": {
+        "cpu_utilization_pct": 92.97,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "async_primary_replica_eventual_failover",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 2,
+        "node_count": 6,
+        "az_count": 1,
+        "shard_count": 16384,
+        "pipeline_depth": 64,
+        "connections": 6,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "resp3_cluster",
+        "latency_granularity": "per_batch",
+        "notes": "6 nodes = 3 primaries + 3 async replicas; --save \"\" --appendonly no; eventual consistency on failover"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "redis-cluster-n12",
+      "system": "redis-cluster",
+      "command_line": "redis-server --bind 127.0.0.1 --port 35337 --protected-mode no --daemonize no --save  --appendonly no --cluster-enabled yes --cluster-config-file /tmp/redis-cluster-n12-1245495-1798303547182875335/n-0/nodes.conf --cluster-node-timeout 5000 --dir /tmp/redis-cluster-n12-1245495-1798303547182875335/n-0",
+      "measured_ops": 8071104,
+      "errors": 0,
+      "elapsed_ms": 3000.871311,
+      "ops_per_sec": 2689586.844465654,
+      "latency_us": {
+        "count": 8071104,
+        "min_us": 43.594,
+        "mean_us": 280.4653450135198,
+        "p50_us": 241.663,
+        "p95_us": 573.439,
+        "p99_us": 974.847,
+        "p999_us": 3080.191,
+        "max_us": 10650.79
+      },
+      "memory": {
+        "idle_rss_bytes": 118038528,
+        "post_preload_rss_bytes": 134070272,
+        "peak_rss_bytes": 155762688,
+        "rss_delta_bytes": 16031744,
+        "rss_bytes_per_key": 320.63488
+      },
+      "cpu": {
+        "cpu_utilization_pct": 101.55,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "async_primary_replica_eventual_failover",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 2,
+        "node_count": 12,
+        "az_count": 1,
+        "shard_count": 16384,
+        "pipeline_depth": 64,
+        "connections": 12,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "resp3_cluster",
+        "latency_granularity": "per_batch",
+        "notes": "12 nodes = 6 primaries + 6 async replicas; --save \"\" --appendonly no; eventual consistency on failover"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "valkey-cluster-n6",
+      "system": "valkey-cluster",
+      "command_line": "valkey-server --bind 127.0.0.1 --port 46613 --protected-mode no --daemonize no --save  --appendonly no --cluster-enabled yes --cluster-config-file /tmp/valkey-cluster-n6-1245495-1798303556592609534/n-0/nodes.conf --cluster-node-timeout 5000 --dir /tmp/valkey-cluster-n6-1245495-1798303556592609534/n-0",
+      "measured_ops": 7421440,
+      "errors": 0,
+      "elapsed_ms": 3000.973119,
+      "ops_per_sec": 2473011.1552858595,
+      "latency_us": {
+        "count": 7421440,
+        "min_us": 42.515,
+        "mean_us": 150.5598312349086,
+        "p50_us": 124.927,
+        "p95_us": 282.623,
+        "p99_us": 438.271,
+        "p999_us": 1310.719,
+        "max_us": 7674.597
+      },
+      "memory": {
+        "idle_rss_bytes": 59547648,
+        "post_preload_rss_bytes": 73076736,
+        "peak_rss_bytes": 88584192,
+        "rss_delta_bytes": 13529088,
+        "rss_bytes_per_key": 270.58176
+      },
+      "cpu": {
+        "cpu_utilization_pct": 94.39,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "async_primary_replica_eventual_failover",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 2,
+        "node_count": 6,
+        "az_count": 1,
+        "shard_count": 16384,
+        "pipeline_depth": 64,
+        "connections": 6,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "resp3_cluster",
+        "latency_granularity": "per_batch",
+        "notes": "6 nodes = 3 primaries + 3 async replicas; --save \"\" --appendonly no; eventual consistency on failover"
+      },
+      "split_brain_count": 0
+    },
+    {
+      "cell_id": "valkey-cluster-n12",
+      "system": "valkey-cluster",
+      "command_line": "valkey-server --bind 127.0.0.1 --port 38837 --protected-mode no --daemonize no --save  --appendonly no --cluster-enabled yes --cluster-config-file /tmp/valkey-cluster-n12-1245495-1798303565997585793/n-0/nodes.conf --cluster-node-timeout 5000 --dir /tmp/valkey-cluster-n12-1245495-1798303565997585793/n-0",
+      "measured_ops": 7765568,
+      "errors": 0,
+      "elapsed_ms": 3001.037336,
+      "ops_per_sec": 2587627.9201346133,
+      "latency_us": {
+        "count": 7765568,
+        "min_us": 49.075,
+        "mean_us": 291.68329719706276,
+        "p50_us": 237.567,
+        "p95_us": 614.399,
+        "p99_us": 1179.647,
+        "p999_us": 3702.783,
+        "max_us": 10565.472
+      },
+      "memory": {
+        "idle_rss_bytes": 118374400,
+        "post_preload_rss_bytes": 135110656,
+        "peak_rss_bytes": 157143040,
+        "rss_delta_bytes": 16736256,
+        "rss_bytes_per_key": 334.72512
+      },
+      "cpu": {
+        "cpu_utilization_pct": 103.05,
+        "cycles_per_op": null,
+        "cycles_unavailable_reason": "perf hardware PMU counters unavailable on shared virtualized VM"
+      },
+      "semantics": {
+        "consistency_mode": "async_primary_replica_eventual_failover",
+        "durability_mode": "ephemeral_memory",
+        "replication_factor": 2,
+        "node_count": 12,
+        "az_count": 1,
+        "shard_count": 16384,
+        "pipeline_depth": 64,
+        "connections": 12,
+        "thread_count": 4,
+        "dataset_cardinality": 50000,
+        "key_size": 16,
+        "value_size": 64,
+        "workload": "read80_write20",
+        "distribution": "uniform",
+        "protocol": "resp3_cluster",
+        "latency_granularity": "per_batch",
+        "notes": "12 nodes = 6 primaries + 6 async replicas; --save \"\" --appendonly no; eventual consistency on failover"
+      },
+      "split_brain_count": 0
+    }
+  ],
+  "headline_cells": [
+    "actor-mem-n12-rf3",
+    "actor-wal-n12-rf3"
+  ],
+  "scaling_cells": [
+    "actor-mem",
+    "actor-wal",
+    "raft-tcp"
+  ]
+}

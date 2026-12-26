@@ -40,10 +40,11 @@ use crate::cluster::actor::consensus::{
     LinearizableKeyState, ShardReconfigState, SlotId, DEFAULT_CLOCK_DRIFT_GUARD,
     DEFAULT_LEASE_DURATION,
 };
+use crate::cluster::actor::coordinator_actor::AsyncReplicationBatcher;
 use crate::cluster::actor::messages::{
-    ActorClusterMetrics, ClusterWireMessage, ClusterWireReply, LeaseRenewReplyWire,
-    PrimaryReadLeaseReplyWire, ReplicaAckWire, ReplicaEntryReadWire, ShardFenceReplyWire,
-    SlotAcceptReplyWire,
+    ActorClusterMetrics, BatchedReplicaEntryWire, ClusterWireMessage, ClusterWireReply,
+    LeaseRenewReplyWire, PrimaryReadLeaseReplyWire, ReplicaAckWire, ReplicaEntryReadWire,
+    ShardFenceReplyWire, SlotAcceptReplyWire,
 };
 use crate::cluster::actor::persistence::{
     shard_persistence_id, ShardDurableSnapshot, ShardWalEvent,
@@ -205,6 +206,7 @@ pub struct ShardReadFastView {
     mirrored_promised_round: AtomicU64,
     mirrored_promised_node: AtomicU64,
     mirrored_in_reconfig: AtomicBool,
+    local_one_enabled: AtomicBool,
     data: RwLock<Option<ShardData>>,
 }
 
@@ -236,8 +238,21 @@ impl ShardReadFastView {
             mirrored_promised_round: AtomicU64::new(0),
             mirrored_promised_node: AtomicU64::new(0),
             mirrored_in_reconfig: AtomicBool::new(true),
+            local_one_enabled: AtomicBool::new(false),
             data: RwLock::new(None),
         }
+    }
+
+    /// Enable zero-hop `ReadConsistency::LocalOne` mirroring on this fast-view
+    /// (used in Disk WAL mode where `eligible` remains `false` because no Bodega
+    /// linearizable lease is held).
+    pub fn enable_local_one_mirror(&self) {
+        self.local_one_enabled.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_local_one_enabled(&self) -> bool {
+        self.local_one_enabled.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -435,6 +450,39 @@ impl ShardReadFastView {
         self.eligible.load(Ordering::Acquire) && self.has_snapshot.load(Ordering::Acquire)
     }
 
+    fn publish_data_snapshot(
+        &self,
+        state: &ShardDurableState,
+        force_full: bool,
+        updated_key: Option<&[u8]>,
+    ) {
+        let mut guard = self.data.write().unwrap_or_else(|e| e.into_inner());
+        self.seq.fetch_add(1, Ordering::Release);
+        let prev_rev = self.synced_data_rev.load(Ordering::Acquire);
+        let need_full = force_full
+            || guard.is_none()
+            || (updated_key.is_none() && prev_rev != state.data_rev)
+            || (updated_key.is_some()
+                && prev_rev != state.data_rev
+                && prev_rev.saturating_add(1) != state.data_rev);
+        if need_full {
+            *guard = Some(state.data.clone());
+        } else if let Some(key) = updated_key {
+            if prev_rev != state.data_rev {
+                if let Some(ref mut d) = *guard {
+                    let rec = state.data.entries.get(key).cloned();
+                    d.sync_entry_record(state.data.logical_clock_ms, key.to_vec(), rec);
+                }
+            }
+        }
+        if let Some(ref mut d) = *guard {
+            d.logical_clock_ms = d.logical_clock_ms.max(state.data.logical_clock_ms);
+        }
+        self.synced_data_rev.store(state.data_rev, Ordering::Release);
+        self.has_snapshot.store(true, Ordering::Release);
+        self.seq.fetch_add(1, Ordering::Release);
+    }
+
     pub(crate) fn publish_from_actor(
         &self,
         epoch: u64,
@@ -452,6 +500,9 @@ impl ShardReadFastView {
             self.valid_until_ms.store(0, Ordering::Release);
             self.dirty_count.store(dirty_count, Ordering::Release);
             self.epoch.store(epoch, Ordering::Release);
+            if self.local_one_enabled.load(Ordering::Acquire) {
+                self.publish_data_snapshot(state, force_full, updated_key);
+            }
             return;
         }
         let Some(deadline) = valid_until else {
@@ -459,6 +510,9 @@ impl ShardReadFastView {
             self.valid_until_ms.store(0, Ordering::Release);
             self.dirty_count.store(dirty_count, Ordering::Release);
             self.epoch.store(epoch, Ordering::Release);
+            if self.local_one_enabled.load(Ordering::Acquire) {
+                self.publish_data_snapshot(state, force_full, updated_key);
+            }
             return;
         };
         let deadline_ms = self.instant_to_floor_ms(deadline);
@@ -467,6 +521,9 @@ impl ShardReadFastView {
             self.valid_until_ms.store(0, Ordering::Release);
             self.dirty_count.store(dirty_count, Ordering::Release);
             self.epoch.store(epoch, Ordering::Release);
+            if self.local_one_enabled.load(Ordering::Acquire) {
+                self.publish_data_snapshot(state, force_full, updated_key);
+            }
             return;
         }
 
@@ -576,6 +633,37 @@ impl ShardReadFastView {
         Some(outcome)
     }
 
+    /// Execute a `ReadConsistency::LocalOne` read directly from the mirrored
+    /// snapshot without checking Bodega lease deadlines (seqlock & TTL enforced).
+    pub fn try_read_local_one(
+        &self,
+        clock: &dyn Clock,
+        op: &DataCommand,
+    ) -> Option<Result<DataResponse, DataError>> {
+        if !op.is_read_only() || !self.has_snapshot.load(Ordering::Acquire) {
+            return None;
+        }
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            return None;
+        }
+        let guard = self.data.try_read().ok()?;
+        let data = guard.as_ref()?;
+        if self.seq.load(Ordering::Acquire) != s1 || !self.has_snapshot.load(Ordering::Acquire) {
+            return None;
+        }
+        let ts_ms = clock
+            .now_ms()
+            .max(data.logical_clock_ms)
+            .max(self.hlc_floor_ms.load(Ordering::Acquire));
+        let outcome = data.read_at(ts_ms, op);
+        drop(guard);
+        if self.seq.load(Ordering::Acquire) != s1 || !self.has_snapshot.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(outcome)
+    }
+
     /// Zero-allocation linearizable Bytes GET directly into `out` (appending).
     /// Returns `Some(true)` if live bytes appended, `Some(false)` if missing/expired,
     /// or `None` to fall back cleanly (lease invalid, dirty, WrongType, or contention).
@@ -641,6 +729,64 @@ impl ShardReadFastView {
             || self.inflight_persist_ops.load(Ordering::Acquire) != 0
             || self.monotonic_now_ms() >= self.valid_until_ms.load(Ordering::Acquire)
         {
+            out.truncate(start_len);
+            return None;
+        }
+        Some(found)
+    }
+
+    /// Zero-allocation `ReadConsistency::LocalOne` Bytes GET directly into `out`,
+    /// omitting Bodega lease validity deadlines while preserving seqlock safety
+    /// and TTL expiry checks.
+    #[inline]
+    pub fn try_read_local_one_bytes_into(
+        &self,
+        clock: &dyn Clock,
+        key: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Option<bool> {
+        if !self.has_snapshot.load(Ordering::Acquire) {
+            return None;
+        }
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            return None;
+        }
+        let guard = self.data.try_read().ok()?;
+        let data = guard.as_ref()?;
+        let start_len = out.len();
+        let found = match data.entries.get(key) {
+            None => false,
+            Some(record) => {
+                if record.expires_at_ms.is_some() {
+                    let ts_ms = clock
+                        .now_ms()
+                        .max(data.logical_clock_ms)
+                        .max(self.hlc_floor_ms.load(Ordering::Acquire));
+                    if record.is_expired(ts_ms) {
+                        false
+                    } else {
+                        match &record.value {
+                            crate::data_model::DataValue::Bytes(bytes) => {
+                                out.extend_from_slice(bytes);
+                                true
+                            }
+                            _ => return None,
+                        }
+                    }
+                } else {
+                    match &record.value {
+                        crate::data_model::DataValue::Bytes(bytes) => {
+                            out.extend_from_slice(bytes);
+                            true
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        };
+        drop(guard);
+        if self.seq.load(Ordering::Acquire) != s1 || !self.has_snapshot.load(Ordering::Acquire) {
             out.truncate(start_len);
             return None;
         }
@@ -1854,6 +2000,7 @@ pub struct ShardReplicaActor {
     snapshot_every_n_events: Option<NonZeroU64>,
     metrics: Arc<ActorClusterMetrics>,
     fast_view: Arc<ShardReadFastView>,
+    replication_batcher: Option<Arc<AsyncReplicationBatcher>>,
     runtime: Arc<Mutex<ShardEphemeralRuntime>>,
 }
 
@@ -1894,8 +2041,17 @@ impl ShardReplicaActor {
             snapshot_every_n_events,
             metrics,
             fast_view,
+            replication_batcher: None,
             runtime: Arc::new(Mutex::new(ShardEphemeralRuntime::new(0, None))),
         }
+    }
+
+    pub fn with_replication_batcher(
+        mut self,
+        batcher: Option<Arc<AsyncReplicationBatcher>>,
+    ) -> Self {
+        self.replication_batcher = batcher;
+        self
     }
 
     fn arm_next_deadline_timer(
@@ -3740,6 +3896,12 @@ impl EventSourced for ShardReplicaActor {
                     let needed_siblings = required_total.saturating_sub(1);
                     if needed_siblings == 0 {
                         let outcome = state.data.read_at(ts_ms, &op);
+                        if self.fast_view.is_local_one_enabled() {
+                            rt.sync_fast_view(&self.fast_view, state, false, None);
+                        }
+                        self.metrics
+                            .quorum_reads_completed
+                            .fetch_add(1, Ordering::Relaxed);
                         reply_to.reply(ClusterWireReply::from_data_result(&outcome));
                         return Ok(self.maybe_finish_with_passivation(
                             context,
@@ -3917,12 +4079,17 @@ impl EventSourced for ShardReplicaActor {
                     let fast_view = self.fast_view.clone();
                     let metrics = self.metrics.clone();
                     let runtime = self.runtime.clone();
+                    let batcher = self.replication_batcher.clone();
                     let shard_id = self.shard_id;
-                    let sib_refs: Vec<ActorRef<ClusterWireMessage>> = if mutated {
-                        siblings.into_iter().map(|s| s.node_ref).collect()
-                    } else {
-                        Vec::new()
-                    };
+                    let sib_targets: Vec<(ClusterNodeId, ActorRef<ClusterWireMessage>)> =
+                        if mutated {
+                            siblings
+                                .into_iter()
+                                .map(|s| (s.node_id, s.node_ref))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                     Effect::persist(event).then(move |new_state: &ShardDurableState| {
                         {
                             let rt = runtime.lock().expect("shard runtime lock poisoned");
@@ -3930,15 +4097,30 @@ impl EventSourced for ShardReplicaActor {
                         }
                         persist_guard.release();
                         if let Some(rec_bytes) = record_bincode {
-                            for sib_ref in sib_refs {
-                                sib_ref.tell(ClusterWireMessage::ReplicateEntry {
-                                    shard_id,
-                                    epoch: eff_epoch,
-                                    stamp,
-                                    key: key.clone(),
-                                    record_bincode: rec_bytes.clone(),
-                                    ack_to: None,
-                                });
+                            if let Some(batcher) = batcher {
+                                if !sib_targets.is_empty() {
+                                    batcher.enqueue_multi(
+                                        &sib_targets,
+                                        BatchedReplicaEntryWire {
+                                            shard_id,
+                                            epoch: eff_epoch,
+                                            stamp,
+                                            key,
+                                            record_bincode: rec_bytes,
+                                        },
+                                    );
+                                }
+                            } else {
+                                for (_, sib_ref) in sib_targets {
+                                    sib_ref.tell(ClusterWireMessage::ReplicateEntry {
+                                        shard_id,
+                                        epoch: eff_epoch,
+                                        stamp,
+                                        key: key.clone(),
+                                        record_bincode: rec_bytes.clone(),
+                                        ack_to: None,
+                                    });
+                                }
                             }
                             metrics
                                 .quorum_writes_completed

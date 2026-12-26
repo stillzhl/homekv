@@ -109,6 +109,7 @@ impl TellusQuicCluster {
         self_info: ActorMemberInfo,
         node_ref: ActorRef<ClusterWireMessage>,
         placement_rx: watch::Receiver<Arc<ShardPlacementTable>>,
+        fast_repl_addr: Option<SocketAddr>,
     ) -> Result<Self, ActorNodeError> {
         let transport = match cfg.tls_mode {
             ActorQuicTlsMode::MutualTls(ref quic_cfg) => QuicTransport::from_config(quic_cfg)
@@ -167,6 +168,7 @@ impl TellusQuicCluster {
             receptionist::subscribe(&key).map_err(|e| ActorNodeError::Remoting(e.to_string()))?;
 
         let self_actor_id = node_ref.actor_id();
+        let fast_repl_addr_str = fast_repl_addr.map(|a| a.to_string());
         let discovery_task = tokio::spawn(async move {
             let mut announced: BTreeSet<ActorId> = BTreeSet::new();
             loop {
@@ -187,6 +189,12 @@ impl TellusQuicCluster {
                             node_ref: node_ref.clone(),
                             reply_to: None,
                         });
+                        if let Some(ref addr_str) = fast_repl_addr_str {
+                            peer_ref.tell(ClusterWireMessage::SetFastReplEndpoint {
+                                node_id: self_info.node_id,
+                                addr: addr_str.clone(),
+                            });
+                        }
                     }
                 }
                 sub.changed().await;

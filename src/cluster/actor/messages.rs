@@ -355,6 +355,20 @@ pub struct PrimaryReadLeaseReplyWire {
 
 impl Schema for PrimaryReadLeaseReplyWire {}
 
+/// Single LWW entry (or delete tombstone when `record_bincode` encodes `None`)
+/// carried inside [`ClusterWireMessage::BatchReplicateEntries`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchedReplicaEntryWire {
+    pub shard_id: u16,
+    pub epoch: u64,
+    pub stamp: ReplicaStamp,
+    pub key: Vec<u8>,
+    /// `bincode`-serialized `Option<EntryRecord>` (`None` = tombstone).
+    pub record_bincode: Vec<u8>,
+}
+
+impl Schema for BatchedReplicaEntryWire {}
+
 /// Remotable wire protocol for [`ClusterNodeActor`](super::coordinator_actor::ClusterNodeActor).
 ///
 /// Every variant carries a stable `tellus` [`Manifest`] so local and remote
@@ -396,6 +410,25 @@ pub enum ClusterWireMessage {
         /// `bincode`-serialized `Option<EntryRecord>`.
         record_bincode: Vec<u8>,
         ack_to: Option<ReplyTo<ReplicaAckWire>>,
+    },
+    /// Coalesced per-peer batch of fire-and-forget LWW entries (or tombstones)
+    /// emitted by [`AsyncReplicationBatcher`](super::coordinator_actor::AsyncReplicationBatcher)
+    /// in `WriteConsistency::One` mode.
+    BatchReplicateEntries {
+        entries: Vec<BatchedReplicaEntryWire>,
+    },
+    /// Flat binary batch of plain `DataValue::Bytes` (`expires_at_ms = None`)
+    /// `WriteConsistency::One` deltas, avoiding per-entry `bincode` and nested
+    /// `Vec<u8>` allocations across `postcard` remoting.
+    BatchReplicateRaw {
+        payload: Vec<u8>,
+    },
+    /// Advertises a peer's plaintext loopback TCP endpoint for `BatchReplicateRaw`
+    /// delivery when running `--actor_insecure_dev_tls` in eventual memory mode.
+    /// Never emitted or accepted when `ActorQuicTlsMode::MutualTls` is active.
+    SetFastReplEndpoint {
+        node_id: ClusterNodeId,
+        addr: String,
     },
     /// Read a key's current `(Option<ReplicaStamp>, Option<EntryRecord>)` from
     /// a sibling replica during `LocalQuorum` or `Quorum` read coordination.

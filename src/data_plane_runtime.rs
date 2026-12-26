@@ -281,6 +281,19 @@ pub trait RequestHandlerV2: Send + Sync + 'static {
 
     /// Flushes deferred counters accumulated by [`Self::try_handle_v2_get_into_batched`].
     fn flush_fast_get_metrics(&self, _completed_reads: u64) {}
+
+    /// Optional zero-allocation synchronous unconditional `SET` fast path
+    /// (`condition=Always`, `ttl=Clear`, `return_prev=false`, `token=None`).
+    /// Returns `Some(Ok(version))` when handled, or `None` to fall back to
+    /// [`Self::try_handle_v2_fast`] / [`Self::handle_v2`].
+    fn try_handle_v2_set_fast(
+        &self,
+        _shard_id: u16,
+        _key: &[u8],
+        _value: &[u8],
+    ) -> Option<Result<u64, Status>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -1543,6 +1556,62 @@ fn try_parse_v2_plain_get<'a>(
 }
 
 #[inline]
+fn try_parse_v2_plain_set<'a>(
+    frame: &'a [u8],
+    payload_len: usize,
+    codec_limits: CodecLimitsV2,
+) -> Option<(u64, u16, &'a [u8], &'a [u8])> {
+    if payload_len < 26 || frame.len() < 37 {
+        return None;
+    }
+    // flags=0, token=None(0), payload=Data(1), op=Set(0x04), cond=Always(0), ttl=Clear(1), return_prev=false(0)
+    if frame[22] != 0
+        || frame[23] != 0
+        || frame[24] != 1
+        || frame[25] != 0x04
+        || frame[26] != 0
+        || frame[27] != 1
+        || frame[28] != 0
+    {
+        return None;
+    }
+    let klen = u32::from_be_bytes([frame[29], frame[30], frame[31], frame[32]]) as usize;
+    if klen == 0 || klen > codec_limits.base.max_key {
+        return None;
+    }
+    let vlen_pos = 33usize.checked_add(klen)?;
+    let val_start = vlen_pos.checked_add(4)?;
+    if frame.len() < val_start {
+        return None;
+    }
+    let vlen = u32::from_be_bytes([
+        frame[vlen_pos],
+        frame[vlen_pos + 1],
+        frame[vlen_pos + 2],
+        frame[vlen_pos + 3],
+    ]) as usize;
+    if vlen > codec_limits.base.max_value {
+        return None;
+    }
+    if 25usize.checked_add(klen)?.checked_add(vlen)? != payload_len {
+        return None;
+    }
+    let request_id = u64::from_be_bytes([
+        frame[12], frame[13], frame[14], frame[15], frame[16], frame[17], frame[18], frame[19],
+    ]);
+    let shard_id = u16::from_be_bytes([frame[20], frame[21]]);
+    if request_id == 0 || shard_id >= 1024 {
+        return None;
+    }
+    Some((
+        request_id,
+        shard_id,
+        &frame[33..33 + klen],
+        &frame[val_start..val_start + vlen],
+    ))
+}
+
+#[inline]
 fn encode_v2_response_into(
     response: &ResponseV2,
     codec_limits: CodecLimitsV2,
@@ -1917,6 +1986,99 @@ where
                 }
             }
 
+            // Zero-alloc inline fast path for plain unconditional VERSION_V2 SET frames.
+            if let Some((request_id, shard_id, key, value)) =
+                try_parse_v2_plain_set(frame_slice, payload_len, codec_limits)
+            {
+                let solo_fast =
+                    async_inflight.is_empty() && batch_fast_ids.is_empty() && read_pos == read_end;
+                if !solo_fast && !active_ids.insert(request_id) {
+                    metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
+                    metrics
+                        .duplicate_inflight_rejections
+                        .fetch_add(1, Ordering::Relaxed);
+                    let duplicate = ResponseV2 {
+                        request_id,
+                        status: Status::DuplicateInflightRequestId,
+                        payload: ResponsePayloadV2::Empty,
+                    };
+                    batch_metrics.v2_frames_accepted += 1;
+                    encode_v2_response_into(&duplicate, codec_limits, &mut write_buf);
+                    if write_buf.len() >= PIPELINE_IO_BUF_BYTES {
+                        batch_metrics.flush(&metrics);
+                        flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics)
+                            .await;
+                    }
+                    continue;
+                }
+                if let Some(set_res) = handler.try_handle_v2_set_fast(shard_id, key, value) {
+                    if !solo_fast || (single_batch_counter & 15) == 0 {
+                        let _ = batch_started.get_or_insert_with(Instant::now);
+                    }
+                    if solo_fast {
+                        single_batch_counter = single_batch_counter.wrapping_add(1);
+                    }
+                    batch_metrics.v2_frames_accepted += 1;
+                    batch_metrics.requests_accepted += 1;
+                    let inflight_now = if solo_fast { 1 } else { active_ids.len() };
+                    if inflight_now > batch_metrics.batch_peak_in_flight {
+                        batch_metrics.batch_peak_in_flight = inflight_now;
+                    }
+                    if !solo_fast {
+                        batch_fast_ids.push(request_id);
+                    }
+                    batch_fast_completed += 1;
+                    batch_metrics.v2_data_completed += 1;
+                    match set_res {
+                        Ok(version) => {
+                            write_v2_prefix_and_header(
+                                &mut write_buf,
+                                24,
+                                request_id,
+                                Status::Ok,
+                                1,
+                            );
+                            let mut tail = [0u8; 11];
+                            tail[0] = 0x04; // DataResponse::Mutation
+                            tail[1] = 0x01; // applied = true
+                            tail[2..10].copy_from_slice(&version.to_be_bytes());
+                            tail[10] = 0x00; // prev_value = None
+                            write_buf.extend_from_slice(&tail);
+                        }
+                        Err(status) => {
+                            write_v2_prefix_and_header(
+                                &mut write_buf,
+                                13,
+                                request_id,
+                                status,
+                                0,
+                            );
+                            batch_metrics.record_status(status);
+                        }
+                    }
+                    if write_buf.len() >= PIPELINE_IO_BUF_BYTES {
+                        if let Some(t0) = batch_started.take() {
+                            if batch_fast_completed > 0 {
+                                batch_metrics.handler_latency_ns_total +=
+                                    t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                                batch_fast_completed = 0;
+                            }
+                        }
+                        if batch_fast_get_reads > 0 {
+                            handler.flush_fast_get_metrics(batch_fast_get_reads);
+                            batch_fast_get_reads = 0;
+                        }
+                        batch_metrics.flush(&metrics);
+                        flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics)
+                            .await;
+                    }
+                    continue;
+                }
+                if !solo_fast {
+                    active_ids.remove(request_id);
+                }
+            }
+
             let request = match decode_request_v2(frame_slice, codec_limits) {
                 Ok(request) => {
                     batch_metrics.v2_frames_accepted += 1;
@@ -2004,6 +2166,10 @@ where
                                     t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                                 batch_fast_completed = 0;
                             }
+                        }
+                        if batch_fast_get_reads > 0 {
+                            handler.flush_fast_get_metrics(batch_fast_get_reads);
+                            batch_fast_get_reads = 0;
                         }
                         batch_metrics.flush(&metrics);
                         flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics)

@@ -12,7 +12,7 @@ relation its own Axiom obligation. Production builds have no Lisp runtime depend
 (`replication.axl`, `admission.axl`, and `actor_leases.axl`) through Axiom's
 `axsmt`/`axadz3` engine and pinned Z3 `4.13.3`, proves equivalence of the
 extracted Rust snapshot rejection guards to the admission specification,
-executes the twenty-four Rust models, and requires Axiom to allow the tested tree.
+executes the twenty-five Rust models, and requires Axiom to allow the tested tree.
 See the linked guide for assumptions, counterexamples and the separate GitHub
 ruleset.
 
@@ -46,7 +46,7 @@ digests, dependency and evidence evaluation, process supervisor, patch
 admission, finite relation checker (`axrel`), SMT compiler (`axsmt`), and
 bounded Z3 adapter (`axadz3`).
 
-`check` runs all twenty-four models on a commit. It prints the path to a fresh
+`check` runs all twenty-five models on a commit. It prints the path to a fresh
 evidence directory, then the decision. Exit 0 means complete and allowed,
 2 means a counterexample, and 3 means insufficient coverage. Invalid data,
 setup failures and failed commands also return nonzero. Inspect
@@ -110,8 +110,9 @@ necessary conditions. The source requirements remain in
 | [Transport security, mTLS, and auth contracts](models/transport_security.axl) | 2 surfaces (`data-grpc-http`, `raft-peer-mtls`) | Exercise TLS 1.3/1.2 enforcement, TLS 1.0/1.1 & plaintext rejection, mTLS `require` acceptance & missing/untrusted cert rejection, bounded handshake timeout, `TCP_NODELAY`, `64 KiB` staging buffers, zero-downtime `reload_from_files()` rotation & corrupt-reload preservation, `"HSAU"` v1 auth & bad-token fail-closed (no mTLS fallback), replayable `"HK"` 4-byte prefix, `subtle::ConstantTimeEq` token table, zero secret leaks, exhaustive 53-command RBAC + zero-crypto hot-path `AuthorizedDataPlaneHandler`, HTTP/gRPC Bearer fail-closed, startup validation matrix, `RaftWireTlsConfig` mTLS loopback (`AppendEntries`/`Vote`/`InstallSnapshot`, `Optional` rejected, plaintext/missing/untrusted rejected), offline `Cargo.toml` pinning, `72/72` Z3 obligations, `SERIES_COUNT == 24`, `VoprBugMutation::ALL` len `6`, `16` `architecture.edn` modules + `src/client.rs` present, and `4/4` pinned `requirements.md` SHA-1 checks (filesystem-only, no `.git`) ([probe](probes/transport_security.rs)). |
 | [v1 public APIs, RESP2/3, actor fast-path, and WAL ops](models/gateway_and_admin_ops.axl) | 2 surfaces (`gateway-apis-and-resp`, `actor-fastpath-and-wal`) | Exercise pure `/v1/*` HTTP-JSON (`/v2/*` `404`, chunked `400`, oversize `413`, RBAC `401`/`403`), `homekv.v1.HomeKvService` gRPC (`0` legacy shims), live `--data_port` fail-closed `VERSION_V1` rejection & pipelined v2 round-trip, `#[repr(align(64))]` sync shard fast-path + `64 KiB` pipeline + `[profile.release]` `lto = "thin"`, `codegen-units = 1`, unrestricted `hkvwal` binary, RESP2/RESP3 (`HELLO 2|3`, `AUTH`, collections, `CLUSTER`/`ROLE`, `-MOVED`, `-CROSSSLOT`), zero `println!`/`eprintln!`, `transfer_shard_primary` synchronous peer-ack (`split_brain_count == 0`), 0-RTT Bodega fast view & fallback, zero-mutation `hkvwal --engine actor` R3 torn-tail vs sealed-corrupt parity, fixed series (`33`/`61`/`31`, `24`/`24`), `release_readiness.rs` `1.0.0` staging, `72/72` Z3 obligations, `16` `architecture.edn` modules + `src/client.rs` present, and `4/4` pinned `requirements.md` SHA-1 checks (filesystem-only, no `.git`) ([probe](probes/gateway_and_admin_ops.rs)). |
 | [v1.0.0 release certification and benchmark contracts](models/v1_release_certification.axl) | 2 surfaces (`bench-and-docs`, `release-and-boundaries`) | Certify raw `benchmarks/results/*.json` honesty (`authoritative_performance_result: false`), Single-Node & Cluster headline victories (`p50 <= p95 <= p99 <= p99.9`, `CPU%`, `N=3<6<9<12`, Tier-4 `duration_ms`, `0` lost keys / `0` split-brain), pure-Rust SHA-256 report digests, `ADR 0006`, `docs/roadmap.md`, `README.md`, `CHANGELOG.md`, 5-bin `release.yml`, `Cargo.toml`/`Cargo.lock` `1.0.0` (`330` packages), `16/16` verified specs, live `/v1/*` + `/v2/* -> 404` + `version == "1.0.0"`, `33`/`24`/`24` series, `VoprBugMutation::ALL` len `6`, `72/72` Z3 obligations, `16` `architecture.edn` modules + `src/client.rs`, and `4/4` pinned `requirements.md` SHA-1 checks (filesystem-only, no `.git`) ([probe](probes/v1_release_certification.rs)). |
+| [Tunable consistency and eventual benchmarks](models/tunable_consistency.axl) | 2 surfaces (`impl-and-security`, `bench-and-boundaries`) | Verify `--consistency {strong,eventual}` fail-closed CLI validation, `AdminStatusResponse.consistency` (tag `10`), `EventualMemoryShard` `#[repr(align(64))]` + `std::sync::RwLock` (zero `parking_lot`), `FastReplHub` gated strictly on `InsecureDev` (never `MutualTls`), `AsyncReplicationBatcher` caps (`256` / `2 ms`) + `shutdown` flush, `local_lease_reads_total` gated on `Linearizable`, live default-`strong` + CLI reject checks, all `14` benchmark JSON SHA-256 digests (`3` new `v1-cluster-eventual-*.json`, `authoritative_performance_result: false`), `60/60` eventual cells (`err=0`, `leases=0`, `syncs>0`, `128/128` convergence), honest disclosures, `deftunable-consistency-harness` `.axl` macro SHA-256 parity across `defer`/`deny`/`allow`, and preserved `origin/main` invariants ([probe](probes/tunable_consistency.rs)). |
 
-Declarative `.axl` design-first meta-harness models live under [`axl/`](axl/) (`actor_persistence_{defer,deny,allow}.axl`, `formal_migration_{defer,deny,allow}.axl`, `vopr_simulation_{defer,deny,allow}.axl`, `v040_release_{defer,deny,allow}.axl`, `consensus_v1_{defer,deny,allow}.axl`, `tls_auth_{defer,deny,allow}.axl`, `gateway_admin_{defer,deny,allow}.axl`, `v100_release_{defer,deny,allow}.axl`).
+Declarative `.axl` design-first meta-harness models live under [`axl/`](axl/) (`actor_persistence_{defer,deny,allow}.axl`, `formal_migration_{defer,deny,allow}.axl`, `vopr_simulation_{defer,deny,allow}.axl`, `v040_release_{defer,deny,allow}.axl`, `consensus_v1_{defer,deny,allow}.axl`, `tls_auth_{defer,deny,allow}.axl`, `gateway_admin_{defer,deny,allow}.axl`, `v100_release_{defer,deny,allow}.axl`, `tunable_consistency_{defer,deny,allow}.axl`).
 
 ### One rule in use
 
@@ -200,7 +201,7 @@ Use a base that is an ancestor of the candidate. The pilot permits exactly
 `src/raft.rs` and `tests/m5_snapshot_admission.rs`. The one-shot process
 worker replays those committed blobs in a disposable copy of the base.
 Axiom checks the proposal, content digests and actual patch. The trusted
-recipe pins the regression corpus, runs formatting, the twenty-four models,
+recipe pins the regression corpus, runs formatting, the twenty-five models,
 focused tests, the complete locked Rust suite and Clippy. The controller
 recomputes the relations from raw evidence before calling Axiom. The
 directory also contains `report.edn`, `scenario.edn` and verification logs.
