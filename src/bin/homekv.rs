@@ -5748,7 +5748,9 @@ mod tests {
         let (_, before_body) = before.split_once("\r\n\r\n").unwrap();
         let before_count = count_prometheus_series(before_body);
         assert_eq!(before_count, SINGLE_METRICS_SERIES_COUNT);
-        assert!(before_body.contains("homekv_build_info{version=\"0.4.0\",mode=\"single\"} 1"));
+        assert!(before_body.contains(&format!(
+            "homekv_build_info{{version=\"{HOMEKV_VERSION}\",mode=\"single\"}} 1"
+        )));
         assert!(before_body.contains("homekv_grpc_commands_total 0"));
         assert!(before_body.contains("homekv_dp_v2_v2_data_completed 0"));
         assert!(before_body.contains("homekv_storage_keys 0"));
