@@ -1,0 +1,810 @@
+;;; HomeKV Spec 0014 (Low-Overhead rustls TLS/mTLS & Session-Authenticated Token/ACL Security)
+;;; Stage 2: Adversarial counterexample harness expecting :deny (exit 2).
+;;; Supplies complete observations for all 4 domains with concrete bug rows
+;;; falsifying every violation predicate (:tls-transport-violation,
+;;; :session-auth-violation, :raft-tls-violation, :boundary-axiom-violation).
+
+(defmacro deftls-auth-harness [project-id cfg events]
+  (let [expected-buffer-bytes (get cfg :expected-buffer-bytes 65536)
+        max-handshake-timeout-ms (get cfg :max-handshake-timeout-ms 60000)
+        expected-tcp-nodelay (get cfg :expected-tcp-nodelay true)
+        expected-constant-time-eq (get cfg :expected-constant-time-eq true)
+        expected-hot-path-crypto-ops (get cfg :expected-hot-path-crypto-ops 0)
+        expected-secret-leaks (get cfg :expected-secret-leaks 0)
+        min-raft-peers (get cfg :min-raft-peers 3)
+        expected-protected-module-count (get cfg :expected-protected-module-count 16)
+        expected-client-rs-count (get cfg :expected-client-rs-count 1)
+        expected-pinned-requirements-count (get cfg :expected-pinned-requirements-count 4)
+        expected-bounded-model-count (get cfg :expected-bounded-model-count 22)
+        expected-z3-obligation-count (get cfg :expected-z3-obligation-count 72)
+        expected-protected-diff-bytes (get cfg :expected-protected-diff-bytes 0)
+        expected-client-rs-diff-bytes (get cfg :expected-client-rs-diff-bytes 0)
+        expected-failures (get cfg :expected-failures 0)
+        tls-profiles #{:tls13-strict :tls12-compat :mtls-require}
+        auth-roles #{:read-only :read-write :admin}
+        auth-mechs #{:bearer-token :mtls-cn-san}
+        raft-rpc-kinds #{:append-entries :vote :install-snapshot}
+        boundary-items #{:protected-rust-modules
+                         :client-rs-sdk
+                         :pinned-requirements-blobs
+                         :bounded-axiom-models
+                         :formal-z3-suite}
+        static-rules
+        (quote [
+        ;; --- M3: Derived catalogs gated on observation domain headers ---
+        {:id :req-tt-v13
+          :head [:expected-tls-profile "tt-tls13-strict" :tls13-strict]
+          :body [[:security/tls-transport-check :?_]]}
+        {:id :req-tt-v12
+          :head [:expected-tls-profile "tt-tls12-compat" :tls12-compat]
+          :body [[:security/tls-transport-check :?_]]}
+        {:id :req-tt-mtls
+          :head [:expected-tls-profile "tt-mtls-require" :mtls-require]
+          :body [[:security/tls-transport-check :?_]]}
+        {:id :req-tt-id
+          :head [:expected-tls-profile-id :?pid]
+          :body [[:expected-tls-profile :?pid :?_]]}
+        {:id :req-sa-token-ro
+          :head [:expected-auth-case "sa-token-ro" :token-read-only]
+          :body [[:security/session-auth-rbac-check :?_]]}
+        {:id :req-sa-token-rw
+          :head [:expected-auth-case "sa-token-rw" :token-read-write]
+          :body [[:security/session-auth-rbac-check :?_]]}
+        {:id :req-sa-token-admin
+          :head [:expected-auth-case "sa-token-admin" :token-admin]
+          :body [[:security/session-auth-rbac-check :?_]]}
+        {:id :req-sa-mtls-ro
+          :head [:expected-auth-case "sa-mtls-ro" :mtls-read-only]
+          :body [[:security/session-auth-rbac-check :?_]]}
+        {:id :req-sa-mtls-rw
+          :head [:expected-auth-case "sa-mtls-rw" :mtls-read-write]
+          :body [[:security/session-auth-rbac-check :?_]]}
+        {:id :req-sa-mtls-admin
+          :head [:expected-auth-case "sa-mtls-admin" :mtls-admin]
+          :body [[:security/session-auth-rbac-check :?_]]}
+        {:id :req-sa-id
+          :head [:expected-auth-case-id :?aid]
+          :body [[:expected-auth-case :?aid :?_]]}
+        {:id :req-rt-append
+          :head [:expected-raft-tls-scope "rt-append-entries" :append-entries]
+          :body [[:security/raft-peer-tls-check :?_]]}
+        {:id :req-rt-vote
+          :head [:expected-raft-tls-scope "rt-vote" :vote]
+          :body [[:security/raft-peer-tls-check :?_]]}
+        {:id :req-rt-snapshot
+          :head [:expected-raft-tls-scope "rt-install-snapshot" :install-snapshot]
+          :body [[:security/raft-peer-tls-check :?_]]}
+        {:id :req-rt-id
+          :head [:expected-raft-tls-scope-id :?rid]
+          :body [[:expected-raft-tls-scope :?rid :?_]]}
+        {:id :req-ba-modules
+          :head [:expected-boundary-item "ba-protected-modules" :protected-rust-modules]
+          :body [[:security/boundary-and-axiom-check :?_]]}
+        {:id :req-ba-client
+          :head [:expected-boundary-item "ba-client-rs" :client-rs-sdk]
+          :body [[:security/boundary-and-axiom-check :?_]]}
+        {:id :req-ba-reqs
+          :head [:expected-boundary-item "ba-pinned-requirements" :pinned-requirements-blobs]
+          :body [[:security/boundary-and-axiom-check :?_]]}
+        {:id :req-ba-models
+          :head [:expected-boundary-item "ba-bounded-models" :bounded-axiom-models]
+          :body [[:security/boundary-and-axiom-check :?_]]}
+        {:id :req-ba-z3
+          :head [:expected-boundary-item "ba-formal-z3" :formal-z3-suite]
+          :body [[:security/boundary-and-axiom-check :?_]]}
+        {:id :req-ba-id
+          :head [:expected-boundary-item-id :?bid]
+          :body [[:expected-boundary-item :?bid :?_]]}
+        ;; --- M5: Derived subject sets ---
+        {:id :subj-tt
+          :head [:tls-transport-subject :?id]
+          :body [[:tls-transport-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-sa
+          :head [:session-auth-subject :?id]
+          :body [[:session-auth-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-rt
+          :head [:raft-tls-subject :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+        {:id :subj-ba
+          :head [:boundary-axiom-subject :?id]
+          :body [[:boundary-and-axiom-check :?id :?_ :?_ :?_ :?_ :?_ :?_]]}
+        ;; --- Domain 1: :security/tls-transport-check ---
+        {:id :tt-rec-not-ok
+          :head [:tls-transport-violation :record-not-ok :?id]
+          :body [[:tls-transport-subject :?id] [:not [:tls-transport-record-ok :?id]]]}
+        {:id :tt-disallowed-profile
+          :head [:tls-transport-violation :disallowed-tls-profile :?id]
+          :body [[:tls-transport-check :?id :?prof :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not [:expected-tls-profile :?_ :?prof]]]}
+        {:id :tt-downgrade
+          :head [:tls-transport-violation :downgrade-not-rejected :?id]
+          :body [[:tls-transport-check :?id :?_ :?dg :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?dg :fail-closed]]}
+        {:id :tt-untrusted-cert
+          :head [:tls-transport-violation :untrusted-cert-not-rejected :?id]
+          :body [[:tls-transport-check :?id :?_ :?_ :?uc :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?uc :fail-closed]]}
+        {:id :tt-missing-cert
+          :head [:tls-transport-violation :missing-cert-not-rejected :?id]
+          :body [[:tls-transport-check :?id :?_ :?_ :?_ :?mc :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?mc :fail-closed]]}
+        {:id :tt-timeout-status
+          :head [:tls-transport-violation :handshake-timeout-not-enforced :?id]
+          :body [[:tls-transport-check :?id :?_ :?_ :?_ :?_ :?ts :?_ :?_ :?_ :?_ :?_]
+          [:not= :?ts :fail-closed]]}
+        {:id :tt-rotation
+          :head [:tls-transport-violation :cert-rotation-not-zero-downtime :?id]
+          :body [[:tls-transport-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?rot :?_]
+          [:not= :?rot :zero-downtime-rotated]]}
+        {:id :tt-corrupt-reload
+          :head [:tls-transport-violation :corrupt-reload-not-fail-closed :?id]
+          :body [[:tls-transport-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?cr]
+          [:not= :?cr :last-good-preserved]]}
+        {:id :tt-ok
+          :head [:tls-profile-ok :?prof]
+          :body [[:tls-transport-check :?id :?prof :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:tls-transport-record-ok :?id]]}
+        {:id :tt-dup-c1
+          :head [:tls-transport-violation :duplicate-conflicting-id :?id]
+          :body [[:tls-transport-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:tls-transport-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :tt-dup-c2
+          :head [:tls-transport-violation :duplicate-conflicting-id :?id]
+          :body [[:tls-transport-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:tls-transport-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :tt-dup-c3
+          :head [:tls-transport-violation :duplicate-conflicting-id :?id]
+          :body [[:tls-transport-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:tls-transport-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :tt-dup-c4
+          :head [:tls-transport-violation :duplicate-conflicting-id :?id]
+          :body [[:tls-transport-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+          [:tls-transport-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :tt-dup-c5
+          :head [:tls-transport-violation :duplicate-conflicting-id :?id]
+          :body [[:tls-transport-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+          [:tls-transport-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :tt-dup-c6
+          :head [:tls-transport-violation :duplicate-conflicting-id :?id]
+          :body [[:tls-transport-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+          [:tls-transport-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :tt-dup-c7
+          :head [:tls-transport-violation :duplicate-conflicting-id :?id]
+          :body [[:tls-transport-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+          [:tls-transport-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :tt-dup-c8
+          :head [:tls-transport-violation :duplicate-conflicting-id :?id]
+          :body [[:tls-transport-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+          [:tls-transport-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :tt-dup-c9
+          :head [:tls-transport-violation :duplicate-conflicting-id :?id]
+          :body [[:tls-transport-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+          [:tls-transport-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+          [:not= :?a :?b]]}
+        {:id :tt-dup-c10
+          :head [:tls-transport-violation :duplicate-conflicting-id :?id]
+          :body [[:tls-transport-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+          [:tls-transport-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+          [:not= :?a :?b]]}
+        {:id :tt-missing-profile
+          :head [:tls-transport-violation :missing-tls-profile :?pid]
+          :body [[:expected-tls-profile :?pid :?prof]
+          [:not [:tls-profile-ok :?prof]]]}
+        ;; --- Domain 2: :security/session-auth-rbac-check ---
+        {:id :sa-rec-not-ok
+          :head [:session-auth-violation :record-not-ok :?id]
+          :body [[:session-auth-subject :?id] [:not [:session-auth-record-ok :?id]]]}
+        {:id :sa-unauth
+          :head [:session-auth-violation :unauthenticated-not-rejected :?id]
+          :body [[:session-auth-rbac-check :?id :?_ :?_ :?_ :?_ :?ua :?_ :?_ :?_ :?_]
+          [:not= :?ua :fail-closed]]}
+        {:id :sa-privesc
+          :head [:session-auth-violation :privilege-escalation-not-rejected :?id]
+          :body [[:session-auth-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?pe :?_ :?_ :?_]
+          [:not= :?pe :fail-closed]]}
+        {:id :sa-grpc-http
+          :head [:session-auth-violation :grpc-http-bearer-not-enforced :?id]
+          :body [[:session-auth-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?gh :?_ :?_]
+          [:not= :?gh :bearer-enforced]]}
+        {:id :sa-startup
+          :head [:session-auth-violation :startup-validation-not-fail-closed :?id]
+          :body [[:session-auth-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?su :?_]
+          [:not= :?su :fail-closed]]}
+        {:id :sa-ok-token-ro
+          :head [:session-auth-case-ok :token-read-only]
+          :body [[:session-auth-rbac-check :?id :read-only :bearer-token :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:session-auth-record-ok :?id]]}
+        {:id :sa-ok-token-rw
+          :head [:session-auth-case-ok :token-read-write]
+          :body [[:session-auth-rbac-check :?id :read-write :bearer-token :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:session-auth-record-ok :?id]]}
+        {:id :sa-ok-token-admin
+          :head [:session-auth-case-ok :token-admin]
+          :body [[:session-auth-rbac-check :?id :admin :bearer-token :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:session-auth-record-ok :?id]]}
+        {:id :sa-ok-mtls-ro
+          :head [:session-auth-case-ok :mtls-read-only]
+          :body [[:session-auth-rbac-check :?id :read-only :mtls-cn-san :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:session-auth-record-ok :?id]]}
+        {:id :sa-ok-mtls-rw
+          :head [:session-auth-case-ok :mtls-read-write]
+          :body [[:session-auth-rbac-check :?id :read-write :mtls-cn-san :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:session-auth-record-ok :?id]]}
+        {:id :sa-ok-mtls-admin
+          :head [:session-auth-case-ok :mtls-admin]
+          :body [[:session-auth-rbac-check :?id :admin :mtls-cn-san :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:session-auth-record-ok :?id]]}
+        {:id :sa-dup-c1
+          :head [:session-auth-violation :duplicate-conflicting-id :?id]
+          :body [[:session-auth-rbac-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:session-auth-rbac-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :sa-dup-c2
+          :head [:session-auth-violation :duplicate-conflicting-id :?id]
+          :body [[:session-auth-rbac-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:session-auth-rbac-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :sa-dup-c3
+          :head [:session-auth-violation :duplicate-conflicting-id :?id]
+          :body [[:session-auth-rbac-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+          [:session-auth-rbac-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :sa-dup-c4
+          :head [:session-auth-violation :duplicate-conflicting-id :?id]
+          :body [[:session-auth-rbac-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+          [:session-auth-rbac-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :sa-dup-c5
+          :head [:session-auth-violation :duplicate-conflicting-id :?id]
+          :body [[:session-auth-rbac-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+          [:session-auth-rbac-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :sa-dup-c6
+          :head [:session-auth-violation :duplicate-conflicting-id :?id]
+          :body [[:session-auth-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+          [:session-auth-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :sa-dup-c7
+          :head [:session-auth-violation :duplicate-conflicting-id :?id]
+          :body [[:session-auth-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+          [:session-auth-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :sa-dup-c8
+          :head [:session-auth-violation :duplicate-conflicting-id :?id]
+          :body [[:session-auth-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+          [:session-auth-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+          [:not= :?a :?b]]}
+        {:id :sa-dup-c9
+          :head [:session-auth-violation :duplicate-conflicting-id :?id]
+          :body [[:session-auth-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+          [:session-auth-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+          [:not= :?a :?b]]}
+        {:id :sa-missing-case
+          :head [:session-auth-violation :missing-auth-case :?aid]
+          :body [[:expected-auth-case :?aid :?case]
+          [:not [:session-auth-case-ok :?case]]]}
+        ;; --- Domain 3: :security/raft-peer-tls-check ---
+        {:id :rt-rec-not-ok
+          :head [:raft-tls-violation :record-not-ok :?id]
+          :body [[:raft-tls-subject :?id] [:not [:raft-tls-record-ok :?id]]]}
+        {:id :rt-disallowed-kind
+          :head [:raft-tls-violation :disallowed-rpc-kind :?id]
+          :body [[:raft-peer-tls-check :?id :?rk :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not [:expected-raft-tls-scope :?_ :?rk]]]}
+        {:id :rt-mode
+          :head [:raft-tls-violation :raft-tls-mode-not-enforced :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?tm :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?tm :tls13-or-tls12]]}
+        {:id :rt-mtls
+          :head [:raft-tls-violation :raft-mtls-not-verified :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?_ :?mv :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?mv :require-verified]]}
+        {:id :rt-header
+          :head [:raft-tls-violation :raft-header-auth-bypassed :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?_ :?_ :?ha :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?ha :cluster-and-node-verified]]}
+        {:id :rt-plaintext
+          :head [:raft-tls-violation :plaintext-peer-not-rejected :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?pt :?_ :?_ :?_ :?_ :?_]
+          [:not= :?pt :fail-closed]]}
+        {:id :rt-ok
+          :head [:raft-tls-scope-ok :?rk]
+          :body [[:raft-peer-tls-check :?id :?rk :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:raft-tls-record-ok :?id]]}
+        {:id :rt-dup-c1
+          :head [:raft-tls-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-peer-tls-check :?id :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:raft-peer-tls-check :?id :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rt-dup-c2
+          :head [:raft-tls-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:raft-peer-tls-check :?id :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rt-dup-c3
+          :head [:raft-tls-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:raft-peer-tls-check :?id :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rt-dup-c4
+          :head [:raft-tls-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_]
+          [:raft-peer-tls-check :?id :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rt-dup-c5
+          :head [:raft-tls-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_ :?_]
+          [:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rt-dup-c6
+          :head [:raft-tls-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_ :?_]
+          [:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rt-dup-c7
+          :head [:raft-tls-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_ :?_]
+          [:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rt-dup-c8
+          :head [:raft-tls-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_ :?_]
+          [:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :rt-dup-c9
+          :head [:raft-tls-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a :?_]
+          [:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b :?_]
+          [:not= :?a :?b]]}
+        {:id :rt-dup-c10
+          :head [:raft-tls-violation :duplicate-conflicting-id :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?a]
+          [:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?b]
+          [:not= :?a :?b]]}
+        {:id :rt-missing-scope
+          :head [:raft-tls-violation :missing-raft-tls-scope :?rid]
+          :body [[:expected-raft-tls-scope :?rid :?rk]
+          [:not [:raft-tls-scope-ok :?rk]]]}
+        ;; --- Domain 4: :security/boundary-and-axiom-check ---
+        {:id :ba-rec-not-ok
+          :head [:boundary-axiom-violation :record-not-ok :?id]
+          :body [[:boundary-axiom-subject :?id] [:not [:boundary-axiom-record-ok :?id]]]}
+        {:id :ba-disallowed-item
+          :head [:boundary-axiom-violation :disallowed-boundary-item :?id]
+          :body [[:boundary-and-axiom-check :?id :?item :?_ :?_ :?_ :?_ :?_]
+          [:not [:expected-boundary-item :?_ :?item]]]}
+        {:id :ba-untouched-status
+          :head [:boundary-axiom-violation :boundary-status-not-untouched :?id]
+          :body [[:boundary-and-axiom-check :?id :?item :?_ :?_ :?_ :?_ :?st]
+          [:in :?item #{:protected-rust-modules :client-rs-sdk :pinned-requirements-blobs}]
+          [:not= :?st :untouched]]}
+        {:id :ba-allow-status
+          :head [:boundary-axiom-violation :axiom-verdict-not-allow :?id]
+          :body [[:boundary-and-axiom-check :?id :?item :?_ :?_ :?_ :?_ :?st]
+          [:in :?item #{:bounded-axiom-models :formal-z3-suite}]
+          [:not= :?st :allow]]}
+        {:id :ba-ok
+          :head [:boundary-axiom-item-ok :?item]
+          :body [[:boundary-and-axiom-check :?id :?item :?_ :?_ :?_ :?_ :?_]
+          [:boundary-axiom-record-ok :?id]]}
+        {:id :ba-dup-c1
+          :head [:boundary-axiom-violation :duplicate-conflicting-id :?id]
+          :body [[:boundary-and-axiom-check :?id :?a :?_ :?_ :?_ :?_ :?_]
+          [:boundary-and-axiom-check :?id :?b :?_ :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :ba-dup-c2
+          :head [:boundary-axiom-violation :duplicate-conflicting-id :?id]
+          :body [[:boundary-and-axiom-check :?id :?_ :?a :?_ :?_ :?_ :?_]
+          [:boundary-and-axiom-check :?id :?_ :?b :?_ :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :ba-dup-c3
+          :head [:boundary-axiom-violation :duplicate-conflicting-id :?id]
+          :body [[:boundary-and-axiom-check :?id :?_ :?_ :?a :?_ :?_ :?_]
+          [:boundary-and-axiom-check :?id :?_ :?_ :?b :?_ :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :ba-dup-c4
+          :head [:boundary-axiom-violation :duplicate-conflicting-id :?id]
+          :body [[:boundary-and-axiom-check :?id :?_ :?_ :?_ :?a :?_ :?_]
+          [:boundary-and-axiom-check :?id :?_ :?_ :?_ :?b :?_ :?_]
+          [:not= :?a :?b]]}
+        {:id :ba-dup-c5
+          :head [:boundary-axiom-violation :duplicate-conflicting-id :?id]
+          :body [[:boundary-and-axiom-check :?id :?_ :?_ :?_ :?_ :?a :?_]
+          [:boundary-and-axiom-check :?id :?_ :?_ :?_ :?_ :?b :?_]
+          [:not= :?a :?b]]}
+        {:id :ba-dup-c6
+          :head [:boundary-axiom-violation :duplicate-conflicting-id :?id]
+          :body [[:boundary-and-axiom-check :?id :?_ :?_ :?_ :?_ :?_ :?a]
+          [:boundary-and-axiom-check :?id :?_ :?_ :?_ :?_ :?_ :?b]
+          [:not= :?a :?b]]}
+        {:id :ba-missing-item
+          :head [:boundary-axiom-violation :missing-boundary-item :?bid]
+          :body [[:expected-boundary-item :?bid :?item]
+          [:not [:boundary-axiom-item-ok :?item]]]}
+        ;; --- Aggregate violations & Horn Goal ---
+        {:id :av-tt
+          :head [:any-tls-auth-violation :tls-transport :?spec]
+          :body [[:security/tls-transport-check :?spec] [:tls-transport-violation :?_ :?_]]}
+        {:id :av-sa
+          :head [:any-tls-auth-violation :session-auth :?spec]
+          :body [[:security/session-auth-rbac-check :?spec] [:session-auth-violation :?_ :?_]]}
+        {:id :av-rt
+          :head [:any-tls-auth-violation :raft-peer-tls :?spec]
+          :body [[:security/raft-peer-tls-check :?spec] [:raft-tls-violation :?_ :?_]]}
+        {:id :av-ba
+          :head [:any-tls-auth-violation :boundary-axiom :?spec]
+          :body [[:security/boundary-and-axiom-check :?spec] [:boundary-axiom-violation :?_ :?_]]}
+        {:id :tls-auth-complete
+          :head [:tls-auth-verification-complete :?spec]
+          :body [[:security/tls-transport-check :?spec]
+          [:security/session-auth-rbac-check :?spec]
+          [:security/raft-peer-tls-check :?spec]
+          [:security/boundary-and-axiom-check :?spec]
+          [:tls-profile-ok :tls13-strict]
+          [:tls-profile-ok :tls12-compat]
+          [:tls-profile-ok :mtls-require]
+          [:session-auth-case-ok :token-read-only]
+          [:session-auth-case-ok :token-read-write]
+          [:session-auth-case-ok :token-admin]
+          [:session-auth-case-ok :mtls-read-only]
+          [:session-auth-case-ok :mtls-read-write]
+          [:session-auth-case-ok :mtls-admin]
+          [:raft-tls-scope-ok :append-entries]
+          [:raft-tls-scope-ok :vote]
+          [:raft-tls-scope-ok :install-snapshot]
+          [:boundary-axiom-item-ok :protected-rust-modules]
+          [:boundary-axiom-item-ok :client-rs-sdk]
+          [:boundary-axiom-item-ok :pinned-requirements-blobs]
+          [:boundary-axiom-item-ok :bounded-axiom-models]
+          [:boundary-axiom-item-ok :formal-z3-suite]
+          [:not [:any-tls-auth-violation :?_ :?spec]]]}
+        ])
+        dyn-rules
+        [
+        ;; --- M1 + M2 bound-pinned positive & negative rules ---
+        {:id :tt-rec-ok
+          :head [:tls-transport-record-ok :?id]
+          :body [[:tls-transport-check :?id :?prof
+                  :fail-closed :fail-closed :fail-closed :fail-closed
+                  expected-tcp-nodelay expected-buffer-bytes :?to
+                  :zero-downtime-rotated :last-good-preserved]
+          [:in :?prof tls-profiles]
+          [:> :?to 0] [:<= :?to max-handshake-timeout-ms]]}
+        {:id :tt-nodelay
+          :head [:tls-transport-violation :tcp-nodelay-disabled :?id]
+          :body [[:tls-transport-check :?id :?_ :?_ :?_ :?_ :?_ :?nd :?_ :?_ :?_ :?_]
+          [:not= :?nd expected-tcp-nodelay]]}
+        {:id :tt-buf
+          :head [:tls-transport-violation :buffer-bytes-mismatch :?id]
+          :body [[:tls-transport-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?buf :?_ :?_ :?_]
+          [:not= :?buf expected-buffer-bytes]]}
+        {:id :tt-to-lo
+          :head [:tls-transport-violation :handshake-timeout-out-of-bounds :?id]
+          :body [[:tls-transport-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?to :?_ :?_]
+          [:<= :?to 0]]}
+        {:id :tt-to-hi
+          :head [:tls-transport-violation :handshake-timeout-out-of-bounds :?id]
+          :body [[:tls-transport-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?to :?_ :?_]
+          [:> :?to max-handshake-timeout-ms]]}
+        {:id :sa-rec-ok
+          :head [:session-auth-record-ok :?id]
+          :body [[:session-auth-rbac-check :?id :?role :?mech
+                  expected-constant-time-eq expected-hot-path-crypto-ops
+                  :fail-closed :fail-closed :bearer-enforced :fail-closed
+                  expected-secret-leaks]
+          [:in :?role auth-roles]
+          [:in :?mech auth-mechs]]}
+        {:id :sa-disallowed-role
+          :head [:session-auth-violation :disallowed-role :?id]
+          :body [[:session-auth-rbac-check :?id :?role :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not [:in :?role auth-roles]]]}
+        {:id :sa-disallowed-mech
+          :head [:session-auth-violation :disallowed-mechanism :?id]
+          :body [[:session-auth-rbac-check :?id :?_ :?mech :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not [:in :?mech auth-mechs]]]}
+        {:id :sa-ct-eq
+          :head [:session-auth-violation :constant-time-eq-disabled :?id]
+          :body [[:session-auth-rbac-check :?id :?_ :?_ :?ct :?_ :?_ :?_ :?_ :?_ :?_]
+          [:not= :?ct expected-constant-time-eq]]}
+        {:id :sa-hot-crypto
+          :head [:session-auth-violation :nonzero-hot-path-crypto-ops :?id]
+          :body [[:session-auth-rbac-check :?id :?_ :?_ :?_ :?hc :?_ :?_ :?_ :?_ :?_]
+          [:not= :?hc expected-hot-path-crypto-ops]]}
+        {:id :sa-secret-leaks
+          :head [:session-auth-violation :secret-leak-detected :?id]
+          :body [[:session-auth-rbac-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?sl]
+          [:not= :?sl expected-secret-leaks]]}
+        {:id :rt-rec-ok
+          :head [:raft-tls-record-ok :?id]
+          :body [[:raft-peer-tls-check :?id :?rk
+                  :tls13-or-tls12 :require-verified :cluster-and-node-verified :fail-closed
+                  expected-tcp-nodelay expected-buffer-bytes :?to :?peers expected-secret-leaks]
+          [:in :?rk raft-rpc-kinds]
+          [:> :?to 0] [:<= :?to max-handshake-timeout-ms]
+          [:>= :?peers min-raft-peers]]}
+        {:id :rt-nodelay
+          :head [:raft-tls-violation :tcp-nodelay-disabled :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?_ :?nd :?_ :?_ :?_ :?_]
+          [:not= :?nd expected-tcp-nodelay]]}
+        {:id :rt-buf
+          :head [:raft-tls-violation :buffer-bytes-mismatch :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?buf :?_ :?_ :?_]
+          [:not= :?buf expected-buffer-bytes]]}
+        {:id :rt-to-lo
+          :head [:raft-tls-violation :handshake-timeout-out-of-bounds :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?to :?_ :?_]
+          [:<= :?to 0]]}
+        {:id :rt-to-hi
+          :head [:raft-tls-violation :handshake-timeout-out-of-bounds :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?to :?_ :?_]
+          [:> :?to max-handshake-timeout-ms]]}
+        {:id :rt-peers-low
+          :head [:raft-tls-violation :insufficient-raft-peers :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?peers :?_]
+          [:< :?peers min-raft-peers]]}
+        {:id :rt-secret-leaks
+          :head [:raft-tls-violation :secret-leak-detected :?id]
+          :body [[:raft-peer-tls-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?sl]
+          [:not= :?sl expected-secret-leaks]]}
+        {:id :ba-rec-ok-modules
+          :head [:boundary-axiom-record-ok :?id]
+          :body [[:boundary-and-axiom-check :?id :protected-rust-modules
+                  expected-protected-module-count expected-protected-diff-bytes expected-client-rs-diff-bytes expected-failures :untouched]]}
+        {:id :ba-rec-ok-client
+          :head [:boundary-axiom-record-ok :?id]
+          :body [[:boundary-and-axiom-check :?id :client-rs-sdk
+                  expected-client-rs-count expected-protected-diff-bytes expected-client-rs-diff-bytes expected-failures :untouched]]}
+        {:id :ba-rec-ok-reqs
+          :head [:boundary-axiom-record-ok :?id]
+          :body [[:boundary-and-axiom-check :?id :pinned-requirements-blobs
+                  expected-pinned-requirements-count expected-protected-diff-bytes expected-client-rs-diff-bytes expected-failures :untouched]]}
+        {:id :ba-rec-ok-models
+          :head [:boundary-axiom-record-ok :?id]
+          :body [[:boundary-and-axiom-check :?id :bounded-axiom-models
+                  expected-bounded-model-count expected-protected-diff-bytes expected-client-rs-diff-bytes expected-failures :allow]]}
+        {:id :ba-rec-ok-z3
+          :head [:boundary-axiom-record-ok :?id]
+          :body [[:boundary-and-axiom-check :?id :formal-z3-suite
+                  expected-z3-obligation-count expected-protected-diff-bytes expected-client-rs-diff-bytes expected-failures :allow]]}
+        {:id :ba-modules-count
+          :head [:boundary-axiom-violation :protected-module-count-mismatch :?id]
+          :body [[:boundary-and-axiom-check :?id :protected-rust-modules :?cnt :?_ :?_ :?_ :?_]
+          [:not= :?cnt expected-protected-module-count]]}
+        {:id :ba-client-count
+          :head [:boundary-axiom-violation :client-rs-count-mismatch :?id]
+          :body [[:boundary-and-axiom-check :?id :client-rs-sdk :?cnt :?_ :?_ :?_ :?_]
+          [:not= :?cnt expected-client-rs-count]]}
+        {:id :ba-reqs-count
+          :head [:boundary-axiom-violation :pinned-requirements-count-mismatch :?id]
+          :body [[:boundary-and-axiom-check :?id :pinned-requirements-blobs :?cnt :?_ :?_ :?_ :?_]
+          [:not= :?cnt expected-pinned-requirements-count]]}
+        {:id :ba-models-count
+          :head [:boundary-axiom-violation :bounded-model-count-mismatch :?id]
+          :body [[:boundary-and-axiom-check :?id :bounded-axiom-models :?cnt :?_ :?_ :?_ :?_]
+          [:not= :?cnt expected-bounded-model-count]]}
+        {:id :ba-z3-count
+          :head [:boundary-axiom-violation :z3-obligation-count-mismatch :?id]
+          :body [[:boundary-and-axiom-check :?id :formal-z3-suite :?cnt :?_ :?_ :?_ :?_]
+          [:not= :?cnt expected-z3-obligation-count]]}
+        {:id :ba-prot-diff
+          :head [:boundary-axiom-violation :protected-diff-nonzero :?id]
+          :body [[:boundary-and-axiom-check :?id :?_ :?_ :?pd :?_ :?_ :?_]
+          [:not= :?pd expected-protected-diff-bytes]]}
+        {:id :ba-client-diff
+          :head [:boundary-axiom-violation :client-rs-diff-nonzero :?id]
+          :body [[:boundary-and-axiom-check :?id :?_ :?_ :?_ :?cd :?_ :?_]
+          [:not= :?cd expected-client-rs-diff-bytes]]}
+        {:id :ba-failures
+          :head [:boundary-axiom-violation :nonzero-axiom-or-z3-failures :?id]
+          :body [[:boundary-and-axiom-check :?id :?_ :?_ :?_ :?_ :?fail :?_]
+          [:not= :?fail expected-failures]]}
+        ]
+        all-rules (into static-rules dyn-rules)
+        all-invs
+        (quote [
+        {:id :tls-transport-safe
+         :severity :deny
+         :expr [:and
+           [:forall [:?id :tls-transport-subject] [:not [:tls-transport-violation :?_ :?id]]]
+           [:forall [:?pid :expected-tls-profile-id] [:not [:tls-transport-violation :missing-tls-profile :?pid]]]]}
+        {:id :session-auth-rbac-safe
+         :severity :deny
+         :expr [:and
+           [:forall [:?id :session-auth-subject] [:not [:session-auth-violation :?_ :?id]]]
+           [:forall [:?aid :expected-auth-case-id] [:not [:session-auth-violation :missing-auth-case :?aid]]]]}
+        {:id :raft-peer-tls-safe
+         :severity :deny
+         :expr [:and
+           [:forall [:?id :raft-tls-subject] [:not [:raft-tls-violation :?_ :?id]]]
+           [:forall [:?rid :expected-raft-tls-scope-id] [:not [:raft-tls-violation :missing-raft-tls-scope :?rid]]]]}
+        {:id :boundary-and-axiom-valid
+         :severity :deny
+         :expr [:and
+           [:forall [:?id :boundary-axiom-subject] [:not [:boundary-axiom-violation :?_ :?id]]]
+           [:forall [:?bid :expected-boundary-item-id] [:not [:boundary-axiom-violation :missing-boundary-item :?bid]]]]}
+        ])]
+    (if (or (not (integer? expected-buffer-bytes))
+            (not (= expected-buffer-bytes 65536))
+            (not (integer? max-handshake-timeout-ms))
+            (<= max-handshake-timeout-ms 0)
+            (not (= max-handshake-timeout-ms 60000))
+            (not (= expected-tcp-nodelay true))
+            (not (= expected-constant-time-eq true))
+            (not (integer? expected-hot-path-crypto-ops))
+            (not (= expected-hot-path-crypto-ops 0))
+            (not (integer? expected-secret-leaks))
+            (not (= expected-secret-leaks 0))
+            (not (integer? min-raft-peers))
+            (< min-raft-peers 3)
+            (not (integer? expected-protected-module-count))
+            (not (= expected-protected-module-count 16))
+            (not (integer? expected-client-rs-count))
+            (not (= expected-client-rs-count 1))
+            (not (integer? expected-pinned-requirements-count))
+            (not (= expected-pinned-requirements-count 4))
+            (not (integer? expected-bounded-model-count))
+            (not (= expected-bounded-model-count 22))
+            (not (integer? expected-z3-obligation-count))
+            (not (= expected-z3-obligation-count 72))
+            (not (integer? expected-protected-diff-bytes))
+            (not (= expected-protected-diff-bytes 0))
+            (not (integer? expected-client-rs-diff-bytes))
+            (not (= expected-client-rs-diff-bytes 0))
+            (not (integer? expected-failures))
+            (not (= expected-failures 0)))
+        (error "invalid tls auth harness config bounds")
+        nil)
+    `(defharness ~project-id
+       ;; Models the post-approval :accepted target contract for Spec 0014 (Checkpoint 2);
+       ;; Spec 0014 docs remain Status: Review until Claude Opus 5.5 approves.
+       :specs [(defspec "spec-0014-tls-mtls-and-auth" "r1" :accepted)]
+       :required-observations #{:security/tls-transport-check
+                                :security/session-auth-rbac-check
+                                :security/raft-peer-tls-check
+                                :security/boundary-and-axiom-check}
+       :obligations
+       (into [(defobligation "ob-cargo-offline-deps" :test-suite
+                :suite "homekv-tls-auth-cargo"
+                :profile "offline-locked")
+              (defobligation "ob-tls-transport-safe" :trace-invariant
+                :invariant :tls-transport-safe)
+              (defobligation "ob-session-auth-rbac-safe" :trace-invariant
+                :invariant :session-auth-rbac-safe)
+              (defobligation "ob-raft-peer-tls-safe" :trace-invariant
+                :invariant :raft-peer-tls-safe)
+              (defobligation "ob-boundary-and-axiom-valid" :trace-invariant
+                :invariant :boundary-and-axiom-valid)
+              (defobligation "ob-tls-auth-verification-complete" :horn-goal
+                :goal [:tls-auth-verification-complete "spec-0014"])]
+             (deffault-matrix "fm-tls-auth"
+               {:faults [:silent-handshake-and-untrusted-mtls
+                         :sighup-rotation-and-corrupt-reload]
+                :topologies [:data-grpc-http
+                             :raft-peer-3proc]
+                :durations [5000]
+                :suite "homekv-tls-auth"
+                :profile "tls-auth-matrix"}))
+       :rules (quote ~all-rules)
+       :invariants (quote ~all-invs)
+       :tasks
+       (quote [{:id "T1-cargo-offline-deps"
+                 :spec "spec-0014-tls-mtls-and-auth"
+                 :depends-on #{}
+                 :scope #{"Cargo.toml"}
+                 :obligations #{"ob-cargo-offline-deps"}}
+               {:id "T2-security-core-and-auth"
+                 :spec "spec-0014-tls-mtls-and-auth"
+                 :depends-on #{"T1-cargo-offline-deps"}
+                 :scope #{"src/security.rs"
+                           "src/lib.rs"}
+                 :obligations #{"ob-tls-transport-safe"
+                                 "ob-session-auth-rbac-safe"}}
+               {:id "T2-wire-and-cli-tls"
+                 :spec "spec-0014-tls-mtls-and-auth"
+                 :depends-on #{"T1-cargo-offline-deps"}
+                 :scope #{"src/cluster/raft_wire.rs"
+                           "src/bin/homekv.rs"
+                           "src/bin/hkvctl.rs"}
+                 :obligations #{"ob-raft-peer-tls-safe"}}
+               {:id "T3-tls-auth-axiom-gate"
+                 :spec "spec-0014-tls-mtls-and-auth"
+                 :depends-on #{"T2-security-core-and-auth"
+                                "T2-wire-and-cli-tls"}
+                 :scope #{"tests/v100_tls_mtls_and_auth.rs"
+                           "symbolics/models/transport_security.axl"
+                           "symbolics/probes/transport_security.rs"
+                           "symbolics/models.lisp"
+                           "symbolics/probe"
+                           "symbolics/README.md"
+                           "symbolics/tests/relation_test.lisp"
+                           "specs/0014-tls-mtls-and-auth/"}
+                 :obligations #{"ob-boundary-and-axiom-valid"
+                                 "ob-tls-auth-verification-complete"
+                                 "fm-tls-auth-0"
+                                 "fm-tls-auth-1"
+                                 "fm-tls-auth-2"
+                                 "fm-tls-auth-3"}}])
+       :events ~events)))
+
+(deftls-auth-harness "homekv-tls-auth-deny"
+  {:expected-buffer-bytes 65536
+   :max-handshake-timeout-ms 60000
+   :expected-tcp-nodelay true
+   :expected-constant-time-eq true
+   :expected-hot-path-crypto-ops 0
+   :expected-secret-leaks 0
+   :min-raft-peers 3
+   :expected-protected-module-count 16
+   :expected-client-rs-count 1
+   :expected-pinned-requirements-count 4
+   :expected-bounded-model-count 22
+   :expected-z3-obligation-count 72
+   :expected-protected-diff-bytes 0
+   :expected-client-rs-diff-bytes 0
+   :expected-failures 0}
+  [{:id "ev-cargo-offline-deps"
+    :type :evidence-recorded
+    :payload {:obligation "ob-cargo-offline-deps"
+              :passed? true
+              :fresh? true
+              :contract-digest :auto}}
+   {:id "ev-obs-tt-bad"
+    :type :observation-recorded
+    :payload {:kind :security/tls-transport-check
+              :complete? true
+              :facts [[:security/tls-transport-check "spec-0014"]
+                      [:tls-transport-check "tt-ok-v13" :tls13-strict :fail-closed :fail-closed :fail-closed :fail-closed true 65536 5000 :zero-downtime-rotated :last-good-preserved]
+                      [:tls-transport-check "tt-ok-v12" :tls12-compat :fail-closed :fail-closed :fail-closed :fail-closed true 65536 5000 :zero-downtime-rotated :last-good-preserved]
+                      [:tls-transport-check "tt-ok-mtls" :mtls-require :fail-closed :fail-closed :fail-closed :fail-closed true 65536 5000 :zero-downtime-rotated :last-good-preserved]
+                      [:tls-transport-check "tt-bad-downgrade-and-rotation" :tls13-strict :accepted :accepted :accepted :stalled false 4096 0 :dropped-active-conns :swapped-corrupt]
+                      [:tls-transport-check "tt-bad-timeout-hi" :tls12-compat :fail-closed :fail-closed :fail-closed :fail-closed true 65536 120000 :zero-downtime-rotated :last-good-preserved]
+                      [:tls-transport-check "tt-dup-conflict" :mtls-require :fail-closed :fail-closed :fail-closed :fail-closed true 65536 5000 :zero-downtime-rotated :last-good-preserved]
+                      [:tls-transport-check "tt-dup-conflict" :mtls-require :accepted :fail-closed :fail-closed :fail-closed true 65536 5000 :zero-downtime-rotated :last-good-preserved]]}}
+   {:id "ev-obs-sa-bad"
+    :type :observation-recorded
+    :payload {:kind :security/session-auth-rbac-check
+              :complete? true
+              :facts [[:security/session-auth-rbac-check "spec-0014"]
+                      [:session-auth-rbac-check "sa-ok-token-ro" :read-only :bearer-token true 0 :fail-closed :fail-closed :bearer-enforced :fail-closed 0]
+                      [:session-auth-rbac-check "sa-ok-token-rw" :read-write :bearer-token true 0 :fail-closed :fail-closed :bearer-enforced :fail-closed 0]
+                      [:session-auth-rbac-check "sa-ok-token-admin" :admin :bearer-token true 0 :fail-closed :fail-closed :bearer-enforced :fail-closed 0]
+                      [:session-auth-rbac-check "sa-ok-mtls-ro" :read-only :mtls-cn-san true 0 :fail-closed :fail-closed :bearer-enforced :fail-closed 0]
+                      [:session-auth-rbac-check "sa-ok-mtls-rw" :read-write :mtls-cn-san true 0 :fail-closed :fail-closed :bearer-enforced :fail-closed 0]
+                      [:session-auth-rbac-check "sa-ok-mtls-admin" :admin :mtls-cn-san true 0 :fail-closed :fail-closed :bearer-enforced :fail-closed 0]
+                      [:session-auth-rbac-check "sa-bad-timing-and-leak" :read-only :bearer-token false 1 :accepted :accepted :bypassed :started-insecure 2]
+                      [:session-auth-rbac-check "sa-dup-conflict" :admin :mtls-cn-san true 0 :fail-closed :fail-closed :bearer-enforced :fail-closed 0]
+                      [:session-auth-rbac-check "sa-dup-conflict" :admin :mtls-cn-san true 0 :fail-closed :fail-closed :bearer-enforced :fail-closed 1]]}}
+   {:id "ev-obs-rt-bad"
+    :type :observation-recorded
+    :payload {:kind :security/raft-peer-tls-check
+              :complete? true
+              :facts [[:security/raft-peer-tls-check "spec-0014"]
+                      [:raft-peer-tls-check "rt-ok-append" :append-entries :tls13-or-tls12 :require-verified :cluster-and-node-verified :fail-closed true 65536 5000 3 0]
+                      [:raft-peer-tls-check "rt-ok-vote" :vote :tls13-or-tls12 :require-verified :cluster-and-node-verified :fail-closed true 65536 5000 3 0]
+                      [:raft-peer-tls-check "rt-ok-snapshot" :install-snapshot :tls13-or-tls12 :require-verified :cluster-and-node-verified :fail-closed true 65536 5000 3 0]
+                      [:raft-peer-tls-check "rt-bad-plaintext-peer" :append-entries :plaintext :unverified :bypassed :accepted false 8192 90000 1 1]
+                      [:raft-peer-tls-check "rt-bad-timeout-lo" :vote :tls13-or-tls12 :require-verified :cluster-and-node-verified :fail-closed true 65536 0 3 0]
+                      [:raft-peer-tls-check "rt-dup-conflict" :vote :tls13-or-tls12 :require-verified :cluster-and-node-verified :fail-closed true 65536 5000 3 0]
+                      [:raft-peer-tls-check "rt-dup-conflict" :vote :tls13-or-tls12 :require-verified :cluster-and-node-verified :accepted true 65536 5000 3 0]]}}
+   {:id "ev-obs-ba-bad"
+    :type :observation-recorded
+    :payload {:kind :security/boundary-and-axiom-check
+              :complete? true
+              :facts [[:security/boundary-and-axiom-check "spec-0014"]
+                      [:boundary-and-axiom-check "ba-ok-modules" :protected-rust-modules 16 0 0 0 :untouched]
+                      [:boundary-and-axiom-check "ba-ok-client" :client-rs-sdk 1 0 0 0 :untouched]
+                      [:boundary-and-axiom-check "ba-ok-reqs" :pinned-requirements-blobs 4 0 0 0 :untouched]
+                      [:boundary-and-axiom-check "ba-ok-models" :bounded-axiom-models 22 0 0 0 :allow]
+                      [:boundary-and-axiom-check "ba-ok-z3" :formal-z3-suite 72 0 0 0 :allow]
+                      [:boundary-and-axiom-check "ba-bad-protected-and-client-diff" :protected-rust-modules 15 48 12 1 :modified]
+                      [:boundary-and-axiom-check "ba-bad-axiom-deny" :bounded-axiom-models 21 0 0 2 :deny]
+                      [:boundary-and-axiom-check "ba-dup-conflict" :client-rs-sdk 1 0 0 0 :untouched]
+                      [:boundary-and-axiom-check "ba-dup-conflict" :client-rs-sdk 1 0 4 0 :untouched]]}}])

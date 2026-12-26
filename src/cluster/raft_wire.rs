@@ -45,8 +45,7 @@ use openraft::raft::{
 use openraft::{Config, ServerState};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Semaphore};
@@ -79,6 +78,9 @@ use crate::raft_network::RaftRpcHandler;
 use crate::raft_observability::HomeKvReplicaObserver;
 use crate::raft_storage::HomeKvRaftLogStore;
 use crate::routing::RouteRedirectMetrics;
+use crate::security::{
+    validate_handshake_timeout, TlsClientAuthMode, TlsClientConnector, TlsServerAcceptor,
+};
 use crate::storage::LOGICAL_SHARD_COUNT;
 
 /// Fixed 4-byte protocol magic `"HKRW"` encoded big-endian.
@@ -235,6 +237,48 @@ impl fmt::Display for WireError {
 }
 
 impl Error for WireError {}
+
+/// Optional mutual-TLS configuration for `"HKRW"` Raft peer RPC sockets (Spec 0014).
+#[derive(Clone, Debug)]
+pub struct RaftWireTlsConfig {
+    /// Inbound peer mTLS acceptor (MUST enforce `TlsClientAuthMode::Require`).
+    pub acceptor: Arc<TlsServerAcceptor>,
+    /// Outbound peer mTLS connector presenting this node's cert/key and trusting the cluster CA.
+    pub connector: Arc<TlsClientConnector>,
+    /// Bounded TLS handshake timeout enforced on both inbound accepts and outbound dials.
+    pub handshake_timeout: Duration,
+    /// Optional per-peer TLS `ServerName` overrides (defaults to peer IP/host from `SocketAddr`).
+    pub peer_server_names: BTreeMap<RaftNodeId, String>,
+}
+
+impl RaftWireTlsConfig {
+    pub fn new(
+        acceptor: Arc<TlsServerAcceptor>,
+        connector: Arc<TlsClientConnector>,
+        handshake_timeout: Duration,
+        peer_server_names: BTreeMap<RaftNodeId, String>,
+    ) -> Result<Self, WireError> {
+        let cfg = Self {
+            acceptor,
+            connector,
+            handshake_timeout,
+            peer_server_names,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), WireError> {
+        validate_handshake_timeout(self.handshake_timeout)
+            .map_err(|e| WireError::InvalidConfig(e.to_string()))?;
+        if self.acceptor.client_auth() != TlsClientAuthMode::Require {
+            return Err(WireError::InvalidConfig(
+                "raft_wire TLS acceptor must enforce tls_client_auth=require".into(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Bounds and timeout settings for the `"HKRW"` TCP transport.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -538,10 +582,16 @@ struct OutboundFrame {
     bytes: Vec<u8>,
 }
 
+async fn write_and_flush<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
+    writer.write_all(bytes).await?;
+    writer.flush().await
+}
+
 /// Drains queued frames into a reusable `buf_bytes` buffer (default 64 KiB) so
-/// concurrent shard groups coalesce into a single `write_all` syscall.
-async fn run_batched_writer(
-    mut writer: OwnedWriteHalf,
+/// concurrent shard groups coalesce into a single `write_all` + `flush` batch
+/// (ensuring `RustlsAsyncStream` pushes TLS records promptly).
+async fn run_batched_writer<W: AsyncWrite + Unpin>(
+    mut writer: W,
     mut rx: mpsc::Receiver<OutboundFrame>,
     buf_bytes: usize,
     io_timeout: Duration,
@@ -560,7 +610,7 @@ async fn run_batched_writer(
         };
 
         if first.bytes.len() >= buf_bytes {
-            if tokio::time::timeout(io_timeout, writer.write_all(&first.bytes))
+            if tokio::time::timeout(io_timeout, write_and_flush(&mut writer, &first.bytes))
                 .await
                 .map_or(true, |res| res.is_err())
             {
@@ -586,7 +636,7 @@ async fn run_batched_writer(
             }
         }
 
-        if tokio::time::timeout(io_timeout, writer.write_all(&batch))
+        if tokio::time::timeout(io_timeout, write_and_flush(&mut writer, &batch))
             .await
             .map_or(true, |res| res.is_err())
         {
@@ -600,8 +650,8 @@ async fn run_batched_writer(
 /// Reads the 60-byte header: waits cleanly while the persistent connection is
 /// idle between frames, then bounds the remaining 59 bytes with `io_timeout` so
 /// a stalled partial header cannot pin the reader task.
-async fn read_frame_header(
-    reader: &mut BufReader<OwnedReadHalf>,
+async fn read_frame_header<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
     io_timeout: Duration,
 ) -> Result<Option<[u8; RAFT_WIRE_HEADER_LEN]>, WireError> {
     let mut raw = [0u8; RAFT_WIRE_HEADER_LEN];
@@ -625,8 +675,8 @@ async fn read_frame_header(
     Ok(Some(raw))
 }
 
-async fn read_frame_body(
-    reader: &mut BufReader<OwnedReadHalf>,
+async fn read_frame_body<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
     len: usize,
     io_timeout: Duration,
 ) -> Result<Vec<u8>, WireError> {
@@ -680,6 +730,7 @@ impl MultiplexedPeerConnection {
         addr: SocketAddr,
         cluster_id: [u8; 16],
         config: RaftWireConfig,
+        tls: Option<RaftWireTlsConfig>,
     ) -> Result<Arc<Self>, WireError> {
         let stream = tokio::time::timeout(config.connect_timeout, TcpStream::connect(addr))
             .await
@@ -689,7 +740,57 @@ impl MultiplexedPeerConnection {
             .set_nodelay(true)
             .map_err(|e| WireError::Io(format!("set_nodelay failed for peer {peer_id}: {e}")))?;
 
-        let (read_half, write_half) = stream.into_split();
+        if let Some(tls) = tls {
+            let server_name = tls
+                .peer_server_names
+                .get(&peer_id)
+                .map(String::as_str)
+                .or_else(|| tls.connector.default_server_name())
+                .map(str::to_owned)
+                .unwrap_or_else(|| addr.ip().to_string());
+            let timeout_ms = tls.handshake_timeout.as_millis() as u64;
+            let tls_stream = tokio::time::timeout(
+                tls.handshake_timeout,
+                tls.connector.connect_tcp(stream, &server_name),
+            )
+            .await
+            .map_err(|_| {
+                WireError::Timeout(format!(
+                    "TLS handshake to peer {peer_id} ({addr}) timed out after {timeout_ms}ms"
+                ))
+            })?
+            .map_err(|e| {
+                WireError::ConnectFailed(format!("TLS handshake to peer {peer_id} failed: {e}"))
+            })?;
+            Ok(Self::spawn_io(
+                tls_stream,
+                local_node_id,
+                peer_id,
+                cluster_id,
+                config,
+            ))
+        } else {
+            Ok(Self::spawn_io(
+                stream,
+                local_node_id,
+                peer_id,
+                cluster_id,
+                config,
+            ))
+        }
+    }
+
+    fn spawn_io<S>(
+        stream: S,
+        local_node_id: RaftNodeId,
+        peer_id: RaftNodeId,
+        cluster_id: [u8; 16],
+        config: RaftWireConfig,
+    ) -> Arc<Self>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (read_half, write_half) = tokio::io::split(stream);
         let (tx, rx) = mpsc::channel::<OutboundFrame>(config.writer_channel_capacity);
         let pending: Arc<Mutex<BTreeMap<u64, PendingRpc>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
@@ -776,7 +877,7 @@ impl MultiplexedPeerConnection {
 
         *lock_std(&conn.reader_task) = Some(reader_handle);
         *lock_std(&conn.writer_task) = Some(writer_handle);
-        Ok(conn)
+        conn
     }
 
     fn is_open(&self) -> bool {
@@ -859,6 +960,7 @@ pub struct PeerConnectionPool {
     cluster_id: [u8; 16],
     peer_addrs: BTreeMap<RaftNodeId, SocketAddr>,
     wire_config: RaftWireConfig,
+    tls: Option<RaftWireTlsConfig>,
     slots: BTreeMap<(RaftNodeId, usize), AsyncMutex<Option<Arc<MultiplexedPeerConnection>>>>,
     next_request_id: AtomicU64,
 }
@@ -871,7 +973,21 @@ impl PeerConnectionPool {
         pool_width: usize,
         wire_config: RaftWireConfig,
     ) -> Result<Self, WireError> {
+        Self::new_with_tls(local_node_id, cluster_id, peer_addrs, pool_width, wire_config, None)
+    }
+
+    pub fn new_with_tls(
+        local_node_id: RaftNodeId,
+        cluster_id: [u8; 16],
+        peer_addrs: BTreeMap<RaftNodeId, SocketAddr>,
+        pool_width: usize,
+        wire_config: RaftWireConfig,
+        tls: Option<RaftWireTlsConfig>,
+    ) -> Result<Self, WireError> {
         let wire_config = wire_config.validate()?;
+        if let Some(tls_cfg) = &tls {
+            tls_cfg.validate()?;
+        }
         if pool_width == 0 {
             return Err(WireError::InvalidConfig(
                 "connection_pool_width must be non-zero".into(),
@@ -888,6 +1004,7 @@ impl PeerConnectionPool {
             cluster_id,
             peer_addrs,
             wire_config,
+            tls,
             slots,
             next_request_id: AtomicU64::new(1),
         })
@@ -934,6 +1051,7 @@ impl PeerConnectionPool {
             addr,
             self.cluster_id,
             self.wire_config,
+            self.tls.clone(),
         )
         .await?;
         *guard = Some(Arc::clone(&conn));
@@ -1072,6 +1190,18 @@ impl TcpRaftNetworkFactory {
         transport_config: SharedPeerTransportConfig,
         wire_config: RaftWireConfig,
     ) -> Result<Self, WireError> {
+        Self::new_with_tls(local_node_id, cluster_id, group, peer_addrs, transport_config, wire_config, None)
+    }
+
+    pub fn new_with_tls(
+        local_node_id: RaftNodeId,
+        cluster_id: [u8; 16],
+        group: GroupKind,
+        peer_addrs: BTreeMap<RaftNodeId, SocketAddr>,
+        transport_config: SharedPeerTransportConfig,
+        wire_config: RaftWireConfig,
+        tls: Option<RaftWireTlsConfig>,
+    ) -> Result<Self, WireError> {
         let transport_config = transport_config
             .validate()
             .map_err(|e| WireError::InvalidConfig(e.to_string()))?;
@@ -1082,12 +1212,13 @@ impl TcpRaftNetworkFactory {
             .collect();
         let transport = SharedPeerTransport::new(remote_peers.keys().copied(), transport_config)
             .map_err(|e| WireError::InvalidConfig(e.to_string()))?;
-        let pool = Arc::new(PeerConnectionPool::new(
+        let pool = Arc::new(PeerConnectionPool::new_with_tls(
             local_node_id,
             cluster_id,
             remote_peers,
             transport_config.connection_pool_width,
             wire_config,
+            tls,
         )?);
         Ok(Self {
             group,
@@ -1117,7 +1248,7 @@ impl TcpRaftNetworkFactory {
             group,
             transport: self.transport.clone(),
             pool: Arc::clone(&self.pool),
-            wire_config: self.wire_config,
+            wire_config: self.wire_config.clone(),
         }
     }
 
@@ -1130,7 +1261,7 @@ impl TcpRaftNetworkFactory {
     }
 
     pub fn wire_config(&self) -> RaftWireConfig {
-        self.wire_config
+        self.wire_config.clone()
     }
 }
 
@@ -1151,7 +1282,7 @@ impl RaftNetworkFactory<HomeKvRaftConfig> for TcpRaftNetworkFactory {
             group: self.group,
             transport: self.transport.clone(),
             pool: Arc::clone(&self.pool),
-            wire_config: self.wire_config,
+            wire_config: self.wire_config.clone(),
         }
     }
 }
@@ -1475,7 +1606,20 @@ pub fn spawn_raft_wire_server(
     handler: Arc<RemotePeerRaftRpcHandler>,
     wire_config: RaftWireConfig,
 ) -> Result<RaftWireServerHandle, WireError> {
+    spawn_raft_wire_server_with_tls(listener, handler, wire_config, None)
+}
+
+/// Spawn the inbound `"HKRW"` TCP listener with optional mutual TLS enforcement.
+pub fn spawn_raft_wire_server_with_tls(
+    listener: TcpListener,
+    handler: Arc<RemotePeerRaftRpcHandler>,
+    wire_config: RaftWireConfig,
+    tls: Option<RaftWireTlsConfig>,
+) -> Result<RaftWireServerHandle, WireError> {
     let wire_config = wire_config.validate()?;
+    if let Some(tls_cfg) = &tls {
+        tls_cfg.validate()?;
+    }
     let local_addr = listener
         .local_addr()
         .map_err(|e| WireError::Io(e.to_string()))?;
@@ -1505,15 +1649,64 @@ pub fn spawn_raft_wire_server(
                             };
                             let conn_handler = Arc::clone(&handler);
                             let mut conn_shutdown = shutdown_rx.clone();
+                            let conn_wire_config = wire_config;
+                            let conn_tls = tls.clone();
                             tokio::spawn(async move {
-                                handle_server_connection(
-                                    stream,
-                                    conn_handler,
-                                    wire_config,
-                                    &mut conn_shutdown,
-                                )
-                                .await;
-                                drop(permit);
+                                let _permit = permit;
+                                if let Some(tls) = conn_tls {
+                                    if *conn_shutdown.borrow() {
+                                        return;
+                                    }
+                                    let timeout_ms = tls.handshake_timeout.as_millis() as u64;
+                                    let accept_res = tokio::select! {
+                                        changed = conn_shutdown.changed() => {
+                                            if changed.is_err() || *conn_shutdown.borrow() {
+                                                return;
+                                            }
+                                            return;
+                                        }
+                                        res = tokio::time::timeout(
+                                            tls.handshake_timeout,
+                                            tls.acceptor.accept_tcp(stream),
+                                        ) => res,
+                                    };
+                                    let (tls_stream, peer_identity) = match accept_res {
+                                        Ok(Ok(pair)) => pair,
+                                        Ok(Err(err)) => {
+                                            log::warn!(
+                                                "raft_wire rejected peer {peer_addr} during mTLS handshake: {err}"
+                                            );
+                                            return;
+                                        }
+                                        Err(_) => {
+                                            log::warn!(
+                                                "raft_wire peer {peer_addr} mTLS handshake timed out after {timeout_ms}ms"
+                                            );
+                                            return;
+                                        }
+                                    };
+                                    if peer_identity.is_none() {
+                                        log::warn!(
+                                            "raft_wire rejected peer {peer_addr}: missing verified mTLS identity"
+                                        );
+                                        return;
+                                    }
+                                    handle_server_connection(
+                                        tls_stream,
+                                        conn_handler,
+                                        conn_wire_config,
+                                        &mut conn_shutdown,
+                                    )
+                                    .await;
+                                } else {
+                                    handle_server_connection(
+                                        stream,
+                                        conn_handler,
+                                        conn_wire_config,
+                                        &mut conn_shutdown,
+                                    )
+                                    .await;
+                                }
                             });
                         }
                         Err(err) => {
@@ -1533,13 +1726,15 @@ pub fn spawn_raft_wire_server(
     })
 }
 
-async fn handle_server_connection(
-    stream: TcpStream,
+async fn handle_server_connection<S>(
+    stream: S,
     handler: Arc<RemotePeerRaftRpcHandler>,
     wire_config: RaftWireConfig,
     shutdown_rx: &mut watch::Receiver<bool>,
-) {
-    let (read_half, write_half) = stream.into_split();
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (read_half, write_half) = tokio::io::split(stream);
     let (writer_tx, writer_rx) = mpsc::channel::<OutboundFrame>(wire_config.writer_channel_capacity);
     let closed = Arc::new(AtomicBool::new(false));
     let writer_closed = Arc::clone(&closed);
@@ -1678,6 +1873,7 @@ pub struct MultiProcessRaftConfig {
     pub election_max_ms: u64,
     pub wire: RaftWireConfig,
     pub transport: SharedPeerTransportConfig,
+    pub raft_peer_tls: Option<RaftWireTlsConfig>,
 }
 
 impl MultiProcessRaftConfig {
@@ -1736,10 +1932,19 @@ impl MultiProcessRaftConfig {
         self.wire
             .validate()
             .map_err(|e| MultiProcessRaftError::Wire(e.to_string()))?;
+        if let Some(tls) = &self.raft_peer_tls {
+            tls.validate()
+                .map_err(|e| MultiProcessRaftError::Wire(e.to_string()))?;
+        }
         self.transport
             .validate()
             .map_err(|e| MultiProcessRaftError::InvalidConfig(e.to_string()))?;
         Ok(())
+    }
+
+    /// Returns the optional mutual-TLS configuration applied to `"HKRW"` peer RPCs.
+    pub fn raft_peer_tls(&self) -> Option<&RaftWireTlsConfig> {
+        self.raft_peer_tls.as_ref()
     }
 }
 
@@ -1800,6 +2005,7 @@ pub struct MultiProcessRaftNode {
     pool: Arc<PeerConnectionPool>,
     rpc_handler: Arc<RemotePeerRaftRpcHandler>,
     rpc_server: Option<RaftWireServerHandle>,
+    peer_tls: Option<RaftWireTlsConfig>,
     movement_metrics: BTreeMap<u16, MovementMetrics>,
     observers: BTreeMap<u16, HomeKvReplicaObserver>,
     redirect_metrics: RouteRedirectMetrics,
@@ -1825,6 +2031,7 @@ impl MultiProcessRaftNode {
     ) -> Result<Self, MultiProcessRaftError> {
         config.validate()?;
         let local_id = config.local_node_id;
+        let peer_tls = config.raft_peer_tls.clone();
         std::fs::create_dir_all(&config.data_dir)
             .map_err(|e| MultiProcessRaftError::Io(e.to_string()))?;
 
@@ -1850,12 +2057,13 @@ impl MultiProcessRaftNode {
         let transport = SharedPeerTransport::new(remote_peers.keys().copied(), config.transport)
             .map_err(|e| MultiProcessRaftError::Wire(e.to_string()))?;
         let pool = Arc::new(
-            PeerConnectionPool::new(
+            PeerConnectionPool::new_with_tls(
                 local_id,
                 config.cluster_id,
                 remote_peers.clone(),
                 config.transport.connection_pool_width,
                 config.wire,
+                peer_tls.clone(),
             )
             .map_err(|e| MultiProcessRaftError::Wire(e.to_string()))?,
         );
@@ -1864,7 +2072,7 @@ impl MultiProcessRaftNode {
                 local_id,
                 config.cluster_id,
                 remote_peers.keys().copied(),
-                config.wire,
+                config.wire.clone(),
                 PLACEMENT_CATALOG_GROUP_ID,
             )
             .map_err(|e| MultiProcessRaftError::Wire(e.to_string()))?,
@@ -1883,7 +2091,7 @@ impl MultiProcessRaftNode {
             GroupKind::PlacementCatalog,
             transport.clone(),
             Arc::clone(&pool),
-            config.wire,
+            config.wire.clone(),
         )
         .map_err(|e| MultiProcessRaftError::Wire(e.to_string()))?;
         let catalog_raft = Raft::new(
@@ -1934,7 +2142,7 @@ impl MultiProcessRaftNode {
                 group_kind,
                 transport.clone(),
                 Arc::clone(&pool),
-                config.wire,
+                config.wire.clone(),
             )
             .map_err(|e| MultiProcessRaftError::Wire(e.to_string()))?;
             let raft = Raft::new(
@@ -1984,8 +2192,12 @@ impl MultiProcessRaftNode {
         }
 
         // Start accepting inbound peer RPCs before calling `initialize()`.
-        let rpc_server =
-            spawn_raft_wire_server(peer_listener, Arc::clone(&rpc_handler), config.wire)
+        let rpc_server = spawn_raft_wire_server_with_tls(
+            peer_listener,
+            Arc::clone(&rpc_handler),
+            config.wire,
+            peer_tls.clone(),
+        )
                 .map_err(|e| MultiProcessRaftError::Wire(e.to_string()))?;
 
         // Only the designated bootstrap coordinator initializes a fresh catalog.
@@ -2130,6 +2342,7 @@ impl MultiProcessRaftNode {
             pool,
             rpc_handler,
             rpc_server: Some(rpc_server),
+            peer_tls,
             movement_metrics,
             observers,
             redirect_metrics: RouteRedirectMetrics::default(),
@@ -2144,6 +2357,14 @@ impl MultiProcessRaftNode {
 
     pub fn peer_local_addr(&self) -> Option<SocketAddr> {
         self.rpc_server.as_ref().map(RaftWireServerHandle::local_addr)
+    }
+
+    pub fn raft_peer_tls(&self) -> Option<&RaftWireTlsConfig> {
+        self.peer_tls.as_ref()
+    }
+
+    pub fn raft_peer_acceptor(&self) -> Option<&Arc<TlsServerAcceptor>> {
+        self.peer_tls.as_ref().map(|tls| &tls.acceptor)
     }
 
     pub fn catalog(&self) -> &PlacementCatalogGroup {
@@ -2610,8 +2831,14 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let mock = Arc::new(MockRaftHandler::new(Duration::ZERO, false));
         let rpc_handler = Arc::new(
-            RemotePeerRaftRpcHandler::new(2, TEST_CLUSTER, [1], cfg, PLACEMENT_CATALOG_GROUP_ID)
-                .unwrap(),
+            RemotePeerRaftRpcHandler::new(
+                2,
+                TEST_CLUSTER,
+                [1],
+                cfg.clone(),
+                PLACEMENT_CATALOG_GROUP_ID,
+            )
+            .unwrap(),
         );
         rpc_handler
             .register_group(PLACEMENT_CATALOG_GROUP_ID, mock.clone())
@@ -2685,14 +2912,21 @@ mod tests {
         let catalog_mock = Arc::new(MockRaftHandler::new(Duration::ZERO, false));
         let shard_mock = Arc::new(MockRaftHandler::new(Duration::ZERO, false));
         let rpc_handler = Arc::new(
-            RemotePeerRaftRpcHandler::new(2, TEST_CLUSTER, [1], cfg, PLACEMENT_CATALOG_GROUP_ID)
-                .unwrap(),
+            RemotePeerRaftRpcHandler::new(
+                2,
+                TEST_CLUSTER,
+                [1],
+                cfg.clone(),
+                PLACEMENT_CATALOG_GROUP_ID,
+            )
+            .unwrap(),
         );
         rpc_handler
             .register_group(PLACEMENT_CATALOG_GROUP_ID, catalog_mock.clone())
             .unwrap();
         rpc_handler.register_group(1, shard_mock.clone()).unwrap();
-        let server = spawn_raft_wire_server(listener, Arc::clone(&rpc_handler), cfg).unwrap();
+        let server =
+            spawn_raft_wire_server(listener, Arc::clone(&rpc_handler), cfg.clone()).unwrap();
 
         let mut transport_cfg = default_shared_peer_transport_config();
         transport_cfg.connection_pool_width = 1;
@@ -2766,8 +3000,14 @@ mod tests {
 
         let err_mock = Arc::new(MockRaftHandler::new(Duration::ZERO, true));
         let rpc_handler = Arc::new(
-            RemotePeerRaftRpcHandler::new(2, TEST_CLUSTER, [1], cfg, PLACEMENT_CATALOG_GROUP_ID)
-                .unwrap(),
+            RemotePeerRaftRpcHandler::new(
+                2,
+                TEST_CLUSTER,
+                [1],
+                cfg.clone(),
+                PLACEMENT_CATALOG_GROUP_ID,
+            )
+            .unwrap(),
         );
         rpc_handler
             .register_group(PLACEMENT_CATALOG_GROUP_ID, err_mock.clone())
@@ -2776,7 +3016,8 @@ mod tests {
         let trait_resp = RaftRpcHandler::append_entries(rpc_handler.as_ref(), sample_append()).await;
         assert!(matches!(trait_resp, Err(RaftError::Fatal(Fatal::Stopped))));
 
-        let server = spawn_raft_wire_server(listener, Arc::clone(&rpc_handler), cfg).unwrap();
+        let server =
+            spawn_raft_wire_server(listener, Arc::clone(&rpc_handler), cfg.clone()).unwrap();
         let peers = BTreeMap::from([(1u64, "127.0.0.1:1".parse().unwrap()), (2u64, addr)]);
         let mut factory = TcpRaftNetworkFactory::new(
             1,
@@ -2814,11 +3055,18 @@ mod tests {
 
         let slow_mock = Arc::new(MockRaftHandler::new(Duration::from_millis(300), false));
         let rpc_handler = Arc::new(
-            RemotePeerRaftRpcHandler::new(2, TEST_CLUSTER, [1], cfg, PLACEMENT_CATALOG_GROUP_ID)
-                .unwrap(),
+            RemotePeerRaftRpcHandler::new(
+                2,
+                TEST_CLUSTER,
+                [1],
+                cfg.clone(),
+                PLACEMENT_CATALOG_GROUP_ID,
+            )
+            .unwrap(),
         );
         rpc_handler.register_group(1, slow_mock).unwrap();
-        let server = spawn_raft_wire_server(listener, Arc::clone(&rpc_handler), cfg).unwrap();
+        let server =
+            spawn_raft_wire_server(listener, Arc::clone(&rpc_handler), cfg.clone()).unwrap();
 
         let transport_cfg = SharedPeerTransportConfig {
             connection_pool_width: 1,
@@ -2936,6 +3184,7 @@ mod tests {
             election_max_ms: 600,
             wire: RaftWireConfig::default(),
             transport: default_shared_peer_transport_config(),
+            raft_peer_tls: None,
         };
         cfg.validate().unwrap();
 
@@ -2950,5 +3199,352 @@ mod tests {
         let mut bad = cfg;
         bad.wire.max_rpc_frame_bytes = DEFAULT_MAX_RPC_FRAME_BYTES + 1;
         assert!(bad.validate().is_err());
+    }
+
+    fn der_to_pem_test(label: &str, der: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::with_capacity((der.len() + 2) / 3 * 4);
+        let mut i = 0;
+        while i < der.len() {
+            let b0 = der[i];
+            let b1 = if i + 1 < der.len() { der[i + 1] } else { 0 };
+            let b2 = if i + 2 < der.len() { der[i + 2] } else { 0 };
+            let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+            b64.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            b64.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            b64.push(if i + 1 < der.len() {
+                TABLE[((n >> 6) & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+            b64.push(if i + 2 < der.len() {
+                TABLE[(n & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+            i += 3;
+        }
+        let mut out = format!("-----BEGIN {label}-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(chunk).unwrap());
+            out.push('\n');
+        }
+        out.push_str(&format!("-----END {label}-----\n"));
+        out
+    }
+
+    fn issue_test_ca(cn: &str) -> (rcgen::Issuer<'static, rcgen::KeyPair>, String) {
+        use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose};
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, cn);
+        params.distinguished_name = dn;
+        let key = KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        (rcgen::Issuer::new(params, key), der_to_pem_test("CERTIFICATE", cert.der().as_ref()))
+    }
+
+    fn issue_peer_cert(
+        issuer: &rcgen::Issuer<'static, rcgen::KeyPair>,
+        cn: &str,
+    ) -> (String, String) {
+        use rcgen::{
+            CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, KeyPair,
+            KeyUsagePurpose, SanType,
+        };
+        let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params
+            .subject_alt_names
+            .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, cn);
+        params.distinguished_name = dn;
+        params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyEncipherment,
+        ];
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let key = KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, issuer).unwrap();
+        (
+            der_to_pem_test("CERTIFICATE", cert.der().as_ref()),
+            der_to_pem_test("PRIVATE KEY", &key.serialize_der()),
+        )
+    }
+
+    #[tokio::test]
+    async fn mtls_loopback_rpc_succeeds_and_rejects_untrusted_or_missing_client_cert() {
+        use crate::security::{TlsClientConfig, TlsServerConfig};
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("hkv-raft-wire-mtls-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let (ca1, ca1_pem) = issue_test_ca("raft-ca-1");
+        let (ca2, _ca2_pem) = issue_test_ca("raft-ca-2");
+        let (srv_cert, srv_key) = issue_peer_cert(&ca1, "raft-node-2");
+        let (cli_cert, cli_key) = issue_peer_cert(&ca1, "raft-node-1");
+        let (bad_cert, bad_key) = issue_peer_cert(&ca2, "raft-rogue");
+
+        let ca1_path = dir.join("ca1.pem");
+        let srv_cert_path = dir.join("srv.pem");
+        let srv_key_path = dir.join("srv.key");
+        let cli_cert_path = dir.join("cli.pem");
+        let cli_key_path = dir.join("cli.key");
+        let bad_cert_path = dir.join("bad.pem");
+        let bad_key_path = dir.join("bad.key");
+        fs::write(&ca1_path, &ca1_pem).unwrap();
+        fs::write(&srv_cert_path, &srv_cert).unwrap();
+        fs::write(&srv_key_path, &srv_key).unwrap();
+        fs::write(&cli_cert_path, &cli_cert).unwrap();
+        fs::write(&cli_key_path, &cli_key).unwrap();
+        fs::write(&bad_cert_path, &bad_cert).unwrap();
+        fs::write(&bad_key_path, &bad_key).unwrap();
+
+        let srv_acceptor = Arc::new(
+            TlsServerAcceptor::from_config(
+                &TlsServerConfig::new(
+                    srv_cert_path.clone(),
+                    srv_key_path.clone(),
+                    Some(ca1_path.clone()),
+                    TlsClientAuthMode::Require,
+                    5_000,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        let good_connector = Arc::new(
+            TlsClientConnector::from_config(
+                &TlsClientConfig::new(
+                    Some(ca1_path.clone()),
+                    Some(cli_cert_path),
+                    Some(cli_key_path),
+                    None,
+                    5_000,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        let no_cert_connector = Arc::new(
+            TlsClientConnector::from_config(
+                &TlsClientConfig::new(Some(ca1_path.clone()), None, None, None, 5_000).unwrap(),
+            )
+            .unwrap(),
+        );
+        let untrusted_connector = Arc::new(
+            TlsClientConnector::from_config(
+                &TlsClientConfig::new(
+                    Some(ca1_path.clone()),
+                    Some(bad_cert_path),
+                    Some(bad_key_path),
+                    None,
+                    5_000,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+
+        // Non-Require server acceptor must fail closed in RaftWireTlsConfig::validate().
+        let opt_acceptor = Arc::new(
+            TlsServerAcceptor::from_config(
+                &TlsServerConfig::new(
+                    srv_cert_path,
+                    srv_key_path,
+                    Some(ca1_path),
+                    TlsClientAuthMode::Optional,
+                    5_000,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        assert!(RaftWireTlsConfig::new(
+            opt_acceptor,
+            good_connector.clone(),
+            Duration::from_secs(5),
+            BTreeMap::new(),
+        )
+        .is_err());
+
+        let tls_cfg = RaftWireTlsConfig::new(
+            srv_acceptor.clone(),
+            good_connector.clone(),
+            Duration::from_secs(5),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let cfg = RaftWireConfig::default();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = Arc::new(MockRaftHandler::new(Duration::ZERO, false));
+        let rpc_handler = Arc::new(
+            RemotePeerRaftRpcHandler::new(
+                2,
+                TEST_CLUSTER,
+                [1],
+                cfg,
+                PLACEMENT_CATALOG_GROUP_ID,
+            )
+            .unwrap(),
+        );
+        rpc_handler
+            .register_group(PLACEMENT_CATALOG_GROUP_ID, mock.clone())
+            .unwrap();
+        rpc_handler.register_group(1, mock.clone()).unwrap();
+        let server = spawn_raft_wire_server_with_tls(
+            listener,
+            Arc::clone(&rpc_handler),
+            cfg,
+            Some(tls_cfg.clone()),
+        )
+        .unwrap();
+
+        // 1. Valid mTLS peer succeeds across all 3 RPC kinds.
+        let peers = BTreeMap::from([(1u64, "127.0.0.1:1".parse().unwrap()), (2u64, addr)]);
+        let mut factory = TcpRaftNetworkFactory::new_with_tls(
+            1,
+            TEST_CLUSTER,
+            GroupKind::Data { shard_id: 0 },
+            peers.clone(),
+            default_shared_peer_transport_config(),
+            cfg,
+            Some(tls_cfg),
+        )
+        .unwrap();
+        let mut conn = factory
+            .new_client(2, &RaftNode::new(addr.to_string()))
+            .await;
+        assert_eq!(
+            conn.append_entries(sample_append(), test_rpc_option())
+                .await
+                .unwrap(),
+            AppendEntriesResponse::Success
+        );
+        assert!(
+            conn.vote(
+                VoteRequest {
+                    vote: Vote::new(2, 1),
+                    last_log_id: None,
+                },
+                test_rpc_option(),
+            )
+            .await
+            .unwrap()
+            .vote_granted
+        );
+        assert_eq!(
+            conn.install_snapshot(
+                InstallSnapshotRequest {
+                    vote: Vote::new(2, 1),
+                    meta: openraft::SnapshotMeta {
+                        last_log_id: None,
+                        last_membership: openraft::StoredMembership::default(),
+                        snapshot_id: "mtls-snap".into(),
+                    },
+                    offset: 0,
+                    data: vec![0xCD; 1024],
+                    done: true,
+                },
+                test_rpc_option(),
+            )
+            .await
+            .unwrap()
+            .vote,
+            Vote::new(2, 1)
+        );
+        assert_eq!(mock.calls.load(Ordering::Relaxed), 3);
+
+        // 2. Plaintext HKRW peer fails closed before header validation or dispatch.
+        let plain_cfg = RaftWireConfig::default();
+        let mut plain_factory = TcpRaftNetworkFactory::new(
+            1,
+            TEST_CLUSTER,
+            GroupKind::Data { shard_id: 0 },
+            peers.clone(),
+            default_shared_peer_transport_config(),
+            plain_cfg,
+        )
+        .unwrap();
+        let mut plain_conn = plain_factory
+            .new_client(2, &RaftNode::new(addr.to_string()))
+            .await;
+        assert!(plain_conn
+            .append_entries(sample_append(), test_rpc_option())
+            .await
+            .is_err());
+
+        // 3. Missing client cert fails closed before header validation or dispatch.
+        let no_cert_tls = RaftWireTlsConfig::new(
+            srv_acceptor.clone(),
+            no_cert_connector,
+            Duration::from_secs(5),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let mut no_cert_factory = TcpRaftNetworkFactory::new_with_tls(
+            1,
+            TEST_CLUSTER,
+            GroupKind::Data { shard_id: 0 },
+            peers.clone(),
+            default_shared_peer_transport_config(),
+            RaftWireConfig::default(),
+            Some(no_cert_tls),
+        )
+        .unwrap();
+        let mut no_cert_conn = no_cert_factory
+            .new_client(2, &RaftNode::new(addr.to_string()))
+            .await;
+        assert!(no_cert_conn
+            .append_entries(sample_append(), test_rpc_option())
+            .await
+            .is_err());
+
+        // 4. Untrusted CA client cert fails closed before header validation or dispatch.
+        let untrusted_tls = RaftWireTlsConfig::new(
+            srv_acceptor,
+            untrusted_connector,
+            Duration::from_secs(5),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let mut untrusted_factory = TcpRaftNetworkFactory::new_with_tls(
+            1,
+            TEST_CLUSTER,
+            GroupKind::Data { shard_id: 0 },
+            peers,
+            default_shared_peer_transport_config(),
+            RaftWireConfig::default(),
+            Some(untrusted_tls),
+        )
+        .unwrap();
+        let mut untrusted_conn = untrusted_factory
+            .new_client(2, &RaftNode::new(addr.to_string()))
+            .await;
+        assert!(untrusted_conn
+            .append_entries(sample_append(), test_rpc_option())
+            .await
+            .is_err());
+
+        assert_eq!(mock.calls.load(Ordering::Relaxed), 3);
+        assert_eq!(rpc_handler.metrics().rejected_frames, 0);
+        server.shutdown().await;
     }
 }

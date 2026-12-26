@@ -1,0 +1,131 @@
+;;; Spec 0014 — Bounded transport security, mTLS, session-auth RBAC, and Raft
+;;; peer mTLS contracts. Evaluated inside Axiom's trusted AXL VM via
+;;; `axrel:check`; candidate probe observations emitted by
+;;; `symbolics/probes/transport_security.rs` are always parsed as strict
+;;; bounded EDN.
+
+(def expected-buffer-bytes 65536)
+(def max-handshake-timeout-ms 60000)
+(def expected-rbac-commands 53)
+(def expected-readonly-denied-writes 25)
+(def expected-raft-mtls-rpcs 3)
+(def expected-raft-header-bytes 60)
+(def expected-formal-proofs 55)
+(def expected-formal-witnesses 6)
+(def expected-formal-mutants 11)
+(def expected-formal-total 72)
+(def expected-actor-series-count 24)
+(def expected-dp-series-count 24)
+(def expected-base-mutations 6)
+(def expected-protected-modules 16)
+(def expected-client-rs-count 1)
+(def expected-pinned-requirements 4)
+
+(def surfaces ["data-grpc-http" "raft-peer-mtls"])
+
+(def invariants
+  [{:id "REQ-C2-002-003/tls-mtls-timeout-and-rotation"
+    :assert [:implies [:= :surface "data-grpc-http"]
+             [:and [:= :tls13-ok true]
+                   [:= :tls12-ok true]
+                   [:= :downgrade-rejected true]
+                   [:= :plaintext-rejected true]
+                   [:= :mtls-require-accepted true]
+                   [:= :mtls-missing-rejected true]
+                   [:= :mtls-untrusted-rejected true]
+                   [:= :handshake-timeout-rejected true]
+                   [:<= 1 :handshake-timeout-ms]
+                   [:<= :handshake-timeout-ms max-handshake-timeout-ms]
+                   [:= :tcp-nodelay-enabled true]
+                   [:= :buffer-bytes expected-buffer-bytes]
+                   [:= :rotation-zero-downtime true]
+                   [:= :corrupt-reload-preserved true]]]}
+   {:id "REQ-C2-004-006/session-auth-rbac-and-zero-leaks"
+    :assert [:implies [:= :surface "data-grpc-http"]
+             [:and [:= :hsau-valid-accepted true]
+                   [:= :hsau-bad-no-fallback true]
+                   [:= :hk-replay-mtls-ok true]
+                   [:= :constant-time-token-table true]
+                   [:= :rbac-commands-checked expected-rbac-commands]
+                   [:= :rbac-readonly-writes-denied expected-readonly-denied-writes]
+                   [:= :hot-path-crypto-ops 0]
+                   [:= :http-bearer-fail-closed true]
+                   [:= :grpc-bearer-fail-closed true]
+                   [:= :startup-matrix-ok true]
+                   [:= :secret-leaks 0]]]}
+   {:id "REQ-C2-007/raft-peer-mtls-fail-closed"
+    :assert [:implies [:= :surface "raft-peer-mtls"]
+             [:and [:= :raft-mtls-rpcs-ok expected-raft-mtls-rpcs]
+                   [:= :tls13-ok true]
+                   [:= :tcp-nodelay-enabled true]
+                   [:= :buffer-bytes expected-buffer-bytes]
+                   [:= :handshake-timeout-rejected true]
+                   [:<= 1 :handshake-timeout-ms]
+                   [:<= :handshake-timeout-ms max-handshake-timeout-ms]
+                   [:= :raft-optional-rejected true]
+                   [:= :raft-plaintext-rejected true]
+                   [:= :raft-missing-cert-rejected true]
+                   [:= :raft-untrusted-cert-rejected true]
+                   [:= :raft-header-len expected-raft-header-bytes]
+                   [:= :secret-leaks 0]]]}
+   {:id "REQ-C2-001-008/offline-deps-series-and-boundaries"
+    :assert [:and [:= :cargo-offline-deps-ok true]
+                  [:= :formal-proofs expected-formal-proofs]
+                  [:= :formal-witnesses expected-formal-witnesses]
+                  [:= :formal-mutants expected-formal-mutants]
+                  [:= :formal-total expected-formal-total]
+                  [:= :actor-series-count expected-actor-series-count]
+                  [:= :dp-series-count expected-dp-series-count]
+                  [:= :vopr-base-mutations-len expected-base-mutations]
+                  [:= :protected-modules-present expected-protected-modules]
+                  [:= :client-rs-present expected-client-rs-count]
+                  [:= :pinned-requirements-matched expected-pinned-requirements]]}
+   {:id "control/transport-security-surface-separation"
+    :assert [:implies [:= :surface "data-grpc-http"]
+             [:= :raft-mtls-rpcs-ok 0]]}])
+
+{:schema/version 1
+ :id "homekv/transport-security-contracts"
+ :domains {:surface surfaces}
+ :observations {:tls13-ok :bool
+                :tls12-ok :bool
+                :downgrade-rejected :bool
+                :plaintext-rejected :bool
+                :mtls-require-accepted :bool
+                :mtls-missing-rejected :bool
+                :mtls-untrusted-rejected :bool
+                :handshake-timeout-rejected :bool
+                :handshake-timeout-ms :nat
+                :tcp-nodelay-enabled :bool
+                :buffer-bytes :nat
+                :rotation-zero-downtime :bool
+                :corrupt-reload-preserved :bool
+                :hsau-valid-accepted :bool
+                :hsau-bad-no-fallback :bool
+                :hk-replay-mtls-ok :bool
+                :constant-time-token-table :bool
+                :rbac-commands-checked :nat
+                :rbac-readonly-writes-denied :nat
+                :hot-path-crypto-ops :nat
+                :http-bearer-fail-closed :bool
+                :grpc-bearer-fail-closed :bool
+                :startup-matrix-ok :bool
+                :secret-leaks :nat
+                :raft-mtls-rpcs-ok :nat
+                :raft-optional-rejected :bool
+                :raft-plaintext-rejected :bool
+                :raft-missing-cert-rejected :bool
+                :raft-untrusted-cert-rejected :bool
+                :raft-header-len :nat
+                :cargo-offline-deps-ok :bool
+                :formal-proofs :nat
+                :formal-witnesses :nat
+                :formal-mutants :nat
+                :formal-total :nat
+                :actor-series-count :nat
+                :dp-series-count :nat
+                :vopr-base-mutations-len :nat
+                :protected-modules-present :nat
+                :client-rs-present :nat
+                :pinned-requirements-matched :nat}
+ :invariants invariants}
