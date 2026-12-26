@@ -636,6 +636,8 @@ impl RequestHandlerV2 for Epoch3StaleRedirectHandler {
                 }
                 self.inner.handle_v2(request).await
             }
+            #[allow(unreachable_patterns)]
+            _ => self.inner.handle_v2(request).await,
         }
     }
 
