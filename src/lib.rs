@@ -5,6 +5,7 @@ pub mod data_model;
 pub mod data_plane;
 pub mod data_plane_adapter;
 pub mod data_plane_runtime;
+pub mod resp_gateway;
 pub mod security;
 pub mod single_node;
 pub mod storage;

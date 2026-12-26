@@ -17,12 +17,12 @@
     "replicated_data" "deterministic_ttl" "idempotency_and_metrics"
     "protocol_v2_wire" "protocol_v2_ingress" "client_sdk" "client_e2e"
     "actor_cluster" "vopr_simulation" "release_readiness"
-    "cluster_v1_consensus" "transport_security"))
+    "cluster_v1_consensus" "transport_security" "gateway_and_admin_ops"))
 
 (defun model-path (name)
   (merge-pathnames (make-pathname :directory '(:relative "models")
                                   :name name
-                                  :type (if (member name '("client_e2e" "vopr_simulation" "release_readiness" "cluster_v1_consensus" "transport_security")
+                                  :type (if (member name '("client_e2e" "vopr_simulation" "release_readiness" "cluster_v1_consensus" "transport_security" "gateway_and_admin_ops")
                                                     :test #'string=)
                                             "axl"
                                             "edn"))

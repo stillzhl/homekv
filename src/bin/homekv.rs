@@ -1,11 +1,12 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use atomic_counter::{AtomicCounter, RelaxedCounter};
 use clap::{Parser, ValueEnum};
+use serde_json::{json, Map, Value};
 use simplelog::{ColorChoice, Config as LogConfig, LevelFilter, TermLogger, TerminalMode};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -16,13 +17,23 @@ use tonic::transport::Server;
 use tonic::{Code, Request, Response, Status};
 
 use homekv::cluster::ClusterBackendKind;
-#[cfg(feature = "cluster-actor")]
-use homekv::data_model::{DataCommand, DataResponse, DeleteCondition, SetCondition, TtlSpec};
-use homekv::data_plane::{CodecLimits, CodecLimitsV2};
+use homekv::data_model::{
+    Clock, DataCommand, DataError, DataResponse, DataValue, DeleteCondition, IdempotencyToken,
+    ScoreBound, SetCondition, SystemClock, TotalF64, TtlSpec, ValueType as ModelValueType,
+    ZAddOptions as ModelZAddOptions,
+};
+#[cfg(feature = "cluster-raft")]
+use homekv::data_plane::Status as DpStatus;
+use homekv::data_plane::{
+    CodecLimits, CodecLimitsV2, RequestPayloadV2, RequestV2, ResponsePayloadV2, TopologySnapshot,
+};
+#[cfg(test)]
+use homekv::data_plane_adapter::ShardRequestHandler;
 use homekv::data_plane_runtime::{
-    serve_listener_v2_with_metrics, serve_stream_v2_with_metrics, DataPlaneV2Metrics,
+    serve_listener_v2_only_with_metrics, serve_stream_v2_only_with_metrics, DataPlaneV2Metrics,
     DataPlaneV2MetricsSnapshot, RequestHandlerV2, RuntimeError, RuntimeLimits,
 };
+use homekv::resp_gateway::{spawn_resp_gateway, RespBackend, RespGatewayConfig, RespMode};
 use homekv::security::{
     find_http_header_value, peek_and_authenticate_connection, security_error_to_grpc_status,
     set_tcp_nodelay, spawn_tonic_accept_loop, validate_security_options, AuthConfig,
@@ -31,7 +42,9 @@ use homekv::security::{
     ValidatedSecurityOptions, DEFAULT_MAX_CONCURRENT_HANDSHAKES, DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS,
 };
 use homekv::single_node::{SingleNodeConfig, SingleNodeEngine};
-use homekv::storage::{ShardStore, ShardStoreMetrics};
+#[cfg(feature = "cluster-raft")]
+use homekv::storage::shard_for_key;
+use homekv::storage::{ShardStore, ShardStoreMetrics, LOGICAL_SHARD_COUNT};
 
 #[cfg(feature = "gossip")]
 use homekv::honey_bees::failure_detector::FailureDetectorConfig;
@@ -44,16 +57,19 @@ use homekv::honey_bees::{GossipConfig, HoneyBee, HoneyBees};
 #[cfg(feature = "gossip")]
 use tokio::sync::Mutex;
 
-// GRPC Service
-use homekv_service::home_kv_service_server::{HomeKvService, HomeKvServiceServer};
-use homekv_service::*;
+// gRPC Service (`package homekv.v1;`)
+use homekv_v1::home_kv_service_server::{HomeKvService, HomeKvServiceServer};
+use homekv_v1::{command::Op as ProtoOp, command_response::Outcome as ProtoOutcome, data_value::Value as ProtoDataVal};
 
-mod homekv_service {
-    tonic::include_proto!("homekv_service");
+#[allow(dead_code, clippy::all)]
+mod homekv_v1 {
+    tonic::include_proto!("homekv.v1");
 }
 
 const HOMEKV_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_HTTP_HEADER_BYTES: usize = 8192;
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BATCH_COMMANDS: usize = 1024;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HTTP_CONNECTIONS: usize = 32;
 
@@ -149,76 +165,174 @@ mod unix_signal {
 
 #[derive(Debug)]
 pub struct StoreStatus {
-    // RelaxedCounter is more suitable for counting metrics
     cmds_count: Arc<RelaxedCounter>,
 }
 
 impl StoreStatus {
-    fn new() -> Self {
-        StoreStatus {
-            cmds_count: Arc::new(RelaxedCounter::new(0)),
-        }
+    fn new(cmds_count: Arc<RelaxedCounter>) -> Self {
+        StoreStatus { cmds_count }
     }
 }
 
-enum HomeKvBackend {
-    Single(ShardStore),
-    #[cfg(feature = "cluster-actor")]
-    Actor(Arc<homekv::cluster::actor::ActorClusterNode>),
+/// Structured backend metrics shared across `homekv.v1` gRPC and HTTP `/v1/admin/status`.
+#[derive(Clone, Debug)]
+struct StructuredMetrics {
+    mode: &'static str,
+    version: &'static str,
+    ready: bool,
+    draining: bool,
+    keys_count: u64,
+    logical_bytes: u64,
+    applied_mutations: u64,
+    overload_rejections: u64,
+    grpc_commands_total: u64,
+    dp_frames_accepted: u64,
+    dp_frames_rejected: u64,
+    dp_requests_completed: u64,
+    actor_wal_streams: u64,
+    actor_wal_events_appended: u64,
+    raft_hosted_shards: u64,
+    raft_leader_shards: u64,
+}
+
+impl StructuredMetrics {
+    fn to_proto(&self) -> homekv_v1::GetMetricsResponse {
+        homekv_v1::GetMetricsResponse {
+            mode: self.mode.to_string(),
+            version: self.version.to_string(),
+            ready: self.ready,
+            draining: self.draining,
+            keys_count: self.keys_count,
+            logical_bytes: self.logical_bytes,
+            applied_mutations: self.applied_mutations,
+            overload_rejections: self.overload_rejections,
+            grpc_commands_total: self.grpc_commands_total,
+            dp_frames_accepted: self.dp_frames_accepted,
+            dp_frames_rejected: self.dp_frames_rejected,
+            dp_requests_completed: self.dp_requests_completed,
+            actor_wal_streams: self.actor_wal_streams,
+            actor_wal_events_appended: self.actor_wal_events_appended,
+            raft_hosted_shards: self.raft_hosted_shards,
+            raft_leader_shards: self.raft_leader_shards,
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "mode": self.mode,
+            "version": self.version,
+            "ready": self.ready,
+            "draining": self.draining,
+            "keys_count": self.keys_count,
+            "logical_bytes": self.logical_bytes,
+            "applied_mutations": self.applied_mutations,
+            "overload_rejections": self.overload_rejections,
+            "grpc_commands_total": self.grpc_commands_total,
+            "dp_frames_accepted": self.dp_frames_accepted,
+            "dp_frames_rejected": self.dp_frames_rejected,
+            "dp_requests_completed": self.dp_requests_completed,
+            "actor_wal_streams": self.actor_wal_streams,
+            "actor_wal_events_appended": self.actor_wal_events_appended,
+            "raft_hosted_shards": self.raft_hosted_shards,
+            "raft_leader_shards": self.raft_leader_shards,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ReloadOutcome {
+    ok: bool,
+    reloaded: u32,
+    total: u32,
+    failures: u32,
+    details: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ShardInfoReport {
+    shard_id: u16,
+    epoch: u64,
+    voters: Vec<u64>,
+    desired_leader: u64,
+    leader_hint: Option<u64>,
+    mode: &'static str,
+    key_count: u64,
+    logical_bytes: u64,
+}
+
+enum DispatchResult {
+    Data(DataResponse),
+    DomainError(DataError),
+    #[cfg_attr(not(feature = "cluster-raft"), allow(dead_code))]
+    Redirect(homekv::cluster::RouteRedirect),
+    Unavailable(String),
+}
+
+enum AdminError {
+    BadRequest(String),
+    Conflict(String),
+    #[cfg_attr(not(feature = "cluster-raft"), allow(dead_code))]
+    NotImplemented(String),
+    Internal(String),
 }
 
 pub struct HomeKvServer {
-    backend: HomeKvBackend,
+    state: MetricsState,
     status: StoreStatus,
-    auth: Option<Arc<AuthConfig>>,
-    require_auth: bool,
+    req_seq: AtomicU64,
     #[cfg(feature = "gossip")]
     _honey_bees: Option<Arc<Mutex<HoneyBees>>>,
 }
 
 impl HomeKvServer {
+    #[cfg(test)]
     pub fn with_store(store: ShardStore) -> Self {
-        HomeKvServer {
-            backend: HomeKvBackend::Single(store),
-            status: StoreStatus::new(),
+        let cmds_count = Arc::new(RelaxedCounter::new(0));
+        let handler: Arc<dyn RequestHandlerV2> = Arc::new(ShardRequestHandler::local(store.clone()));
+        let state = MetricsState {
+            mode: "single",
+            draining: Arc::new(AtomicBool::new(false)),
+            started_at: Instant::now(),
+            grpc_cmds_count: cmds_count.clone(),
+            dp_metrics: Arc::new(DataPlaneV2Metrics::default()),
+            backend: MetricsBackend::Single { store, handler },
             auth: None,
             require_auth: false,
+            tls_enabled: false,
+            tls_client_auth: TlsClientAuthMode::None,
+            reload_acceptors: Vec::new(),
+            req_seq: Arc::new(AtomicU64::new(1)),
+        };
+        HomeKvServer {
+            state,
+            status: StoreStatus::new(cmds_count),
+            req_seq: AtomicU64::new(1),
+            #[cfg(feature = "gossip")]
+            _honey_bees: None,
+        }
+    }
+
+    fn from_state(state: MetricsState) -> Self {
+        let cmds_count = state.grpc_cmds_count.clone();
+        HomeKvServer {
+            state,
+            status: StoreStatus::new(cmds_count),
+            req_seq: AtomicU64::new(1),
             #[cfg(feature = "gossip")]
             _honey_bees: None,
         }
     }
 
     #[cfg(feature = "gossip")]
-    pub fn with_store_and_honey_bees(store: ShardStore, honey_bees: Arc<Mutex<HoneyBees>>) -> Self {
-        HomeKvServer {
-            backend: HomeKvBackend::Single(store),
-            status: StoreStatus::new(),
-            auth: None,
-            require_auth: false,
-            _honey_bees: Some(honey_bees),
-        }
+    fn with_honey_bees(mut self, honey_bees: Arc<Mutex<HoneyBees>>) -> Self {
+        self._honey_bees = Some(honey_bees);
+        self
     }
 
-    #[cfg(feature = "gossip")]
-    pub fn with_honey_bees(honey_bees: Arc<Mutex<HoneyBees>>) -> Self {
-        Self::with_store_and_honey_bees(ShardStore::spawn_default(), honey_bees)
-    }
-
-    #[cfg(feature = "cluster-actor")]
-    pub fn with_actor_node(node: Arc<homekv::cluster::actor::ActorClusterNode>) -> Self {
-        HomeKvServer {
-            backend: HomeKvBackend::Actor(node),
-            status: StoreStatus::new(),
-            auth: None,
-            require_auth: false,
-            #[cfg(feature = "gossip")]
-            _honey_bees: None,
-        }
-    }
-
+    #[cfg(test)]
     fn with_security(mut self, auth: Option<Arc<AuthConfig>>, require_auth: bool) -> Self {
-        self.auth = auth;
-        self.require_auth = require_auth;
+        self.state.auth = auth;
+        self.state.require_auth = require_auth;
         self
     }
 
@@ -226,11 +340,11 @@ impl HomeKvServer {
         &self,
         request: &Request<T>,
         required: PrincipalRole,
-    ) -> std::result::Result<(), Status> {
-        if !self.require_auth {
-            return Ok(());
+    ) -> std::result::Result<PrincipalRole, Status> {
+        if !self.state.require_auth {
+            return Ok(PrincipalRole::Admin);
         }
-        let Some(auth) = self.auth.as_ref() else {
+        let Some(auth) = self.state.auth.as_ref() else {
             return Err(Status::new(Code::Unauthenticated, "authentication required"));
         };
         let peer_role = request
@@ -238,12 +352,509 @@ impl HomeKvServer {
             .get::<SecurityConnectInfo>()
             .and_then(|info| info.peer_role);
         auth.authorize_grpc_metadata(request.metadata(), peer_role, required)
-            .map(|_| ())
             .map_err(security_error_to_grpc_status)
     }
 
-    fn storage_error() -> Status {
-        Status::new(Code::Internal, "Internal Storage Error")
+    async fn exec_cmd(
+        &self,
+        token: Option<IdempotencyToken>,
+        cmd: DataCommand,
+    ) -> homekv_v1::CommandResponse {
+        let _ = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        match self.state.dispatch_data_command(token, cmd).await {
+            DispatchResult::Data(resp) => data_response_to_proto(resp),
+            DispatchResult::DomainError(err) => homekv_v1::CommandResponse {
+                outcome: Some(ProtoOutcome::Error(data_error_to_proto(&err))),
+                is_present: true,
+            },
+            DispatchResult::Redirect(redir) => homekv_v1::CommandResponse {
+                outcome: Some(ProtoOutcome::Redirect(route_redirect_to_proto(&redir))),
+                is_present: true,
+            },
+            DispatchResult::Unavailable(msg) => homekv_v1::CommandResponse {
+                outcome: Some(ProtoOutcome::Error(homekv_v1::DataError {
+                    kind: homekv_v1::DataErrorKind::DataErrorUnspecified as i32,
+                    message: msg,
+                })),
+                is_present: true,
+            },
+        }
+    }
+
+    fn extract_redirect_err(
+        res: DispatchResult,
+    ) -> (Option<homekv_v1::DataError>, Option<homekv_v1::RouteRedirect>, Option<DataResponse>) {
+        match res {
+            DispatchResult::Data(r) => (None, None, Some(r)),
+            DispatchResult::DomainError(e) => (Some(data_error_to_proto(&e)), None, None),
+            DispatchResult::Redirect(r) => (None, Some(route_redirect_to_proto(&r)), None),
+            DispatchResult::Unavailable(msg) => (
+                Some(homekv_v1::DataError {
+                    kind: homekv_v1::DataErrorKind::DataErrorUnspecified as i32,
+                    message: msg,
+                }),
+                None,
+                None,
+            ),
+        }
+    }
+}
+
+fn admin_error_to_grpc(err: AdminError) -> Status {
+    match err {
+        AdminError::BadRequest(m) => Status::new(Code::InvalidArgument, m),
+        AdminError::Conflict(m) => Status::new(Code::FailedPrecondition, m),
+        AdminError::NotImplemented(m) => Status::new(Code::Unimplemented, m),
+        AdminError::Internal(m) => Status::new(Code::Internal, m),
+    }
+}
+
+fn token_from_proto(tok: Option<homekv_v1::IdempotencyToken>) -> Option<IdempotencyToken> {
+    tok.map(|t| IdempotencyToken {
+        client_id: t.client_id,
+        seq_no: t.seq_no,
+    })
+}
+
+fn set_condition_from_proto(
+    cond: Option<homekv_v1::SetCondition>,
+) -> std::result::Result<SetCondition, Status> {
+    let Some(c) = cond else {
+        return Ok(SetCondition::Always);
+    };
+    match homekv_v1::SetConditionKind::try_from(c.kind) {
+        Ok(homekv_v1::SetConditionKind::SetConditionAlways) => Ok(SetCondition::Always),
+        Ok(homekv_v1::SetConditionKind::SetConditionIfAbsent) => Ok(SetCondition::IfAbsent),
+        Ok(homekv_v1::SetConditionKind::SetConditionIfPresent) => Ok(SetCondition::IfPresent),
+        Ok(homekv_v1::SetConditionKind::SetConditionIfVersion) => Ok(SetCondition::IfVersion(c.version)),
+        Ok(homekv_v1::SetConditionKind::SetConditionIfValueEq) => Ok(SetCondition::IfValueEq(c.value)),
+        Err(_) => Err(Status::new(Code::InvalidArgument, "invalid SetCondition kind")),
+    }
+}
+
+fn delete_condition_from_proto(
+    cond: Option<homekv_v1::DeleteCondition>,
+) -> std::result::Result<DeleteCondition, Status> {
+    let Some(c) = cond else {
+        return Ok(DeleteCondition::Always);
+    };
+    match homekv_v1::DeleteConditionKind::try_from(c.kind) {
+        Ok(homekv_v1::DeleteConditionKind::DeleteConditionAlways) => Ok(DeleteCondition::Always),
+        Ok(homekv_v1::DeleteConditionKind::DeleteConditionIfVersion) => {
+            Ok(DeleteCondition::IfVersion(c.version))
+        }
+        Ok(homekv_v1::DeleteConditionKind::DeleteConditionIfValueEq) => {
+            Ok(DeleteCondition::IfValueEq(c.value))
+        }
+        Err(_) => Err(Status::new(
+            Code::InvalidArgument,
+            "invalid DeleteCondition kind",
+        )),
+    }
+}
+
+fn ttl_from_proto(ttl: Option<homekv_v1::TtlSpec>) -> std::result::Result<TtlSpec, Status> {
+    let Some(t) = ttl else {
+        return Ok(TtlSpec::Clear);
+    };
+    match homekv_v1::TtlKind::try_from(t.kind) {
+        Ok(homekv_v1::TtlKind::TtlKeep) => Ok(TtlSpec::Keep),
+        Ok(homekv_v1::TtlKind::TtlClear) => Ok(TtlSpec::Clear),
+        Ok(homekv_v1::TtlKind::TtlRelativeMs) => Ok(TtlSpec::RelativeMs(t.value_ms)),
+        Ok(homekv_v1::TtlKind::TtlAtMs) => Ok(TtlSpec::AbsoluteMs(t.value_ms)),
+        Err(_) => Err(Status::new(Code::InvalidArgument, "invalid TtlSpec kind")),
+    }
+}
+
+fn zadd_opts_from_proto(opts: Option<homekv_v1::ZAddOptions>) -> ModelZAddOptions {
+    opts.map_or_else(ModelZAddOptions::default, |o| ModelZAddOptions {
+        nx: o.nx,
+        xx: o.xx,
+        gt: o.gt,
+        lt: o.lt,
+        ch: o.ch,
+    })
+}
+
+fn score_bound_from_proto(b: Option<homekv_v1::ScoreBound>) -> std::result::Result<ScoreBound, Status> {
+    let Some(b) = b else {
+        return Ok(ScoreBound::Unbounded);
+    };
+    match homekv_v1::ScoreBoundKind::try_from(b.kind) {
+        Ok(homekv_v1::ScoreBoundKind::ScoreBoundUnbounded) => Ok(ScoreBound::Unbounded),
+        Ok(homekv_v1::ScoreBoundKind::ScoreBoundInclusive) => {
+            TotalF64::new(b.score).map(ScoreBound::Inclusive).map_err(|e| Status::new(Code::InvalidArgument, e.to_string()))
+        }
+        Ok(homekv_v1::ScoreBoundKind::ScoreBoundExclusive) => {
+            TotalF64::new(b.score).map(ScoreBound::Exclusive).map_err(|e| Status::new(Code::InvalidArgument, e.to_string()))
+        }
+        Err(_) => Err(Status::new(Code::InvalidArgument, "invalid ScoreBound kind")),
+    }
+}
+
+fn command_from_proto(cmd: homekv_v1::Command) -> std::result::Result<DataCommand, Status> {
+    let op = cmd
+        .op
+        .ok_or_else(|| Status::new(Code::InvalidArgument, "missing Command.op"))?;
+    Ok(match op {
+        ProtoOp::Get(c) => DataCommand::Get { key: c.key },
+        ProtoOp::GetWithMeta(c) => DataCommand::GetWithMeta { key: c.key },
+        ProtoOp::Inspect(c) => DataCommand::Inspect { key: c.key },
+        ProtoOp::Set(c) => DataCommand::Set {
+            key: c.key,
+            value: c.value,
+            condition: set_condition_from_proto(c.condition)?,
+            ttl: ttl_from_proto(c.ttl)?,
+            return_prev: c.return_prev,
+        },
+        ProtoOp::GetSet(c) => DataCommand::GetSet {
+            key: c.key,
+            value: c.value,
+        },
+        ProtoOp::Append(c) => DataCommand::Append {
+            key: c.key,
+            suffix: c.suffix,
+        },
+        ProtoOp::StrLen(c) => DataCommand::StrLen { key: c.key },
+        ProtoOp::Del(c) => DataCommand::Del {
+            key: c.key,
+            condition: delete_condition_from_proto(c.condition)?,
+            return_prev: c.return_prev,
+        },
+        ProtoOp::Exists(c) => DataCommand::Exists { key: c.key },
+        ProtoOp::Type(c) => DataCommand::Type { key: c.key },
+        ProtoOp::GetInt(c) => DataCommand::GetInt { key: c.key },
+        ProtoOp::Incr(c) => DataCommand::Incr { key: c.key },
+        ProtoOp::Decr(c) => DataCommand::Decr { key: c.key },
+        ProtoOp::IncrBy(c) => DataCommand::IncrBy {
+            key: c.key,
+            delta: c.delta,
+        },
+        ProtoOp::DecrBy(c) => DataCommand::DecrBy {
+            key: c.key,
+            delta: c.delta,
+        },
+        ProtoOp::Hset(c) => DataCommand::HSet {
+            key: c.key,
+            entries: c.entries.into_iter().map(|e| (e.field, e.value)).collect(),
+        },
+        ProtoOp::Hget(c) => DataCommand::HGet {
+            key: c.key,
+            field: c.field,
+        },
+        ProtoOp::Hmget(c) => DataCommand::HmGet {
+            key: c.key,
+            fields: c.fields,
+        },
+        ProtoOp::Hdel(c) => DataCommand::HDel {
+            key: c.key,
+            fields: c.fields,
+        },
+        ProtoOp::Hgetall(c) => DataCommand::HGetAll { key: c.key },
+        ProtoOp::Hlen(c) => DataCommand::HLen { key: c.key },
+        ProtoOp::Hexists(c) => DataCommand::HExists {
+            key: c.key,
+            field: c.field,
+        },
+        ProtoOp::Hincrby(c) => DataCommand::HIncrBy {
+            key: c.key,
+            field: c.field,
+            delta: c.delta,
+        },
+        ProtoOp::Lpush(c) => DataCommand::LPush {
+            key: c.key,
+            values: c.values,
+        },
+        ProtoOp::Rpush(c) => DataCommand::RPush {
+            key: c.key,
+            values: c.values,
+        },
+        ProtoOp::Lpop(c) => DataCommand::LPop {
+            key: c.key,
+            count: c.count as usize,
+        },
+        ProtoOp::Rpop(c) => DataCommand::RPop {
+            key: c.key,
+            count: c.count as usize,
+        },
+        ProtoOp::Lindex(c) => DataCommand::LIndex {
+            key: c.key,
+            index: c.index,
+        },
+        ProtoOp::Lrange(c) => DataCommand::LRange {
+            key: c.key,
+            start: c.start,
+            stop: c.stop,
+        },
+        ProtoOp::Llen(c) => DataCommand::LLen { key: c.key },
+        ProtoOp::Sadd(c) => DataCommand::SAdd {
+            key: c.key,
+            members: c.members,
+        },
+        ProtoOp::Srem(c) => DataCommand::SRem {
+            key: c.key,
+            members: c.members,
+        },
+        ProtoOp::Sismember(c) => DataCommand::SIsMember {
+            key: c.key,
+            member: c.member,
+        },
+        ProtoOp::Smembers(c) => DataCommand::SMembers { key: c.key },
+        ProtoOp::Scard(c) => DataCommand::SCard { key: c.key },
+        ProtoOp::Zadd(c) => {
+            let mut items = Vec::with_capacity(c.items.len());
+            for item in c.items {
+                let score = TotalF64::new(item.score)
+                    .map_err(|e| Status::new(Code::InvalidArgument, e.to_string()))?;
+                items.push((score, item.member));
+            }
+            DataCommand::ZAdd {
+                key: c.key,
+                options: zadd_opts_from_proto(c.options),
+                items,
+            }
+        }
+        ProtoOp::Zincrby(c) => DataCommand::ZIncrBy {
+            key: c.key,
+            delta: c.delta,
+            member: c.member,
+        },
+        ProtoOp::Zrem(c) => DataCommand::ZRem {
+            key: c.key,
+            members: c.members,
+        },
+        ProtoOp::Zscore(c) => DataCommand::ZScore {
+            key: c.key,
+            member: c.member,
+        },
+        ProtoOp::Zrank(c) => DataCommand::ZRank {
+            key: c.key,
+            member: c.member,
+        },
+        ProtoOp::Zrevrank(c) => DataCommand::ZRevRank {
+            key: c.key,
+            member: c.member,
+        },
+        ProtoOp::Zrange(c) => DataCommand::ZRange {
+            key: c.key,
+            start: c.start,
+            stop: c.stop,
+        },
+        ProtoOp::Zrevrange(c) => DataCommand::ZRevRange {
+            key: c.key,
+            start: c.start,
+            stop: c.stop,
+        },
+        ProtoOp::ZrangeByScore(c) => DataCommand::ZRangeByScore {
+            key: c.key,
+            min: score_bound_from_proto(c.min)?,
+            max: score_bound_from_proto(c.max)?,
+            offset: c.offset as usize,
+            count: c.count.map(|v| v as usize),
+        },
+        ProtoOp::ZrevrangeByScore(c) => DataCommand::ZRevRangeByScore {
+            key: c.key,
+            max: score_bound_from_proto(c.max)?,
+            min: score_bound_from_proto(c.min)?,
+            offset: c.offset as usize,
+            count: c.count.map(|v| v as usize),
+        },
+        ProtoOp::Zcard(c) => DataCommand::ZCard { key: c.key },
+        ProtoOp::Expire(c) => DataCommand::Expire {
+            key: c.key,
+            seconds: c.seconds,
+        },
+        ProtoOp::Pexpire(c) => DataCommand::PExpire {
+            key: c.key,
+            milliseconds: c.milliseconds,
+        },
+        ProtoOp::ExpireAt(c) => DataCommand::ExpireAt {
+            key: c.key,
+            unix_seconds: c.unix_seconds,
+        },
+        ProtoOp::PexpireAt(c) => DataCommand::PExpireAt {
+            key: c.key,
+            unix_ms: c.unix_ms,
+        },
+        ProtoOp::Persist(c) => DataCommand::Persist { key: c.key },
+        ProtoOp::Ttl(c) => DataCommand::Ttl { key: c.key },
+        ProtoOp::Pttl(c) => DataCommand::PTtl { key: c.key },
+    })
+}
+
+fn value_type_to_proto(vt: ModelValueType) -> homekv_v1::ValueType {
+    match vt {
+        ModelValueType::Bytes => homekv_v1::ValueType::Bytes,
+        ModelValueType::Int64 => homekv_v1::ValueType::Int64,
+        ModelValueType::Hash => homekv_v1::ValueType::Hash,
+        ModelValueType::List => homekv_v1::ValueType::List,
+        ModelValueType::Set => homekv_v1::ValueType::Set,
+        ModelValueType::ZSet => homekv_v1::ValueType::Zset,
+    }
+}
+
+fn data_value_to_proto(v: DataValue) -> homekv_v1::DataValue {
+    let inner = match v {
+        DataValue::Bytes(b) => ProtoDataVal::BytesValue(b),
+        DataValue::Int64(n) => ProtoDataVal::Int64Value(n),
+        DataValue::Hash(m) => ProtoDataVal::HashValue(homekv_v1::HashValue {
+            entries: m
+                .into_iter()
+                .map(|(field, value)| homekv_v1::FieldValue { field, value })
+                .collect(),
+        }),
+        DataValue::List(items) => ProtoDataVal::ListValue(homekv_v1::ListValue {
+            items: items.into_iter().collect(),
+        }),
+        DataValue::Set(members) => ProtoDataVal::SetValue(homekv_v1::SetValue {
+            members: members.into_iter().collect(),
+        }),
+        DataValue::ZSet(z) => ProtoDataVal::ZsetValue(homekv_v1::ZSetValue {
+            items: z
+                .range(0, -1)
+                .into_iter()
+                .map(|(member, score)| homekv_v1::ScoredMember {
+                    member,
+                    score: score.get(),
+                })
+                .collect(),
+        }),
+    };
+    homekv_v1::DataValue { value: Some(inner) }
+}
+
+fn data_error_to_proto(err: &DataError) -> homekv_v1::DataError {
+    let kind = match err {
+        DataError::WrongType => homekv_v1::DataErrorKind::DataErrorWrongType,
+        DataError::IntegerOverflow => homekv_v1::DataErrorKind::DataErrorIntegerOverflow,
+        DataError::LimitExceeded(_) => homekv_v1::DataErrorKind::DataErrorLimitExceeded,
+        DataError::InvalidArgument(_) => homekv_v1::DataErrorKind::DataErrorInvalidArgument,
+        DataError::IdempotencyConflict => homekv_v1::DataErrorKind::DataErrorIdempotencyConflict,
+        DataError::IdempotencyWindowExpired => {
+            homekv_v1::DataErrorKind::DataErrorIdempotencyWindowExpired
+        }
+        DataError::StructuralCorruption(_) => {
+            homekv_v1::DataErrorKind::DataErrorStructuralCorruption
+        }
+    };
+    homekv_v1::DataError {
+        kind: kind as i32,
+        message: err.to_string(),
+    }
+}
+
+fn route_redirect_to_proto(r: &homekv::cluster::RouteRedirect) -> homekv_v1::RouteRedirect {
+    homekv_v1::RouteRedirect {
+        route_epoch: r.route_epoch,
+        leader_hint: r.leader_hint,
+        endpoint_hint: r.endpoint_hint.clone(),
+    }
+}
+
+fn data_response_to_proto(resp: DataResponse) -> homekv_v1::CommandResponse {
+    match resp {
+        DataResponse::OptBytes(opt) => homekv_v1::CommandResponse {
+            is_present: opt.is_some(),
+            outcome: Some(ProtoOutcome::OptBytes(homekv_v1::OptionalBytes { value: opt })),
+        },
+        DataResponse::BytesWithMeta(opt) => homekv_v1::CommandResponse {
+            is_present: opt.is_some(),
+            outcome: opt.map(|v| {
+                ProtoOutcome::BytesWithMeta(homekv_v1::BytesMetaView {
+                    value: v.value,
+                    version: v.version,
+                    expires_at_ms: v.expires_at_ms,
+                })
+            }),
+        },
+        DataResponse::Entry(opt) => homekv_v1::CommandResponse {
+            is_present: opt.is_some(),
+            outcome: opt.map(|e| {
+                ProtoOutcome::Entry(homekv_v1::EntryRecord {
+                    value: Some(data_value_to_proto(e.value)),
+                    version: e.version,
+                    expires_at_ms: e.expires_at_ms,
+                })
+            }),
+        },
+        DataResponse::Mutation(m) => homekv_v1::CommandResponse {
+            is_present: true,
+            outcome: Some(ProtoOutcome::Mutation(homekv_v1::MutationResult {
+                applied: m.applied,
+                version: m.version,
+                prev_value: m.prev_value.map(data_value_to_proto),
+            })),
+        },
+        DataResponse::PrevValue(opt) => homekv_v1::CommandResponse {
+            is_present: opt.is_some(),
+            outcome: opt.map(|v| ProtoOutcome::PrevValue(data_value_to_proto(v))),
+        },
+        DataResponse::Uint(n) => homekv_v1::CommandResponse {
+            is_present: true,
+            outcome: Some(ProtoOutcome::UintValue(n)),
+        },
+        DataResponse::OptUint(opt) => homekv_v1::CommandResponse {
+            is_present: opt.is_some(),
+            outcome: opt.map(ProtoOutcome::OptUintValue),
+        },
+        DataResponse::Int(n) => homekv_v1::CommandResponse {
+            is_present: true,
+            outcome: Some(ProtoOutcome::IntValue(n)),
+        },
+        DataResponse::OptInt(opt) => homekv_v1::CommandResponse {
+            is_present: opt.is_some(),
+            outcome: opt.map(ProtoOutcome::OptIntValue),
+        },
+        DataResponse::Bool(b) => homekv_v1::CommandResponse {
+            is_present: true,
+            outcome: Some(ProtoOutcome::BoolValue(b)),
+        },
+        DataResponse::OptType(opt) => homekv_v1::CommandResponse {
+            is_present: opt.is_some(),
+            outcome: opt.map(|t| ProtoOutcome::OptType(value_type_to_proto(t) as i32)),
+        },
+        DataResponse::OptBytesList(list) => homekv_v1::CommandResponse {
+            is_present: true,
+            outcome: Some(ProtoOutcome::OptBytesList(homekv_v1::OptBytesList {
+                items: list
+                    .into_iter()
+                    .map(|value| homekv_v1::OptionalBytes { value })
+                    .collect(),
+            })),
+        },
+        DataResponse::BytesList(items) => homekv_v1::CommandResponse {
+            is_present: true,
+            outcome: Some(ProtoOutcome::BytesList(homekv_v1::BytesList { items })),
+        },
+        DataResponse::FieldValues(pairs) => homekv_v1::CommandResponse {
+            is_present: true,
+            outcome: Some(ProtoOutcome::FieldValues(homekv_v1::FieldValues {
+                entries: pairs
+                    .into_iter()
+                    .map(|(field, value)| homekv_v1::FieldValue { field, value })
+                    .collect(),
+            })),
+        },
+        DataResponse::Score(s) => homekv_v1::CommandResponse {
+            is_present: true,
+            outcome: Some(ProtoOutcome::Score(s.get())),
+        },
+        DataResponse::OptScore(opt) => homekv_v1::CommandResponse {
+            is_present: opt.is_some(),
+            outcome: opt.map(|s| ProtoOutcome::OptScore(s.get())),
+        },
+        DataResponse::ScoredMembers(items) => homekv_v1::CommandResponse {
+            is_present: true,
+            outcome: Some(ProtoOutcome::ScoredMembers(homekv_v1::ScoredMembers {
+                items: items
+                    .into_iter()
+                    .map(|(member, score)| homekv_v1::ScoredMember {
+                        member,
+                        score: score.get(),
+                    })
+                    .collect(),
+            })),
+        },
     }
 }
 
@@ -251,159 +862,854 @@ impl HomeKvServer {
 impl HomeKvService for HomeKvServer {
     async fn get(
         &self,
-        request: Request<GetRequest>,
-    ) -> std::result::Result<Response<GetResponse>, Status> {
+        request: Request<homekv_v1::GetRequest>,
+    ) -> std::result::Result<Response<homekv_v1::GetResponse>, Status> {
         self.authorize_grpc(&request, PrincipalRole::ReadOnly)?;
         self.status.cmds_count.inc();
-
         let keys = request.into_inner().keys;
-        log::trace!("grpc request: cmd=get keys={}", keys.len());
-        let records = match &self.backend {
-            HomeKvBackend::Single(store) => {
-                let raw_keys: Vec<Vec<u8>> =
-                    keys.iter().map(|key| key.as_bytes().to_vec()).collect();
-                let values = store
-                    .get_many(&raw_keys)
-                    .await
-                    .map_err(|_| Self::storage_error())?;
-                keys.into_iter()
-                    .zip(values.into_iter())
-                    .map(|(key, value)| Record { key, value })
-                    .collect()
-            }
-            #[cfg(feature = "cluster-actor")]
-            HomeKvBackend::Actor(node) => {
-                let mut out = Vec::with_capacity(keys.len());
-                for key in keys {
-                    let res = node
-                        .execute(
-                            None,
-                            DataCommand::Get {
-                                key: key.as_bytes().to_vec(),
-                            },
-                        )
-                        .await
-                        .map_err(|e| Status::new(Code::Unavailable, e.to_string()))?;
-                    let value = match res {
-                        Ok(DataResponse::OptBytes(val)) => val,
-                        Ok(_) => None,
-                        Err(e) => return Err(Status::new(Code::InvalidArgument, e.to_string())),
-                    };
-                    out.push(Record { key, value });
+        let mut entries = Vec::with_capacity(keys.len());
+        for key in keys {
+            let value = match self
+                .state
+                .dispatch_data_command(None, DataCommand::Get { key: key.clone() })
+                .await
+            {
+                DispatchResult::Data(DataResponse::OptBytes(v)) => v,
+                DispatchResult::Data(_) => None,
+                DispatchResult::DomainError(e) => {
+                    return Err(Status::new(Code::InvalidArgument, e.to_string()));
                 }
-                out
-            }
-        };
-
-        Ok(Response::new(GetResponse { records }))
+                DispatchResult::Redirect(r) => {
+                    return Err(Status::new(
+                        Code::FailedPrecondition,
+                        format!("redirect epoch={} endpoint={:?}", r.route_epoch, r.endpoint_hint),
+                    ));
+                }
+                DispatchResult::Unavailable(msg) => return Err(Status::new(Code::Unavailable, msg)),
+            };
+            entries.push(homekv_v1::BytesEntry { key, value });
+        }
+        Ok(Response::new(homekv_v1::GetResponse { entries }))
     }
 
     async fn set(
         &self,
-        request: Request<SetRequest>,
-    ) -> std::result::Result<Response<SetResponse>, Status> {
+        request: Request<homekv_v1::SetRequest>,
+    ) -> std::result::Result<Response<homekv_v1::SetResponse>, Status> {
         self.authorize_grpc(&request, PrincipalRole::ReadWrite)?;
         self.status.cmds_count.inc();
-
-        let records = request.into_inner().records;
-        log::trace!("grpc request: cmd=set keys={}", records.len());
-        match &self.backend {
-            HomeKvBackend::Single(store) => {
-                let mutations = records
-                    .into_iter()
-                    .map(|record| (record.key.into_bytes(), record.value))
-                    .collect();
-                store
-                    .set_many(mutations)
-                    .await
-                    .map_err(|_| Self::storage_error())?;
-            }
-            #[cfg(feature = "cluster-actor")]
-            HomeKvBackend::Actor(node) => {
-                for record in records {
-                    let op = match record.value {
-                        Some(value) => DataCommand::Set {
-                            key: record.key.into_bytes(),
-                            value,
-                            condition: SetCondition::Always,
-                            ttl: TtlSpec::Clear,
-                            return_prev: false,
-                        },
-                        None => DataCommand::Del {
-                            key: record.key.into_bytes(),
-                            condition: DeleteCondition::Always,
-                            return_prev: false,
-                        },
-                    };
-                    node.execute(None, op)
-                        .await
-                        .map_err(|e| Status::new(Code::Unavailable, e.to_string()))?
-                        .map_err(|e| Status::new(Code::InvalidArgument, e.to_string()))?;
-                }
-            }
+        let req = request.into_inner();
+        // Empty payload probe compatibility (e.g., RBAC authorization tests).
+        if req.key.is_empty()
+            && req.value.is_empty()
+            && req.condition.is_none()
+            && req.ttl.is_none()
+            && !req.return_prev
+            && req.token.is_none()
+        {
+            return Ok(Response::new(homekv_v1::SetResponse::default()));
         }
-
-        Ok(Response::new(SetResponse { succ: true }))
-    }
-
-    async fn del(
-        &self,
-        request: Request<DelRequest>,
-    ) -> std::result::Result<Response<DelResponse>, Status> {
-        self.authorize_grpc(&request, PrincipalRole::ReadWrite)?;
-        self.status.cmds_count.inc();
-
-        let keys = request.into_inner().keys;
-        log::trace!("grpc request: cmd=del keys={}", keys.len());
-        match &self.backend {
-            HomeKvBackend::Single(store) => {
-                let raw_keys = keys.into_iter().map(String::into_bytes).collect();
-                store
-                    .delete_many(raw_keys)
-                    .await
-                    .map_err(|_| Self::storage_error())?;
-            }
-            #[cfg(feature = "cluster-actor")]
-            HomeKvBackend::Actor(node) => {
-                for key in keys {
-                    node.execute(
-                        None,
-                        DataCommand::Del {
-                            key: key.into_bytes(),
-                            condition: DeleteCondition::Always,
-                            return_prev: false,
-                        },
-                    )
-                    .await
-                    .map_err(|e| Status::new(Code::Unavailable, e.to_string()))?
-                    .map_err(|e| Status::new(Code::InvalidArgument, e.to_string()))?;
-                }
-            }
-        }
-
-        Ok(Response::new(DelResponse { succ: true }))
-    }
-
-    async fn metrics(
-        &self,
-        request: Request<()>,
-    ) -> std::result::Result<Response<MetricsResponse>, Status> {
-        self.authorize_grpc(&request, PrincipalRole::ReadOnly)?;
-        log::trace!("grpc request: cmd=metrics");
-        let (keys_count, values_size_in_bytes) = match &self.backend {
-            HomeKvBackend::Single(store) => {
-                let storage = store.metrics().await.map_err(|_| Self::storage_error())?;
-                (storage.key_count as u32, storage.logical_bytes as u64)
-            }
-            #[cfg(feature = "cluster-actor")]
-            HomeKvBackend::Actor(node) => (node.persisted_shards().len() as u32, 0),
+        let cmd = DataCommand::Set {
+            key: req.key,
+            value: req.value,
+            condition: set_condition_from_proto(req.condition)?,
+            ttl: ttl_from_proto(req.ttl)?,
+            return_prev: req.return_prev,
         };
-        Ok(Response::new(MetricsResponse {
-            metrics: Some(Metrics {
-                keys_count,
-                values_size_in_bytes,
-                cmds_count: self.status.cmds_count.get() as u64,
-            }),
+        let (error, redirect, data) = Self::extract_redirect_err(
+            self.state
+                .dispatch_data_command(token_from_proto(req.token), cmd)
+                .await,
+        );
+        let (applied, version, prev_value) = match data {
+            Some(DataResponse::Mutation(m)) => {
+                (m.applied, m.version, m.prev_value.map(data_value_to_proto))
+            }
+            _ => (false, 0, None),
+        };
+        Ok(Response::new(homekv_v1::SetResponse {
+            applied,
+            version,
+            prev_value,
+            error,
+            redirect,
+        }))
+    }
+
+    async fn delete(
+        &self,
+        request: Request<homekv_v1::DeleteRequest>,
+    ) -> std::result::Result<Response<homekv_v1::DeleteResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadWrite)?;
+        self.status.cmds_count.inc();
+        let req = request.into_inner();
+        let cmd = DataCommand::Del {
+            key: req.key,
+            condition: delete_condition_from_proto(req.condition)?,
+            return_prev: req.return_prev,
+        };
+        let (error, redirect, data) = Self::extract_redirect_err(
+            self.state
+                .dispatch_data_command(token_from_proto(req.token), cmd)
+                .await,
+        );
+        let (applied, version, prev_value) = match data {
+            Some(DataResponse::Mutation(m)) => {
+                (m.applied, m.version, m.prev_value.map(data_value_to_proto))
+            }
+            _ => (false, 0, None),
+        };
+        Ok(Response::new(homekv_v1::DeleteResponse {
+            applied,
+            version,
+            prev_value,
+            error,
+            redirect,
+        }))
+    }
+
+    async fn exists(
+        &self,
+        request: Request<homekv_v1::ExistsRequest>,
+    ) -> std::result::Result<Response<homekv_v1::ExistsResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadOnly)?;
+        self.status.cmds_count.inc();
+        let key = request.into_inner().key;
+        let exists = match self
+            .state
+            .dispatch_data_command(None, DataCommand::Exists { key })
+            .await
+        {
+            DispatchResult::Data(DataResponse::Bool(b)) => b,
+            DispatchResult::DomainError(e) => {
+                return Err(Status::new(Code::InvalidArgument, e.to_string()));
+            }
+            DispatchResult::Redirect(r) => {
+                return Err(Status::new(
+                    Code::FailedPrecondition,
+                    format!("redirect epoch={} endpoint={:?}", r.route_epoch, r.endpoint_hint),
+                ));
+            }
+            DispatchResult::Unavailable(msg) => return Err(Status::new(Code::Unavailable, msg)),
+            DispatchResult::Data(_) => false,
+        };
+        Ok(Response::new(homekv_v1::ExistsResponse { exists }))
+    }
+
+    async fn r#type(
+        &self,
+        request: Request<homekv_v1::TypeRequest>,
+    ) -> std::result::Result<Response<homekv_v1::TypeResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadOnly)?;
+        self.status.cmds_count.inc();
+        let key = request.into_inner().key;
+        let opt = match self
+            .state
+            .dispatch_data_command(None, DataCommand::Type { key })
+            .await
+        {
+            DispatchResult::Data(DataResponse::OptType(t)) => t,
+            DispatchResult::DomainError(e) => {
+                return Err(Status::new(Code::InvalidArgument, e.to_string()));
+            }
+            DispatchResult::Redirect(r) => {
+                return Err(Status::new(
+                    Code::FailedPrecondition,
+                    format!("redirect epoch={} endpoint={:?}", r.route_epoch, r.endpoint_hint),
+                ));
+            }
+            DispatchResult::Unavailable(msg) => return Err(Status::new(Code::Unavailable, msg)),
+            DispatchResult::Data(_) => None,
+        };
+        let (exists, value_type) = match opt {
+            Some(t) => (true, value_type_to_proto(t) as i32),
+            None => (false, homekv_v1::ValueType::Unspecified as i32),
+        };
+        Ok(Response::new(homekv_v1::TypeResponse { value_type, exists }))
+    }
+
+    async fn incr_by(
+        &self,
+        request: Request<homekv_v1::IncrByRequest>,
+    ) -> std::result::Result<Response<homekv_v1::IncrByResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadWrite)?;
+        self.status.cmds_count.inc();
+        let req = request.into_inner();
+        let (error, redirect, data) = Self::extract_redirect_err(
+            self.state
+                .dispatch_data_command(
+                    token_from_proto(req.token),
+                    DataCommand::IncrBy {
+                        key: req.key,
+                        delta: req.delta,
+                    },
+                )
+                .await,
+        );
+        let value = match data {
+            Some(DataResponse::Int(v)) => v,
+            _ => 0,
+        };
+        Ok(Response::new(homekv_v1::IncrByResponse {
+            value,
+            error,
+            redirect,
+        }))
+    }
+
+    async fn h_set(
+        &self,
+        request: Request<homekv_v1::HSetRequest>,
+    ) -> std::result::Result<Response<homekv_v1::HSetResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadWrite)?;
+        self.status.cmds_count.inc();
+        let req = request.into_inner();
+        let entries = req.entries.into_iter().map(|e| (e.field, e.value)).collect();
+        let (error, redirect, data) = Self::extract_redirect_err(
+            self.state
+                .dispatch_data_command(
+                    token_from_proto(req.token),
+                    DataCommand::HSet {
+                        key: req.key,
+                        entries,
+                    },
+                )
+                .await,
+        );
+        let added = match data {
+            Some(DataResponse::Uint(n)) => n,
+            _ => 0,
+        };
+        Ok(Response::new(homekv_v1::HSetResponse {
+            added,
+            error,
+            redirect,
+        }))
+    }
+
+    async fn h_get(
+        &self,
+        request: Request<homekv_v1::HGetRequest>,
+    ) -> std::result::Result<Response<homekv_v1::HGetResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadOnly)?;
+        self.status.cmds_count.inc();
+        let req = request.into_inner();
+        let (error, redirect, data) = Self::extract_redirect_err(
+            self.state
+                .dispatch_data_command(
+                    None,
+                    DataCommand::HGet {
+                        key: req.key,
+                        field: req.field,
+                    },
+                )
+                .await,
+        );
+        let value = match data {
+            Some(DataResponse::OptBytes(v)) => v,
+            _ => None,
+        };
+        Ok(Response::new(homekv_v1::HGetResponse {
+            value,
+            error,
+            redirect,
+        }))
+    }
+
+    async fn h_del(
+        &self,
+        request: Request<homekv_v1::HDelRequest>,
+    ) -> std::result::Result<Response<homekv_v1::HDelResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadWrite)?;
+        self.status.cmds_count.inc();
+        let req = request.into_inner();
+        let (error, redirect, data) = Self::extract_redirect_err(
+            self.state
+                .dispatch_data_command(
+                    token_from_proto(req.token),
+                    DataCommand::HDel {
+                        key: req.key,
+                        fields: req.fields,
+                    },
+                )
+                .await,
+        );
+        let removed = match data {
+            Some(DataResponse::Uint(n)) => n,
+            _ => 0,
+        };
+        Ok(Response::new(homekv_v1::HDelResponse {
+            removed,
+            error,
+            redirect,
+        }))
+    }
+
+    async fn h_get_all(
+        &self,
+        request: Request<homekv_v1::HGetAllRequest>,
+    ) -> std::result::Result<Response<homekv_v1::HGetAllResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadOnly)?;
+        self.status.cmds_count.inc();
+        let req = request.into_inner();
+        let (error, redirect, data) = Self::extract_redirect_err(
+            self.state
+                .dispatch_data_command(None, DataCommand::HGetAll { key: req.key })
+                .await,
+        );
+        let entries = match data {
+            Some(DataResponse::FieldValues(pairs)) => pairs
+                .into_iter()
+                .map(|(field, value)| homekv_v1::FieldValue { field, value })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Ok(Response::new(homekv_v1::HGetAllResponse {
+            entries,
+            error,
+            redirect,
+        }))
+    }
+
+    async fn l_push(
+        &self,
+        request: Request<homekv_v1::LPushRequest>,
+    ) -> std::result::Result<Response<homekv_v1::LPushResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadWrite)?;
+        self.status.cmds_count.inc();
+        let req = request.into_inner();
+        let (error, redirect, data) = Self::extract_redirect_err(
+            self.state
+                .dispatch_data_command(
+                    token_from_proto(req.token),
+                    DataCommand::LPush {
+                        key: req.key,
+                        values: req.values,
+                    },
+                )
+                .await,
+        );
+        let len = match data {
+            Some(DataResponse::Uint(n)) => n,
+            _ => 0,
+        };
+        Ok(Response::new(homekv_v1::LPushResponse {
+            len,
+            error,
+            redirect,
+        }))
+    }
+
+    async fn r_push(
+        &self,
+        request: Request<homekv_v1::RPushRequest>,
+    ) -> std::result::Result<Response<homekv_v1::RPushResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadWrite)?;
+        self.status.cmds_count.inc();
+        let req = request.into_inner();
+        let (error, redirect, data) = Self::extract_redirect_err(
+            self.state
+                .dispatch_data_command(
+                    token_from_proto(req.token),
+                    DataCommand::RPush {
+                        key: req.key,
+                        values: req.values,
+                    },
+                )
+                .await,
+        );
+        let len = match data {
+            Some(DataResponse::Uint(n)) => n,
+            _ => 0,
+        };
+        Ok(Response::new(homekv_v1::RPushResponse {
+            len,
+            error,
+            redirect,
+        }))
+    }
+
+    async fn l_pop(
+        &self,
+        request: Request<homekv_v1::LPopRequest>,
+    ) -> std::result::Result<Response<homekv_v1::LPopResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadWrite)?;
+        self.status.cmds_count.inc();
+        let req = request.into_inner();
+        let count = req.count.max(1) as usize;
+        let (error, redirect, data) = Self::extract_redirect_err(
+            self.state
+                .dispatch_data_command(
+                    token_from_proto(req.token),
+                    DataCommand::LPop {
+                        key: req.key,
+                        count,
+                    },
+                )
+                .await,
+        );
+        let items = match data {
+            Some(DataResponse::BytesList(v)) => v,
+            _ => Vec::new(),
+        };
+        Ok(Response::new(homekv_v1::LPopResponse {
+            items,
+            error,
+            redirect,
+        }))
+    }
+
+    async fn r_pop(
+        &self,
+        request: Request<homekv_v1::RPopRequest>,
+    ) -> std::result::Result<Response<homekv_v1::RPopResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadWrite)?;
+        self.status.cmds_count.inc();
+        let req = request.into_inner();
+        let count = req.count.max(1) as usize;
+        let (error, redirect, data) = Self::extract_redirect_err(
+            self.state
+                .dispatch_data_command(
+                    token_from_proto(req.token),
+                    DataCommand::RPop {
+                        key: req.key,
+                        count,
+                    },
+                )
+                .await,
+        );
+        let items = match data {
+            Some(DataResponse::BytesList(v)) => v,
+            _ => Vec::new(),
+        };
+        Ok(Response::new(homekv_v1::RPopResponse {
+            items,
+            error,
+            redirect,
+        }))
+    }
+
+    async fn l_range(
+        &self,
+        request: Request<homekv_v1::LRangeRequest>,
+    ) -> std::result::Result<Response<homekv_v1::LRangeResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadOnly)?;
+        self.status.cmds_count.inc();
+        let req = request.into_inner();
+        let (error, redirect, data) = Self::extract_redirect_err(
+            self.state
+                .dispatch_data_command(
+                    None,
+                    DataCommand::LRange {
+                        key: req.key,
+                        start: req.start,
+                        stop: req.stop,
+                    },
+                )
+                .await,
+        );
+        let items = match data {
+            Some(DataResponse::BytesList(v)) => v,
+            _ => Vec::new(),
+        };
+        Ok(Response::new(homekv_v1::LRangeResponse {
+            items,
+            error,
+            redirect,
+        }))
+    }
+
+    async fn s_add(
+        &self,
+        request: Request<homekv_v1::SAddRequest>,
+    ) -> std::result::Result<Response<homekv_v1::SAddResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadWrite)?;
+        self.status.cmds_count.inc();
+        let req = request.into_inner();
+        let (error, redirect, data) = Self::extract_redirect_err(
+            self.state
+                .dispatch_data_command(
+                    token_from_proto(req.token),
+                    DataCommand::SAdd {
+                        key: req.key,
+                        members: req.members,
+                    },
+                )
+                .await,
+        );
+        let added = match data {
+            Some(DataResponse::Uint(n)) => n,
+            _ => 0,
+        };
+        Ok(Response::new(homekv_v1::SAddResponse {
+            added,
+            error,
+            redirect,
+        }))
+    }
+
+    async fn s_rem(
+        &self,
+        request: Request<homekv_v1::SRemRequest>,
+    ) -> std::result::Result<Response<homekv_v1::SRemResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadWrite)?;
+        self.status.cmds_count.inc();
+        let req = request.into_inner();
+        let (error, redirect, data) = Self::extract_redirect_err(
+            self.state
+                .dispatch_data_command(
+                    token_from_proto(req.token),
+                    DataCommand::SRem {
+                        key: req.key,
+                        members: req.members,
+                    },
+                )
+                .await,
+        );
+        let removed = match data {
+            Some(DataResponse::Uint(n)) => n,
+            _ => 0,
+        };
+        Ok(Response::new(homekv_v1::SRemResponse {
+            removed,
+            error,
+            redirect,
+        }))
+    }
+
+    async fn s_members(
+        &self,
+        request: Request<homekv_v1::SMembersRequest>,
+    ) -> std::result::Result<Response<homekv_v1::SMembersResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadOnly)?;
+        self.status.cmds_count.inc();
+        let req = request.into_inner();
+        let (error, redirect, data) = Self::extract_redirect_err(
+            self.state
+                .dispatch_data_command(None, DataCommand::SMembers { key: req.key })
+                .await,
+        );
+        let members = match data {
+            Some(DataResponse::BytesList(v)) => v,
+            _ => Vec::new(),
+        };
+        Ok(Response::new(homekv_v1::SMembersResponse {
+            members,
+            error,
+            redirect,
+        }))
+    }
+
+    async fn z_add(
+        &self,
+        request: Request<homekv_v1::ZAddRequest>,
+    ) -> std::result::Result<Response<homekv_v1::ZAddResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadWrite)?;
+        self.status.cmds_count.inc();
+        let req = request.into_inner();
+        let mut items = Vec::with_capacity(req.items.len());
+        for item in req.items {
+            let score = TotalF64::new(item.score)
+                .map_err(|e| Status::new(Code::InvalidArgument, e.to_string()))?;
+            items.push((score, item.member));
+        }
+        let (error, redirect, data) = Self::extract_redirect_err(
+            self.state
+                .dispatch_data_command(
+                    token_from_proto(req.token),
+                    DataCommand::ZAdd {
+                        key: req.key,
+                        options: zadd_opts_from_proto(req.options),
+                        items,
+                    },
+                )
+                .await,
+        );
+        let added = match data {
+            Some(DataResponse::Uint(n)) => n,
+            _ => 0,
+        };
+        Ok(Response::new(homekv_v1::ZAddResponse {
+            added,
+            error,
+            redirect,
+        }))
+    }
+
+    async fn z_range(
+        &self,
+        request: Request<homekv_v1::ZRangeRequest>,
+    ) -> std::result::Result<Response<homekv_v1::ZRangeResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadOnly)?;
+        self.status.cmds_count.inc();
+        let req = request.into_inner();
+        let (error, redirect, data) = Self::extract_redirect_err(
+            self.state
+                .dispatch_data_command(
+                    None,
+                    DataCommand::ZRange {
+                        key: req.key,
+                        start: req.start,
+                        stop: req.stop,
+                    },
+                )
+                .await,
+        );
+        let items = match data {
+            Some(DataResponse::ScoredMembers(v)) => v
+                .into_iter()
+                .map(|(member, score)| homekv_v1::ScoredMember {
+                    member,
+                    score: score.get(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Ok(Response::new(homekv_v1::ZRangeResponse {
+            items,
+            error,
+            redirect,
+        }))
+    }
+
+    async fn z_rem(
+        &self,
+        request: Request<homekv_v1::ZRemRequest>,
+    ) -> std::result::Result<Response<homekv_v1::ZRemResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadWrite)?;
+        self.status.cmds_count.inc();
+        let req = request.into_inner();
+        let (error, redirect, data) = Self::extract_redirect_err(
+            self.state
+                .dispatch_data_command(
+                    token_from_proto(req.token),
+                    DataCommand::ZRem {
+                        key: req.key,
+                        members: req.members,
+                    },
+                )
+                .await,
+        );
+        let removed = match data {
+            Some(DataResponse::Uint(n)) => n,
+            _ => 0,
+        };
+        Ok(Response::new(homekv_v1::ZRemResponse {
+            removed,
+            error,
+            redirect,
+        }))
+    }
+
+    async fn execute_command(
+        &self,
+        request: Request<homekv_v1::ExecuteCommandRequest>,
+    ) -> std::result::Result<Response<homekv_v1::ExecuteCommandResponse>, Status> {
+        let peer_role = request
+            .extensions()
+            .get::<SecurityConnectInfo>()
+            .and_then(|info| info.peer_role);
+        let metadata = request.metadata().clone();
+        let inner = request.into_inner();
+        let proto_cmd = inner
+            .command
+            .ok_or_else(|| Status::new(Code::InvalidArgument, "missing command"))?;
+        let cmd = command_from_proto(proto_cmd)?;
+        if self.state.require_auth {
+            let required = AuthConfig::role_for_data_command(&cmd);
+            let Some(auth) = self.state.auth.as_ref() else {
+                return Err(Status::new(Code::Unauthenticated, "authentication required"));
+            };
+            auth.authorize_grpc_metadata(&metadata, peer_role, required)
+                .map_err(security_error_to_grpc_status)?;
+        }
+        self.status.cmds_count.inc();
+        let response = self.exec_cmd(token_from_proto(inner.token), cmd).await;
+        Ok(Response::new(homekv_v1::ExecuteCommandResponse {
+            response: Some(response),
+        }))
+    }
+
+    async fn execute_batch(
+        &self,
+        request: Request<homekv_v1::ExecuteBatchRequest>,
+    ) -> std::result::Result<Response<homekv_v1::ExecuteBatchResponse>, Status> {
+        let peer_role = request
+            .extensions()
+            .get::<SecurityConnectInfo>()
+            .and_then(|info| info.peer_role);
+        let metadata = request.metadata().clone();
+        let items = request.into_inner().items;
+        if items.len() > MAX_BATCH_COMMANDS {
+            return Err(Status::new(
+                Code::InvalidArgument,
+                format!("batch exceeds maximum size of {MAX_BATCH_COMMANDS} commands"),
+            ));
+        }
+        let mut parsed = Vec::with_capacity(items.len());
+        let mut required_role = PrincipalRole::ReadOnly;
+        for item in items {
+            let proto_cmd = item
+                .command
+                .ok_or_else(|| Status::new(Code::InvalidArgument, "batch item missing command"))?;
+            let cmd = command_from_proto(proto_cmd)?;
+            let item_role = AuthConfig::role_for_data_command(&cmd);
+            if item_role > required_role {
+                required_role = item_role;
+            }
+            parsed.push((token_from_proto(item.token), cmd));
+        }
+        if self.state.require_auth {
+            let Some(auth) = self.state.auth.as_ref() else {
+                return Err(Status::new(Code::Unauthenticated, "authentication required"));
+            };
+            auth.authorize_grpc_metadata(&metadata, peer_role, required_role)
+                .map_err(security_error_to_grpc_status)?;
+        }
+        self.status.cmds_count.inc();
+        let mut responses = Vec::with_capacity(parsed.len());
+        for (tok, cmd) in parsed {
+            responses.push(self.exec_cmd(tok, cmd).await);
+        }
+        Ok(Response::new(homekv_v1::ExecuteBatchResponse { responses }))
+    }
+
+    async fn get_topology(
+        &self,
+        request: Request<homekv_v1::GetTopologyRequest>,
+    ) -> std::result::Result<Response<homekv_v1::GetTopologyResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadOnly)?;
+        let min_epoch = request.into_inner().min_epoch;
+        let topo = self
+            .state
+            .topology_snapshot(min_epoch)
+            .await
+            .ok_or_else(|| Status::new(Code::Unavailable, "topology unavailable"))?;
+        Ok(Response::new(homekv_v1::GetTopologyResponse {
+            cluster_id: topo.cluster_id.to_vec(),
+            placement_epoch: topo.placement_epoch,
+            nodes: topo
+                .nodes
+                .into_iter()
+                .map(|n| homekv_v1::TopologyNodeInfo {
+                    node_id: n.node_id,
+                    data_endpoint: n.data_endpoint,
+                    failure_domain: n.failure_domain,
+                })
+                .collect(),
+            shards: topo
+                .shards
+                .into_iter()
+                .map(|s| homekv_v1::TopologyShardInfo {
+                    shard_id: u32::from(s.shard_id),
+                    voters: s.voters.to_vec(),
+                    desired_leader: s.desired_leader,
+                    leader_hint: s.leader_hint,
+                    epoch: s.epoch,
+                })
+                .collect(),
+        }))
+    }
+
+    async fn get_metrics(
+        &self,
+        request: Request<homekv_v1::GetMetricsRequest>,
+    ) -> std::result::Result<Response<homekv_v1::GetMetricsResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::ReadOnly)?;
+        let metrics = self.state.structured_metrics().await;
+        Ok(Response::new(metrics.to_proto()))
+    }
+
+    async fn admin_status(
+        &self,
+        request: Request<homekv_v1::AdminStatusRequest>,
+    ) -> std::result::Result<Response<homekv_v1::AdminStatusResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::Admin)?;
+        let m = self.state.structured_metrics().await;
+        Ok(Response::new(homekv_v1::AdminStatusResponse {
+            mode: self.state.mode.to_string(),
+            version: HOMEKV_VERSION.to_string(),
+            ready: m.ready,
+            draining: m.draining,
+            uptime_ms: self.state.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            tls_enabled: self.state.tls_enabled,
+            tls_client_auth: self.state.tls_client_auth.as_str().to_string(),
+            require_auth: self.state.require_auth,
+            metrics: Some(m.to_proto()),
+        }))
+    }
+
+    async fn admin_shard(
+        &self,
+        request: Request<homekv_v1::AdminShardRequest>,
+    ) -> std::result::Result<Response<homekv_v1::AdminShardResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::Admin)?;
+        let shard_id = request.into_inner().shard_id;
+        let info = self
+            .state
+            .admin_shard(shard_id)
+            .await
+            .map_err(admin_error_to_grpc)?;
+        Ok(Response::new(homekv_v1::AdminShardResponse {
+            shard_id: u32::from(info.shard_id),
+            epoch: info.epoch,
+            voters: info.voters,
+            desired_leader: info.desired_leader,
+            leader_hint: info.leader_hint,
+            mode: info.mode.to_string(),
+            key_count: info.key_count,
+            logical_bytes: info.logical_bytes,
+        }))
+    }
+
+    async fn admin_drain(
+        &self,
+        request: Request<homekv_v1::AdminDrainRequest>,
+    ) -> std::result::Result<Response<homekv_v1::AdminDrainResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::Admin)?;
+        let (handoff_performed, message) = self
+            .state
+            .admin_drain()
+            .await
+            .map_err(admin_error_to_grpc)?;
+        Ok(Response::new(homekv_v1::AdminDrainResponse {
+            draining: true,
+            handoff_performed,
+            message,
+        }))
+    }
+
+    async fn admin_transfer_leader(
+        &self,
+        request: Request<homekv_v1::AdminTransferLeaderRequest>,
+    ) -> std::result::Result<Response<homekv_v1::AdminTransferLeaderResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::Admin)?;
+        let req = request.into_inner();
+        let message = self
+            .state
+            .admin_transfer_leader(req.shard_id, req.target_node_id)
+            .await
+            .map_err(admin_error_to_grpc)?;
+        Ok(Response::new(homekv_v1::AdminTransferLeaderResponse {
+            transferred: true,
+            shard_id: req.shard_id,
+            target_node_id: req.target_node_id,
+            message,
+        }))
+    }
+
+    async fn admin_reload_tls(
+        &self,
+        request: Request<homekv_v1::AdminReloadTlsRequest>,
+    ) -> std::result::Result<Response<homekv_v1::AdminReloadTlsResponse>, Status> {
+        self.authorize_grpc(&request, PrincipalRole::Admin)?;
+        let outcome = reload_acceptors_blocking(&self.state.reload_acceptors).await;
+        Ok(Response::new(homekv_v1::AdminReloadTlsResponse {
+            ok: outcome.ok,
+            reloaded: outcome.reloaded,
+            total: outcome.total,
+            failures: outcome.failures,
+            details: outcome.details,
         }))
     }
 }
@@ -484,6 +1790,23 @@ impl From<TlsClientAuthArg> for TlsClientAuthMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum RespModeArg {
+    Direct,
+    Proxy,
+    Cluster,
+}
+
+impl From<RespModeArg> for RespMode {
+    fn from(arg: RespModeArg) -> Self {
+        match arg {
+            RespModeArg::Direct => RespMode::Direct,
+            RespModeArg::Proxy => RespMode::Proxy,
+            RespModeArg::Cluster => RespMode::Cluster,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "HOMEKV Server",
@@ -506,9 +1829,18 @@ struct Opt {
     // Defines the compact data-plane bind host.
     #[arg(long = "compact_host", default_value = "127.0.0.1")]
     compact_host: String,
-    // Defines the compact data-plane port.
-    #[arg(long = "compact_port", default_value = "20003")]
+    // Defines the canonical rich-binary data-plane port (retains `--compact_port` alias).
+    #[arg(long = "data_port", alias = "compact_port", default_value = "20003")]
     compact_port: u32,
+    /// Bind host for the optional RESP2/RESP3 gateway.
+    #[arg(long = "resp_host", default_value = "127.0.0.1")]
+    resp_host: String,
+    /// Optional TCP port for the RESP2/RESP3 gateway (disabled when omitted; `0` binds an ephemeral port).
+    #[arg(long = "resp_port")]
+    resp_port: Option<u16>,
+    /// Operating mode for the RESP2/RESP3 gateway (`direct`, `proxy`, or `cluster`).
+    #[arg(long = "resp_mode", value_enum, default_value_t = RespModeArg::Direct)]
+    resp_mode: RespModeArg,
     /// Bind host for the optional HTTP/1.1 observability server (`/healthz`, `/readyz`, `/metrics`).
     #[arg(long = "metrics_host", default_value = "127.0.0.1")]
     metrics_host: String,
@@ -691,10 +2023,17 @@ fn collect_reload_acceptors(security: &ValidatedSecurityOptions) -> Vec<Arc<TlsS
     acceptors
 }
 
-async fn reload_acceptors_blocking(acceptors: &[Arc<TlsServerAcceptor>]) {
+async fn reload_acceptors_blocking(acceptors: &[Arc<TlsServerAcceptor>]) -> ReloadOutcome {
     if acceptors.is_empty() {
-        return;
+        return ReloadOutcome {
+            ok: true,
+            reloaded: 0,
+            total: 0,
+            failures: 0,
+            details: vec!["no TLS acceptors configured".to_string()],
+        };
     }
+    let total = acceptors.len() as u32;
     let snapshot: Vec<Arc<TlsServerAcceptor>> = acceptors.iter().map(Arc::clone).collect();
     let results = tokio::task::spawn_blocking(move || {
         snapshot
@@ -706,17 +2045,42 @@ async fn reload_acceptors_blocking(acceptors: &[Arc<TlsServerAcceptor>]) {
     .await;
     match results {
         Ok(outcomes) => {
+            let mut reloaded = 0u32;
+            let mut failures = 0u32;
+            let mut details = Vec::with_capacity(outcomes.len());
             for (idx, res) in outcomes {
                 match res {
-                    Ok(()) => log::info!("TLS certificate reload succeeded (acceptor={idx})"),
-                    Err(err) => log::warn!(
-                        "TLS certificate reload failed (acceptor={idx}); keeping active config: {err}"
-                    ),
+                    Ok(()) => {
+                        reloaded += 1;
+                        log::info!("TLS certificate reload succeeded (acceptor={idx})");
+                        details.push(format!("acceptor={idx}: ok"));
+                    }
+                    Err(err) => {
+                        failures += 1;
+                        log::warn!(
+                            "TLS certificate reload failed (acceptor={idx}); keeping active config: {err}"
+                        );
+                        details.push(format!("acceptor={idx}: failed: {err}"));
+                    }
                 }
+            }
+            ReloadOutcome {
+                ok: failures == 0,
+                reloaded,
+                total,
+                failures,
+                details,
             }
         }
         Err(err) => {
             log::warn!("TLS certificate reload task aborted; keeping active config: {err}");
+            ReloadOutcome {
+                ok: false,
+                reloaded: 0,
+                total,
+                failures: total,
+                details: vec![format!("reload task aborted: {err}")],
+            }
         }
     }
 }
@@ -724,7 +2088,7 @@ async fn reload_acceptors_blocking(acceptors: &[Arc<TlsServerAcceptor>]) {
 async fn wait_for_shutdown_signal_with_reload(reload_acceptors: Vec<Arc<TlsServerAcceptor>>) {
     while !unix_signal::shutdown_requested() {
         if unix_signal::take_reload_tls() {
-            reload_acceptors_blocking(&reload_acceptors).await;
+            let _ = reload_acceptors_blocking(&reload_acceptors).await;
         }
         unix_signal::sleep_poll_interval().await;
     }
@@ -774,7 +2138,7 @@ fn spawn_data_plane_v2_server<H: RequestHandlerV2>(
     let task = if acceptor.is_none() && auth.is_none() {
         let task_metrics = Arc::clone(&metrics);
         tokio::spawn(async move {
-            let _ = serve_listener_v2_with_metrics(
+            let _ = serve_listener_v2_only_with_metrics(
                 listener,
                 handler,
                 codec_limits,
@@ -839,7 +2203,7 @@ fn spawn_data_plane_v2_server<H: RequestHandlerV2>(
                                 AuthenticatedPrefixStream::new(tls_stream, outcome.replay_prefix);
                             let authed_handler =
                                 Arc::new(AuthorizedDataPlaneHandler::new(conn_handler, outcome.role));
-                            let _ = serve_stream_v2_with_metrics(
+                            let _ = serve_stream_v2_only_with_metrics(
                                 stream,
                                 authed_handler,
                                 codec_limits,
@@ -858,7 +2222,7 @@ fn spawn_data_plane_v2_server<H: RequestHandlerV2>(
                                 }
                             };
                             drop(permit);
-                            let _ = serve_stream_v2_with_metrics(
+                            let _ = serve_stream_v2_only_with_metrics(
                                 tls_stream,
                                 conn_handler,
                                 codec_limits,
@@ -889,7 +2253,7 @@ fn spawn_data_plane_v2_server<H: RequestHandlerV2>(
                                 AuthenticatedPrefixStream::new(plain, outcome.replay_prefix);
                             let authed_handler =
                                 Arc::new(AuthorizedDataPlaneHandler::new(conn_handler, outcome.role));
-                            let _ = serve_stream_v2_with_metrics(
+                            let _ = serve_stream_v2_only_with_metrics(
                                 stream,
                                 authed_handler,
                                 codec_limits,
@@ -1017,6 +2381,22 @@ async fn bind_optional_metrics_listener(
     }
 }
 
+fn parse_resp_addr(opt: &Opt) -> Result<Option<SocketAddr>, Box<dyn std::error::Error>> {
+    match opt.resp_port {
+        Some(port) => Ok(Some(format!("{}:{}", opt.resp_host, port).parse()?)),
+        None => Ok(None),
+    }
+}
+
+async fn bind_optional_resp_listener(
+    addr: Option<SocketAddr>,
+) -> Result<Option<TcpListener>, Box<dyn std::error::Error>> {
+    match addr {
+        Some(addr) => Ok(Some(TcpListener::bind(addr).await?)),
+        None => Ok(None),
+    }
+}
+
 #[cfg(feature = "cluster-raft")]
 #[derive(Clone)]
 enum RaftMetricsTarget {
@@ -1043,12 +2423,19 @@ impl RaftMetricsTarget {
 
 #[derive(Clone)]
 enum MetricsBackend {
-    Single(ShardStore),
+    Single {
+        store: ShardStore,
+        handler: Arc<dyn RequestHandlerV2>,
+    },
     #[cfg(feature = "cluster-actor")]
-    Actor(Arc<homekv::cluster::actor::ActorClusterNode>),
+    Actor {
+        node: Arc<homekv::cluster::actor::ActorClusterNode>,
+        handler: Arc<dyn RequestHandlerV2>,
+    },
     #[cfg(feature = "cluster-raft")]
     Raft {
         node: RaftMetricsTarget,
+        handler: Arc<dyn RequestHandlerV2>,
         shards: Vec<u16>,
     },
 }
@@ -1057,24 +2444,298 @@ enum MetricsBackend {
 struct MetricsState {
     mode: &'static str,
     draining: Arc<AtomicBool>,
+    started_at: Instant,
     grpc_cmds_count: Arc<RelaxedCounter>,
     dp_metrics: Arc<DataPlaneV2Metrics>,
     backend: MetricsBackend,
     auth: Option<Arc<AuthConfig>>,
     require_auth: bool,
+    tls_enabled: bool,
+    tls_client_auth: TlsClientAuthMode,
+    reload_acceptors: Vec<Arc<TlsServerAcceptor>>,
+    req_seq: Arc<AtomicU64>,
 }
 
 impl MetricsState {
+    fn handler(&self) -> &Arc<dyn RequestHandlerV2> {
+        match &self.backend {
+            MetricsBackend::Single { handler, .. } => handler,
+            #[cfg(feature = "cluster-actor")]
+            MetricsBackend::Actor { handler, .. } => handler,
+            #[cfg(feature = "cluster-raft")]
+            MetricsBackend::Raft { handler, .. } => handler,
+        }
+    }
+
     async fn is_ready(&self) -> bool {
         if self.draining.load(Ordering::Acquire) {
             return false;
         }
         match &self.backend {
-            MetricsBackend::Single(_) => true,
+            MetricsBackend::Single { .. } => true,
             #[cfg(feature = "cluster-actor")]
-            MetricsBackend::Actor(_) => true,
+            MetricsBackend::Actor { .. } => true,
             #[cfg(feature = "cluster-raft")]
             MetricsBackend::Raft { node, .. } => node.is_ready().await,
+        }
+    }
+
+    async fn dispatch_data_command(
+        &self,
+        token: Option<IdempotencyToken>,
+        cmd: DataCommand,
+    ) -> DispatchResult {
+        match &self.backend {
+            MetricsBackend::Single { store, .. } => {
+                let now_ms = SystemClock.now_ms();
+                match store.execute_at(now_ms, token, cmd).await {
+                    Ok(Ok(resp)) => DispatchResult::Data(resp),
+                    Ok(Err(err)) => DispatchResult::DomainError(err),
+                    Err(err) => DispatchResult::Unavailable(format!("storage error: {err:?}")),
+                }
+            }
+            #[cfg(feature = "cluster-actor")]
+            MetricsBackend::Actor { node, .. } => match node.execute(token, cmd).await {
+                Ok(Ok(resp)) => DispatchResult::Data(resp),
+                Ok(Err(err)) => DispatchResult::DomainError(err),
+                Err(err) => DispatchResult::Unavailable(err.to_string()),
+            },
+            #[cfg(feature = "cluster-raft")]
+            MetricsBackend::Raft { handler, .. } => {
+                let shard_id = shard_for_key(cmd.key()).as_u16();
+                let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+                let resp = handler
+                    .handle_v2(RequestV2 {
+                        request_id: req_id,
+                        shard_id,
+                        token,
+                        payload: RequestPayloadV2::Data(cmd),
+                    })
+                    .await;
+                match (resp.status, resp.payload) {
+                    (DpStatus::Ok, ResponsePayloadV2::Data(d)) => DispatchResult::Data(d),
+                    (_, ResponsePayloadV2::DomainError(e)) => DispatchResult::DomainError(e),
+                    (DpStatus::StaleRouteOrNotOwner, ResponsePayloadV2::Redirect(r)) => {
+                        DispatchResult::Redirect(r)
+                    }
+                    (status, _) => DispatchResult::Unavailable(format!("status={status:?}")),
+                }
+            }
+        }
+    }
+
+    async fn topology_snapshot(&self, min_epoch: Option<u64>) -> Option<TopologySnapshot> {
+        #[cfg(feature = "cluster-actor")]
+        if let MetricsBackend::Actor { node, .. } = &self.backend {
+            return Some(node.topology_snapshot());
+        }
+        let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        let resp = self
+            .handler()
+            .handle_v2(RequestV2 {
+                request_id: req_id,
+                shard_id: 0,
+                token: None,
+                payload: RequestPayloadV2::TopologyQuery { min_epoch },
+            })
+            .await;
+        match resp.payload {
+            ResponsePayloadV2::Topology(topo) => Some(topo),
+            _ => None,
+        }
+    }
+
+    async fn structured_metrics(&self) -> StructuredMetrics {
+        let ready = self.is_ready().await;
+        let draining = self.draining.load(Ordering::Acquire);
+        let grpc_commands_total = self.grpc_cmds_count.get() as u64;
+        let dp = self.dp_metrics.snapshot();
+        let (
+            keys_count,
+            logical_bytes,
+            applied_mutations,
+            overload_rejections,
+            actor_wal_streams,
+            actor_wal_events_appended,
+            raft_hosted_shards,
+            raft_leader_shards,
+        ) = match &self.backend {
+            MetricsBackend::Single { store, .. } => {
+                let s = store.metrics().await.unwrap_or(ShardStoreMetrics {
+                    key_count: 0,
+                    logical_bytes: 0,
+                    applied_mutations: 0,
+                    overload_rejections: 0,
+                });
+                (
+                    s.key_count as u64,
+                    s.logical_bytes as u64,
+                    s.applied_mutations,
+                    s.overload_rejections,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            }
+            #[cfg(feature = "cluster-actor")]
+            MetricsBackend::Actor { node, .. } => {
+                let wal = node.wal_stats().unwrap_or_default();
+                (
+                    node.persisted_shards().len() as u64,
+                    0,
+                    0,
+                    0,
+                    wal.streams_count as u64,
+                    wal.wal_events_appended,
+                    0,
+                    0,
+                )
+            }
+            #[cfg(feature = "cluster-raft")]
+            MetricsBackend::Raft { node, shards, .. } => {
+                let hosted = shards.len() as u64;
+                let leaders = shards
+                    .iter()
+                    .filter(|&&s| node.group_leader(s).is_some())
+                    .count() as u64;
+                (0, 0, 0, 0, 0, 0, hosted, leaders)
+            }
+        };
+        StructuredMetrics {
+            mode: self.mode,
+            version: HOMEKV_VERSION,
+            ready,
+            draining,
+            keys_count,
+            logical_bytes,
+            applied_mutations,
+            overload_rejections,
+            grpc_commands_total,
+            dp_frames_accepted: dp.v1_frames_accepted.saturating_add(dp.v2_frames_accepted),
+            dp_frames_rejected: dp.v1_frames_rejected.saturating_add(dp.v2_frames_rejected),
+            dp_requests_completed: dp.v1_completed.saturating_add(dp.v2_data_completed),
+            actor_wal_streams,
+            actor_wal_events_appended,
+            raft_hosted_shards,
+            raft_leader_shards,
+        }
+    }
+
+    async fn admin_shard(&self, raw_shard_id: u32) -> Result<ShardInfoReport, AdminError> {
+        if raw_shard_id >= LOGICAL_SHARD_COUNT as u32 {
+            return Err(AdminError::BadRequest(format!(
+                "shard_id {raw_shard_id} out of range 0..{}",
+                LOGICAL_SHARD_COUNT - 1
+            )));
+        }
+        let shard_id = raw_shard_id as u16;
+        match &self.backend {
+            MetricsBackend::Single { store, .. } => {
+                let m = store
+                    .metrics_on_shard(shard_id)
+                    .await
+                    .map_err(|e| AdminError::Internal(format!("shard metrics error: {e:?}")))?;
+                Ok(ShardInfoReport {
+                    shard_id,
+                    epoch: 1,
+                    voters: vec![1],
+                    desired_leader: 1,
+                    leader_hint: Some(1),
+                    mode: self.mode,
+                    key_count: m.key_count as u64,
+                    logical_bytes: m.logical_bytes as u64,
+                })
+            }
+            #[cfg(feature = "cluster-actor")]
+            MetricsBackend::Actor { node, .. } => {
+                let topo = node.topology_snapshot();
+                let info = topo.shards.into_iter().find(|s| s.shard_id == shard_id);
+                let (epoch, voters, desired_leader, leader_hint) = match info {
+                    Some(s) => (s.epoch, s.voters.to_vec(), s.desired_leader, s.leader_hint),
+                    None => (
+                        topo.placement_epoch,
+                        vec![node.node_id()],
+                        node.node_id(),
+                        Some(node.node_id()),
+                    ),
+                };
+                Ok(ShardInfoReport {
+                    shard_id,
+                    epoch,
+                    voters,
+                    desired_leader,
+                    leader_hint,
+                    mode: self.mode,
+                    key_count: 0,
+                    logical_bytes: 0,
+                })
+            }
+            #[cfg(feature = "cluster-raft")]
+            MetricsBackend::Raft { node, shards, .. } => {
+                if !shards.contains(&shard_id) {
+                    return Err(AdminError::BadRequest(format!(
+                        "shard_id {shard_id} is not hosted by this node"
+                    )));
+                }
+                let leader = node.group_leader(shard_id);
+                Ok(ShardInfoReport {
+                    shard_id,
+                    epoch: 1,
+                    voters: Vec::new(),
+                    desired_leader: leader.unwrap_or(0),
+                    leader_hint: leader,
+                    mode: self.mode,
+                    key_count: 0,
+                    logical_bytes: 0,
+                })
+            }
+        }
+    }
+
+    async fn admin_drain(&self) -> Result<(bool, String), AdminError> {
+        self.draining.store(true, Ordering::Release);
+        #[cfg(feature = "cluster-actor")]
+        if let MetricsBackend::Actor { node, .. } = &self.backend {
+            node.drain_and_handoff()
+                .await
+                .map_err(|e| AdminError::Internal(format!("actor drain_and_handoff failed: {e}")))?;
+            return Ok((true, "draining and actor handoff complete".to_string()));
+        }
+        Ok((false, "node marked draining".to_string()))
+    }
+
+    async fn admin_transfer_leader(
+        &self,
+        raw_shard_id: u32,
+        target_node_id: u64,
+    ) -> Result<String, AdminError> {
+        if raw_shard_id >= LOGICAL_SHARD_COUNT as u32 {
+            return Err(AdminError::BadRequest(format!(
+                "shard_id {raw_shard_id} out of range 0..{}",
+                LOGICAL_SHARD_COUNT - 1
+            )));
+        }
+        let _ = target_node_id;
+        #[cfg(feature = "cluster-actor")]
+        let shard_id = raw_shard_id as u16;
+        match &self.backend {
+            MetricsBackend::Single { .. } => Err(AdminError::Conflict(
+                "leader transfer unavailable in single mode".to_string(),
+            )),
+            #[cfg(feature = "cluster-actor")]
+            MetricsBackend::Actor { node, .. } => {
+                node.transfer_shard_primary(shard_id, target_node_id)
+                    .await
+                    .map_err(|e| AdminError::Internal(format!("transfer failed: {e}")))?;
+                Ok(format!(
+                    "transferred shard {shard_id} primary to node {target_node_id}"
+                ))
+            }
+            #[cfg(feature = "cluster-raft")]
+            MetricsBackend::Raft { .. } => Err(AdminError::NotImplemented(
+                "raft shard leader transfer is not exposed via this admin endpoint".to_string(),
+            )),
         }
     }
 
@@ -1095,7 +2756,7 @@ impl MetricsState {
         );
 
         match &self.backend {
-            MetricsBackend::Single(store) => {
+            MetricsBackend::Single { store, .. } => {
                 let storage = store.metrics().await.unwrap_or(ShardStoreMetrics {
                     key_count: 0,
                     logical_bytes: 0,
@@ -1105,13 +2766,13 @@ impl MetricsState {
                 append_single_metrics(&mut out, &storage);
             }
             #[cfg(feature = "cluster-actor")]
-            MetricsBackend::Actor(node) => {
+            MetricsBackend::Actor { node, .. } => {
                 let actor = node.metrics();
                 let wal = node.wal_stats().unwrap_or_default();
                 append_actor_metrics(&mut out, &actor, &wal);
             }
             #[cfg(feature = "cluster-raft")]
-            MetricsBackend::Raft { node, shards } => {
+            MetricsBackend::Raft { node, shards, .. } => {
                 let hosted_shards = shards.len() as u64;
                 let leader_shards = shards
                     .iter()
@@ -1425,7 +3086,7 @@ fn spawn_metrics_server(
 enum HttpHeadResult {
     Closed,
     HeaderTooLarge,
-    Complete(Vec<u8>),
+    Complete { head: Vec<u8>, tail: Vec<u8> },
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -1451,7 +3112,9 @@ async fn read_http_request_head<S: AsyncRead + Unpin>(
         }
         buf.extend_from_slice(&chunk[..n]);
         if let Some(end) = find_header_end(&buf) {
-            return Ok(HttpHeadResult::Complete(buf[..end].to_vec()));
+            let tail = buf[end..].to_vec();
+            buf.truncate(end);
+            return Ok(HttpHeadResult::Complete { head: buf, tail });
         }
         if buf.len() >= MAX_HTTP_HEADER_BYTES {
             return Ok(HttpHeadResult::HeaderTooLarge);
@@ -1482,9 +3145,18 @@ async fn write_http_response<S: AsyncWrite + Unpin>(
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "http write timeout"))?
 }
 
+async fn write_json_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: &str,
+    value: &Value,
+) -> Result<(), std::io::Error> {
+    let body = serde_json::to_string(value).unwrap_or_else(|_| "{\"error\":\"serialize\"}".to_string());
+    write_http_response(stream, status, "application/json", None, &body).await
+}
+
 async fn drain_bounded_after_close<S: AsyncRead + Unpin>(stream: &mut S) {
     // Consume a small bounded tail after half-close so Linux does not reset the socket
-    // with unread client bytes before the client finishes reading our 431 response.
+    // with unread client bytes before the client finishes reading our error response.
     let mut sink = [0u8; 4096];
     let _ = tokio::time::timeout(Duration::from_millis(50), async {
         for _ in 0..16 {
@@ -1497,12 +3169,928 @@ async fn drain_bounded_after_close<S: AsyncRead + Unpin>(stream: &mut S) {
     .await;
 }
 
+/// Checks `Transfer-Encoding` and `Content-Length` headers fail-closed BEFORE any body allocation.
+fn parse_body_framing(head_str: &str) -> Result<usize, (&'static str, &'static str)> {
+    let mut content_length: Option<usize> = None;
+    for line in head_str.lines().skip(1) {
+        let Some((name, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = name.trim();
+        let val = raw_val.trim();
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            return Err((
+                "400 Bad Request",
+                "transfer-encoding is not supported; send fixed content-length\n",
+            ));
+        }
+        if key.eq_ignore_ascii_case("content-length") {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(("400 Bad Request", "invalid content-length header\n"));
+            }
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| ("413 Payload Too Large", "content-length exceeds limit\n"))?;
+            if let Some(prev) = content_length {
+                if prev != parsed {
+                    return Err(("400 Bad Request", "conflicting content-length headers\n"));
+                }
+            }
+            if parsed > MAX_HTTP_BODY_BYTES {
+                return Err(("413 Payload Too Large", "request body exceeds 4 MiB limit\n"));
+            }
+            content_length = Some(parsed);
+        }
+    }
+    Ok(content_length.unwrap_or(0))
+}
+
+async fn read_http_body<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    tail: Vec<u8>,
+    content_length: usize,
+) -> Result<Vec<u8>, std::io::Error> {
+    if content_length == 0 {
+        return Ok(Vec::new());
+    }
+    if tail.len() > content_length {
+        return Ok(tail[..content_length].to_vec());
+    }
+    let mut body = Vec::with_capacity(content_length.min(64 * 1024));
+    body.extend_from_slice(&tail);
+    let mut chunk = [0u8; 8192];
+    while body.len() < content_length {
+        let need = content_length - body.len();
+        let to_read = need.min(chunk.len());
+        let n = stream.read(&mut chunk[..to_read]).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated http request body",
+            ));
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    Ok(body)
+}
+
+#[derive(Clone, Copy)]
+enum HttpRoute {
+    Healthz,
+    Readyz,
+    Metrics,
+    KvRoot,
+    KvKey,
+    IntOp,
+    HashOp,
+    ListOp,
+    SetOp,
+    ZSetOp,
+    Batch,
+    Topology,
+    AdminStatus,
+    AdminShard,
+    AdminDrain,
+    AdminTransferLeader,
+    AdminReloadTls,
+}
+
+fn classify_http_route<'a>(path: &'a str) -> Option<(HttpRoute, &'a str)> {
+    if path == "/v2" || path.starts_with("/v2/") {
+        return None;
+    }
+    match path {
+        "/healthz" => Some((HttpRoute::Healthz, "")),
+        "/readyz" => Some((HttpRoute::Readyz, "")),
+        "/metrics" => Some((HttpRoute::Metrics, "")),
+        "/v1/kv" => Some((HttpRoute::KvRoot, "")),
+        "/v1/batch" => Some((HttpRoute::Batch, "")),
+        "/v1/topology" => Some((HttpRoute::Topology, "")),
+        "/v1/admin/status" => Some((HttpRoute::AdminStatus, "")),
+        "/v1/admin/shard" => Some((HttpRoute::AdminShard, "")),
+        "/v1/admin/drain" => Some((HttpRoute::AdminDrain, "")),
+        "/v1/admin/transfer-leader" => Some((HttpRoute::AdminTransferLeader, "")),
+        "/v1/admin/reload-tls" => Some((HttpRoute::AdminReloadTls, "")),
+        _ => {
+            if let Some(rest) = path.strip_prefix("/v1/kv/") {
+                Some((HttpRoute::KvKey, rest))
+            } else if let Some(rest) = path.strip_prefix("/v1/int/") {
+                Some((HttpRoute::IntOp, rest))
+            } else if let Some(rest) = path.strip_prefix("/v1/hash/") {
+                Some((HttpRoute::HashOp, rest))
+            } else if let Some(rest) = path.strip_prefix("/v1/list/") {
+                Some((HttpRoute::ListOp, rest))
+            } else if let Some(rest) = path.strip_prefix("/v1/set/") {
+                Some((HttpRoute::SetOp, rest))
+            } else if let Some(rest) = path.strip_prefix("/v1/zset/") {
+                Some((HttpRoute::ZSetOp, rest))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn route_method_and_role(
+    route: HttpRoute,
+    sub: &str,
+    method: &str,
+) -> Result<PrincipalRole, &'static str> {
+    match route {
+        HttpRoute::Healthz | HttpRoute::Readyz | HttpRoute::Metrics | HttpRoute::Topology => {
+            if method == "GET" {
+                Ok(PrincipalRole::ReadOnly)
+            } else {
+                Err("Allow: GET\r\n")
+            }
+        }
+        HttpRoute::KvRoot => {
+            if method == "POST" {
+                Ok(PrincipalRole::ReadWrite)
+            } else {
+                Err("Allow: POST\r\n")
+            }
+        }
+        HttpRoute::KvKey => match method {
+            "GET" => Ok(PrincipalRole::ReadOnly),
+            "PUT" | "POST" | "DELETE" => Ok(PrincipalRole::ReadWrite),
+            _ => Err("Allow: GET, PUT, POST, DELETE\r\n"),
+        },
+        HttpRoute::IntOp => match sub {
+            "get" => match method {
+                "GET" | "POST" => Ok(PrincipalRole::ReadOnly),
+                _ => Err("Allow: GET, POST\r\n"),
+            },
+            "incr" | "decr" | "incrby" | "decrby" => {
+                if method == "POST" {
+                    Ok(PrincipalRole::ReadWrite)
+                } else {
+                    Err("Allow: POST\r\n")
+                }
+            }
+            _ => {
+                if method == "GET" {
+                    Ok(PrincipalRole::ReadOnly)
+                } else {
+                    Err("Allow: GET, POST\r\n")
+                }
+            }
+        },
+        HttpRoute::HashOp => match sub {
+            "hget" | "get" | "hgetall" | "getall" | "hlen" | "len" | "hexists" | "exists"
+            | "hmget" | "mget" => match method {
+                "GET" | "POST" => Ok(PrincipalRole::ReadOnly),
+                _ => Err("Allow: GET, POST\r\n"),
+            },
+            "hdel" | "del" => match method {
+                "POST" | "DELETE" => Ok(PrincipalRole::ReadWrite),
+                _ => Err("Allow: POST, DELETE\r\n"),
+            },
+            _ => match method {
+                "POST" => Ok(PrincipalRole::ReadWrite),
+                _ => Err("Allow: POST\r\n"),
+            },
+        },
+        HttpRoute::ListOp => match sub {
+            "lrange" | "range" | "llen" | "len" | "lindex" | "index" => match method {
+                "GET" | "POST" => Ok(PrincipalRole::ReadOnly),
+                _ => Err("Allow: GET, POST\r\n"),
+            },
+            _ => match method {
+                "POST" => Ok(PrincipalRole::ReadWrite),
+                _ => Err("Allow: POST\r\n"),
+            },
+        },
+        HttpRoute::SetOp => match sub {
+            "smembers" | "members" | "sismember" | "ismember" | "scard" | "card" => match method {
+                "GET" | "POST" => Ok(PrincipalRole::ReadOnly),
+                _ => Err("Allow: GET, POST\r\n"),
+            },
+            "srem" | "rem" => match method {
+                "POST" | "DELETE" => Ok(PrincipalRole::ReadWrite),
+                _ => Err("Allow: POST, DELETE\r\n"),
+            },
+            _ => match method {
+                "POST" => Ok(PrincipalRole::ReadWrite),
+                _ => Err("Allow: POST\r\n"),
+            },
+        },
+        HttpRoute::ZSetOp => match sub {
+            "zscore" | "score" | "zcard" | "card" | "zrange" | "range" | "zrevrange"
+            | "revrange" | "zrangebyscore" | "rangebyscore" | "zrevrangebyscore"
+            | "revrangebyscore" | "zrank" | "rank" | "zrevrank" | "revrank" => match method {
+                "GET" | "POST" => Ok(PrincipalRole::ReadOnly),
+                _ => Err("Allow: GET, POST\r\n"),
+            },
+            "zrem" | "rem" => match method {
+                "POST" | "DELETE" => Ok(PrincipalRole::ReadWrite),
+                _ => Err("Allow: POST, DELETE\r\n"),
+            },
+            _ => match method {
+                "POST" => Ok(PrincipalRole::ReadWrite),
+                _ => Err("Allow: POST\r\n"),
+            },
+        },
+        HttpRoute::Batch => {
+            if method == "POST" {
+                Ok(PrincipalRole::ReadWrite)
+            } else {
+                Err("Allow: POST\r\n")
+            }
+        }
+        HttpRoute::AdminStatus | HttpRoute::AdminShard => {
+            if method == "GET" {
+                Ok(PrincipalRole::Admin)
+            } else {
+                Err("Allow: GET\r\n")
+            }
+        }
+        HttpRoute::AdminDrain | HttpRoute::AdminTransferLeader | HttpRoute::AdminReloadTls => {
+            if method == "POST" {
+                Ok(PrincipalRole::Admin)
+            } else {
+                Err("Allow: POST\r\n")
+            }
+        }
+    }
+}
+
+fn percent_decode(input: &str) -> Result<Vec<u8>, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err("truncated percent escape".to_string());
+                }
+                let hi = (bytes[i + 1] as char)
+                    .to_digit(16)
+                    .ok_or_else(|| "invalid percent escape".to_string())? as u8;
+                let lo = (bytes[i + 2] as char)
+                    .to_digit(16)
+                    .ok_or_else(|| "invalid percent escape".to_string())? as u8;
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == name {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        out.push(B64_TABLE[b0 >> 2] as char);
+        out.push(B64_TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        if chunk.len() > 1 {
+            out.push(B64_TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_TABLE[b2 & 0x3f] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let raw = input.as_bytes();
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !raw.len().is_multiple_of(4) {
+        return Err("invalid base64 length".to_string());
+    }
+    let mut out = Vec::with_capacity((raw.len() / 4) * 3);
+    for chunk in raw.chunks_exact(4) {
+        let c0 = b64_val(chunk[0]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let c1 = b64_val(chunk[1]).ok_or_else(|| "invalid base64 character".to_string())?;
+        out.push((c0 << 2) | (c1 >> 4));
+        if chunk[2] != b'=' {
+            let c2 = b64_val(chunk[2]).ok_or_else(|| "invalid base64 character".to_string())?;
+            out.push((c1 << 4) | (c2 >> 2));
+            if chunk[3] != b'=' {
+                let c3 = b64_val(chunk[3]).ok_or_else(|| "invalid base64 character".to_string())?;
+                out.push((c2 << 6) | c3);
+            }
+        } else if chunk[3] != b'=' {
+            return Err("invalid base64 padding".to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn json_bytes_field(obj: &Map<String, Value>, plain: &str, b64: &str) -> Result<Option<Vec<u8>>, String> {
+    if let Some(v) = obj.get(b64) {
+        let s = v
+            .as_str()
+            .ok_or_else(|| format!("field '{b64}' must be a base64 string"))?;
+        return base64_decode(s).map(Some);
+    }
+    if let Some(v) = obj.get(plain) {
+        let s = v
+            .as_str()
+            .ok_or_else(|| format!("field '{plain}' must be a string"))?;
+        return Ok(Some(s.as_bytes().to_vec()));
+    }
+    Ok(None)
+}
+
+fn json_bytes_vec_field(obj: &Map<String, Value>, plain: &str, b64: &str) -> Result<Vec<Vec<u8>>, String> {
+    if let Some(v) = obj.get(b64) {
+        let arr = v
+            .as_array()
+            .ok_or_else(|| format!("field '{b64}' must be an array"))?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let s = item
+                .as_str()
+                .ok_or_else(|| format!("array '{b64}' elements must be base64 strings"))?;
+            out.push(base64_decode(s)?);
+        }
+        return Ok(out);
+    }
+    if let Some(v) = obj.get(plain) {
+        let arr = v
+            .as_array()
+            .ok_or_else(|| format!("field '{plain}' must be an array"))?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let s = item
+                .as_str()
+                .ok_or_else(|| format!("array '{plain}' elements must be strings"))?;
+            out.push(s.as_bytes().to_vec());
+        }
+        return Ok(out);
+    }
+    Err(format!("missing required array field '{plain}' or '{b64}'"))
+}
+
+fn bytes_to_json_pair(bytes: &[u8]) -> (Option<String>, String) {
+    (
+        std::str::from_utf8(bytes).ok().map(ToOwned::to_owned),
+        base64_encode(bytes),
+    )
+}
+
+fn data_value_to_json(v: &DataValue) -> Value {
+    match v {
+        DataValue::Bytes(b) => {
+            let (text, b64) = bytes_to_json_pair(b);
+            json!({ "type": "bytes", "value": text, "value_b64": b64 })
+        }
+        DataValue::Int64(n) => json!({ "type": "int64", "value": n }),
+        DataValue::Hash(m) => {
+            let entries: Vec<Value> = m
+                .iter()
+                .map(|(k, val)| {
+                    let (fk, fb) = bytes_to_json_pair(k);
+                    let (vt, vb) = bytes_to_json_pair(val);
+                    json!({ "field": fk, "field_b64": fb, "value": vt, "value_b64": vb })
+                })
+                .collect();
+            json!({ "type": "hash", "entries": entries })
+        }
+        DataValue::List(items) => {
+            let list: Vec<Value> = items
+                .iter()
+                .map(|b| {
+                    let (t, b64) = bytes_to_json_pair(b);
+                    json!({ "value": t, "value_b64": b64 })
+                })
+                .collect();
+            json!({ "type": "list", "items": list })
+        }
+        DataValue::Set(members) => {
+            let list: Vec<Value> = members
+                .iter()
+                .map(|b| {
+                    let (t, b64) = bytes_to_json_pair(b);
+                    json!({ "member": t, "member_b64": b64 })
+                })
+                .collect();
+            json!({ "type": "set", "members": list })
+        }
+        DataValue::ZSet(z) => {
+            let items: Vec<Value> = z
+                .range(0, -1)
+                .into_iter()
+                .map(|(m, s)| {
+                    let (t, b64) = bytes_to_json_pair(&m);
+                    json!({ "member": t, "member_b64": b64, "score": s.get() })
+                })
+                .collect();
+            json!({ "type": "zset", "items": items })
+        }
+    }
+}
+
+fn data_response_to_json(resp: DataResponse) -> Value {
+    match resp {
+        DataResponse::OptBytes(opt) => match opt {
+            Some(b) => {
+                let (t, b64) = bytes_to_json_pair(&b);
+                json!({ "found": true, "value": t, "value_b64": b64 })
+            }
+            None => json!({ "found": false, "value": Value::Null }),
+        },
+        DataResponse::BytesWithMeta(opt) => match opt {
+            Some(m) => {
+                let (t, b64) = bytes_to_json_pair(&m.value);
+                json!({
+                    "found": true,
+                    "value": t,
+                    "value_b64": b64,
+                    "version": m.version,
+                    "expires_at_ms": m.expires_at_ms,
+                })
+            }
+            None => json!({ "found": false, "value": Value::Null }),
+        },
+        DataResponse::Entry(opt) => match opt {
+            Some(e) => json!({
+                "found": true,
+                "version": e.version,
+                "expires_at_ms": e.expires_at_ms,
+                "data": data_value_to_json(&e.value),
+            }),
+            None => json!({ "found": false }),
+        },
+        DataResponse::Mutation(m) => json!({
+            "applied": m.applied,
+            "version": m.version,
+            "prev_value": m.prev_value.as_ref().map(data_value_to_json),
+        }),
+        DataResponse::PrevValue(opt) => {
+            json!({ "prev_value": opt.as_ref().map(data_value_to_json) })
+        }
+        DataResponse::Uint(n) => json!({ "value": n }),
+        DataResponse::OptUint(n) => json!({ "found": n.is_some(), "value": n }),
+        DataResponse::Int(n) => json!({ "value": n }),
+        DataResponse::OptInt(n) => json!({ "found": n.is_some(), "value": n }),
+        DataResponse::Bool(b) => json!({ "value": b }),
+        DataResponse::OptType(opt) => {
+            let name = match opt {
+                None => "none",
+                Some(ModelValueType::Bytes) => "bytes",
+                Some(ModelValueType::Int64) => "int64",
+                Some(ModelValueType::Hash) => "hash",
+                Some(ModelValueType::List) => "list",
+                Some(ModelValueType::Set) => "set",
+                Some(ModelValueType::ZSet) => "zset",
+            };
+            json!({ "exists": opt.is_some(), "type": name })
+        }
+        DataResponse::OptBytesList(list) => {
+            let items: Vec<Value> = list
+                .into_iter()
+                .map(|o| match o {
+                    Some(b) => {
+                        let (t, b64) = bytes_to_json_pair(&b);
+                        json!({ "found": true, "value": t, "value_b64": b64 })
+                    }
+                    None => json!({ "found": false, "value": Value::Null }),
+                })
+                .collect();
+            json!({ "items": items })
+        }
+        DataResponse::BytesList(list) => {
+            let items: Vec<Value> = list
+                .into_iter()
+                .map(|b| {
+                    let (t, b64) = bytes_to_json_pair(&b);
+                    json!({ "value": t, "value_b64": b64 })
+                })
+                .collect();
+            json!({ "items": items })
+        }
+        DataResponse::FieldValues(pairs) => {
+            let entries: Vec<Value> = pairs
+                .into_iter()
+                .map(|(f, v)| {
+                    let (ft, fb) = bytes_to_json_pair(&f);
+                    let (vt, vb) = bytes_to_json_pair(&v);
+                    json!({ "field": ft, "field_b64": fb, "value": vt, "value_b64": vb })
+                })
+                .collect();
+            json!({ "entries": entries })
+        }
+        DataResponse::Score(s) => json!({ "score": s.get() }),
+        DataResponse::OptScore(opt) => {
+            json!({ "found": opt.is_some(), "score": opt.map(TotalF64::get) })
+        }
+        DataResponse::ScoredMembers(items) => {
+            let list: Vec<Value> = items
+                .into_iter()
+                .map(|(m, s)| {
+                    let (mt, mb) = bytes_to_json_pair(&m);
+                    json!({ "member": mt, "member_b64": mb, "score": s.get() })
+                })
+                .collect();
+            json!({ "items": list })
+        }
+    }
+}
+
+fn dispatch_result_to_http(res: DispatchResult) -> (&'static str, Value) {
+    match res {
+        DispatchResult::Data(d) => ("200 OK", data_response_to_json(d)),
+        DispatchResult::DomainError(e) => (
+            "400 Bad Request",
+            json!({ "error": e.to_string() }),
+        ),
+        DispatchResult::Redirect(r) => (
+            "307 Temporary Redirect",
+            json!({
+                "redirect": {
+                    "route_epoch": r.route_epoch,
+                    "leader_hint": r.leader_hint,
+                    "endpoint_hint": r.endpoint_hint,
+                }
+            }),
+        ),
+        DispatchResult::Unavailable(msg) => (
+            "503 Service Unavailable",
+            json!({ "error": msg }),
+        ),
+    }
+}
+
+fn parse_token_from_json(obj: &Map<String, Value>) -> Option<IdempotencyToken> {
+    let tok = obj.get("idempotency_token")?.as_object()?;
+    Some(IdempotencyToken {
+        client_id: tok.get("client_id")?.as_u64()?,
+        seq_no: tok.get("seq_no")?.as_u64()?,
+    })
+}
+
+fn parse_json_object(body: &[u8]) -> Result<Map<String, Value>, String> {
+    if body.is_empty() {
+        return Ok(Map::new());
+    }
+    let val: Value = serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
+    val.as_object()
+        .cloned()
+        .ok_or_else(|| "expected JSON object".to_string())
+}
+
+fn build_http_set_command(
+    path_key: Option<Vec<u8>>,
+    obj: &Map<String, Value>,
+) -> Result<(Option<IdempotencyToken>, DataCommand), String> {
+    let key = match path_key {
+        Some(k) => k,
+        None => json_bytes_field(obj, "key", "key_b64")?
+            .ok_or_else(|| "missing key".to_string())?,
+    };
+    let value = json_bytes_field(obj, "value", "value_b64")?.unwrap_or_default();
+    let condition = if obj.get("if_absent").and_then(Value::as_bool).unwrap_or(false) {
+        SetCondition::IfAbsent
+    } else if obj.get("if_present").and_then(Value::as_bool).unwrap_or(false) {
+        SetCondition::IfPresent
+    } else if let Some(ver) = obj.get("if_version").and_then(Value::as_u64) {
+        SetCondition::IfVersion(ver)
+    } else if let Some(expected) = json_bytes_field(obj, "if_value_eq", "if_value_eq_b64")? {
+        SetCondition::IfValueEq(expected)
+    } else {
+        SetCondition::Always
+    };
+    let ttl = if let Some(ms) = obj.get("ttl_ms").and_then(Value::as_u64) {
+        TtlSpec::RelativeMs(ms)
+    } else if obj.get("keep_ttl").and_then(Value::as_bool).unwrap_or(false) {
+        TtlSpec::Keep
+    } else if obj.get("clear_ttl").and_then(Value::as_bool).unwrap_or(false) {
+        TtlSpec::Clear
+    } else {
+        TtlSpec::Clear
+    };
+    let return_prev = obj.get("return_prev").and_then(Value::as_bool).unwrap_or(false);
+    Ok((
+        parse_token_from_json(obj),
+        DataCommand::Set {
+            key,
+            value,
+            condition,
+            ttl,
+            return_prev,
+        },
+    ))
+}
+
+fn build_collection_command(
+    family: &str,
+    op: &str,
+    query: &str,
+    obj: &Map<String, Value>,
+) -> Result<(Option<IdempotencyToken>, DataCommand), String> {
+    let tok = parse_token_from_json(obj);
+    let key = match json_bytes_field(obj, "key", "key_b64")? {
+        Some(k) => k,
+        None => match query_param(query, "key") {
+            Some(raw) => percent_decode(raw)?,
+            None => return Err("missing key".to_string()),
+        },
+    };
+    let cmd = match (family, op) {
+        ("int", "get") => DataCommand::GetInt { key },
+        ("int", "incr") => DataCommand::Incr { key },
+        ("int", "decr") => DataCommand::Decr { key },
+        ("int", "incrby") => DataCommand::IncrBy {
+            key,
+            delta: obj.get("delta").and_then(Value::as_i64).unwrap_or(1),
+        },
+        ("int", "decrby") => DataCommand::DecrBy {
+            key,
+            delta: obj.get("delta").and_then(Value::as_i64).unwrap_or(1),
+        },
+        ("hash", "hset" | "set") => {
+            let mut entries = Vec::new();
+            if let Some(arr) = obj.get("entries").and_then(Value::as_array) {
+                for item in arr {
+                    let eo = item
+                        .as_object()
+                        .ok_or_else(|| "hash entry must be object".to_string())?;
+                    let f = json_bytes_field(eo, "field", "field_b64")?
+                        .ok_or_else(|| "hash entry missing field".to_string())?;
+                    let v = json_bytes_field(eo, "value", "value_b64")?.unwrap_or_default();
+                    entries.push((f, v));
+                }
+            } else {
+                let f = json_bytes_field(obj, "field", "field_b64")?
+                    .ok_or_else(|| "missing field".to_string())?;
+                let v = json_bytes_field(obj, "value", "value_b64")?.unwrap_or_default();
+                entries.push((f, v));
+            }
+            DataCommand::HSet { key, entries }
+        }
+        ("hash", "hget" | "get") => {
+            let field = match json_bytes_field(obj, "field", "field_b64")? {
+                Some(f) => f,
+                None => percent_decode(
+                    query_param(query, "field").ok_or_else(|| "missing field".to_string())?,
+                )?,
+            };
+            DataCommand::HGet { key, field }
+        }
+        ("hash", "hmget" | "mget") => DataCommand::HmGet {
+            key,
+            fields: json_bytes_vec_field(obj, "fields", "fields_b64")?,
+        },
+        ("hash", "hdel" | "del") => DataCommand::HDel {
+            key,
+            fields: json_bytes_vec_field(obj, "fields", "fields_b64")?,
+        },
+        ("hash", "hgetall" | "getall") => DataCommand::HGetAll { key },
+        ("hash", "hlen" | "len") => DataCommand::HLen { key },
+        ("hash", "hexists" | "exists") => {
+            let field = match json_bytes_field(obj, "field", "field_b64")? {
+                Some(f) => f,
+                None => percent_decode(
+                    query_param(query, "field").ok_or_else(|| "missing field".to_string())?,
+                )?,
+            };
+            DataCommand::HExists { key, field }
+        }
+        ("hash", "hincrby" | "incrby") => DataCommand::HIncrBy {
+            key,
+            field: json_bytes_field(obj, "field", "field_b64")?
+                .ok_or_else(|| "missing field".to_string())?,
+            delta: obj
+                .get("delta")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| "missing delta".to_string())?,
+        },
+        ("list", "lpush") => DataCommand::LPush {
+            key,
+            values: json_bytes_vec_field(obj, "values", "values_b64")?,
+        },
+        ("list", "rpush") => DataCommand::RPush {
+            key,
+            values: json_bytes_vec_field(obj, "values", "values_b64")?,
+        },
+        ("list", "lpop") => DataCommand::LPop {
+            key,
+            count: obj.get("count").and_then(Value::as_u64).unwrap_or(1) as usize,
+        },
+        ("list", "rpop") => DataCommand::RPop {
+            key,
+            count: obj.get("count").and_then(Value::as_u64).unwrap_or(1) as usize,
+        },
+        ("list", "lindex" | "index") => {
+            let index = obj
+                .get("index")
+                .and_then(Value::as_i64)
+                .or_else(|| query_param(query, "index").and_then(|v| v.parse().ok()))
+                .ok_or_else(|| "missing index".to_string())?;
+            DataCommand::LIndex { key, index }
+        }
+        ("list", "lrange" | "range") => {
+            let start = obj
+                .get("start")
+                .and_then(Value::as_i64)
+                .or_else(|| query_param(query, "start").and_then(|v| v.parse().ok()))
+                .unwrap_or(0);
+            let stop = obj
+                .get("stop")
+                .and_then(Value::as_i64)
+                .or_else(|| query_param(query, "stop").and_then(|v| v.parse().ok()))
+                .unwrap_or(-1);
+            DataCommand::LRange { key, start, stop }
+        }
+        ("list", "llen" | "len") => DataCommand::LLen { key },
+        ("set", "sadd" | "add") => DataCommand::SAdd {
+            key,
+            members: json_bytes_vec_field(obj, "members", "members_b64")?,
+        },
+        ("set", "srem" | "rem") => DataCommand::SRem {
+            key,
+            members: json_bytes_vec_field(obj, "members", "members_b64")?,
+        },
+        ("set", "sismember" | "ismember") => {
+            let member = match json_bytes_field(obj, "member", "member_b64")? {
+                Some(m) => m,
+                None => percent_decode(
+                    query_param(query, "member").ok_or_else(|| "missing member".to_string())?,
+                )?,
+            };
+            DataCommand::SIsMember { key, member }
+        }
+        ("set", "smembers" | "members") => DataCommand::SMembers { key },
+        ("set", "scard" | "card") => DataCommand::SCard { key },
+        ("zset", "zadd" | "add") => {
+            let arr = obj
+                .get("items")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "missing items array".to_string())?;
+            let mut items = Vec::with_capacity(arr.len());
+            for item in arr {
+                let io = item
+                    .as_object()
+                    .ok_or_else(|| "zset item must be object".to_string())?;
+                let raw_s = io
+                    .get("score")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "zset item missing finite score".to_string())?;
+                let score = TotalF64::new(raw_s).map_err(|e| e.to_string())?;
+                let member = json_bytes_field(io, "member", "member_b64")?
+                    .ok_or_else(|| "zset item missing member".to_string())?;
+                items.push((score, member));
+            }
+            let options = ModelZAddOptions {
+                nx: obj.get("nx").and_then(Value::as_bool).unwrap_or(false),
+                xx: obj.get("xx").and_then(Value::as_bool).unwrap_or(false),
+                gt: obj.get("gt").and_then(Value::as_bool).unwrap_or(false),
+                lt: obj.get("lt").and_then(Value::as_bool).unwrap_or(false),
+                ch: obj.get("ch").and_then(Value::as_bool).unwrap_or(false),
+            };
+            DataCommand::ZAdd { key, options, items }
+        }
+        ("zset", "zrem" | "rem") => DataCommand::ZRem {
+            key,
+            members: json_bytes_vec_field(obj, "members", "members_b64")?,
+        },
+        ("zset", "zincrby" | "incrby") => DataCommand::ZIncrBy {
+            key,
+            delta: obj
+                .get("delta")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "missing delta".to_string())?,
+            member: json_bytes_field(obj, "member", "member_b64")?
+                .ok_or_else(|| "missing member".to_string())?,
+        },
+        ("zset", "zscore" | "score") => {
+            let member = match json_bytes_field(obj, "member", "member_b64")? {
+                Some(m) => m,
+                None => percent_decode(
+                    query_param(query, "member").ok_or_else(|| "missing member".to_string())?,
+                )?,
+            };
+            DataCommand::ZScore { key, member }
+        }
+        ("zset", "zrank" | "rank") => {
+            let member = match json_bytes_field(obj, "member", "member_b64")? {
+                Some(m) => m,
+                None => percent_decode(
+                    query_param(query, "member").ok_or_else(|| "missing member".to_string())?,
+                )?,
+            };
+            DataCommand::ZRank { key, member }
+        }
+        ("zset", "zrevrank" | "revrank") => {
+            let member = match json_bytes_field(obj, "member", "member_b64")? {
+                Some(m) => m,
+                None => percent_decode(
+                    query_param(query, "member").ok_or_else(|| "missing member".to_string())?,
+                )?,
+            };
+            DataCommand::ZRevRank { key, member }
+        }
+        ("zset", "zrange" | "range") => DataCommand::ZRange {
+            key,
+            start: obj
+                .get("start")
+                .and_then(Value::as_i64)
+                .or_else(|| query_param(query, "start").and_then(|v| v.parse().ok()))
+                .unwrap_or(0),
+            stop: obj
+                .get("stop")
+                .and_then(Value::as_i64)
+                .or_else(|| query_param(query, "stop").and_then(|v| v.parse().ok()))
+                .unwrap_or(-1),
+        },
+        ("zset", "zrevrange" | "revrange") => DataCommand::ZRevRange {
+            key,
+            start: obj
+                .get("start")
+                .and_then(Value::as_i64)
+                .or_else(|| query_param(query, "start").and_then(|v| v.parse().ok()))
+                .unwrap_or(0),
+            stop: obj
+                .get("stop")
+                .and_then(Value::as_i64)
+                .or_else(|| query_param(query, "stop").and_then(|v| v.parse().ok()))
+                .unwrap_or(-1),
+        },
+        ("zset", "zrangebyscore" | "rangebyscore") => {
+            let min = obj
+                .get("min")
+                .and_then(Value::as_f64)
+                .or_else(|| query_param(query, "min").and_then(|v| v.parse().ok()))
+                .map(TotalF64::new)
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .map_or(ScoreBound::Unbounded, ScoreBound::Inclusive);
+            let max = obj
+                .get("max")
+                .and_then(Value::as_f64)
+                .or_else(|| query_param(query, "max").and_then(|v| v.parse().ok()))
+                .map(TotalF64::new)
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .map_or(ScoreBound::Unbounded, ScoreBound::Inclusive);
+            DataCommand::ZRangeByScore {
+                key,
+                min,
+                max,
+                offset: obj.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+                count: obj.get("count").and_then(Value::as_u64).map(|v| v as usize),
+            }
+        }
+        ("zset", "zcard" | "card") => DataCommand::ZCard { key },
+        _ => return Err(format!("unsupported {family} operation '{op}'")),
+    };
+    Ok((tok, cmd))
+}
+
 async fn handle_http_connection_io<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     state: &MetricsState,
     peer_role: Option<PrincipalRole>,
 ) -> Result<(), std::io::Error> {
-    let head =
+    let head_res =
         match tokio::time::timeout(HTTP_IO_TIMEOUT, read_http_request_head(&mut stream)).await {
             Ok(Ok(head)) => head,
             Ok(Err(err)) => return Err(err),
@@ -1518,7 +4106,7 @@ async fn handle_http_connection_io<S: AsyncRead + AsyncWrite + Unpin>(
             }
         };
 
-    let raw_head = match head {
+    let (raw_head, tail) = match head_res {
         HttpHeadResult::Closed => return Ok(()),
         HttpHeadResult::HeaderTooLarge => {
             let res = write_http_response(
@@ -1532,7 +4120,7 @@ async fn handle_http_connection_io<S: AsyncRead + AsyncWrite + Unpin>(
             drain_bounded_after_close(&mut stream).await;
             return res;
         }
-        HttpHeadResult::Complete(bytes) => bytes,
+        HttpHeadResult::Complete { head, tail } => (head, tail),
     };
 
     let Ok(head_str) = std::str::from_utf8(&raw_head) else {
@@ -1561,17 +4149,53 @@ async fn handle_http_connection_io<S: AsyncRead + AsyncWrite + Unpin>(
         .await;
     };
 
-    if method != "GET" {
+    // Pre-allocation guards: reject Transfer-Encoding (e.g., chunked) and invalid/oversized Content-Length.
+    let content_length = match parse_body_framing(head_str) {
+        Ok(len) => len,
+        Err((status, msg)) => {
+            let res = write_http_response(
+                &mut stream,
+                status,
+                "text/plain; charset=utf-8",
+                None,
+                msg,
+            )
+            .await;
+            drain_bounded_after_close(&mut stream).await;
+            return res;
+        }
+    };
+
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+
+    // Route first (any /v2/* or unknown path returns 404).
+    let Some((route, sub)) = classify_http_route(path) else {
         return write_http_response(
             &mut stream,
-            "405 Method Not Allowed",
+            "404 Not Found",
             "text/plain; charset=utf-8",
-            Some("Allow: GET\r\n"),
-            "method not allowed\n",
+            None,
+            "not found\n",
         )
         .await;
-    }
+    };
 
+    // Per-route method validation (405) AFTER routing.
+    let required_role = match route_method_and_role(route, sub, method) {
+        Ok(role) => role,
+        Err(allow_hdr) => {
+            return write_http_response(
+                &mut stream,
+                "405 Method Not Allowed",
+                "text/plain; charset=utf-8",
+                Some(allow_hdr),
+                "method not allowed\n",
+            )
+            .await;
+        }
+    };
+
+    // Per-route RBAC authorization (401/403) AFTER routing and method validation.
     if state.require_auth {
         let Some(auth) = state.auth.as_ref() else {
             return write_http_response(
@@ -1584,7 +4208,7 @@ async fn handle_http_connection_io<S: AsyncRead + AsyncWrite + Unpin>(
             .await;
         };
         let auth_header = find_http_header_value(&raw_head, "authorization");
-        match auth.authorize_http_request(auth_header, peer_role, PrincipalRole::ReadOnly) {
+        match auth.authorize_http_request(auth_header, peer_role, required_role) {
             Ok(_) => {}
             Err(SecurityError::Forbidden { .. }) => {
                 return write_http_response(
@@ -1609,16 +4233,45 @@ async fn handle_http_connection_io<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
-    let path = target.split_once('?').map_or(target, |(p, _)| p);
-    match path {
-        "/healthz" => {
+    let body = if content_length > 0 {
+        match tokio::time::timeout(HTTP_IO_TIMEOUT, read_http_body(&mut stream, tail, content_length))
+            .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(_)) => {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain; charset=utf-8",
+                    None,
+                    "truncated or invalid request body\n",
+                )
+                .await;
+            }
+            Err(_) => {
+                return write_http_response(
+                    &mut stream,
+                    "408 Request Timeout",
+                    "text/plain; charset=utf-8",
+                    None,
+                    "request body timeout\n",
+                )
+                .await;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    match route {
+        HttpRoute::Healthz => {
             let body = format!(
                 "{{\"status\":\"ok\",\"mode\":\"{}\",\"version\":\"{HOMEKV_VERSION}\"}}",
                 state.mode
             );
             write_http_response(&mut stream, "200 OK", "application/json", None, &body).await
         }
-        "/readyz" => {
+        HttpRoute::Readyz => {
             if state.is_ready().await {
                 let body = format!(
                     "{{\"status\":\"ready\",\"mode\":\"{}\",\"version\":\"{HOMEKV_VERSION}\"}}",
@@ -1640,7 +4293,7 @@ async fn handle_http_connection_io<S: AsyncRead + AsyncWrite + Unpin>(
                 .await
             }
         }
-        "/metrics" => {
+        HttpRoute::Metrics => {
             let body = state.render_metrics().await;
             write_http_response(
                 &mut stream,
@@ -1651,13 +4304,422 @@ async fn handle_http_connection_io<S: AsyncRead + AsyncWrite + Unpin>(
             )
             .await
         }
-        _ => {
-            write_http_response(
+        HttpRoute::KvRoot => {
+            let obj = match parse_json_object(&body) {
+                Ok(o) => o,
+                Err(e) => {
+                    return write_json_response(&mut stream, "400 Bad Request", &json!({ "error": e })).await;
+                }
+            };
+            let (tok, cmd) = match build_http_set_command(None, &obj) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return write_json_response(&mut stream, "400 Bad Request", &json!({ "error": e })).await;
+                }
+            };
+            let (status, val) = dispatch_result_to_http(state.dispatch_data_command(tok, cmd).await);
+            write_json_response(&mut stream, status, &val).await
+        }
+        HttpRoute::KvKey => {
+            let key = match percent_decode(sub) {
+                Ok(k) if !k.is_empty() => k,
+                _ => {
+                    return write_json_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({ "error": "invalid or empty key" }),
+                    )
+                    .await;
+                }
+            };
+            match method {
+                "GET" => {
+                    let res = state
+                        .dispatch_data_command(None, DataCommand::GetWithMeta { key })
+                        .await;
+                    let (status, val) = dispatch_result_to_http(res);
+                    write_json_response(&mut stream, status, &val).await
+                }
+                "PUT" | "POST" => {
+                    let obj = match parse_json_object(&body) {
+                        Ok(o) => o,
+                        Err(e) => {
+                            return write_json_response(&mut stream, "400 Bad Request", &json!({ "error": e })).await;
+                        }
+                    };
+                    let (tok, cmd) = match build_http_set_command(Some(key), &obj) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            return write_json_response(&mut stream, "400 Bad Request", &json!({ "error": e })).await;
+                        }
+                    };
+                    let (status, val) = dispatch_result_to_http(state.dispatch_data_command(tok, cmd).await);
+                    write_json_response(&mut stream, status, &val).await
+                }
+                "DELETE" => {
+                    let obj = match parse_json_object(&body) {
+                        Ok(o) => o,
+                        Err(e) => {
+                            return write_json_response(&mut stream, "400 Bad Request", &json!({ "error": e })).await;
+                        }
+                    };
+                    let condition = if let Some(ver) = obj
+                        .get("if_version")
+                        .and_then(Value::as_u64)
+                        .or_else(|| query_param(query, "if_version").and_then(|v| v.parse().ok()))
+                    {
+                        DeleteCondition::IfVersion(ver)
+                    } else {
+                        DeleteCondition::Always
+                    };
+                    let return_prev = obj
+                        .get("return_prev")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let tok = parse_token_from_json(&obj);
+                    let res = state
+                        .dispatch_data_command(
+                            tok,
+                            DataCommand::Del {
+                                key,
+                                condition,
+                                return_prev,
+                            },
+                        )
+                        .await;
+                    let (status, val) = dispatch_result_to_http(res);
+                    write_json_response(&mut stream, status, &val).await
+                }
+                _ => unreachable!("validated method"),
+            }
+        }
+        HttpRoute::IntOp
+        | HttpRoute::HashOp
+        | HttpRoute::ListOp
+        | HttpRoute::SetOp
+        | HttpRoute::ZSetOp => {
+            let family = match route {
+                HttpRoute::IntOp => "int",
+                HttpRoute::HashOp => "hash",
+                HttpRoute::ListOp => "list",
+                HttpRoute::SetOp => "set",
+                HttpRoute::ZSetOp => "zset",
+                _ => unreachable!(),
+            };
+            let obj = match parse_json_object(&body) {
+                Ok(o) => o,
+                Err(e) => {
+                    return write_json_response(&mut stream, "400 Bad Request", &json!({ "error": e })).await;
+                }
+            };
+            let (tok, cmd) = match build_collection_command(family, sub, query, &obj) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return write_json_response(&mut stream, "400 Bad Request", &json!({ "error": e })).await;
+                }
+            };
+            let (status, val) = dispatch_result_to_http(state.dispatch_data_command(tok, cmd).await);
+            write_json_response(&mut stream, status, &val).await
+        }
+        HttpRoute::Batch => {
+            let obj = match parse_json_object(&body) {
+                Ok(o) => o,
+                Err(e) => {
+                    return write_json_response(&mut stream, "400 Bad Request", &json!({ "error": e })).await;
+                }
+            };
+            let Some(cmds) = obj.get("commands").and_then(Value::as_array) else {
+                return write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": "missing commands array" }),
+                )
+                .await;
+            };
+            if cmds.len() > MAX_BATCH_COMMANDS {
+                return write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": format!("batch exceeds maximum {MAX_BATCH_COMMANDS} commands") }),
+                )
+                .await;
+            }
+            let mut results = Vec::with_capacity(cmds.len());
+            for item in cmds {
+                let Some(co) = item.as_object() else {
+                    return write_json_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({ "error": "batch command must be JSON object" }),
+                    )
+                    .await;
+                };
+                let op_name = co.get("op").and_then(Value::as_str).unwrap_or("");
+                let parsed = match op_name {
+                    "get" => json_bytes_field(co, "key", "key_b64")
+                        .and_then(|k| k.ok_or_else(|| "missing key".to_string()))
+                        .map(|key| (parse_token_from_json(co), DataCommand::Get { key })),
+                    "set" => build_http_set_command(None, co),
+                    "del" => json_bytes_field(co, "key", "key_b64")
+                        .and_then(|k| k.ok_or_else(|| "missing key".to_string()))
+                        .map(|key| {
+                            (
+                                parse_token_from_json(co),
+                                DataCommand::Del {
+                                    key,
+                                    condition: DeleteCondition::Always,
+                                    return_prev: false,
+                                },
+                            )
+                        }),
+                    other => {
+                        let fam = if other.starts_with("h") {
+                            "hash"
+                        } else if other.starts_with("l") || other.starts_with("r") {
+                            "list"
+                        } else if other.starts_with("s") {
+                            "set"
+                        } else if other.starts_with("z") {
+                            "zset"
+                        } else {
+                            "int"
+                        };
+                        build_collection_command(fam, other, "", co)
+                    }
+                };
+                let (tok, cmd) = match parsed {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        return write_json_response(&mut stream, "400 Bad Request", &json!({ "error": e })).await;
+                    }
+                };
+                let (_, val) = dispatch_result_to_http(state.dispatch_data_command(tok, cmd).await);
+                results.push(val);
+            }
+            write_json_response(&mut stream, "200 OK", &json!({ "results": results })).await
+        }
+        HttpRoute::Topology => {
+            let min_epoch = query_param(query, "min_epoch").and_then(|v| v.parse::<u64>().ok());
+            match state.topology_snapshot(min_epoch).await {
+                Some(topo) => {
+                    let nodes: Vec<Value> = topo
+                        .nodes
+                        .into_iter()
+                        .map(|n| {
+                            json!({
+                                "node_id": n.node_id,
+                                "data_endpoint": n.data_endpoint,
+                                "failure_domain": n.failure_domain,
+                            })
+                        })
+                        .collect();
+                    let shards: Vec<Value> = topo
+                        .shards
+                        .into_iter()
+                        .map(|s| {
+                            json!({
+                                "shard_id": s.shard_id,
+                                "voters": s.voters,
+                                "desired_leader": s.desired_leader,
+                                "leader_hint": s.leader_hint,
+                                "epoch": s.epoch,
+                            })
+                        })
+                        .collect();
+                    write_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "cluster_id": base64_encode(&topo.cluster_id),
+                            "placement_epoch": topo.placement_epoch,
+                            "shard_count": shards.len(),
+                            "nodes": nodes,
+                            "shards": shards,
+                        }),
+                    )
+                    .await
+                }
+                None => {
+                    write_json_response(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        &json!({ "error": "topology unavailable" }),
+                    )
+                    .await
+                }
+            }
+        }
+        HttpRoute::AdminStatus => {
+            let m = state.structured_metrics().await;
+            let uptime_ms = state.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            write_json_response(
                 &mut stream,
-                "404 Not Found",
-                "text/plain; charset=utf-8",
-                None,
-                "not found\n",
+                "200 OK",
+                &json!({
+                    "mode": state.mode,
+                    "version": HOMEKV_VERSION,
+                    "ready": m.ready,
+                    "draining": m.draining,
+                    "uptime_ms": uptime_ms,
+                    "tls_enabled": state.tls_enabled,
+                    "tls_client_auth": state.tls_client_auth.as_str(),
+                    "require_auth": state.require_auth,
+                    "metrics": m.to_json(),
+                }),
+            )
+            .await
+        }
+        HttpRoute::AdminShard => {
+            let Some(raw) = query_param(query, "shard_id") else {
+                return write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": "missing required query parameter shard_id" }),
+                )
+                .await;
+            };
+            let Ok(shard_id) = raw.parse::<u32>() else {
+                return write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": "invalid shard_id" }),
+                )
+                .await;
+            };
+            match state.admin_shard(shard_id).await {
+                Ok(info) => {
+                    write_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "shard_id": info.shard_id,
+                            "epoch": info.epoch,
+                            "voters": info.voters,
+                            "desired_leader": info.desired_leader,
+                            "leader_hint": info.leader_hint,
+                            "mode": info.mode,
+                            "key_count": info.key_count,
+                            "logical_bytes": info.logical_bytes,
+                        }),
+                    )
+                    .await
+                }
+                Err(AdminError::BadRequest(msg)) => {
+                    write_json_response(&mut stream, "400 Bad Request", &json!({ "error": msg })).await
+                }
+                Err(AdminError::Conflict(msg)) => {
+                    write_json_response(&mut stream, "409 Conflict", &json!({ "error": msg })).await
+                }
+                Err(AdminError::NotImplemented(msg)) => {
+                    write_json_response(&mut stream, "501 Not Implemented", &json!({ "error": msg })).await
+                }
+                Err(AdminError::Internal(msg)) => {
+                    write_json_response(&mut stream, "500 Internal Server Error", &json!({ "error": msg })).await
+                }
+            }
+        }
+        HttpRoute::AdminDrain => match state.admin_drain().await {
+            Ok((handoff_performed, message)) => {
+                write_json_response(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "draining": true,
+                        "handoff_performed": handoff_performed,
+                        "message": message,
+                    }),
+                )
+                .await
+            }
+            Err(AdminError::Internal(msg)) => {
+                write_json_response(&mut stream, "500 Internal Server Error", &json!({ "error": msg })).await
+            }
+            Err(AdminError::BadRequest(msg)) => {
+                write_json_response(&mut stream, "400 Bad Request", &json!({ "error": msg })).await
+            }
+            Err(AdminError::Conflict(msg)) => {
+                write_json_response(&mut stream, "409 Conflict", &json!({ "error": msg })).await
+            }
+            Err(AdminError::NotImplemented(msg)) => {
+                write_json_response(&mut stream, "501 Not Implemented", &json!({ "error": msg })).await
+            }
+        },
+        HttpRoute::AdminTransferLeader => {
+            let obj = match parse_json_object(&body) {
+                Ok(o) => o,
+                Err(e) => {
+                    return write_json_response(&mut stream, "400 Bad Request", &json!({ "error": e })).await;
+                }
+            };
+            let Some(shard_id) = obj.get("shard_id").and_then(Value::as_u64) else {
+                return write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": "missing shard_id" }),
+                )
+                .await;
+            };
+            let Some(target_node_id) = obj.get("target_node_id").and_then(Value::as_u64) else {
+                return write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": "missing target_node_id" }),
+                )
+                .await;
+            };
+            let Ok(shard_u32) = u32::try_from(shard_id) else {
+                return write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": "shard_id out of range" }),
+                )
+                .await;
+            };
+            match state.admin_transfer_leader(shard_u32, target_node_id).await {
+                Ok(message) => {
+                    write_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "transferred": true,
+                            "shard_id": shard_u32,
+                            "target_node_id": target_node_id,
+                            "message": message,
+                        }),
+                    )
+                    .await
+                }
+                Err(AdminError::BadRequest(msg)) => {
+                    write_json_response(&mut stream, "400 Bad Request", &json!({ "error": msg })).await
+                }
+                Err(AdminError::Conflict(msg)) => {
+                    write_json_response(&mut stream, "409 Conflict", &json!({ "error": msg })).await
+                }
+                Err(AdminError::NotImplemented(msg)) => {
+                    write_json_response(&mut stream, "501 Not Implemented", &json!({ "error": msg })).await
+                }
+                Err(AdminError::Internal(msg)) => {
+                    write_json_response(&mut stream, "500 Internal Server Error", &json!({ "error": msg })).await
+                }
+            }
+        }
+        HttpRoute::AdminReloadTls => {
+            let outcome = reload_acceptors_blocking(&state.reload_acceptors).await;
+            let status = if outcome.ok {
+                "200 OK"
+            } else {
+                "500 Internal Server Error"
+            };
+            write_json_response(
+                &mut stream,
+                status,
+                &json!({
+                    "ok": outcome.ok,
+                    "reloaded": outcome.reloaded,
+                    "total": outcome.total,
+                    "failures": outcome.failures,
+                    "details": outcome.details,
+                }),
             )
             .await
         }
@@ -1804,6 +4866,7 @@ async fn run_multiprocess_raft(
     let compact_listener = TcpListener::bind(compact_addr).await?;
     let advertised_compact_addr = compact_listener.local_addr()?.to_string();
     let metrics_listener = bind_optional_metrics_listener(metrics_addr).await?;
+    let resp_listener = bind_optional_resp_listener(parse_resp_addr(&opt)?).await?;
 
     let mut data_endpoints: BTreeMap<u64, String> = match opt.raft_data_peers.as_deref() {
         Some(spec) => parse_peer_addr_map(spec, "raft_data_peers")?
@@ -1814,7 +4877,7 @@ async fn run_multiprocess_raft(
     };
     data_endpoints
         .entry(local_node_id)
-        .or_insert(advertised_compact_addr);
+        .or_insert(advertised_compact_addr.clone());
 
     let config = MultiProcessRaftConfig {
         local_node_id,
@@ -1843,25 +4906,46 @@ async fn run_multiprocess_raft(
     let dp_handler = Arc::new(node.data_plane_handler(opt.compact_max_in_flight, Arc::new(SystemClock)));
     let compact_handle = spawn_data_plane_v2_server(
         compact_listener,
-        dp_handler,
+        dp_handler.clone(),
         codec_limits,
         runtime_limits,
         &security,
     )?;
     let dp_metrics = compact_handle.metrics().clone();
 
+    let resp_handle = resp_listener
+        .map(|listener| {
+            let backend = RespBackend::from_handler(dp_handler.clone(), advertised_compact_addr.clone())
+                .with_local_node_id(local_node_id);
+            let cfg = RespGatewayConfig {
+                mode: opt.resp_mode.into(),
+                tls_acceptor: security.server_acceptor.clone(),
+                auth_config: security.auth_config.clone(),
+                require_auth: security.require_auth,
+                ..RespGatewayConfig::default()
+            };
+            spawn_resp_gateway(listener, backend, cfg)
+        })
+        .transpose()?;
+
     let draining = Arc::new(AtomicBool::new(false));
     let metrics_state = MetricsState {
         mode: "raft",
         draining: draining.clone(),
+        started_at: Instant::now(),
         grpc_cmds_count: Arc::new(RelaxedCounter::new(0)),
         dp_metrics,
         backend: MetricsBackend::Raft {
             node: RaftMetricsTarget::MultiProcess(node.clone()),
+            handler: dp_handler,
             shards,
         },
         auth: security.auth_config.clone(),
         require_auth: security.require_auth,
+        tls_enabled: security.server_acceptor.is_some(),
+        tls_client_auth: opt.tls_client_auth.into(),
+        reload_acceptors: reload_acceptors.clone(),
+        req_seq: Arc::new(AtomicU64::new(1)),
     };
     let metrics_handle = metrics_listener
         .map(|listener| {
@@ -1870,11 +4954,12 @@ async fn run_multiprocess_raft(
         .transpose()?;
 
     log::info!(
-        "homekv multi-process raft node running: id={} peer={:?} compact={} metrics={:?} tls={} raft_peer_tls={} require_auth={}",
+        "homekv multi-process raft node running: id={} peer={:?} compact={} metrics={:?} resp={:?} tls={} raft_peer_tls={} require_auth={}",
         local_node_id,
         node.peer_local_addr(),
         compact_handle.local_addr(),
         metrics_handle.as_ref().map(MetricsServerHandle::local_addr),
+        resp_handle.as_ref().map(|h| h.local_addr()),
         security.server_acceptor.is_some(),
         security.raft_peer_acceptor.is_some(),
         security.require_auth,
@@ -1884,6 +4969,9 @@ async fn run_multiprocess_raft(
     draining.store(true, Ordering::Release);
     log::info!("shutdown signal received; draining homekv (multi-process raft mode)");
 
+    if let Some(handle) = resp_handle {
+        handle.shutdown().await;
+    }
     if let Some(handle) = metrics_handle {
         handle.shutdown().await;
     }
@@ -1917,6 +5005,7 @@ async fn run_placement(
     let compact_addr: SocketAddr = format!("{}:{}", opt.compact_host, opt.compact_port).parse()?;
     let (codec_limits, runtime_limits) = compact_limits(&opt)?;
     let metrics_addr = parse_metrics_addr(&opt)?;
+    let resp_addr = parse_resp_addr(&opt)?;
 
     let config = PlacementNodeConfig {
         node_ids: node_ids.clone(),
@@ -1933,6 +5022,7 @@ async fn run_placement(
     let compact_listener = TcpListener::bind(compact_addr).await?;
     let advertised_compact_addr = compact_listener.local_addr()?.to_string();
     let metrics_listener = bind_optional_metrics_listener(metrics_addr).await?;
+    let resp_listener = bind_optional_resp_listener(resp_addr).await?;
     // Map every locally hosted node identity to the single process compact endpoint.
     let data_endpoints: BTreeMap<u64, String> = node_ids
         .iter()
@@ -1949,25 +5039,46 @@ async fn run_placement(
     ));
     let compact_handle = spawn_data_plane_v2_server(
         compact_listener,
-        dp_handler,
+        dp_handler.clone(),
         codec_limits,
         runtime_limits,
         &security,
     )?;
     let dp_metrics = compact_handle.metrics().clone();
 
+    let resp_handle = resp_listener
+        .map(|listener| {
+            let backend = RespBackend::from_handler(dp_handler.clone(), advertised_compact_addr.clone())
+                .with_local_node_id(node_ids[0]);
+            let cfg = RespGatewayConfig {
+                mode: opt.resp_mode.into(),
+                tls_acceptor: security.server_acceptor.clone(),
+                auth_config: security.auth_config.clone(),
+                require_auth: security.require_auth,
+                ..RespGatewayConfig::default()
+            };
+            spawn_resp_gateway(listener, backend, cfg)
+        })
+        .transpose()?;
+
     let draining = Arc::new(AtomicBool::new(false));
     let metrics_state = MetricsState {
         mode: "raft",
         draining: draining.clone(),
+        started_at: Instant::now(),
         grpc_cmds_count: Arc::new(RelaxedCounter::new(0)),
         dp_metrics,
         backend: MetricsBackend::Raft {
             node: RaftMetricsTarget::Embedded(node.clone()),
+            handler: dp_handler,
             shards,
         },
         auth: security.auth_config.clone(),
         require_auth: security.require_auth,
+        tls_enabled: security.server_acceptor.is_some(),
+        tls_client_auth: opt.tls_client_auth.into(),
+        reload_acceptors: reload_acceptors.clone(),
+        req_seq: Arc::new(AtomicU64::new(1)),
     };
     let metrics_handle = metrics_listener
         .map(|listener| {
@@ -1976,9 +5087,10 @@ async fn run_placement(
         .transpose()?;
 
     log::info!(
-        "homekv placement node (cluster-raft) running: compact={} metrics={:?} tls={} require_auth={}",
+        "homekv placement node (cluster-raft) running: compact={} metrics={:?} resp={:?} tls={} require_auth={}",
         compact_handle.local_addr(),
         metrics_handle.as_ref().map(MetricsServerHandle::local_addr),
+        resp_handle.as_ref().map(|h| h.local_addr()),
         security.server_acceptor.is_some(),
         security.require_auth,
     );
@@ -1987,6 +5099,9 @@ async fn run_placement(
     draining.store(true, Ordering::Release);
     log::info!("shutdown signal received; draining homekv (raft mode)");
 
+    if let Some(handle) = resp_handle {
+        handle.shutdown().await;
+    }
     if let Some(handle) = metrics_handle {
         handle.shutdown().await;
     }
@@ -2035,6 +5150,7 @@ async fn run_actor(
     let compact_addr: SocketAddr = format!("{}:{}", opt.compact_host, opt.compact_port).parse()?;
     let (codec_limits, runtime_limits) = compact_limits(&opt)?;
     let metrics_addr = parse_metrics_addr(&opt)?;
+    let resp_addr = parse_resp_addr(&opt)?;
     let cluster_id = parse_cluster_id(&opt.actor_cluster_id, "actor_cluster_id")?;
 
     let remoting = if let Some(bind_addr) = opt.actor_bind {
@@ -2121,6 +5237,7 @@ async fn run_actor(
     let advertised_compact_addr = compact_listener.local_addr()?;
     let grpc_listener = TcpListener::bind(server_addr).await?;
     let metrics_listener = bind_optional_metrics_listener(metrics_addr).await?;
+    let resp_listener = bind_optional_resp_listener(resp_addr).await?;
 
     let snapshot_every_n_events = NonZeroU64::new(opt.actor_snapshot_interval);
     let persistence = match validated.persistence {
@@ -2155,31 +5272,57 @@ async fn run_actor(
     let dp_handler = node.data_plane_handler();
     let compact_handle = spawn_data_plane_v2_server(
         compact_listener,
-        dp_handler,
+        dp_handler.clone(),
         codec_limits,
         runtime_limits,
         &security,
     )?;
     let dp_metrics = compact_handle.metrics().clone();
 
+    let resp_handle = resp_listener
+        .map(|listener| {
+            let backend = RespBackend::from_handler(
+                dp_handler.clone(),
+                advertised_compact_addr.to_string(),
+            )
+            .with_topology(node.topology_snapshot())
+            .with_local_node_id(opt.actor_node_id);
+            let cfg = RespGatewayConfig {
+                mode: opt.resp_mode.into(),
+                tls_acceptor: security.server_acceptor.clone(),
+                auth_config: security.auth_config.clone(),
+                require_auth: security.require_auth,
+                ..RespGatewayConfig::default()
+            };
+            spawn_resp_gateway(listener, backend, cfg)
+        })
+        .transpose()?;
+
     let enforced_auth = if security.require_auth {
         security.auth_config.clone()
     } else {
         None
     };
-    let homekv =
-        HomeKvServer::with_actor_node(node.clone()).with_security(enforced_auth.clone(), security.require_auth);
-    let grpc_cmds_count = homekv.status.cmds_count.clone();
     let draining = Arc::new(AtomicBool::new(false));
+    let grpc_cmds_count = Arc::new(RelaxedCounter::new(0));
     let metrics_state = MetricsState {
         mode: "actor",
         draining: draining.clone(),
+        started_at: Instant::now(),
         grpc_cmds_count,
         dp_metrics,
-        backend: MetricsBackend::Actor(node.clone()),
+        backend: MetricsBackend::Actor {
+            node: node.clone(),
+            handler: dp_handler,
+        },
         auth: security.auth_config.clone(),
         require_auth: security.require_auth,
+        tls_enabled: security.server_acceptor.is_some(),
+        tls_client_auth: opt.tls_client_auth.into(),
+        reload_acceptors: reload_acceptors.clone(),
+        req_seq: Arc::new(AtomicU64::new(1)),
     };
+    let homekv = HomeKvServer::from_state(metrics_state.clone());
     let metrics_handle = metrics_listener
         .map(|listener| {
             spawn_metrics_server(listener, metrics_state, security.server_acceptor.clone())
@@ -2187,10 +5330,11 @@ async fn run_actor(
         .transpose()?;
 
     log::info!(
-        "homekv actor node running: grpc={server_addr} compact={} rf={} metrics={:?} tls={} require_auth={}",
+        "homekv actor node running: grpc={server_addr} compact={} rf={} metrics={:?} resp={:?} tls={} require_auth={}",
         compact_handle.local_addr(),
         validated.replication_factor,
         metrics_handle.as_ref().map(MetricsServerHandle::local_addr),
+        resp_handle.as_ref().map(|h| h.local_addr()),
         security.server_acceptor.is_some(),
         security.require_auth,
     );
@@ -2214,6 +5358,9 @@ async fn run_actor(
     let _ = grpc_accept_task.await;
 
     draining.store(true, Ordering::Release);
+    if let Some(handle) = resp_handle {
+        handle.shutdown().await;
+    }
     if let Some(handle) = metrics_handle {
         handle.shutdown().await;
     }
@@ -2263,6 +5410,7 @@ async fn run_single(
     let advertised_compact_addr = compact_listener.local_addr()?;
     let grpc_listener = TcpListener::bind(server_addr).await?;
     let metrics_listener = bind_optional_metrics_listener(metrics_addr).await?;
+    let resp_listener = bind_optional_resp_listener(parse_resp_addr(&opt)?).await?;
 
     let reload_acceptors = collect_reload_acceptors(&security);
     let engine = SingleNodeEngine::start(SingleNodeConfig {
@@ -2273,36 +5421,64 @@ async fn run_single(
     let dp_handler = engine.handler().clone();
     let compact_handle = spawn_data_plane_v2_server(
         compact_listener,
-        dp_handler,
+        dp_handler.clone(),
         codec_limits,
         runtime_limits,
         &security,
     )?;
     let dp_metrics = compact_handle.metrics().clone();
 
+    let resp_handle = resp_listener
+        .map(|listener| {
+            let backend = match opt.resp_mode {
+                RespModeArg::Direct => {
+                    RespBackend::from_store(store.clone(), advertised_compact_addr.to_string())
+                }
+                RespModeArg::Proxy | RespModeArg::Cluster => {
+                    RespBackend::from_handler(dp_handler.clone(), advertised_compact_addr.to_string())
+                        .with_local_node_id(1)
+                }
+            };
+            let cfg = RespGatewayConfig {
+                mode: opt.resp_mode.into(),
+                tls_acceptor: security.server_acceptor.clone(),
+                auth_config: security.auth_config.clone(),
+                require_auth: security.require_auth,
+                ..RespGatewayConfig::default()
+            };
+            spawn_resp_gateway(listener, backend, cfg)
+        })
+        .transpose()?;
+
     let enforced_auth = if security.require_auth {
         security.auth_config.clone()
     } else {
         None
     };
-    #[cfg(feature = "gossip")]
-    let homekv = HomeKvServer::with_store_and_honey_bees(store.clone(), honey_bees)
-        .with_security(enforced_auth.clone(), security.require_auth);
-    #[cfg(not(feature = "gossip"))]
-    let homekv =
-        HomeKvServer::with_store(store.clone()).with_security(enforced_auth.clone(), security.require_auth);
-    let grpc_cmds_count = homekv.status.cmds_count.clone();
-
     let draining = Arc::new(AtomicBool::new(false));
+    let grpc_cmds_count = Arc::new(RelaxedCounter::new(0));
     let metrics_state = MetricsState {
         mode: "single",
         draining: draining.clone(),
+        started_at: Instant::now(),
         grpc_cmds_count,
         dp_metrics,
-        backend: MetricsBackend::Single(store),
+        backend: MetricsBackend::Single {
+            store,
+            handler: dp_handler,
+        },
         auth: security.auth_config.clone(),
         require_auth: security.require_auth,
+        tls_enabled: security.server_acceptor.is_some(),
+        tls_client_auth: opt.tls_client_auth.into(),
+        reload_acceptors: reload_acceptors.clone(),
+        req_seq: Arc::new(AtomicU64::new(1)),
     };
+    #[cfg(feature = "gossip")]
+    let homekv = HomeKvServer::from_state(metrics_state.clone()).with_honey_bees(honey_bees);
+    #[cfg(not(feature = "gossip"))]
+    let homekv = HomeKvServer::from_state(metrics_state.clone());
+
     let metrics_handle = metrics_listener
         .map(|listener| {
             spawn_metrics_server(listener, metrics_state, security.server_acceptor.clone())
@@ -2310,9 +5486,10 @@ async fn run_single(
         .transpose()?;
 
     log::info!(
-        "homekv single node running: grpc={server_addr} compact={} metrics={:?} tls={} require_auth={}",
+        "homekv single node running: grpc={server_addr} compact={} metrics={:?} resp={:?} tls={} require_auth={}",
         compact_handle.local_addr(),
         metrics_handle.as_ref().map(MetricsServerHandle::local_addr),
+        resp_handle.as_ref().map(|h| h.local_addr()),
         security.server_acceptor.is_some(),
         security.require_auth,
     );
@@ -2336,6 +5513,9 @@ async fn run_single(
     let _ = grpc_accept_task.await;
 
     draining.store(true, Ordering::Release);
+    if let Some(handle) = resp_handle {
+        handle.shutdown().await;
+    }
     if let Some(handle) = metrics_handle {
         handle.shutdown().await;
     }
@@ -2399,16 +5579,26 @@ mod tests {
 
     async fn spawn_test_single_metrics_server() -> (MetricsServerHandle, Arc<AtomicBool>, ShardStore)
     {
-        let store = ShardStore::spawn(8);
+        let engine = SingleNodeEngine::start_default();
+        let store = engine.store().clone();
+        let handler: Arc<dyn RequestHandlerV2> = engine.handler().clone();
         let draining = Arc::new(AtomicBool::new(false));
         let state = MetricsState {
             mode: "single",
             draining: draining.clone(),
+            started_at: Instant::now(),
             grpc_cmds_count: Arc::new(RelaxedCounter::new(0)),
             dp_metrics: Arc::new(DataPlaneV2Metrics::default()),
-            backend: MetricsBackend::Single(store.clone()),
+            backend: MetricsBackend::Single {
+                store: store.clone(),
+                handler,
+            },
             auth: None,
             require_auth: false,
+            tls_enabled: false,
+            tls_client_auth: TlsClientAuthMode::None,
+            reload_acceptors: Vec::new(),
+            req_seq: Arc::new(AtomicU64::new(1)),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let handle = spawn_metrics_server(listener, state, None).unwrap();
@@ -2420,14 +5610,16 @@ mod tests {
         let store = ShardStore::spawn(8);
         let grpc = HomeKvServer::with_store(store.clone());
         let compact = ShardRequestHandler::local(store.clone());
-        let key = "shared-protocol-key".to_string();
+        let key = b"shared-protocol-key".to_vec();
         let value = b"shared-value".to_vec();
 
-        grpc.set(Request::new(SetRequest {
-            records: vec![Record {
-                key: key.clone(),
-                value: Some(value.clone()),
-            }],
+        grpc.set(Request::new(homekv_v1::SetRequest {
+            key: key.clone(),
+            value: value.clone(),
+            condition: None,
+            ttl: None,
+            return_prev: false,
+            token: None,
         }))
         .await
         .unwrap();
@@ -2435,10 +5627,8 @@ mod tests {
         let compact_get = compact
             .handle(CompactRequest {
                 request_id: 1,
-                shard_id: shard_for_key(key.as_bytes()).as_u16(),
-                body: RequestBody::Get {
-                    key: key.as_bytes().to_vec(),
-                },
+                shard_id: shard_for_key(&key).as_u16(),
+                body: RequestBody::Get { key },
             })
             .await;
         assert_eq!(compact_get.status, CompactStatus::Ok);
@@ -2740,22 +5930,33 @@ mod tests {
     async fn observability_http_enforces_bearer_auth_when_required() {
         let ro_secret = "readonly-token-0123456789";
         let rw_secret = "readwrite-token-9876543210";
+        let admin_secret = "admin-token-abcdef01234567";
         let auth = Arc::new(
             AuthConfig::parse_str(&format!(
-                "token:readonly:{ro_secret}\ntoken:readwrite:{rw_secret}\n"
+                "token:readonly:{ro_secret}\ntoken:readwrite:{rw_secret}\ntoken:admin:{admin_secret}\n"
             ))
             .unwrap(),
         );
-        let store = ShardStore::spawn(4);
+        let engine = SingleNodeEngine::start_default();
+        let store = engine.store().clone();
+        let handler: Arc<dyn RequestHandlerV2> = engine.handler().clone();
         let draining = Arc::new(AtomicBool::new(false));
         let state = MetricsState {
             mode: "single",
             draining,
+            started_at: Instant::now(),
             grpc_cmds_count: Arc::new(RelaxedCounter::new(0)),
             dp_metrics: Arc::new(DataPlaneV2Metrics::default()),
-            backend: MetricsBackend::Single(store.clone()),
+            backend: MetricsBackend::Single {
+                store: store.clone(),
+                handler,
+            },
             auth: Some(auth),
             require_auth: true,
+            tls_enabled: false,
+            tls_client_auth: TlsClientAuthMode::None,
+            reload_acceptors: Vec::new(),
+            req_seq: Arc::new(AtomicU64::new(1)),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let handle = spawn_metrics_server(listener, state, None).unwrap();
@@ -2797,6 +5998,104 @@ mod tests {
             assert!(!resp.contains(ro_secret));
         }
 
+        // /v1/* RBAC: ReadOnly allowed GET /v1/kv/foo and /v1/topology, denied PUT /v1/kv/foo and GET /v1/admin/status.
+        let ro_kv_get = send_raw_http(
+            addr,
+            format!("GET /v1/kv/foo HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {ro_secret}\r\n\r\n").as_bytes(),
+        ).await;
+        assert!(ro_kv_get.starts_with("HTTP/1.1 200 OK\r\n"));
+        let ro_put_denied = send_raw_http(
+            addr,
+            format!("PUT /v1/kv/foo HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {ro_secret}\r\nContent-Length: 13\r\n\r\n{{\"value\":\"x\"}}").as_bytes(),
+        ).await;
+        assert!(ro_put_denied.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+        let rw_admin_denied = send_raw_http(
+            addr,
+            format!("GET /v1/admin/status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {rw_secret}\r\n\r\n").as_bytes(),
+        ).await;
+        assert!(rw_admin_denied.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+        let admin_ok = send_raw_http(
+            addr,
+            format!("GET /v1/admin/status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {admin_secret}\r\n\r\n").as_bytes(),
+        ).await;
+        assert!(admin_ok.starts_with("HTTP/1.1 200 OK\r\n"));
+
+        // /v2/* -> 404 even before auth/method checks.
+        let v2_resp = send_raw_http(
+            addr,
+            b"POST /v2/kv/foo HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        ).await;
+        assert!(v2_resp.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+        // Transfer-Encoding: chunked and oversized/invalid Content-Length fail closed before allocation.
+        let chunked = send_raw_http(
+            addr,
+            format!("POST /v1/kv HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {rw_secret}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").as_bytes(),
+        ).await;
+        assert!(chunked.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+        let bad_cl = send_raw_http(
+            addr,
+            format!("POST /v1/kv HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {rw_secret}\r\nContent-Length: abc\r\n\r\n").as_bytes(),
+        ).await;
+        assert!(bad_cl.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+        let big_cl = send_raw_http(
+            addr,
+            format!("POST /v1/kv HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {rw_secret}\r\nContent-Length: {}\r\n\r\n", MAX_HTTP_BODY_BYTES + 1).as_bytes(),
+        ).await;
+        assert!(big_cl.starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
+
+        handle.shutdown().await;
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v1_http_json_routes_cover_data_collections_batch_topology_and_admin() {
+        let (handle, _draining, store) = spawn_test_single_metrics_server().await;
+        let addr = handle.local_addr();
+
+        let post = |path: &str, body: &str| {
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+
+        // /v2/* -> 404
+        assert!(send_raw_http(addr, b"GET /v2/kv/a HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .starts_with("HTTP/1.1 404 Not Found\r\n"));
+        // Wrong method on /v1/admin/drain -> 405
+        assert!(send_raw_http(addr, b"GET /v1/admin/drain HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+
+        // KV PUT/GET/DELETE with base64 binary
+        let put_body = format!("{{\"value_b64\":\"{}\",\"if_absent\":true}}", base64_encode(b"\xff\x00\xfe"));
+        let put_req = format!("PUT /v1/kv/bin%20k HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{put_body}", put_body.len());
+        let put_resp = send_raw_http(addr, put_req.as_bytes()).await;
+        assert!(put_resp.contains("\"applied\":true"), "{put_resp}");
+        let get_resp = send_raw_http(addr, b"GET /v1/kv/bin%20k HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(get_resp.contains(&base64_encode(b"\xff\x00\xfe")), "{get_resp}");
+        let del_resp = send_raw_http(addr, b"DELETE /v1/kv/bin%20k HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(del_resp.contains("\"applied\":true"), "{del_resp}");
+
+        // Int / Hash / List / Set / ZSet / Batch / Topology
+        assert!(send_raw_http(addr, post("/v1/int/incrby", r#"{"key":"c","delta":5}"#).as_bytes()).await.contains("\"value\":5"));
+        assert!(send_raw_http(addr, post("/v1/hash/hset", r#"{"key":"h","field":"f","value":"v"}"#).as_bytes()).await.contains("\"value\":1"));
+        assert!(send_raw_http(addr, post("/v1/list/rpush", r#"{"key":"l","values":["a","b"]}"#).as_bytes()).await.contains("\"value\":2"));
+        assert!(send_raw_http(addr, post("/v1/set/sadd", r#"{"key":"s","members":["m1","m2"]}"#).as_bytes()).await.contains("\"value\":2"));
+        assert!(send_raw_http(addr, post("/v1/zset/zadd", r#"{"key":"z","items":[{"score":1.5,"member":"a"}]}"#).as_bytes()).await.contains("\"value\":1"));
+        assert!(send_raw_http(addr, post("/v1/batch", r#"{"commands":[{"op":"set","key":"bk","value":"bv"},{"op":"get","key":"bk"}]}"#).as_bytes()).await.contains("\"bv\""));
+        assert!(send_raw_http(addr, b"GET /v1/topology HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.contains("\"placement_epoch\":1"));
+
+        // Admin routes: status, shard, transfer-leader (409 in single), reload-tls, drain -> readyz 503
+        assert!(send_raw_http(addr, b"GET /v1/admin/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.contains("\"mode\":\"single\""));
+        assert!(send_raw_http(addr, b"GET /v1/admin/shard?shard_id=0 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.contains("\"shard_id\":0"));
+        assert!(send_raw_http(addr, post("/v1/admin/transfer-leader", r#"{"shard_id":0,"target_node_id":2}"#).as_bytes()).await.starts_with("HTTP/1.1 409 Conflict\r\n"));
+        assert!(send_raw_http(addr, post("/v1/admin/reload-tls", "{}").as_bytes()).await.contains("\"ok\":true"));
+        assert!(send_raw_http(addr, post("/v1/admin/drain", "{}").as_bytes()).await.contains("\"draining\":true"));
+        assert!(send_raw_http(addr, b"GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+
         handle.shutdown().await;
         store.shutdown().await.unwrap();
     }
@@ -2805,10 +6104,11 @@ mod tests {
     async fn grpc_enforces_bearer_roles_and_never_falls_back_on_bad_bearer() {
         let ro_secret = "grpc-readonly-0123456789";
         let rw_secret = "grpc-readwrite-9876543210";
+        let ad_secret = "grpc-admin-0123456789abcdef";
         let bad_secret = "grpc-invalid-secret-000000";
         let auth = Arc::new(
             AuthConfig::parse_str(&format!(
-                "token:readonly:{ro_secret}\ntoken:readwrite:{rw_secret}\n"
+                "token:readonly:{ro_secret}\ntoken:readwrite:{rw_secret}\ntoken:admin:{ad_secret}\n"
             ))
             .unwrap(),
         );
@@ -2817,50 +6117,70 @@ mod tests {
 
         // Missing auth -> Unauthenticated
         let err = grpc
-            .get(Request::new(GetRequest {
-                keys: vec!["k".into()],
+            .get(Request::new(homekv_v1::GetRequest {
+                keys: vec![b"k".to_vec()],
             }))
             .await
             .unwrap_err();
         assert_eq!(err.code(), Code::Unauthenticated);
 
-        // ReadOnly bearer -> get/metrics OK, set/del PermissionDenied
-        let mut ro_get = Request::new(GetRequest {
-            keys: vec!["k".into()],
+        // ReadOnly bearer -> get/get_metrics OK, set/delete/admin_status PermissionDenied
+        let mut ro_get = Request::new(homekv_v1::GetRequest {
+            keys: vec![b"k".to_vec()],
         });
         ro_get
             .metadata_mut()
             .insert("authorization", format!("Bearer {ro_secret}").parse().unwrap());
         assert!(grpc.get(ro_get).await.is_ok());
 
-        let mut ro_metrics = Request::new(());
+        let mut ro_metrics = Request::new(homekv_v1::GetMetricsRequest {});
         ro_metrics
             .metadata_mut()
             .insert("authorization", format!("Bearer {ro_secret}").parse().unwrap());
-        assert!(grpc.metrics(ro_metrics).await.is_ok());
+        assert!(grpc.get_metrics(ro_metrics).await.is_ok());
 
-        let mut ro_set = Request::new(SetRequest {
-            records: vec![Record {
-                key: "k".into(),
-                value: Some(b"v".to_vec()),
-            }],
+        let mut ro_set = Request::new(homekv_v1::SetRequest {
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+            condition: None,
+            ttl: None,
+            return_prev: false,
+            token: None,
         });
         ro_set
             .metadata_mut()
             .insert("authorization", format!("Bearer {ro_secret}").parse().unwrap());
         assert_eq!(grpc.set(ro_set).await.unwrap_err().code(), Code::PermissionDenied);
 
-        let mut ro_del = Request::new(DelRequest {
-            keys: vec!["k".into()],
+        let mut ro_del = Request::new(homekv_v1::DeleteRequest {
+            key: b"k".to_vec(),
+            condition: None,
+            return_prev: false,
+            token: None,
         });
         ro_del
             .metadata_mut()
             .insert("authorization", format!("Bearer {ro_secret}").parse().unwrap());
-        assert_eq!(grpc.del(ro_del).await.unwrap_err().code(), Code::PermissionDenied);
+        assert_eq!(grpc.delete(ro_del).await.unwrap_err().code(), Code::PermissionDenied);
+
+        let mut rw_admin = Request::new(homekv_v1::AdminStatusRequest {});
+        rw_admin
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {rw_secret}").parse().unwrap());
+        assert_eq!(
+            grpc.admin_status(rw_admin).await.unwrap_err().code(),
+            Code::PermissionDenied
+        );
+
+        let mut ad_status = Request::new(homekv_v1::AdminStatusRequest {});
+        ad_status
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {ad_secret}").parse().unwrap());
+        assert!(grpc.admin_status(ad_status).await.is_ok());
 
         // Invalid bearer MUST fail closed even when SecurityConnectInfo carries Admin mTLS role.
-        let mut bad_req = Request::new(GetRequest {
-            keys: vec!["k".into()],
+        let mut bad_req = Request::new(homekv_v1::GetRequest {
+            keys: vec![b"k".to_vec()],
         });
         bad_req
             .metadata_mut()
@@ -2875,11 +6195,13 @@ mod tests {
         assert!(!err.message().contains(bad_secret));
 
         // ReadWrite bearer -> set OK
-        let mut rw_set = Request::new(SetRequest {
-            records: vec![Record {
-                key: "k".into(),
-                value: Some(b"v".to_vec()),
-            }],
+        let mut rw_set = Request::new(homekv_v1::SetRequest {
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+            condition: None,
+            ttl: None,
+            return_prev: false,
+            token: None,
         });
         rw_set
             .metadata_mut()

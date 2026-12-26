@@ -107,7 +107,6 @@ required-features = ["cluster-raft"]
 [[bin]]
 name = "hkvwal"
 path = "src/bin/hkvwal.rs"
-required-features = ["cluster-raft"]
 
 [[bin]]
 name = "hkvsim"
@@ -264,6 +263,14 @@ path = "tests/vopr_simulation.rs"
 [profile.dev]
 debug = "line-tables-only"
 
+# Published release profile: thin LTO + single codegen unit for maximum
+# single-node and cluster throughput. `[profile.performance]` below inherits
+# from this profile and explicitly overrides LTO/codegen-units for fast local
+# iteration.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
 # Fast edit/compile loop for optimized builds (e.g. performance tuning):
 # keeps release optimizations but drops LTO, uses parallel codegen units,
 # and re-enables incremental compilation. Canonical `release` remains the
@@ -273,4 +280,13 @@ debug = "line-tables-only"
 inherits = "release"
 lto = false
 codegen-units = 256
+incremental = true
+
+# Fast local incremental rebuilds (final benchmark/release builds still use
+# `[profile.release]` with `lto = "thin"`, `codegen-units = 1`).
+[profile.fast-release]
+inherits = "release"
+opt-level = 2
+codegen-units = 256
+lto = false
 incremental = true

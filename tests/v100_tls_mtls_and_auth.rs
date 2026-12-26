@@ -853,18 +853,18 @@ async fn single_node_tls_rbac_bearer_hkvctl_timeout_and_sighup_rotation() {
     }
 
     // 5. gRPC over TLS 1.3 Bearer enforcement (UNAUTHENTICATED=16, PERMISSION_DENIED=7, OK=0).
-    let (st, raw) = grpc_tls_unary_call(&connector, grpc_port, "/homekv_service.HomeKvService/Metrics", None, &[]).await;
+    let (st, raw) = grpc_tls_unary_call(&connector, grpc_port, "/homekv.v1.HomeKvService/GetMetrics", None, &[]).await;
     assert_eq!(st.as_deref(), Some("16"), "missing bearer gRPC metrics should be 16; raw={raw:?}");
-    let (st, raw) = grpc_tls_unary_call(&connector, grpc_port, "/homekv_service.HomeKvService/Metrics", Some(&format!("Bearer {bad_tok}")), &[]).await;
+    let (st, raw) = grpc_tls_unary_call(&connector, grpc_port, "/homekv.v1.HomeKvService/GetMetrics", Some(&format!("Bearer {bad_tok}")), &[]).await;
     assert_eq!(st.as_deref(), Some("16"), "bad bearer gRPC metrics should be 16");
     assert!(!String::from_utf8_lossy(&raw).contains(bad_tok));
-    let (st, _) = grpc_tls_unary_call(&connector, grpc_port, "/homekv_service.HomeKvService/Metrics", Some(&format!("Bearer {ro_tok}")), &[]).await;
+    let (st, _) = grpc_tls_unary_call(&connector, grpc_port, "/homekv.v1.HomeKvService/GetMetrics", Some(&format!("Bearer {ro_tok}")), &[]).await;
     assert_eq!(st.as_deref(), Some("0"), "ro bearer gRPC metrics should be 0");
-    let (st, _) = grpc_tls_unary_call(&connector, grpc_port, "/homekv_service.HomeKvService/Get", Some(&format!("Bearer {ro_tok}")), &[]).await;
+    let (st, _) = grpc_tls_unary_call(&connector, grpc_port, "/homekv.v1.HomeKvService/Get", Some(&format!("Bearer {ro_tok}")), &[]).await;
     assert_eq!(st.as_deref(), Some("0"), "ro bearer gRPC get should be 0");
-    let (st, _) = grpc_tls_unary_call(&connector, grpc_port, "/homekv_service.HomeKvService/Set", Some(&format!("Bearer {ro_tok}")), &[]).await;
+    let (st, _) = grpc_tls_unary_call(&connector, grpc_port, "/homekv.v1.HomeKvService/Set", Some(&format!("Bearer {ro_tok}")), &[]).await;
     assert_eq!(st.as_deref(), Some("7"), "ro bearer gRPC set should be 7 (PERMISSION_DENIED)");
-    let (st, _) = grpc_tls_unary_call(&connector, grpc_port, "/homekv_service.HomeKvService/Set", Some(&format!("Bearer {rw_tok}")), &[]).await;
+    let (st, _) = grpc_tls_unary_call(&connector, grpc_port, "/homekv.v1.HomeKvService/Set", Some(&format!("Bearer {rw_tok}")), &[]).await;
     assert_eq!(st.as_deref(), Some("0"), "rw bearer gRPC set should be 0");
 
     // 6. hkvctl end-to-end with --tls-ca-cert and --auth-token-file.
@@ -1017,11 +1017,11 @@ async fn single_node_mtls_require_hsau_and_replayable_hk_prefix() {
     let (code, _) = https_get(&rw_conn, metrics_port, "/metrics", Some(bad_tok)).await.unwrap();
     assert_eq!(code, 401);
 
-    let (st, _) = grpc_tls_unary_call(&ro_conn, grpc_port, "/homekv_service.HomeKvService/Get", None, &[]).await;
+    let (st, _) = grpc_tls_unary_call(&ro_conn, grpc_port, "/homekv.v1.HomeKvService/Get", None, &[]).await;
     assert_eq!(st.as_deref(), Some("0"));
-    let (st, _) = grpc_tls_unary_call(&ro_conn, grpc_port, "/homekv_service.HomeKvService/Set", None, &[]).await;
+    let (st, _) = grpc_tls_unary_call(&ro_conn, grpc_port, "/homekv.v1.HomeKvService/Set", None, &[]).await;
     assert_eq!(st.as_deref(), Some("7"));
-    let (st, _) = grpc_tls_unary_call(&rw_conn, grpc_port, "/homekv_service.HomeKvService/Get", Some(&format!("Bearer {bad_tok}")), &[]).await;
+    let (st, _) = grpc_tls_unary_call(&rw_conn, grpc_port, "/homekv.v1.HomeKvService/Get", Some(&format!("Bearer {bad_tok}")), &[]).await;
     assert_eq!(st.as_deref(), Some("16"));
 
     let exit = child.signal_and_wait(libc::SIGTERM, Duration::from_secs(10)).expect("SIGTERM exit");

@@ -19,11 +19,15 @@ use tokio::net::TcpStream;
 use tonic::transport::Channel;
 
 #[allow(dead_code, clippy::all)]
-mod homekv_service {
-    tonic::include_proto!("homekv_service");
+mod homekv_v1 {
+    tonic::include_proto!("homekv.v1");
 }
 
-use homekv_service::home_kv_service_client::HomeKvServiceClient;
+use homekv_v1::home_kv_service_client::HomeKvServiceClient;
+use homekv_v1::{
+    AdminDrainRequest, AdminReloadTlsRequest, AdminShardRequest, AdminStatusRequest,
+    AdminTransferLeaderRequest, GetMetricsRequest, GetMetricsResponse,
+};
 
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 20003;
@@ -138,7 +142,7 @@ struct Args {
     #[arg(long = "metrics-addr", global = true)]
     metrics_addr: Option<String>,
 
-    /// Optional legacy gRPC address (<host:port>) fallback for Metrics RPC (plaintext only; tonic TLS is not compiled in).
+    /// Optional homekv.v1 gRPC address (<host:port>) for GetMetrics and admin RPCs (plaintext only; tonic TLS is not compiled in).
     #[arg(long = "grpc-addr", global = true)]
     grpc_addr: Option<String>,
 
@@ -431,12 +435,45 @@ enum Cmd {
     /// Check HTTP GET /readyz via --metrics-addr.
     #[command(disable_help_flag = true)]
     Ready,
-    /// Fetch HTTP GET /metrics via --metrics-addr, legacy gRPC Metrics via --grpc-addr, or client-metrics.
+    /// Fetch HTTP GET /metrics via --metrics-addr, homekv.v1 gRPC GetMetrics via --grpc-addr, or client-metrics.
     #[command(disable_help_flag = true)]
     Metrics,
+    /// Run online administration operations against /v1/admin/* (--metrics-addr) or homekv.v1 gRPC (--grpc-addr).
+    #[command(disable_help_flag = true)]
+    Admin {
+        #[command(subcommand)]
+        action: AdminCmd,
+    },
     /// Start an interactive or piped REPL reusing a single HomeKvClient and IdempotencySession.
     #[command(disable_help_flag = true)]
     Repl,
+}
+
+#[derive(Subcommand, Debug)]
+enum AdminCmd {
+    /// Inspect server status, readiness, draining flag, TLS/auth posture, and structured counters.
+    #[command(disable_help_flag = true)]
+    Status,
+    /// Inspect shard ownership, epoch, voters/leader hint, and metrics summary.
+    #[command(disable_help_flag = true)]
+    Shard {
+        #[arg(long = "shard-id")]
+        shard_id: u16,
+    },
+    /// Mark the server as draining (flips /readyz to 503; triggers actor handoff in actor mode).
+    #[command(disable_help_flag = true)]
+    Drain,
+    /// Transfer shard primary/leader to target node.
+    #[command(name = "transfer-leader", disable_help_flag = true)]
+    TransferLeader {
+        #[arg(long = "shard-id")]
+        shard_id: u16,
+        #[arg(long = "target-node-id")]
+        target_node_id: u64,
+    },
+    /// Reload server TLS certificates from configured PEM files without dropping active connections.
+    #[command(name = "reload-tls", disable_help_flag = true)]
+    ReloadTls,
 }
 
 fn format_host_port(host: &str, port: u16) -> String {
@@ -872,14 +909,17 @@ fn parse_http_target_for_tls(raw: &str, tls_enabled: bool) -> Result<String, Str
     Ok(authority.to_string())
 }
 
-async fn http_get_io<S: AsyncRead + AsyncWrite + Unpin>(
+async fn http_request_io<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
+    method: &str,
     authority: &str,
     path: &str,
+    body: Option<&[u8]>,
     auth_token: Option<&RedactedToken>,
 ) -> Result<Vec<u8>, String> {
-    let mut req = Vec::with_capacity(128 + path.len() + authority.len());
-    req.extend_from_slice(b"GET ");
+    let mut req = Vec::with_capacity(160 + path.len() + authority.len() + body.map_or(0, <[u8]>::len));
+    req.extend_from_slice(method.as_bytes());
+    req.push(b' ');
     req.extend_from_slice(path.as_bytes());
     req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
     req.extend_from_slice(authority.as_bytes());
@@ -889,7 +929,15 @@ async fn http_get_io<S: AsyncRead + AsyncWrite + Unpin>(
         req.extend_from_slice(token.expose_secret());
         req.extend_from_slice(b"\r\n");
     }
+    if let Some(payload) = body {
+        req.extend_from_slice(b"Content-Type: application/json\r\nContent-Length: ");
+        req.extend_from_slice(payload.len().to_string().as_bytes());
+        req.extend_from_slice(b"\r\n");
+    }
     req.extend_from_slice(b"Connection: close\r\n\r\n");
+    if let Some(payload) = body {
+        req.extend_from_slice(payload);
+    }
 
     let write_res = stream.write_all(&req).await;
     zeroize_vec(&mut req);
@@ -919,9 +967,11 @@ async fn http_get_io<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(buf)
 }
 
-async fn http_get(
+async fn http_request(
+    method: &str,
     addr: &str,
     path: &str,
+    body: Option<&[u8]>,
     timeout_ms: u64,
     security: &ClientSecurity,
 ) -> Result<(u16, String), String> {
@@ -945,22 +995,43 @@ async fn http_get(
                 .connect_tcp(tcp, server_name)
                 .await
                 .map_err(|e| format!("TLS handshake to {authority} failed: {e}"))?;
-            http_get_io(
+            http_request_io(
                 &mut tls_stream,
+                method,
                 &authority,
                 path,
+                body,
                 security.auth_token.as_ref(),
             )
             .await
         } else {
             let mut plain = tcp;
-            http_get_io(&mut plain, &authority, path, security.auth_token.as_ref()).await
+            http_request_io(
+                &mut plain,
+                method,
+                &authority,
+                path,
+                body,
+                security.auth_token.as_ref(),
+            )
+            .await
         }
     })
     .await
-    .map_err(|_| format!("HTTP GET {scheme}://{authority}{path} timed out after {timeout_ms}ms"))??;
+    .map_err(|_| {
+        format!("HTTP {method} {scheme}://{authority}{path} timed out after {timeout_ms}ms")
+    })??;
 
     parse_http_response(&raw_response)
+}
+
+async fn http_get(
+    addr: &str,
+    path: &str,
+    timeout_ms: u64,
+    security: &ClientSecurity,
+) -> Result<(u16, String), String> {
+    http_request("GET", addr, path, None, timeout_ms, security).await
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<(u16, String), String> {
@@ -1026,35 +1097,232 @@ fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
         .map(|pos| (pos, 2))
 }
 
-/// Legacy gRPC Metrics RPC fallback.
-///
-/// Intentionally remains plaintext because `tonic` TLS is not compiled in
-/// (absent from offline `Cargo.lock`); Checkpoint 3 replaces legacy gRPC.
-async fn fetch_legacy_grpc_metrics(
+fn grpc_request<T>(msg: T, auth_token: Option<&RedactedToken>) -> Result<tonic::Request<T>, String> {
+    let mut req = tonic::Request::new(msg);
+    if let Some(tok) = auth_token {
+        let tok_str = std::str::from_utf8(tok.expose_secret())
+            .map_err(|_| "invalid auth token encoding".to_string())?;
+        let val = format!("Bearer {tok_str}")
+            .parse()
+            .map_err(|_| "invalid authorization header value".to_string())?;
+        req.metadata_mut().insert("authorization", val);
+    }
+    Ok(req)
+}
+
+async fn connect_grpc_client(
     grpc_addr: &str,
-    timeout_ms: u64,
-) -> Result<homekv_service::Metrics, String> {
+) -> Result<HomeKvServiceClient<Channel>, String> {
     let endpoint = if grpc_addr.starts_with("http://") || grpc_addr.starts_with("https://") {
         grpc_addr.to_string()
     } else {
         format!("http://{grpc_addr}")
     };
+    HomeKvServiceClient::connect(endpoint)
+        .await
+        .map_err(|e| format!("failed to connect to gRPC server {grpc_addr}: {e}"))
+}
+
+/// Calls `homekv.v1.HomeKvService/GetMetrics` (plaintext channel; tonic TLS is not compiled in).
+async fn fetch_grpc_metrics(
+    grpc_addr: &str,
+    timeout_ms: u64,
+    auth_token: Option<&RedactedToken>,
+) -> Result<GetMetricsResponse, String> {
     let timeout_dur = Duration::from_millis(timeout_ms.max(1));
     tokio::time::timeout(timeout_dur, async {
-        let mut conn: HomeKvServiceClient<Channel> =
-            HomeKvServiceClient::connect(endpoint)
-                .await
-                .map_err(|e| format!("failed to connect to gRPC server {grpc_addr}: {e}"))?;
+        let mut conn = connect_grpc_client(grpc_addr).await?;
+        let req = grpc_request(GetMetricsRequest {}, auth_token)?;
         let resp = conn
-            .metrics(tonic::Request::new(()))
+            .get_metrics(req)
             .await
-            .map_err(|e| format!("gRPC Metrics RPC failed: {e}"))?;
-        resp.into_inner()
-            .metrics
-            .ok_or_else(|| "gRPC Metrics response contained no metrics payload".to_string())
+            .map_err(|e| format!("gRPC GetMetrics RPC failed: {e}"))?;
+        Ok(resp.into_inner())
     })
     .await
-    .map_err(|_| format!("gRPC Metrics RPC to {grpc_addr} timed out after {timeout_ms}ms"))?
+    .map_err(|_| format!("gRPC GetMetrics RPC to {grpc_addr} timed out after {timeout_ms}ms"))?
+}
+
+fn metrics_proto_to_json(m: &GetMetricsResponse) -> Value {
+    json!({
+        "mode": m.mode,
+        "version": m.version,
+        "ready": m.ready,
+        "draining": m.draining,
+        "keys_count": m.keys_count,
+        "logical_bytes": m.logical_bytes,
+        "applied_mutations": m.applied_mutations,
+        "overload_rejections": m.overload_rejections,
+        "grpc_commands_total": m.grpc_commands_total,
+        "dp_frames_accepted": m.dp_frames_accepted,
+        "dp_frames_rejected": m.dp_frames_rejected,
+        "dp_requests_completed": m.dp_requests_completed,
+        "actor_wal_streams": m.actor_wal_streams,
+        "actor_wal_events_appended": m.actor_wal_events_appended,
+        "raft_hosted_shards": m.raft_hosted_shards,
+        "raft_leader_shards": m.raft_leader_shards,
+    })
+}
+
+async fn execute_admin_command(
+    action: AdminCmd,
+    opts: &OutputOpts,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    if let Some(addr) = opts.metrics_addr.as_deref() {
+        let (method, path, payload) = match action {
+            AdminCmd::Status => ("GET", "/v1/admin/status".to_string(), None),
+            AdminCmd::Shard { shard_id } => {
+                ("GET", format!("/v1/admin/shard?shard_id={shard_id}"), None)
+            }
+            AdminCmd::Drain => ("POST", "/v1/admin/drain".to_string(), Some(b"{}".to_vec())),
+            AdminCmd::TransferLeader {
+                shard_id,
+                target_node_id,
+            } => {
+                let body = serde_json::to_vec(&json!({
+                    "shard_id": shard_id,
+                    "target_node_id": target_node_id,
+                }))
+                .map_err(|e| e.to_string())?;
+                ("POST", "/v1/admin/transfer-leader".to_string(), Some(body))
+            }
+            AdminCmd::ReloadTls => (
+                "POST",
+                "/v1/admin/reload-tls".to_string(),
+                Some(b"{}".to_vec()),
+            ),
+        };
+        let (status, body) = http_request(
+            method,
+            addr,
+            &path,
+            payload.as_deref(),
+            opts.timeout_ms,
+            &opts.security,
+        )
+        .await?;
+        if opts.json {
+            let parsed_body = serde_json::from_str::<Value>(&body).unwrap_or(json!(body.trim_end()));
+            write_json(
+                out,
+                &json!({ "source": "http", "path": path, "status": status, "body": parsed_body }),
+            )?;
+        } else {
+            write_line(out, body.trim_end())?;
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("admin {method} {path} returned HTTP {status}"));
+        }
+        return Ok(());
+    }
+
+    let Some(grpc_addr) = opts.grpc_addr.as_deref() else {
+        return Err("admin commands require --metrics-addr <host:port> or --grpc-addr <host:port>".to_string());
+    };
+    let timeout_dur = Duration::from_millis(opts.timeout_ms.max(1));
+    let auth_tok = opts.security.auth_token.as_ref();
+    let json_val = tokio::time::timeout(timeout_dur, async {
+        let mut conn = connect_grpc_client(grpc_addr).await?;
+        match action {
+            AdminCmd::Status => {
+                let resp = conn
+                    .admin_status(grpc_request(AdminStatusRequest {}, auth_tok)?)
+                    .await
+                    .map_err(|e| format!("gRPC AdminStatus failed: {e}"))?
+                    .into_inner();
+                Ok::<_, String>(json!({
+                    "source": "grpc",
+                    "mode": resp.mode,
+                    "version": resp.version,
+                    "ready": resp.ready,
+                    "draining": resp.draining,
+                    "uptime_ms": resp.uptime_ms,
+                    "tls_enabled": resp.tls_enabled,
+                    "tls_client_auth": resp.tls_client_auth,
+                    "require_auth": resp.require_auth,
+                    "metrics": resp.metrics.as_ref().map(metrics_proto_to_json),
+                }))
+            }
+            AdminCmd::Shard { shard_id } => {
+                let resp = conn
+                    .admin_shard(grpc_request(
+                        AdminShardRequest {
+                            shard_id: u32::from(shard_id),
+                        },
+                        auth_tok,
+                    )?)
+                    .await
+                    .map_err(|e| format!("gRPC AdminShard failed: {e}"))?
+                    .into_inner();
+                Ok(json!({
+                    "source": "grpc",
+                    "shard_id": resp.shard_id,
+                    "epoch": resp.epoch,
+                    "voters": resp.voters,
+                    "desired_leader": resp.desired_leader,
+                    "leader_hint": resp.leader_hint,
+                    "mode": resp.mode,
+                    "key_count": resp.key_count,
+                    "logical_bytes": resp.logical_bytes,
+                }))
+            }
+            AdminCmd::Drain => {
+                let resp = conn
+                    .admin_drain(grpc_request(AdminDrainRequest {}, auth_tok)?)
+                    .await
+                    .map_err(|e| format!("gRPC AdminDrain failed: {e}"))?
+                    .into_inner();
+                Ok(json!({
+                    "source": "grpc",
+                    "draining": resp.draining,
+                    "handoff_performed": resp.handoff_performed,
+                    "message": resp.message,
+                }))
+            }
+            AdminCmd::TransferLeader {
+                shard_id,
+                target_node_id,
+            } => {
+                let resp = conn
+                    .admin_transfer_leader(grpc_request(
+                        AdminTransferLeaderRequest {
+                            shard_id: u32::from(shard_id),
+                            target_node_id,
+                        },
+                        auth_tok,
+                    )?)
+                    .await
+                    .map_err(|e| format!("gRPC AdminTransferLeader failed: {e}"))?
+                    .into_inner();
+                Ok(json!({
+                    "source": "grpc",
+                    "transferred": resp.transferred,
+                    "shard_id": resp.shard_id,
+                    "target_node_id": resp.target_node_id,
+                    "message": resp.message,
+                }))
+            }
+            AdminCmd::ReloadTls => {
+                let resp = conn
+                    .admin_reload_tls(grpc_request(AdminReloadTlsRequest {}, auth_tok)?)
+                    .await
+                    .map_err(|e| format!("gRPC AdminReloadTls failed: {e}"))?
+                    .into_inner();
+                Ok(json!({
+                    "source": "grpc",
+                    "ok": resp.ok,
+                    "reloaded": resp.reloaded,
+                    "total": resp.total,
+                    "failures": resp.failures,
+                    "details": resp.details,
+                }))
+            }
+        }
+    })
+    .await
+    .map_err(|_| format!("gRPC admin RPC to {grpc_addr} timed out after {}ms", opts.timeout_ms))??;
+    write_json(out, &json_val)
 }
 
 fn write_json(out: &mut impl Write, val: &Value) -> Result<(), String> {
@@ -2064,7 +2332,7 @@ async fn execute_command(
         Cmd::Health => {
             if let Some(addr) = opts.metrics_addr.as_deref() {
                 let (status, body) =
-                    http_get(addr, "/healthz", opts.timeout_ms, &opts.security).await?;
+                    Box::pin(http_get(addr, "/healthz", opts.timeout_ms, &opts.security)).await?;
                 if opts.json {
                     write_json(
                         out,
@@ -2106,7 +2374,8 @@ async fn execute_command(
                 .metrics_addr
                 .as_deref()
                 .ok_or_else(|| "ready requires --metrics-addr <host:port>".to_string())?;
-            let (status, body) = http_get(addr, "/readyz", opts.timeout_ms, &opts.security).await?;
+            let (status, body) =
+                Box::pin(http_get(addr, "/readyz", opts.timeout_ms, &opts.security)).await?;
             if opts.json {
                 write_json(
                     out,
@@ -2123,7 +2392,7 @@ async fn execute_command(
         Cmd::Metrics => {
             if let Some(addr) = opts.metrics_addr.as_deref() {
                 let (status, body) =
-                    http_get(addr, "/metrics", opts.timeout_ms, &opts.security).await?;
+                    Box::pin(http_get(addr, "/metrics", opts.timeout_ms, &opts.security)).await?;
                 if opts.json {
                     write_json(
                         out,
@@ -2140,23 +2409,31 @@ async fn execute_command(
                 }
                 Ok(())
             } else if let Some(grpc_addr) = opts.grpc_addr.as_deref() {
-                let metrics = fetch_legacy_grpc_metrics(grpc_addr, opts.timeout_ms).await?;
+                let metrics = Box::pin(fetch_grpc_metrics(
+                    grpc_addr,
+                    opts.timeout_ms,
+                    opts.security.auth_token.as_ref(),
+                ))
+                .await?;
                 if opts.json {
-                    write_json(
-                        out,
-                        &json!({
-                            "source": "grpc",
-                            "keys_count": metrics.keys_count,
-                            "values_size_in_bytes": metrics.values_size_in_bytes,
-                            "cmds_count": metrics.cmds_count,
-                        }),
-                    )
+                    let mut map = match metrics_proto_to_json(&metrics) {
+                        Value::Object(m) => m,
+                        _ => Map::new(),
+                    };
+                    map.insert("source".to_string(), json!("grpc"));
+                    write_json(out, &Value::Object(map))
                 } else {
                     write_line(
                         out,
                         &format!(
-                            "keys_count={} values_size_in_bytes={} cmds_count={}",
-                            metrics.keys_count, metrics.values_size_in_bytes, metrics.cmds_count
+                            "mode={} version={} ready={} draining={} keys_count={} logical_bytes={} grpc_commands_total={}",
+                            metrics.mode,
+                            metrics.version,
+                            metrics.ready,
+                            metrics.draining,
+                            metrics.keys_count,
+                            metrics.logical_bytes,
+                            metrics.grpc_commands_total
                         ),
                     )
                 }
@@ -2164,6 +2441,7 @@ async fn execute_command(
                 write_client_metrics(client, opts, out)
             }
         }
+        Cmd::Admin { action } => Box::pin(execute_admin_command(action, opts, out)).await,
         Cmd::Repl => Err("repl cannot be nested inside an active repl session".to_string()),
     }
 }
@@ -2227,6 +2505,7 @@ fn write_repl_help(out: &mut impl Write) -> Result<(), String> {
          \x20 sadd/srem <key> <m...> | smembers <key> | sismember <key> <m> | scard <key>\n\
          \x20 zadd <key> <score member...> | zrem <key> <m...> | zscore <key> <m> | zrange <key> <start> <stop> | zcard <key> | zincrby <key> <d> <m>\n\
          \x20 topology | client-metrics | health | ready | metrics\n\
+         \x20 admin status | shard --shard-id N | drain | transfer-leader --shard-id N --target-node-id ID | reload-tls\n\
          \x20 help | quit | exit"
     )
     .map_err(|e| e.to_string())
@@ -2330,6 +2609,11 @@ async fn main() {
             grpc_addr: args.grpc_addr,
             security: security.clone(),
         };
+        let mut stdout = io::stdout().lock();
+        let mut stderr = io::stderr().lock();
+        if let Cmd::Admin { action } = args.cmd {
+            return execute_admin_command(action, &opts, &mut stdout).await;
+        }
         let endpoints = resolve_endpoints(&args.host, args.port, args.endpoints.as_deref())?;
         let config = build_client_config(endpoints, opts.timeout_ms, args.idempotency.into())?;
         let client = if security.uses_custom_transport() {
@@ -2346,8 +2630,6 @@ async fn main() {
                 .await
                 .map_err(|e| e.to_string())?
         };
-        let mut stdout = io::stdout().lock();
-        let mut stderr = io::stderr().lock();
         match args.cmd {
             Cmd::Repl => {
                 let stdin = io::stdin();

@@ -13,11 +13,16 @@ use tokio::sync::Barrier;
 use tonic::transport::Channel;
 use tonic::Status;
 
-use homekv_service::home_kv_service_client::HomeKvServiceClient;
-use homekv_service::{DelRequest, GetRequest, Record, SetRequest};
+use homekv_v1::command::Op as CommandOp;
+use homekv_v1::home_kv_service_client::HomeKvServiceClient;
+use homekv_v1::{
+    BatchItem, Command as ProtoCommand, DeleteRequest, ExecuteBatchRequest, GetRequest, SetCmd,
+    SetRequest,
+};
 
-mod homekv_service {
-    tonic::include_proto!("homekv_service");
+#[allow(dead_code, clippy::all)]
+mod homekv_v1 {
+    tonic::include_proto!("homekv.v1");
 }
 
 #[derive(Debug, Parser)]
@@ -439,19 +444,36 @@ async fn preload_server_dataset(
 ) -> Result<()> {
     for start in (0..keys.len()).step_by(batch_size) {
         let end = (start + batch_size).min(keys.len());
-        let records = (start..end)
-            .map(|idx| Record {
-                key: keys[idx].clone(),
-                value: Some(values[idx].clone()),
+        let items = (start..end)
+            .map(|idx| BatchItem {
+                token: None,
+                command: Some(ProtoCommand {
+                    op: Some(CommandOp::Set(SetCmd {
+                        key: keys[idx].as_bytes().to_vec(),
+                        value: values[idx].clone(),
+                        condition: None,
+                        ttl: None,
+                        return_prev: false,
+                    })),
+                }),
             })
             .collect();
         let response = client
-            .set(SetRequest { records })
+            .execute_batch(ExecuteBatchRequest { items })
             .await
-            .context("server preload SET RPC failed")?
+            .context("server preload ExecuteBatch RPC failed")?
             .into_inner();
-        if !response.succ {
-            bail!("server preload SET returned succ=false");
+        if response.responses.len() != (end - start) {
+            bail!("server preload ExecuteBatch returned unexpected response count");
+        }
+        if response.responses.iter().any(|r| {
+            matches!(
+                r.outcome,
+                Some(homekv_v1::command_response::Outcome::Error(_))
+                    | Some(homekv_v1::command_response::Outcome::Redirect(_))
+            )
+        }) {
+            bail!("server preload ExecuteBatch reported an item error or redirect");
         }
     }
     Ok(())
@@ -643,12 +665,12 @@ async fn server_get(
 ) -> std::result::Result<(), Status> {
     let response = client
         .get(GetRequest {
-            keys: vec![key.to_string()],
+            keys: vec![key.as_bytes().to_vec()],
         })
         .await?
         .into_inner();
-    if response.records.len() != 1 || response.records[0].value.is_none() {
-        return Err(Status::internal("benchmark expected one populated record"));
+    if response.entries.len() != 1 || response.entries[0].value.is_none() {
+        return Err(Status::internal("benchmark expected one populated entry"));
     }
     Ok(())
 }
@@ -660,15 +682,17 @@ async fn server_set(
 ) -> std::result::Result<(), Status> {
     let response = client
         .set(SetRequest {
-            records: vec![Record {
-                key: key.to_string(),
-                value: Some(value),
-            }],
+            key: key.as_bytes().to_vec(),
+            value,
+            condition: None,
+            ttl: None,
+            return_prev: false,
+            token: None,
         })
         .await?
         .into_inner();
-    if !response.succ {
-        return Err(Status::internal("benchmark SET returned succ=false"));
+    if response.error.is_some() || response.redirect.is_some() {
+        return Err(Status::internal("benchmark SET returned error or redirect"));
     }
     Ok(())
 }
@@ -678,13 +702,18 @@ async fn server_delete(
     key: &str,
 ) -> std::result::Result<(), Status> {
     let response = client
-        .del(DelRequest {
-            keys: vec![key.to_string()],
+        .delete(DeleteRequest {
+            key: key.as_bytes().to_vec(),
+            condition: None,
+            return_prev: false,
+            token: None,
         })
         .await?
         .into_inner();
-    if !response.succ {
-        return Err(Status::internal("benchmark DELETE returned succ=false"));
+    if response.error.is_some() || response.redirect.is_some() {
+        return Err(Status::internal(
+            "benchmark DELETE returned error or redirect",
+        ));
     }
     Ok(())
 }

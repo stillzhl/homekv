@@ -23,8 +23,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::num::NonZeroU64;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use tellus::{
@@ -175,6 +175,271 @@ impl fmt::Display for ShardActorFault {
 }
 
 impl std::error::Error for ShardActorFault {}
+
+/// Atomic-fenced 0-RTT Bodega leased read fast-view shared between one
+/// [`ShardReplicaActor`] and `ActorDataPlaneHandler`.
+///
+/// Reads execute directly in memory without entering the shard actor mailbox
+/// strictly when `eligible && seq even && epoch == expected_epoch &&
+/// dirty_count == 0 && inflight_persist_ops == 0 && now_ms < valid_until_ms`
+/// (both `now_ms` and `valid_until_ms` are floored monotonic ms from `origin`,
+/// guaranteeing zero wall-clock jump risk and zero drift slack). Any violation
+/// falls back immediately to the shard actor mailbox.
+pub struct ShardReadFastView {
+    origin: Instant,
+    epoch: AtomicU64,
+    valid_until_ms: AtomicU64,
+    dirty_count: AtomicU64,
+    inflight_persist_ops: AtomicU64,
+    seq: AtomicU64,
+    hlc_floor_ms: AtomicU64,
+    synced_data_rev: AtomicU64,
+    has_snapshot: AtomicBool,
+    eligible: AtomicBool,
+    data: RwLock<Option<ShardData>>,
+}
+
+impl Default for ShardReadFastView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShardReadFastView {
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            epoch: AtomicU64::new(0),
+            valid_until_ms: AtomicU64::new(0),
+            dirty_count: AtomicU64::new(0),
+            inflight_persist_ops: AtomicU64::new(0),
+            seq: AtomicU64::new(0),
+            hlc_floor_ms: AtomicU64::new(0),
+            synced_data_rev: AtomicU64::new(0),
+            has_snapshot: AtomicBool::new(false),
+            eligible: AtomicBool::new(false),
+            data: RwLock::new(None),
+        }
+    }
+
+    #[inline]
+    fn monotonic_now_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    #[inline]
+    fn instant_to_floor_ms(&self, deadline: Instant) -> u64 {
+        deadline
+            .saturating_duration_since(self.origin)
+            .as_millis()
+            .min(u64::MAX as u128) as u64
+    }
+
+    pub(crate) fn begin_persist(self: &Arc<Self>) -> FastViewPersistGuard {
+        self.inflight_persist_ops.fetch_add(1, Ordering::AcqRel);
+        FastViewPersistGuard {
+            view: Arc::clone(self),
+            released: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn invalidate(&self) {
+        self.eligible.store(false, Ordering::Release);
+        self.valid_until_ms.store(0, Ordering::Release);
+    }
+
+    pub(crate) fn reset_and_clear(&self) {
+        let mut guard = self.data.write().unwrap_or_else(|e| e.into_inner());
+        self.seq.fetch_add(1, Ordering::Release);
+        self.eligible.store(false, Ordering::Release);
+        self.valid_until_ms.store(0, Ordering::Release);
+        self.epoch.store(0, Ordering::Release);
+        self.dirty_count.store(0, Ordering::Release);
+        self.hlc_floor_ms.store(0, Ordering::Release);
+        self.synced_data_rev.store(0, Ordering::Release);
+        self.has_snapshot.store(false, Ordering::Release);
+        *guard = None;
+        self.seq.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn is_fast_ready(&self) -> bool {
+        self.eligible.load(Ordering::Acquire) && self.has_snapshot.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn publish_from_actor(
+        &self,
+        epoch: u64,
+        valid_until: Option<Instant>,
+        dirty_count: u64,
+        hlc_floor_ms: u64,
+        eligible: bool,
+        state: &ShardDurableState,
+        force_full: bool,
+        updated_key: Option<&[u8]>,
+    ) {
+        self.hlc_floor_ms.fetch_max(hlc_floor_ms, Ordering::Release);
+        if !eligible {
+            self.eligible.store(false, Ordering::Release);
+            self.valid_until_ms.store(0, Ordering::Release);
+            self.dirty_count.store(dirty_count, Ordering::Release);
+            self.epoch.store(epoch, Ordering::Release);
+            return;
+        }
+        let Some(deadline) = valid_until else {
+            self.eligible.store(false, Ordering::Release);
+            self.valid_until_ms.store(0, Ordering::Release);
+            self.dirty_count.store(dirty_count, Ordering::Release);
+            self.epoch.store(epoch, Ordering::Release);
+            return;
+        };
+        let deadline_ms = self.instant_to_floor_ms(deadline);
+        if self.monotonic_now_ms() >= deadline_ms {
+            self.eligible.store(false, Ordering::Release);
+            self.valid_until_ms.store(0, Ordering::Release);
+            self.dirty_count.store(dirty_count, Ordering::Release);
+            self.epoch.store(epoch, Ordering::Release);
+            return;
+        }
+
+        let mut guard = self.data.write().unwrap_or_else(|e| e.into_inner());
+        self.seq.fetch_add(1, Ordering::Release);
+        let prev_rev = self.synced_data_rev.load(Ordering::Acquire);
+        let need_full = force_full
+            || guard.is_none()
+            || (updated_key.is_none() && prev_rev != state.data_rev)
+            || (updated_key.is_some()
+                && prev_rev != state.data_rev
+                && prev_rev.saturating_add(1) != state.data_rev);
+        if need_full {
+            *guard = Some(state.data.clone());
+        } else if let Some(key) = updated_key {
+            if prev_rev != state.data_rev {
+                if let Some(ref mut d) = *guard {
+                    let rec = state.data.entries.get(key).cloned();
+                    d.sync_entry_record(state.data.logical_clock_ms, key.to_vec(), rec);
+                }
+            }
+        }
+        if let Some(ref mut d) = *guard {
+            d.logical_clock_ms = d.logical_clock_ms.max(state.data.logical_clock_ms);
+        }
+        self.synced_data_rev.store(state.data_rev, Ordering::Release);
+        self.has_snapshot.store(true, Ordering::Release);
+        self.epoch.store(epoch, Ordering::Release);
+        self.dirty_count.store(dirty_count, Ordering::Release);
+        self.valid_until_ms.store(deadline_ms, Ordering::Release);
+        self.eligible.store(true, Ordering::Release);
+        self.seq.fetch_add(1, Ordering::Release);
+    }
+
+    /// Execute a linearizable read directly in memory if the lease, epoch,
+    /// clean-shard fence, and seqlock post-check all pass strictly.
+    pub fn try_read(
+        &self,
+        expected_epoch: u64,
+        clock: &dyn Clock,
+        op: &DataCommand,
+    ) -> Option<Result<DataResponse, DataError>> {
+        if !op.is_read_only() {
+            return None;
+        }
+        if !self.eligible.load(Ordering::Acquire) {
+            return None;
+        }
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            return None;
+        }
+        if self.epoch.load(Ordering::Acquire) != expected_epoch {
+            return None;
+        }
+        if self.dirty_count.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        if self.inflight_persist_ops.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        if self.monotonic_now_ms() >= self.valid_until_ms.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = self.data.try_read().ok()?;
+        let data = guard.as_ref()?;
+        if self.seq.load(Ordering::Acquire) != s1
+            || !self.eligible.load(Ordering::Acquire)
+            || self.epoch.load(Ordering::Acquire) != expected_epoch
+            || self.dirty_count.load(Ordering::Acquire) != 0
+            || self.inflight_persist_ops.load(Ordering::Acquire) != 0
+            || self.monotonic_now_ms() >= self.valid_until_ms.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let ts_ms = clock
+            .now_ms()
+            .max(data.logical_clock_ms)
+            .max(self.hlc_floor_ms.load(Ordering::Acquire));
+        let outcome = data.read_at(ts_ms, op);
+        drop(guard);
+        if self.seq.load(Ordering::Acquire) != s1
+            || !self.eligible.load(Ordering::Acquire)
+            || self.epoch.load(Ordering::Acquire) != expected_epoch
+            || self.dirty_count.load(Ordering::Acquire) != 0
+            || self.inflight_persist_ops.load(Ordering::Acquire) != 0
+            || self.monotonic_now_ms() >= self.valid_until_ms.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        Some(outcome)
+    }
+
+    pub fn snapshot_fence_state(&self) -> (u64, u64, u64, bool) {
+        (
+            self.epoch.load(Ordering::Acquire),
+            self.valid_until_ms.load(Ordering::Acquire),
+            self.dirty_count.load(Ordering::Acquire)
+                .saturating_add(self.inflight_persist_ops.load(Ordering::Acquire)),
+            self.eligible.load(Ordering::Acquire),
+        )
+    }
+}
+
+/// RAII guard keeping `inflight_persist_ops > 0` across async `Effect::persist`.
+pub(crate) struct FastViewPersistGuard {
+    view: Arc<ShardReadFastView>,
+    released: bool,
+}
+
+impl FastViewPersistGuard {
+    pub(crate) fn release(mut self) {
+        if !self.released {
+            self.released = true;
+            self.view
+                .inflight_persist_ops
+                .fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for FastViewPersistGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.view
+                .inflight_persist_ops
+                .fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+/// Allocate the heap-backed per-shard [`ShardReadFastView`] table.
+pub fn allocate_shard_read_views() -> Arc<[Arc<ShardReadFastView>]> {
+    let mut views = Vec::with_capacity(crate::storage::LOGICAL_SHARD_COUNT as usize);
+    for _ in 0..crate::storage::LOGICAL_SHARD_COUNT {
+        views.push(Arc::new(ShardReadFastView::new()));
+    }
+    views.into()
+}
 
 /// Descriptor of a sibling replica node hosting the same shard, ordered by
 /// [`LocalityTier`](super::sharding::LocalityTier) (`SameZone` < `SameRegion` < `RemoteRegion`).
@@ -547,6 +812,7 @@ struct HeldLocalRead {
 }
 
 struct PendingBackupReadRpc {
+    epoch: u64,
     req_sent_at: Instant,
     deadline: Instant,
     reply_to: ReplyTo<ClusterWireReply>,
@@ -573,6 +839,10 @@ pub struct ShardDurableState {
     /// Optional dynamic joint-quorum membership reconfiguration state.
     reconfig_state: Option<ShardReconfigState>,
     persisted_event_count: u64,
+    /// Monotonic in-memory mutation counter for `data.entries` (not persisted
+    /// or hashed into `state_digest`). Used by [`ShardReadFastView`] to apply
+    /// O(log N) single-key deltas safely and fall back to full clone otherwise.
+    data_rev: u64,
 }
 
 impl Default for ShardDurableState {
@@ -595,6 +865,7 @@ impl ShardDurableState {
             lin_keys: BTreeMap::new(),
             reconfig_state: None,
             persisted_event_count: 0,
+            data_rev: 0,
         }
     }
 
@@ -748,6 +1019,7 @@ impl ShardDurableState {
         }
         self.data
             .sync_entry_record(stamp.hlc_ts_ms, key.clone(), record);
+        self.data_rev = self.data_rev.saturating_add(1);
         self.key_stamps.insert(key, stamp);
         self.max_stamp = self.max_stamp.max(stamp);
         true
@@ -798,6 +1070,7 @@ impl ShardDurableState {
         }
         self.data
             .sync_entry_record(committed.stamp.hlc_ts_ms, key.clone(), committed.record);
+        self.data_rev = self.data_rev.saturating_add(1);
         if committed.stamp > ReplicaStamp::default() {
             if self
                 .key_stamps
@@ -1036,6 +1309,7 @@ struct ShardEphemeralRuntime {
     pending_writes: BTreeMap<u64, PendingWriteQuorum>,
     pending_reads: BTreeMap<u64, PendingReadQuorum>,
     backup_lease_fence: Ballot,
+    backup_lease_epoch: u64,
     backup_wants_lease: bool,
     contiguous_committed_seq: u64,
     out_of_order_committed: BTreeSet<u64>,
@@ -1070,6 +1344,7 @@ impl ShardEphemeralRuntime {
             pending_writes: BTreeMap::new(),
             pending_reads: BTreeMap::new(),
             backup_lease_fence: Ballot::ZERO,
+            backup_lease_epoch: 0,
             backup_wants_lease: false,
             contiguous_committed_seq: 0,
             out_of_order_committed: BTreeSet::new(),
@@ -1080,6 +1355,61 @@ impl ShardEphemeralRuntime {
             held_reads: BTreeMap::new(),
             passivate_requested: false,
         }
+    }
+
+    fn fast_view_projection(&self, state: &ShardDurableState) -> (bool, u64, Option<Instant>, u64) {
+        let dirty_count = (self.primary_dirty_keys.len()
+            + self.inflight_slots.len()
+            + self.backup_dirty_slots.len()
+            + self.out_of_order_committed.len()) as u64;
+        if self.primary_fence.is_some()
+            && self.fence_phase.is_none()
+            && self.lease_renew.is_none()
+            && self.primary_lease_until.is_some()
+            && self.primary_placement_epoch > 0
+        {
+            (
+                true,
+                self.primary_placement_epoch,
+                self.primary_lease_until,
+                dirty_count,
+            )
+        } else if self.backup_wants_lease
+            && self.backup_lease_fence == state.promised_fence
+            && !state.promised_fence.is_zero()
+            && self.out_of_order_committed.is_empty()
+            && self.backup_lease_epoch > 0
+            && self.roster_lease_until.is_some()
+        {
+            (
+                true,
+                self.backup_lease_epoch,
+                self.roster_lease_until,
+                dirty_count,
+            )
+        } else {
+            (false, 0, None, dirty_count)
+        }
+    }
+
+    fn sync_fast_view(
+        &self,
+        view: &ShardReadFastView,
+        state: &ShardDurableState,
+        force_full: bool,
+        updated_key: Option<&[u8]>,
+    ) {
+        let (eligible, epoch, valid_until, dirty_count) = self.fast_view_projection(state);
+        view.publish_from_actor(
+            epoch,
+            valid_until,
+            dirty_count,
+            self.hlc.last_stamped_ms().max(state.data.logical_clock_ms),
+            eligible,
+            state,
+            force_full,
+            updated_key,
+        );
     }
 
     fn next_rpc_seq(&mut self) -> Result<u64, ShardActorFault> {
@@ -1119,6 +1449,7 @@ impl ShardEphemeralRuntime {
 
     fn reset_backup_lease_state(&mut self, new_fence: Ballot) {
         self.backup_lease_fence = new_fence;
+        self.backup_lease_epoch = 0;
         self.contiguous_committed_seq = 0;
         self.out_of_order_committed.clear();
         self.roster_lease_until = None;
@@ -1246,6 +1577,7 @@ pub struct ShardReplicaActor {
     passivation_enabled: bool,
     snapshot_every_n_events: Option<NonZeroU64>,
     metrics: Arc<ActorClusterMetrics>,
+    fast_view: Arc<ShardReadFastView>,
     runtime: Arc<Mutex<ShardEphemeralRuntime>>,
 }
 
@@ -1258,6 +1590,26 @@ impl ShardReplicaActor {
         snapshot_every_n_events: Option<NonZeroU64>,
         metrics: Arc<ActorClusterMetrics>,
     ) -> Self {
+        Self::new_with_fast_view(
+            node_id,
+            shard_id,
+            clock,
+            passivation_enabled,
+            snapshot_every_n_events,
+            metrics,
+            Arc::new(ShardReadFastView::new()),
+        )
+    }
+
+    pub fn new_with_fast_view(
+        node_id: ClusterNodeId,
+        shard_id: u16,
+        clock: Arc<dyn Clock>,
+        passivation_enabled: bool,
+        snapshot_every_n_events: Option<NonZeroU64>,
+        metrics: Arc<ActorClusterMetrics>,
+        fast_view: Arc<ShardReadFastView>,
+    ) -> Self {
         Self {
             node_id,
             shard_id,
@@ -1265,6 +1617,7 @@ impl ShardReplicaActor {
             passivation_enabled,
             snapshot_every_n_events,
             metrics,
+            fast_view,
             runtime: Arc::new(Mutex::new(ShardEphemeralRuntime::new(0, None))),
         }
     }
@@ -1295,6 +1648,7 @@ impl ShardReplicaActor {
         let now = Instant::now();
         rt.prune_expired(now);
         if self.passivation_enabled && rt.passivate_requested && rt.is_idle_for_passivation(now) {
+            self.fast_view.reset_and_clear();
             self.metrics
                 .shard_passivations_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -1411,6 +1765,7 @@ impl ShardReplicaActor {
         rt.pending_backup_read_rpcs.insert(
             rpc_seq,
             PendingBackupReadRpc {
+                epoch,
                 req_sent_at,
                 deadline,
                 reply_to,
@@ -1466,6 +1821,8 @@ impl ShardReplicaActor {
         }
 
         // Durable-before-promise: persist FencePromised before sending ShardFenceReq.
+        self.fast_view.invalidate();
+        let persist_guard = self.fast_view.begin_persist();
         let runtime = self.runtime.clone();
         let metrics = self.metrics.clone();
         let self_node_id = self.node_id;
@@ -1504,6 +1861,7 @@ impl ShardReplicaActor {
                         deadline,
                     });
                 }
+                persist_guard.release();
                 metrics.shard_fences_total.fetch_add(1, Ordering::Relaxed);
                 for (sib_ref, reply) in reply_handlers {
                     sib_ref.tell(ClusterWireMessage::ShardFenceReq {
@@ -1544,6 +1902,8 @@ impl ShardReplicaActor {
             reply_handlers.push((sib.node_ref.clone(), reply));
         }
 
+        self.fast_view.invalidate();
+        let persist_guard = self.fast_view.begin_persist();
         let runtime = self.runtime.clone();
         let self_node_id = self.node_id;
         let shard_id = self.shard_id;
@@ -1576,6 +1936,7 @@ impl ShardReplicaActor {
                         deadline,
                     });
                 }
+                persist_guard.release();
                 for (sib_ref, reply) in reply_handlers {
                     sib_ref.tell(ClusterWireMessage::PrimaryLeaseRenew {
                         shard_id,
@@ -1614,9 +1975,11 @@ impl ShardReplicaActor {
         let lease_until = t_send + DEFAULT_LEASE_DURATION;
         if lease_until > Instant::now() + DEFAULT_CLOCK_DRIFT_GUARD {
             rt.primary_lease_until = Some(lease_until);
+            rt.sync_fast_view(&self.fast_view, state, true, None);
             self.drain_one_pending_primary_action(context, state, rt)
         } else {
             rt.primary_lease_until = None;
+            self.fast_view.invalidate();
             let rf = rt
                 .pending_primary_actions
                 .front()
@@ -1808,6 +2171,7 @@ impl ShardReplicaActor {
         let needed_majority = majority_quorum(rf);
         if !has_quorum_capacity(state.reconfig_state.as_ref(), rf, self.node_id, &siblings) {
             rt.primary_lease_until = None;
+            self.fast_view.invalidate();
             self.metrics
                 .quorum_timeouts_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -1880,6 +2244,7 @@ impl ShardReplicaActor {
                     as_of_ts_ms: ts_ms,
                 });
             }
+            let sync_key = key.clone();
             events.push(ShardWalEvent::LinearizableSlotCommitted {
                 epoch,
                 fence,
@@ -1890,15 +2255,19 @@ impl ShardReplicaActor {
                 as_of_ts_ms: ts_ms,
                 state_bincode,
             });
+            let persist_guard = self.fast_view.begin_persist();
+            let fast_view = self.fast_view.clone();
             let runtime = self.runtime.clone();
             let metrics = self.metrics.clone();
             let self_ref = context.self_ref().clone();
             return Ok(
-                Effect::persist_all(events).then(move |_new_state: &ShardDurableState| {
+                Effect::persist_all(events).then(move |new_state: &ShardDurableState| {
                     {
                         let mut rt = runtime.lock().expect("shard runtime lock poisoned");
                         rt.primary_lease_until = Some(now + DEFAULT_LEASE_DURATION);
+                        rt.sync_fast_view(&fast_view, new_state, false, Some(&sync_key));
                     }
+                    persist_guard.release();
                     metrics
                         .fast_path_writes_total
                         .fetch_add(1, Ordering::Relaxed);
@@ -1924,6 +2293,8 @@ impl ShardReplicaActor {
             reply_handlers.push((sib.node_ref.clone(), reply));
         }
 
+        let persist_guard = self.fast_view.begin_persist();
+        let fast_view = self.fast_view.clone();
         let runtime = self.runtime.clone();
         let self_node_id = self.node_id;
         let shard_id = self.shard_id;
@@ -1939,7 +2310,7 @@ impl ShardReplicaActor {
             state_bincode: state_bincode.clone(),
         };
         Ok(
-            Effect::persist(event).then(move |_new_state: &ShardDurableState| {
+            Effect::persist(event).then(move |new_state: &ShardDurableState| {
                 // Capture immediately before outbound wire sends (preserving t_p_send <= t_a_recv)
                 // so local fsync latency does not burn the lease before accept RPCs leave the node.
                 let send_now = Instant::now();
@@ -1976,7 +2347,9 @@ impl ShardReplicaActor {
                             reply_to,
                         },
                     );
+                    rt.sync_fast_view(&fast_view, new_state, false, None);
                 }
+                persist_guard.release();
                 for (sib_ref, reply) in reply_handlers {
                     sib_ref.tell(ClusterWireMessage::LinearizableSlotAccept {
                         shard_id,
@@ -2026,6 +2399,9 @@ impl ShardReplicaActor {
             });
             self.arm_next_deadline_timer(context, rt);
             return;
+        }
+        if !self.fast_view.is_fast_ready() {
+            rt.sync_fast_view(&self.fast_view, state, false, None);
         }
         let outcome = state.data.read_at(ts_ms, &op);
         self.metrics
@@ -2173,6 +2549,8 @@ impl ShardReplicaActor {
             as_of_ts_ms: ts_ms,
             state_bincode: state_bincode.clone(),
         };
+        let persist_guard = self.fast_view.begin_persist();
+        let fast_view = self.fast_view.clone();
         let runtime = self.runtime.clone();
         let metrics = self.metrics.clone();
         let shard_id = self.shard_id;
@@ -2225,7 +2603,9 @@ impl ShardReplicaActor {
                         shard_id, &metrics, new_state, &mut rt, &slot.key,
                     );
                 }
+                rt.sync_fast_view(&fast_view, new_state, false, Some(&slot.key));
             }
+            persist_guard.release();
             for (sib_ref, sib_grant) in sib_msgs {
                 sib_ref.tell(ClusterWireMessage::LinearizableSlotCommit {
                     shard_id,
@@ -2327,6 +2707,7 @@ impl ShardReplicaActor {
         if rt.lease_renew.as_ref().is_some_and(|r| r.deadline <= now) {
             rt.lease_renew = None;
             rt.primary_lease_until = None;
+            self.fast_view.invalidate();
             self.metrics
                 .quorum_timeouts_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -2463,6 +2844,10 @@ impl ShardReplicaActor {
             }
         }
 
+        if effect.events_is_empty() {
+            rt.sync_fast_view(&self.fast_view, state, false, None);
+        }
+
         Ok(effect)
     }
 
@@ -2515,7 +2900,16 @@ impl ShardReplicaActor {
                     record_bincode: Some(record_bincode.clone()),
                     token_record_bincode: None,
                 };
+                let persist_guard = self.fast_view.begin_persist();
+                let fast_view = self.fast_view.clone();
+                let runtime = self.runtime.clone();
+                let key_for_sync = pending.key.clone();
                 return Effect::persist(event).then(move |new_state: &ShardDurableState| {
+                    {
+                        let rt = runtime.lock().expect("shard runtime lock poisoned");
+                        rt.sync_fast_view(&fast_view, new_state, false, Some(&key_for_sync));
+                    }
+                    persist_guard.release();
                     for peer_ref in repairs {
                         peer_ref.tell(ClusterWireMessage::ReplicateEntry {
                             shard_id,
@@ -2621,6 +3015,7 @@ impl EventSourced for ShardReplicaActor {
                 DEFAULT_CLOCK_DRIFT_GUARD,
             )
         });
+        self.fast_view.reset_and_clear();
         let mut rt = self.runtime.lock().expect("shard runtime lock poisoned");
         *rt = ShardEphemeralRuntime::new(state.data.logical_clock_ms, post_recovery_guard);
         Ok(state)
@@ -2660,6 +3055,7 @@ impl EventSourced for ShardReplicaActor {
                 if self.passivation_enabled {
                     rt.passivate_requested = true;
                     if rt.is_idle_for_passivation(now) {
+                        self.fast_view.reset_and_clear();
                         self.metrics
                             .shard_passivations_total
                             .fetch_add(1, Ordering::Relaxed);
@@ -2734,6 +3130,7 @@ impl EventSourced for ShardReplicaActor {
                             &siblings,
                         ) {
                             rt.primary_lease_until = None;
+                            self.fast_view.invalidate();
                             self.metrics
                                 .quorum_timeouts_total
                                 .fetch_add(1, Ordering::Relaxed);
@@ -2847,6 +3244,7 @@ impl EventSourced for ShardReplicaActor {
                             &siblings,
                         ) {
                             rt.primary_lease_until = None;
+                            self.fast_view.invalidate();
                             self.metrics
                                 .quorum_timeouts_total
                                 .fetch_add(1, Ordering::Relaxed);
@@ -2941,6 +3339,9 @@ impl EventSourced for ShardReplicaActor {
                         }
                     };
                     rt.backup_wants_lease = want_lease;
+                    if !want_lease {
+                        self.fast_view.invalidate();
+                    }
                     let check_now = Instant::now();
                     // Audit bug #6: require contiguous commit stream (no gapped out_of_order_committed).
                     let has_valid_lease = want_lease
@@ -2951,6 +3352,9 @@ impl EventSourced for ShardReplicaActor {
 
                     if has_valid_lease {
                         if !rt.backup_dirty_slots.contains_key(&key) {
+                            if !self.fast_view.is_fast_ready() {
+                                rt.sync_fast_view(&self.fast_view, state, false, None);
+                            }
                             let outcome = state.data.read_at(ts_ms, &op);
                             self.metrics
                                 .local_lease_reads_total
@@ -3203,14 +3607,22 @@ impl EventSourced for ShardReplicaActor {
                 };
 
                 if !mutated || needed_sibling_acks == 0 {
+                    let persist_guard = self.fast_view.begin_persist();
+                    let fast_view = self.fast_view.clone();
                     let metrics = self.metrics.clone();
+                    let runtime = self.runtime.clone();
                     let shard_id = self.shard_id;
                     let sib_refs: Vec<ActorRef<ClusterWireMessage>> = if mutated {
                         siblings.into_iter().map(|s| s.node_ref).collect()
                     } else {
                         Vec::new()
                     };
-                    Effect::persist(event).then(move |_new_state: &ShardDurableState| {
+                    Effect::persist(event).then(move |new_state: &ShardDurableState| {
+                        {
+                            let rt = runtime.lock().expect("shard runtime lock poisoned");
+                            rt.sync_fast_view(&fast_view, new_state, false, Some(&key));
+                        }
+                        persist_guard.release();
                         if let Some(rec_bytes) = record_bincode {
                             for sib_ref in sib_refs {
                                 sib_ref.tell(ClusterWireMessage::ReplicateEntry {
@@ -3250,10 +3662,12 @@ impl EventSourced for ShardReplicaActor {
                         });
                         send_list.push((sib.node_ref, ack_to));
                     }
+                    let persist_guard = self.fast_view.begin_persist();
+                    let fast_view = self.fast_view.clone();
                     let runtime = self.runtime.clone();
                     let shard_id = self.shard_id;
                     let self_ref = context.self_ref().clone();
-                    Effect::persist(event).then(move |_new_state: &ShardDurableState| {
+                    Effect::persist(event).then(move |new_state: &ShardDurableState| {
                         {
                             let mut rt = runtime.lock().expect("shard runtime lock poisoned");
                             rt.pending_writes.insert(
@@ -3266,7 +3680,9 @@ impl EventSourced for ShardReplicaActor {
                                     deadline,
                                 },
                             );
+                            rt.sync_fast_view(&fast_view, new_state, false, Some(&key));
                         }
+                        persist_guard.release();
                         for (sib_ref, ack_to) in send_list {
                             sib_ref.tell(ClusterWireMessage::ReplicateEntry {
                                 shard_id,
@@ -3319,15 +3735,23 @@ impl EventSourced for ShardReplicaActor {
                         epoch: state.epoch.max(epoch),
                         origin_seq: state.origin_seq,
                         stamp,
-                        key,
+                        key: key.clone(),
                         as_of_ts_ms: stamp.hlc_ts_ms,
                         record_bincode: Some(record_bincode),
                         token_record_bincode: None,
                     };
+                    let persist_guard = self.fast_view.begin_persist();
+                    let fast_view = self.fast_view.clone();
+                    let runtime = self.runtime.clone();
                     let metrics = self.metrics.clone();
                     let shard_id = self.shard_id;
                     let from_node_id = self.node_id;
                     Effect::persist(event).then(move |new_state: &ShardDurableState| {
+                        {
+                            let rt = runtime.lock().expect("shard runtime lock poisoned");
+                            rt.sync_fast_view(&fast_view, new_state, false, Some(&key));
+                        }
+                        persist_guard.release();
                         metrics
                             .replica_syncs_applied_total
                             .fetch_add(1, Ordering::Relaxed);
@@ -3394,6 +3818,11 @@ impl EventSourced for ShardReplicaActor {
                     ));
                 }
                 let pre_promised = state.promised_fence;
+                if fence > pre_promised {
+                    self.fast_view.invalidate();
+                }
+                let persist_guard = self.fast_view.begin_persist();
+                let fast_view = self.fast_view.clone();
                 // Audit bug #1 & #4: wait full ceil_duration_ms whenever advancing
                 // past ANY non-zero promised fence, including same-node_id restarts,
                 // or any active reconfiguration lease guard.
@@ -3432,7 +3861,9 @@ impl EventSourced for ShardReplicaActor {
                             DEFAULT_LEASE_DURATION,
                             DEFAULT_CLOCK_DRIFT_GUARD,
                         ));
+                        rt.sync_fast_view(&fast_view, new_state, false, None);
                     }
+                    persist_guard.release();
                     let snapshot_bincode = bincode::serialize(&new_state.build_snapshot())
                         .expect("ShardReplicaSnapshot serializes");
                     reply_to.reply(ShardFenceReplyWire {
@@ -3473,6 +3904,8 @@ impl EventSourced for ShardReplicaActor {
                         Effect::none(),
                     ));
                 }
+                let persist_guard = self.fast_view.begin_persist();
+                let fast_view = self.fast_view.clone();
                 let runtime = self.runtime.clone();
                 let shard_id = self.shard_id;
                 let from_node_id = self.node_id;
@@ -3490,7 +3923,9 @@ impl EventSourced for ShardReplicaActor {
                             DEFAULT_LEASE_DURATION,
                             DEFAULT_CLOCK_DRIFT_GUARD,
                         ));
+                        rt.sync_fast_view(&fast_view, new_state, false, None);
                     }
+                    persist_guard.release();
                     reply_to.reply(LeaseRenewReplyWire {
                         shard_id,
                         from_node_id,
@@ -3534,6 +3969,11 @@ impl EventSourced for ShardReplicaActor {
                     ));
                 }
                 let pre_promised = state.promised_fence;
+                if fence > pre_promised {
+                    self.fast_view.invalidate();
+                }
+                let persist_guard = self.fast_view.begin_persist();
+                let fast_view = self.fast_view.clone();
                 let state_bincode = state_value.encode_bincode();
                 let event = ShardWalEvent::LinearizableSlotAccepted {
                     epoch: state.epoch.max(epoch),
@@ -3558,6 +3998,7 @@ impl EventSourced for ShardReplicaActor {
                         if rt.backup_lease_fence != fence {
                             rt.reset_backup_lease_state(fence);
                         }
+                        rt.backup_lease_epoch = rt.backup_lease_epoch.max(epoch);
                         rt.fence_guard_until = Some(compute_grantor_guard_until(
                             now,
                             DEFAULT_LEASE_DURATION,
@@ -3565,8 +4006,10 @@ impl EventSourced for ShardReplicaActor {
                         ));
                         rt.backup_dirty_slots.entry(key).or_default().insert(seq);
                         rt.ack_sent_instants.insert(seq, now);
+                        rt.sync_fast_view(&fast_view, new_state, false, None);
                         rt.backup_wants_lease
                     };
+                    persist_guard.release();
                     reply_to.reply(SlotAcceptReplyWire {
                         shard_id,
                         from_node_id,
@@ -3608,6 +4051,8 @@ impl EventSourced for ShardReplicaActor {
                     as_of_ts_ms: ts_ms,
                     state_bincode,
                 };
+                let persist_guard = self.fast_view.begin_persist();
+                let fast_view = self.fast_view.clone();
                 let runtime = self.runtime.clone();
                 let metrics = self.metrics.clone();
                 let shard_id = self.shard_id;
@@ -3621,6 +4066,9 @@ impl EventSourced for ShardReplicaActor {
                         // Audit bug #6: reset backup lease fence for ANY seq when fence advances.
                         if rt.backup_lease_fence < fence {
                             rt.reset_backup_lease_state(fence);
+                        }
+                        if rt.backup_lease_fence == fence {
+                            rt.backup_lease_epoch = rt.backup_lease_epoch.max(epoch);
                         }
                         let became_clean = if let Some(seqs) = rt.backup_dirty_slots.get_mut(&key) {
                             seqs.remove(&seq);
@@ -3663,7 +4111,9 @@ impl EventSourced for ShardReplicaActor {
                                 );
                             }
                         }
+                        rt.sync_fast_view(&fast_view, new_state, false, Some(&key));
                     }
+                    persist_guard.release();
                     self_ref.tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
                 })
             }
@@ -3688,6 +4138,7 @@ impl EventSourced for ShardReplicaActor {
                 if !has_quorum_capacity(state.reconfig_state.as_ref(), rf, self.node_id, &siblings)
                 {
                     rt.primary_lease_until = None;
+                    self.fast_view.invalidate();
                     reply_to.reply(PrimaryReadLeaseReplyWire {
                         shard_id: self.shard_id,
                         ok: false,
@@ -3974,6 +4425,8 @@ impl EventSourced for ShardReplicaActor {
                     }
                 }
 
+                let persist_guard = self.fast_view.begin_persist();
+                let fast_view = self.fast_view.clone();
                 let runtime = self.runtime.clone();
                 let self_node_id = self.node_id;
                 let shard_id = self.shard_id;
@@ -3984,7 +4437,7 @@ impl EventSourced for ShardReplicaActor {
                     max_clock_ms: merged.data.logical_clock_ms,
                     snapshot_bincode: snapshot_bincode.clone(),
                 };
-                Effect::persist(event).then(move |_new_state: &ShardDurableState| {
+                Effect::persist(event).then(move |new_state: &ShardDurableState| {
                     {
                         let mut rt = runtime.lock().expect("shard runtime lock poisoned");
                         rt.roster_guards.clear();
@@ -4029,7 +4482,9 @@ impl EventSourced for ShardReplicaActor {
                                 deadline,
                             });
                         }
+                        rt.sync_fast_view(&fast_view, new_state, true, None);
                     }
+                    persist_guard.release();
                     for (sib_ref, ack_to) in seal_sends {
                         sib_ref.tell(ClusterWireMessage::InstallShardSnapshot {
                             shard_id,
@@ -4127,6 +4582,7 @@ impl EventSourced for ShardReplicaActor {
                     if reply.promised_fence > renew.fence {
                         rt.step_down_primary();
                     }
+                    self.fast_view.invalidate();
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
@@ -4140,6 +4596,7 @@ impl EventSourced for ShardReplicaActor {
                     Effect::none()
                 } else {
                     rt.primary_lease_until = Some(renew.t_send + DEFAULT_LEASE_DURATION);
+                    rt.sync_fast_view(&self.fast_view, state, false, None);
                     self.drain_one_pending_primary_action(context, state, &mut rt)?
                 }
             }
@@ -4162,12 +4619,15 @@ impl EventSourced for ShardReplicaActor {
                 }
                 if !reply.ok {
                     let higher = reply.promised_fence;
+                    self.fast_view.invalidate();
                     if higher > state.promised_fence {
                         let event = ShardWalEvent::FencePromised {
                             epoch: state.epoch,
                             fence: higher,
                             as_of_ts_ms: reply.logical_clock_ms,
                         };
+                        let persist_guard = self.fast_view.begin_persist();
+                        let fast_view = self.fast_view.clone();
                         let runtime = self.runtime.clone();
                         let self_ref = context.self_ref().clone();
                         return Ok(Effect::persist(event).then(
@@ -4176,6 +4636,8 @@ impl EventSourced for ShardReplicaActor {
                                     .lock()
                                     .expect("shard runtime lock poisoned")
                                     .step_down_primary();
+                                fast_view.invalidate();
+                                persist_guard.release();
                                 self_ref.tell(Hosted::Message(
                                     ShardReplicaCommand::DrainReadyPrimaryWork,
                                 ));
@@ -4224,9 +4686,11 @@ impl EventSourced for ShardReplicaActor {
                 {
                     let pre_promised = state.promised_fence;
                     let event = ShardWalEvent::SnapshotMerged {
-                        epoch: state.epoch,
+                        epoch: state.epoch.max(rpc.epoch),
                         snapshot_bincode: reply.sync_snapshot_bincode,
                     };
+                    let persist_guard = self.fast_view.begin_persist();
+                    let fast_view = self.fast_view.clone();
                     let runtime = self.runtime.clone();
                     let metrics = self.metrics.clone();
                     let shard_id = self.shard_id;
@@ -4279,12 +4743,15 @@ impl EventSourced for ShardReplicaActor {
                                         rpc.req_sent_at,
                                         reply.granted_lease_ms,
                                     );
+                                    rt.backup_lease_epoch = rt.backup_lease_epoch.max(rpc.epoch);
                                     rt.roster_lease_until = Some(
                                         rt.roster_lease_until
                                             .map_or(valid_until, |cur| cur.max(valid_until)),
                                     );
                                 }
+                                rt.sync_fast_view(&fast_view, new_state, true, None);
                             }
+                            persist_guard.release();
                             metrics
                                 .quorum_reads_completed
                                 .fetch_add(1, Ordering::Relaxed);
@@ -4301,10 +4768,12 @@ impl EventSourced for ShardReplicaActor {
                 {
                     let valid_until =
                         compute_grantee_valid_until(rpc.req_sent_at, reply.granted_lease_ms);
+                    rt.backup_lease_epoch = rt.backup_lease_epoch.max(rpc.epoch);
                     rt.roster_lease_until = Some(
                         rt.roster_lease_until
                             .map_or(valid_until, |cur| cur.max(valid_until)),
                     );
+                    rt.sync_fast_view(&self.fast_view, state, false, None);
                 }
                 self.metrics
                     .quorum_reads_completed
@@ -4363,19 +4832,28 @@ impl EventSourced for ShardReplicaActor {
                     epoch: state.epoch.max(epoch),
                     snapshot_bincode,
                 };
+                let pre_promised = state.promised_fence;
+                if snap_fence > pre_promised {
+                    self.fast_view.invalidate();
+                }
+                let persist_guard = self.fast_view.begin_persist();
+                let fast_view = self.fast_view.clone();
                 let metrics = self.metrics.clone();
                 let runtime = self.runtime.clone();
                 let shard_id = self.shard_id;
                 let from_node_id = self.node_id;
-                let pre_promised = state.promised_fence;
                 Effect::persist(event).then(move |new_state: &ShardDurableState| {
-                    if snap_fence > pre_promised {
+                    {
                         let mut rt = runtime.lock().expect("shard runtime lock poisoned");
-                        rt.step_down_primary();
-                        if rt.backup_lease_fence < snap_fence {
-                            rt.reset_backup_lease_state(snap_fence);
+                        if snap_fence > pre_promised {
+                            rt.step_down_primary();
+                            if rt.backup_lease_fence < snap_fence {
+                                rt.reset_backup_lease_state(snap_fence);
+                            }
                         }
+                        rt.sync_fast_view(&fast_view, new_state, true, None);
                     }
+                    persist_guard.release();
                     metrics
                         .snapshots_installed_total
                         .fetch_add(1, Ordering::Relaxed);
@@ -4448,6 +4926,9 @@ impl EventSourced for ShardReplicaActor {
                     epoch: state.epoch.max(config_epoch),
                     snapshot_bincode: encode_reconfig_only_envelope(&joint),
                 };
+                self.fast_view.invalidate();
+                let persist_guard = self.fast_view.begin_persist();
+                let fast_view = self.fast_view.clone();
                 let runtime = self.runtime.clone();
                 let shard_id = self.shard_id;
                 let from_node_id = self.node_id;
@@ -4460,7 +4941,9 @@ impl EventSourced for ShardReplicaActor {
                             rt.reconfig_guard_until =
                                 Some(rt.reconfig_guard_until.map_or(guard, |cur| cur.max(guard)));
                         }
+                        rt.sync_fast_view(&fast_view, new_state, false, None);
                     }
+                    persist_guard.release();
                     for (learner_ref, ack_to) in learner_sends {
                         learner_ref.tell(ClusterWireMessage::InstallShardSnapshot {
                             shard_id,
@@ -4554,6 +5037,9 @@ impl EventSourced for ShardReplicaActor {
                     epoch: state.epoch.max(finalized.config_epoch()),
                     snapshot_bincode: encode_reconfig_only_envelope(&finalized),
                 };
+                self.fast_view.invalidate();
+                let persist_guard = self.fast_view.begin_persist();
+                let fast_view = self.fast_view.clone();
                 let runtime = self.runtime.clone();
                 let shard_id = self.shard_id;
                 let from_node_id = self.node_id;
@@ -4564,8 +5050,12 @@ impl EventSourced for ShardReplicaActor {
                         if !still_member {
                             rt.step_down_primary();
                             rt.roster_lease_until = None;
+                            fast_view.invalidate();
+                        } else {
+                            rt.sync_fast_view(&fast_view, new_state, false, None);
                         }
                     }
+                    persist_guard.release();
                     if let Some(rt_reply) = reply_to {
                         rt_reply.reply(ReplicaAckWire {
                             shard_id,
@@ -4579,6 +5069,7 @@ impl EventSourced for ShardReplicaActor {
 
             ShardReplicaCommand::StepDownPrimary { reply_to } => {
                 rt.step_down_primary();
+                self.fast_view.invalidate();
                 if let Some(rt_reply) = reply_to {
                     rt_reply.reply(ReplicaAckWire {
                         shard_id: self.shard_id,
