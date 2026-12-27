@@ -3,6 +3,7 @@ pub mod mvcc;
 pub mod ordered_index;
 pub mod shard_engine;
 pub mod shard_store;
+pub mod sst_kvs;
 
 pub use crate::data_model::{
     Clock, DataCommand, DataError, DataModelLimits, DataModelMetricsSnapshot, DataResponse,
@@ -20,6 +21,15 @@ pub use shard_engine::{
     ShardMetrics, LOGICAL_SHARD_COUNT,
 };
 pub use shard_store::{ShardStore, ShardStoreMetrics, DEFAULT_SHARD_QUEUE_CAPACITY};
+pub use sst_kvs::{
+    blob_segment_file_name, inspect_sst_kvs_dir_read_only, parse_blob_segment_file_name,
+    parse_sst_table_file_name, read_manifest_file, sst_table_file_name, BlobPtr, BlobSegmentMeta,
+    KvWriteOp, SstEntry, SstEntryValue, SstKvsError, SstKvsInspectReport, SstKvsVerifyStatus,
+    SstManifest, SstMeta, TieredEntry, TieredEntryPayload, TieredKvEngine, TieredSstKvs,
+    TieredSstKvsConfig, TieredSstStatsSnapshot, BLOB_DIR_NAME, BLOB_MAGIC,
+    DEFAULT_KV_SEP_THRESHOLD_BYTES, DEFAULT_L0_COMPACTION_TRIGGER, MANIFEST_FILE_NAME,
+    MANIFEST_MAGIC, MAX_BLOB_BODY_BYTES, SST_DIR_NAME, SST_FOOTER_LEN, SST_MAGIC,
+};
 
 use crate::common::Result;
 

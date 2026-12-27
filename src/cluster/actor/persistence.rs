@@ -40,10 +40,16 @@ use tellus::{
 use tokio::task;
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::cluster::actor::consensus::Ballot;
+use crate::cluster::actor::consensus::{Ballot, LinearizableKeySnapshot};
 use crate::cluster::actor::messages::ActorClusterMetrics;
-use crate::cluster::actor::replication::ReplicaStamp;
+use crate::cluster::actor::replication::{ReplicaStamp, ShardReplicaSnapshot};
 use crate::cluster::types::ClusterNodeId;
+use crate::data_model::{DataValue, DedupTable, EntryRecord};
+use crate::storage::sst_kvs::{
+    read_manifest_file, BlobPtr, KvWriteOp, SstEntryValue, SstKvsError, TieredSstKvs,
+    TieredSstKvsConfig, TieredSstStatsSnapshot, DEFAULT_KV_SEP_THRESHOLD_BYTES,
+    DEFAULT_L0_COMPACTION_TRIGGER,
+};
 
 /// Entity type prefix for per-shard `tellus::PersistenceId` streams.
 pub const SHARD_PERSISTENCE_ENTITY_TYPE: &str = "homekv.actor.shard";
@@ -57,6 +63,7 @@ pub(crate) const MAX_FRAME_BODY_BYTES: usize = 256 * 1024 * 1024;
 pub(crate) const ID_FILE_NAME: &str = "id.bin";
 pub(crate) const META_FILE_NAME: &str = "meta.bin";
 pub(crate) const SNAP_FILE_NAME: &str = "snapshot.dat";
+pub(crate) const SST_KVS_DIR_NAME: &str = "sst_kvs";
 pub(crate) const STREAMS_DIR_NAME: &str = "streams";
 pub(crate) const SHARED_WAL_DIR_NAME: &str = "shared_wal";
 pub(crate) const SHARED_WAL_MAGIC: &[u8; 8] = b"HKVASW01";
@@ -67,6 +74,14 @@ pub(crate) const SHARED_RECORD_REGISTER_STREAM: u8 = 1;
 pub(crate) const SHARED_RECORD_APPEND_EVENTS: u8 = 2;
 const DEFAULT_SNAPSHOT_INTERVAL: u64 = 128;
 const DEFAULT_SEGMENT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+const RECONFIG_ENVELOPE_MAGIC: &[u8; 16] = b"\xff\xff\xff\xff\xff\xff\xff\xffHKVRCS01";
+const RECONFIG_TAG_ONLY: u8 = 1;
+const RECONFIG_TAG_WITH_SNAPSHOT: u8 = 2;
+const CKPT_MODE_RAW: u8 = 0;
+const CKPT_MODE_SHARD_RAW_REPLICA: u8 = 1;
+const CKPT_MODE_SHARD_RECONFIG_ONLY: u8 = 2;
+const CKPT_MODE_SHARD_RECONFIG_WITH_SNAP: u8 = 3;
 
 pub(crate) fn wal_segment_file_name(seg_seq: u64) -> String {
     format!("wal_{seg_seq:016x}.log")
@@ -121,6 +136,77 @@ pub enum ActorWalLayout {
     SharedLog,
 }
 
+/// Pluggable checkpoint storage backend for [`ActorWalStore`].
+///
+/// [`ActorWalConfig::new`] defaults to [`Self::AtomicSnapshot`] (`snapshot.dat`)
+/// so all Spec 0001–0019 stores and probes remain untouched; callers opt into
+/// [`Self::TieredSstKvs`] via [`ActorWalConfig::with_checkpoint_engine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ActorCheckpointEngine {
+    #[default]
+    AtomicSnapshot,
+    TieredSstKvs {
+        kv_sep_threshold_bytes: usize,
+        l0_compaction_trigger: usize,
+        hot_memory_budget_bytes: Option<usize>,
+    },
+}
+
+impl ActorCheckpointEngine {
+    pub fn tiered_default() -> Self {
+        Self::TieredSstKvs {
+            kv_sep_threshold_bytes: DEFAULT_KV_SEP_THRESHOLD_BYTES,
+            l0_compaction_trigger: DEFAULT_L0_COMPACTION_TRIGGER,
+            hot_memory_budget_bytes: None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ActorPersistenceError> {
+        if let Self::TieredSstKvs {
+            kv_sep_threshold_bytes,
+            l0_compaction_trigger,
+            hot_memory_budget_bytes,
+        } = self
+        {
+            if *kv_sep_threshold_bytes == 0 {
+                return Err(ActorPersistenceError::CorruptSnapshot(
+                    "TieredSstKvs kv_sep_threshold_bytes must be >= 1".into(),
+                ));
+            }
+            if *l0_compaction_trigger < 2 {
+                return Err(ActorPersistenceError::CorruptSnapshot(
+                    "TieredSstKvs l0_compaction_trigger must be >= 2".into(),
+                ));
+            }
+            if *hot_memory_budget_bytes == Some(0) {
+                return Err(ActorPersistenceError::CorruptSnapshot(
+                    "TieredSstKvs hot_memory_budget_bytes must be positive when set".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_tiered_sst_kvs(&self) -> bool {
+        matches!(self, Self::TieredSstKvs { .. })
+    }
+
+    fn sst_config_for(&self, dir: PathBuf, fsync: bool) -> TieredSstKvsConfig {
+        match self {
+            Self::AtomicSnapshot => TieredSstKvsConfig::new(dir).with_fsync(fsync),
+            Self::TieredSstKvs {
+                kv_sep_threshold_bytes,
+                l0_compaction_trigger,
+                hot_memory_budget_bytes,
+            } => TieredSstKvsConfig::new(dir)
+                .with_fsync(fsync)
+                .with_kv_sep_threshold_bytes(*kv_sep_threshold_bytes)
+                .with_l0_compaction_trigger(*l0_compaction_trigger)
+                .with_hot_memory_budget_bytes(*hot_memory_budget_bytes),
+        }
+    }
+}
+
 /// Disk WAL + snapshot configuration for [`ActorWalStore`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActorWalConfig {
@@ -130,6 +216,7 @@ pub struct ActorWalConfig {
     pub store_timeout: Duration,
     pub segment_max_bytes: u64,
     pub layout: ActorWalLayout,
+    pub checkpoint_engine: ActorCheckpointEngine,
 }
 
 impl ActorWalConfig {
@@ -141,11 +228,17 @@ impl ActorWalConfig {
             store_timeout: Duration::from_secs(10),
             segment_max_bytes: DEFAULT_SEGMENT_MAX_BYTES,
             layout: ActorWalLayout::PerStream,
+            checkpoint_engine: ActorCheckpointEngine::AtomicSnapshot,
         }
     }
 
     pub fn with_layout(mut self, layout: ActorWalLayout) -> Self {
         self.layout = layout;
+        self
+    }
+
+    pub fn with_checkpoint_engine(mut self, engine: ActorCheckpointEngine) -> Self {
+        self.checkpoint_engine = engine;
         self
     }
 
@@ -311,6 +404,9 @@ struct StreamEntry {
     has_meta: bool,
     has_events: bool,
     has_snapshot: bool,
+    uses_sst_kvs: bool,
+    sst_kvs: Option<Arc<TieredSstKvs>>,
+    sst_last_committed: Option<HashMap<Vec<u8>, (u64, Option<BlobPtr>)>>,
     batches: Vec<WalBatchIndex>,
 }
 
@@ -567,6 +663,7 @@ fn flush_group_commit_batch(batch: Vec<PendingGroupCommit>) {
 struct WalInner {
     root: PathBuf,
     layout: ActorWalLayout,
+    checkpoint_engine: ActorCheckpointEngine,
     fsync: bool,
     segment_max_bytes: u64,
     streams: Mutex<HashMap<PersistenceId, Arc<Mutex<StreamEntry>>>>,
@@ -586,6 +683,7 @@ pub struct ActorWalStore {
 impl ActorWalStore {
     /// Open or recover an [`ActorWalStore`] rooted at `config.dir`.
     pub fn open(config: ActorWalConfig) -> Result<Self, ActorPersistenceError> {
+        config.checkpoint_engine.validate()?;
         fs::create_dir_all(&config.dir)?;
         let shared_dir = config.dir.join(SHARED_WAL_DIR_NAME);
         let streams_root = config.dir.join(STREAMS_DIR_NAME);
@@ -654,12 +752,19 @@ impl ActorWalStore {
             fs::create_dir_all(&shared_dir)?;
             sync_dir_if(&config.dir, config.fsync)?;
             sync_dir_if(&shared_dir, config.fsync)?;
-            let (streams, shared_state) =
-                recover_shared_wal_root(&config.dir, &shared_dir, &streams_root, config.fsync, &stats)?;
+            let (streams, shared_state) = recover_shared_wal_root(
+                &config.dir,
+                &shared_dir,
+                &streams_root,
+                config.fsync,
+                &config.checkpoint_engine,
+                &stats,
+            )?;
             return Ok(Self {
                 inner: Arc::new(WalInner {
                     root: config.dir,
                     layout: ActorWalLayout::SharedLog,
+                    checkpoint_engine: config.checkpoint_engine,
                     fsync: config.fsync,
                     segment_max_bytes: config.segment_max_bytes.max(64),
                     streams: Mutex::new(streams),
@@ -684,7 +789,12 @@ impl ActorWalStore {
                 if !slot_path.is_dir() {
                     continue;
                 }
-                if let Some((id, entry)) = recover_stream_dir(&slot_path, config.fsync, &stats)? {
+                if let Some((id, entry)) = recover_stream_dir(
+                    &slot_path,
+                    config.fsync,
+                    &config.checkpoint_engine,
+                    &stats,
+                )? {
                     if streams.contains_key(&id) {
                         return Err(ActorPersistenceError::CorruptIdentity(format!(
                             "duplicate stream directory for {id}"
@@ -699,6 +809,7 @@ impl ActorWalStore {
             inner: Arc::new(WalInner {
                 root: config.dir,
                 layout: ActorWalLayout::PerStream,
+                checkpoint_engine: config.checkpoint_engine,
                 fsync: config.fsync,
                 segment_max_bytes: config.segment_max_bytes.max(64),
                 streams: Mutex::new(streams),
@@ -713,6 +824,71 @@ impl ActorWalStore {
     /// Resolved on-disk WAL layout (`PerStream` or `SharedLog`).
     pub fn layout(&self) -> ActorWalLayout {
         self.inner.layout
+    }
+
+    /// Configured default checkpoint engine for newly created streams.
+    pub fn checkpoint_engine(&self) -> &ActorCheckpointEngine {
+        &self.inner.checkpoint_engine
+    }
+
+    /// Aggregated `TieredSstKvs` diagnostics across open streams (zero Prometheus cardinality change).
+    pub fn sst_kvs_stats(&self) -> TieredSstStatsSnapshot {
+        let arcs: Vec<Arc<TieredSstKvs>> = {
+            let streams = self.inner.streams.lock().expect("streams lock poisoned");
+            streams
+                .values()
+                .filter_map(|s| s.lock().expect("stream lock poisoned").sst_kvs.clone())
+                .collect()
+        };
+        let mut agg = TieredSstStatsSnapshot::default();
+        for kvs in arcs {
+            let st = kvs.stats();
+            agg.l0_count = agg.l0_count.saturating_add(st.l0_count);
+            agg.l1_count = agg.l1_count.saturating_add(st.l1_count);
+            agg.blob_segments = agg.blob_segments.saturating_add(st.blob_segments);
+            agg.blob_total_bytes = agg.blob_total_bytes.saturating_add(st.blob_total_bytes);
+            agg.blob_live_bytes = agg.blob_live_bytes.saturating_add(st.blob_live_bytes);
+            agg.blob_bytes_written = agg.blob_bytes_written.saturating_add(st.blob_bytes_written);
+            agg.blob_bytes_rewritten_compaction = agg
+                .blob_bytes_rewritten_compaction
+                .saturating_add(st.blob_bytes_rewritten_compaction);
+            agg.blob_bytes_rewritten_gc = agg
+                .blob_bytes_rewritten_gc
+                .saturating_add(st.blob_bytes_rewritten_gc);
+            agg.blob_bytes_gc_reclaimed = agg
+                .blob_bytes_gc_reclaimed
+                .saturating_add(st.blob_bytes_gc_reclaimed);
+            agg.sst_bytes_written = agg.sst_bytes_written.saturating_add(st.sst_bytes_written);
+            agg.bloom_negatives = agg.bloom_negatives.saturating_add(st.bloom_negatives);
+            agg.compactions_run = agg.compactions_run.saturating_add(st.compactions_run);
+            agg.gc_runs = agg.gc_runs.saturating_add(st.gc_runs);
+            agg.torn_tails_truncated = agg
+                .torn_tails_truncated
+                .saturating_add(st.torn_tails_truncated);
+            agg.orphan_tmps_removed = agg
+                .orphan_tmps_removed
+                .saturating_add(st.orphan_tmps_removed);
+        }
+        agg
+    }
+
+    fn checkpoint_next_seq_no(entry: &StreamEntry) -> Result<Option<u64>, ActorPersistenceError> {
+        if !entry.has_snapshot {
+            return Ok(None);
+        }
+        if entry.uses_sst_kvs {
+            if let Some(ref kvs) = entry.sst_kvs {
+                return Ok(Some(kvs.manifest().next_seq_no));
+            }
+            let manifest_dir = entry.dir.join(SST_KVS_DIR_NAME);
+            if !manifest_dir.exists() {
+                return Ok(None);
+            }
+            let m = read_manifest_file(&manifest_dir).map_err(map_sst_err)?;
+            return Ok(Some(m.next_seq_no));
+        }
+        let snap_path = entry.dir.join(SNAP_FILE_NAME);
+        Ok(read_snapshot_file(&snap_path)?.map(|s| s.next_seq_no.as_u64()))
     }
 
     /// Number of contiguous shared-WAL batch frames written (`0` in `PerStream`).
@@ -792,11 +968,9 @@ impl ActorWalStore {
         if !entry.has_snapshot || entry.batches.len() <= 1 {
             return Ok(false);
         }
-        let snap_path = entry.dir.join(SNAP_FILE_NAME);
-        let Some(snap) = read_snapshot_file(&snap_path)? else {
+        let Some(snap_seq) = Self::checkpoint_next_seq_no(&entry)? else {
             return Ok(false);
         };
-        let snap_seq = snap.next_seq_no.as_u64();
 
         // Collect segment -> end_seq across all sealed segments (< active_segment).
         let mut seg_ends: Vec<(u64, u64)> = Vec::new();
@@ -896,12 +1070,11 @@ impl ActorWalStore {
                     all_covered = false;
                     break;
                 }
-                let snap_path = entry.dir.join(SNAP_FILE_NAME);
-                let Some(snap) = read_snapshot_file(&snap_path)? else {
+                let Some(snap_seq) = Self::checkpoint_next_seq_no(&entry)? else {
                     all_covered = false;
                     break;
                 };
-                if snap.next_seq_no.as_u64() < end_seq {
+                if snap_seq < end_seq {
                     all_covered = false;
                     break;
                 }
@@ -1339,6 +1512,9 @@ impl ActorWalStore {
                     has_meta: false,
                     has_events: false,
                     has_snapshot: false,
+                    uses_sst_kvs: self.inner.checkpoint_engine.is_tiered_sst_kvs(),
+                    sst_kvs: None,
+                    sst_last_committed: None,
                     batches: Vec::new(),
                 }));
                 streams_map.insert(a.ticket.id.clone(), arc.clone());
@@ -1388,6 +1564,9 @@ impl ActorWalStore {
             has_meta: false,
             has_events: false,
             has_snapshot: false,
+            uses_sst_kvs: self.inner.checkpoint_engine.is_tiered_sst_kvs(),
+            sst_kvs: None,
+            sst_last_committed: None,
             batches: Vec::new(),
         }));
         map.insert(id.clone(), arc.clone());
@@ -1686,6 +1865,439 @@ impl EventStore for ActorWalStore {
     }
 }
 
+fn map_sst_err(err: SstKvsError) -> ActorPersistenceError {
+    match err {
+        SstKvsError::Io(m) => ActorPersistenceError::Io(m),
+        SstKvsError::Overflow(m) => ActorPersistenceError::Overflow(m),
+        SstKvsError::Encoding(m) => ActorPersistenceError::Encoding(m),
+        other => ActorPersistenceError::CorruptSnapshot(other.to_string()),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SstKvsSnapshotMeta {
+    mode: u8,
+    raw_payload: Vec<u8>,
+    epoch: u64,
+    origin_seq: u64,
+    next_slot_seq: u64,
+    committed_seq: u64,
+    promised_fence: Ballot,
+    persisted_event_count: u64,
+    reconfig_bytes: Vec<u8>,
+    logical_clock_ms: u64,
+    max_stamp: ReplicaStamp,
+    fence_ballot: Ballot,
+    replica_committed_seq: u64,
+    linearizable_keys: Vec<LinearizableKeySnapshot>,
+    dedup: DedupTable,
+}
+
+fn ensure_sst_kvs_open(
+    entry: &mut StreamEntry,
+    checkpoint_engine: &ActorCheckpointEngine,
+    fsync: bool,
+) -> Result<Arc<TieredSstKvs>, ActorPersistenceError> {
+    if let Some(ref kvs) = entry.sst_kvs {
+        return Ok(kvs.clone());
+    }
+    let dir = entry.dir.join(SST_KVS_DIR_NAME);
+    let kvs = TieredSstKvs::open(checkpoint_engine.sst_config_for(dir, fsync))
+        .map_err(map_sst_err)?;
+    let arc = Arc::new(kvs);
+    entry.sst_kvs = Some(arc.clone());
+    Ok(arc)
+}
+
+fn populate_last_committed_from_sst(
+    kvs: &TieredSstKvs,
+) -> Result<HashMap<Vec<u8>, (u64, Option<BlobPtr>)>, ActorPersistenceError> {
+    let live = kvs.load_all_live().map_err(map_sst_err)?;
+    let mut map = HashMap::with_capacity(live.len());
+    for (k, e) in live {
+        match e.value {
+            SstEntryValue::Separated(ptr) => {
+                let (_stamp, _ver, _exp, hash): (ReplicaStamp, u64, Option<u64>, u64) =
+                    bincode::deserialize(&e.meta)
+                        .map_err(|err| ActorPersistenceError::CorruptSnapshot(err.to_string()))?;
+                map.insert(k, (hash, Some(ptr)));
+            }
+            SstEntryValue::Inline(_) => {
+                let (_stamp, hash): (ReplicaStamp, u64) = bincode::deserialize(&e.meta)
+                    .map_err(|err| ActorPersistenceError::CorruptSnapshot(err.to_string()))?;
+                map.insert(k, (hash, None));
+            }
+            SstEntryValue::Tombstone => {}
+        }
+    }
+    Ok(map)
+}
+
+fn save_sst_kvs_snapshot(
+    entry: &mut StreamEntry,
+    checkpoint_engine: &ActorCheckpointEngine,
+    fsync: bool,
+    next_seq_no: SeqNo,
+    snapshot: &EncodedSnapshot,
+) -> Result<(), ActorPersistenceError> {
+    let kvs = ensure_sst_kvs_open(entry, checkpoint_engine, fsync)?;
+    if entry.sst_last_committed.is_none() {
+        entry.sst_last_committed = Some(populate_last_committed_from_sst(&kvs)?);
+    }
+    let threshold = kvs.manifest().kv_sep_threshold_bytes as usize;
+    let last_committed = entry.sst_last_committed.as_mut().unwrap();
+
+    // Parse ShardDurableSnapshot and optional reconfig envelope; fall back to CKPT_MODE_RAW
+    // for arbitrary opaque payloads (even when manifest == ShardDurableSnapshot::MANIFEST).
+    let parsed_durable = if snapshot.manifest == ShardDurableSnapshot::MANIFEST {
+        bincode::deserialize::<ShardDurableSnapshot>(&snapshot.payload).ok()
+    } else {
+        None
+    };
+
+    let (meta_struct, replica_opt): (SstKvsSnapshotMeta, Option<ShardReplicaSnapshot>) =
+        match parsed_durable {
+            Some(durable) => {
+                let rbytes = durable.replica_snapshot_bincode.as_slice();
+                if rbytes.len() > RECONFIG_ENVELOPE_MAGIC.len()
+                    && &rbytes[..RECONFIG_ENVELOPE_MAGIC.len()] == RECONFIG_ENVELOPE_MAGIC
+                {
+                    let tag = rbytes[RECONFIG_ENVELOPE_MAGIC.len()];
+                    let rest = &rbytes[RECONFIG_ENVELOPE_MAGIC.len() + 1..];
+                    match tag {
+                        RECONFIG_TAG_ONLY => (
+                            SstKvsSnapshotMeta {
+                                mode: CKPT_MODE_SHARD_RECONFIG_ONLY,
+                                raw_payload: Vec::new(),
+                                epoch: durable.epoch,
+                                origin_seq: durable.origin_seq,
+                                next_slot_seq: durable.next_slot_seq,
+                                committed_seq: durable.committed_seq,
+                                promised_fence: durable.promised_fence,
+                                persisted_event_count: durable.persisted_event_count,
+                                reconfig_bytes: rest.to_vec(),
+                                logical_clock_ms: 0,
+                                max_stamp: ReplicaStamp::default(),
+                                fence_ballot: Ballot::default(),
+                                replica_committed_seq: 0,
+                                linearizable_keys: Vec::new(),
+                                dedup: DedupTable::default(),
+                            },
+                            None,
+                        ),
+                        RECONFIG_TAG_WITH_SNAPSHOT => {
+                            let decoded_pair =
+                                bincode::deserialize::<(Vec<u8>, Vec<u8>)>(rest).ok();
+                            if let Some((rc_bytes, snap_bytes)) = decoded_pair {
+                                if let Ok(rep) =
+                                    bincode::deserialize::<ShardReplicaSnapshot>(&snap_bytes)
+                                {
+                                    if rep.entries.windows(2).all(|w| w[0].0 < w[1].0) {
+                                        let m = SstKvsSnapshotMeta {
+                                            mode: CKPT_MODE_SHARD_RECONFIG_WITH_SNAP,
+                                            raw_payload: Vec::new(),
+                                            epoch: durable.epoch,
+                                            origin_seq: durable.origin_seq,
+                                            next_slot_seq: durable.next_slot_seq,
+                                            committed_seq: durable.committed_seq,
+                                            promised_fence: durable.promised_fence,
+                                            persisted_event_count: durable.persisted_event_count,
+                                            reconfig_bytes: rc_bytes,
+                                            logical_clock_ms: rep.logical_clock_ms,
+                                            max_stamp: rep.max_stamp,
+                                            fence_ballot: rep.fence_ballot,
+                                            replica_committed_seq: rep.committed_seq,
+                                            linearizable_keys: rep.linearizable_keys.clone(),
+                                            dedup: rep.dedup.clone(),
+                                        };
+                                        (m, Some(rep))
+                                    } else {
+                                        raw_meta(&snapshot.payload)
+                                    }
+                                } else {
+                                    raw_meta(&snapshot.payload)
+                                }
+                            } else {
+                                raw_meta(&snapshot.payload)
+                            }
+                        }
+                        _ => raw_meta(&snapshot.payload),
+                    }
+                } else if let Ok(rep) = bincode::deserialize::<ShardReplicaSnapshot>(rbytes) {
+                    if rep.entries.windows(2).all(|w| w[0].0 < w[1].0) {
+                        let m = SstKvsSnapshotMeta {
+                            mode: CKPT_MODE_SHARD_RAW_REPLICA,
+                            raw_payload: Vec::new(),
+                            epoch: durable.epoch,
+                            origin_seq: durable.origin_seq,
+                            next_slot_seq: durable.next_slot_seq,
+                            committed_seq: durable.committed_seq,
+                            promised_fence: durable.promised_fence,
+                            persisted_event_count: durable.persisted_event_count,
+                            reconfig_bytes: Vec::new(),
+                            logical_clock_ms: rep.logical_clock_ms,
+                            max_stamp: rep.max_stamp,
+                            fence_ballot: rep.fence_ballot,
+                            replica_committed_seq: rep.committed_seq,
+                            linearizable_keys: rep.linearizable_keys.clone(),
+                            dedup: rep.dedup.clone(),
+                        };
+                        (m, Some(rep))
+                    } else {
+                        raw_meta(&snapshot.payload)
+                    }
+                } else {
+                    raw_meta(&snapshot.payload)
+                }
+            }
+            None => raw_meta(&snapshot.payload),
+        };
+
+    let mut ops = Vec::new();
+    let mut new_hashes: HashMap<Vec<u8>, u64> = HashMap::new();
+    let mut current_keys: HashSet<Vec<u8>> = HashSet::new();
+
+    if let Some(rep) = replica_opt {
+        current_keys.reserve(rep.entries.len());
+        for (key, stamp, entry_opt) in rep.entries {
+            let encoded_pair = bincode::serialize(&(stamp, &entry_opt))
+                .map_err(|e| ActorPersistenceError::Encoding(e.to_string()))?;
+            let entry_hash = xxh3_64(&encoded_pair);
+            current_keys.insert(key.clone());
+            if last_committed
+                .get(&key)
+                .is_some_and(|(prev_h, _)| *prev_h == entry_hash)
+            {
+                // Unchanged key: omit from L0 delta (0 blob bytes written!).
+                continue;
+            }
+            new_hashes.insert(key.clone(), entry_hash);
+            match entry_opt {
+                Some(EntryRecord {
+                    value: DataValue::Bytes(bytes),
+                    version,
+                    expires_at_ms,
+                }) if bytes.len() >= threshold => {
+                    let meta = bincode::serialize(&(stamp, version, expires_at_ms, entry_hash))
+                        .map_err(|e| ActorPersistenceError::Encoding(e.to_string()))?;
+                    ops.push(KvWriteOp::Separate {
+                        key,
+                        meta,
+                        value: bytes,
+                        version_or_stamp: stamp.hlc_ts_ms,
+                    });
+                }
+                other => {
+                    let meta = bincode::serialize(&(stamp, entry_hash))
+                        .map_err(|e| ActorPersistenceError::Encoding(e.to_string()))?;
+                    let raw = bincode::serialize(&other)
+                        .map_err(|e| ActorPersistenceError::Encoding(e.to_string()))?;
+                    ops.push(KvWriteOp::Inline {
+                        key,
+                        meta,
+                        bytes: raw,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut deleted_keys = Vec::new();
+    for prev_key in last_committed.keys() {
+        if !current_keys.contains(prev_key) {
+            deleted_keys.push(prev_key.clone());
+            ops.push(KvWriteOp::Tombstone {
+                key: prev_key.clone(),
+                meta: Vec::new(),
+            });
+        }
+    }
+
+    let meta_bytes = bincode::serialize(&meta_struct)
+        .map_err(|e| ActorPersistenceError::Encoding(e.to_string()))?;
+    let (_written, new_ptrs) = kvs
+        .commit_delta(
+            ops,
+            next_seq_no.as_u64(),
+            snapshot.manifest.to_string(),
+            snapshot.schema_version.as_u16(),
+            meta_bytes,
+            None,
+        )
+        .map_err(map_sst_err)?;
+
+    for dk in deleted_keys {
+        last_committed.remove(&dk);
+    }
+    for (k, h) in new_hashes {
+        let ptr = new_ptrs.get(&k).copied();
+        last_committed.insert(k, (h, ptr));
+    }
+    Ok(())
+}
+
+fn raw_meta(payload: &[u8]) -> (SstKvsSnapshotMeta, Option<ShardReplicaSnapshot>) {
+    (
+        SstKvsSnapshotMeta {
+            mode: CKPT_MODE_RAW,
+            raw_payload: payload.to_vec(),
+            epoch: 0,
+            origin_seq: 0,
+            next_slot_seq: 0,
+            committed_seq: 0,
+            promised_fence: Ballot::default(),
+            persisted_event_count: 0,
+            reconfig_bytes: Vec::new(),
+            logical_clock_ms: 0,
+            max_stamp: ReplicaStamp::default(),
+            fence_ballot: Ballot::default(),
+            replica_committed_seq: 0,
+            linearizable_keys: Vec::new(),
+            dedup: DedupTable::default(),
+        },
+        None,
+    )
+}
+
+fn load_sst_kvs_snapshot(
+    entry: &StreamEntry,
+    checkpoint_engine: &ActorCheckpointEngine,
+    fsync: bool,
+) -> Result<Option<StoredSnapshot>, ActorPersistenceError> {
+    let kvs = if let Some(ref k) = entry.sst_kvs {
+        k.clone()
+    } else {
+        let dir = entry.dir.join(SST_KVS_DIR_NAME);
+        if !dir.exists() {
+            return Ok(None);
+        }
+        Arc::new(
+            TieredSstKvs::open(checkpoint_engine.sst_config_for(dir, fsync))
+                .map_err(map_sst_err)?,
+        )
+    };
+    let manifest = kvs.manifest();
+    if manifest.snapshot_meta_bytes.is_empty() {
+        return Ok(None);
+    }
+    let meta: SstKvsSnapshotMeta = bincode::deserialize(&manifest.snapshot_meta_bytes)
+        .map_err(|e| ActorPersistenceError::CorruptSnapshot(format!("bad sst_kvs meta: {e}")))?;
+
+    let payload = match meta.mode {
+        CKPT_MODE_RAW => meta.raw_payload,
+        CKPT_MODE_SHARD_RECONFIG_ONLY => {
+            let mut env =
+                Vec::with_capacity(RECONFIG_ENVELOPE_MAGIC.len() + 1 + meta.reconfig_bytes.len());
+            env.extend_from_slice(RECONFIG_ENVELOPE_MAGIC);
+            env.push(RECONFIG_TAG_ONLY);
+            env.extend_from_slice(&meta.reconfig_bytes);
+            let durable = ShardDurableSnapshot {
+                epoch: meta.epoch,
+                origin_seq: meta.origin_seq,
+                next_slot_seq: meta.next_slot_seq,
+                committed_seq: meta.committed_seq,
+                promised_fence: meta.promised_fence,
+                persisted_event_count: meta.persisted_event_count,
+                replica_snapshot_bincode: env,
+            };
+            bincode::serialize(&durable)
+                .map_err(|e| ActorPersistenceError::Encoding(e.to_string()))?
+        }
+        CKPT_MODE_SHARD_RAW_REPLICA | CKPT_MODE_SHARD_RECONFIG_WITH_SNAP => {
+            let live = kvs.load_all_live().map_err(map_sst_err)?;
+            let mut entries = Vec::with_capacity(live.len());
+            for (key, sst_e) in live {
+                match sst_e.value {
+                    SstEntryValue::Separated(ptr) => {
+                        let (stamp, version, expires_at_ms, _hash): (
+                            ReplicaStamp,
+                            u64,
+                            Option<u64>,
+                            u64,
+                        ) = bincode::deserialize(&sst_e.meta).map_err(|e| {
+                            ActorPersistenceError::CorruptSnapshot(format!(
+                                "bad separated meta: {e}"
+                            ))
+                        })?;
+                        let bytes = kvs.read_blob(&ptr, &key).map_err(map_sst_err)?;
+                        entries.push((
+                            key,
+                            stamp,
+                            Some(EntryRecord {
+                                value: DataValue::Bytes(bytes),
+                                version,
+                                expires_at_ms,
+                            }),
+                        ));
+                    }
+                    SstEntryValue::Inline(raw) => {
+                        let (stamp, _hash): (ReplicaStamp, u64) =
+                            bincode::deserialize(&sst_e.meta).map_err(|e| {
+                                ActorPersistenceError::CorruptSnapshot(format!(
+                                    "bad inline meta: {e}"
+                                ))
+                            })?;
+                        let rec: Option<EntryRecord> = bincode::deserialize(&raw).map_err(|e| {
+                            ActorPersistenceError::CorruptSnapshot(format!(
+                                "bad inline record: {e}"
+                            ))
+                        })?;
+                        entries.push((key, stamp, rec));
+                    }
+                    SstEntryValue::Tombstone => {}
+                }
+            }
+            let rep = ShardReplicaSnapshot {
+                logical_clock_ms: meta.logical_clock_ms,
+                max_stamp: meta.max_stamp,
+                entries,
+                fence_ballot: meta.fence_ballot,
+                committed_seq: meta.replica_committed_seq,
+                linearizable_keys: meta.linearizable_keys,
+                dedup: meta.dedup,
+            };
+            let snap_bytes = bincode::serialize(&rep)
+                .map_err(|e| ActorPersistenceError::Encoding(e.to_string()))?;
+            let replica_snapshot_bincode = if meta.mode == CKPT_MODE_SHARD_RECONFIG_WITH_SNAP {
+                let body = bincode::serialize(&(meta.reconfig_bytes, snap_bytes))
+                    .map_err(|e| ActorPersistenceError::Encoding(e.to_string()))?;
+                let mut env = Vec::with_capacity(RECONFIG_ENVELOPE_MAGIC.len() + 1 + body.len());
+                env.extend_from_slice(RECONFIG_ENVELOPE_MAGIC);
+                env.push(RECONFIG_TAG_WITH_SNAPSHOT);
+                env.extend_from_slice(&body);
+                env
+            } else {
+                snap_bytes
+            };
+            let durable = ShardDurableSnapshot {
+                epoch: meta.epoch,
+                origin_seq: meta.origin_seq,
+                next_slot_seq: meta.next_slot_seq,
+                committed_seq: meta.committed_seq,
+                promised_fence: meta.promised_fence,
+                persisted_event_count: meta.persisted_event_count,
+                replica_snapshot_bincode,
+            };
+            bincode::serialize(&durable)
+                .map_err(|e| ActorPersistenceError::Encoding(e.to_string()))?
+        }
+        other => {
+            return Err(ActorPersistenceError::CorruptSnapshot(format!(
+                "unknown sst_kvs checkpoint mode {other}"
+            )));
+        }
+    };
+
+    Ok(Some(StoredSnapshot {
+        next_seq_no: SeqNo::new(manifest.next_seq_no),
+        snapshot: EncodedSnapshot {
+            manifest: manifest.snapshot_manifest.into(),
+            schema_version: SchemaVersion::new(manifest.snapshot_schema_version),
+            payload,
+        },
+    }))
+}
+
 impl SnapshotStore for ActorWalStore {
     type Error = ActorPersistenceError;
 
@@ -1700,16 +2312,28 @@ impl SnapshotStore for ActorWalStore {
         task::spawn_blocking(move || {
             let stream_arc = store.get_or_create_stream(&id, store.inner.fsync)?;
             let mut entry = stream_arc.lock().expect("stream lock poisoned");
-            if (entry.has_meta || entry.has_events || !entry.batches.is_empty()) && next_seq_no > entry.next_seq_no {
+            if (entry.has_meta || entry.has_events || !entry.batches.is_empty())
+                && next_seq_no > entry.next_seq_no
+            {
                 return Err(ActorPersistenceError::CorruptSnapshot(format!(
                     "refusing snapshot for {id} at seq {next_seq_no} ahead of durable WAL head {}",
                     entry.next_seq_no
                 )));
             }
-            let frame = encode_snapshot_frame(next_seq_no, &snapshot)?;
-            let snap_path = entry.dir.join(SNAP_FILE_NAME);
-            let tmp_path = entry.dir.join(format!("{SNAP_FILE_NAME}.tmp"));
-            write_atomic_file(&tmp_path, &snap_path, &frame, store.inner.fsync)?;
+            if entry.uses_sst_kvs {
+                save_sst_kvs_snapshot(
+                    &mut entry,
+                    &store.inner.checkpoint_engine,
+                    store.inner.fsync,
+                    next_seq_no,
+                    &snapshot,
+                )?;
+            } else {
+                let frame = encode_snapshot_frame(next_seq_no, &snapshot)?;
+                let snap_path = entry.dir.join(SNAP_FILE_NAME);
+                let tmp_path = entry.dir.join(format!("{SNAP_FILE_NAME}.tmp"));
+                write_atomic_file(&tmp_path, &snap_path, &frame, store.inner.fsync)?;
+            }
             entry.has_snapshot = true;
             store
                 .inner
@@ -1740,8 +2364,12 @@ impl SnapshotStore for ActorWalStore {
             if !entry.has_snapshot {
                 return Ok(None);
             }
-            let snap_path = entry.dir.join(SNAP_FILE_NAME);
-            let loaded = read_snapshot_file(&snap_path)?;
+            let loaded = if entry.uses_sst_kvs {
+                load_sst_kvs_snapshot(&entry, &store.inner.checkpoint_engine, store.inner.fsync)?
+            } else {
+                let snap_path = entry.dir.join(SNAP_FILE_NAME);
+                read_snapshot_file(&snap_path)?
+            };
             if loaded.is_some() {
                 store
                     .inner
@@ -2128,6 +2756,7 @@ fn allocate_stream_dir(
                 let s = n.to_string_lossy();
                 s == META_FILE_NAME
                     || s == SNAP_FILE_NAME
+                    || s == SST_KVS_DIR_NAME
                     || s.starts_with("wal_")
                     || s.ends_with(".log")
             });
@@ -2154,19 +2783,32 @@ fn allocate_stream_dir(
 fn recover_stream_dir(
     slot_dir: &Path,
     fsync: bool,
+    checkpoint_engine: &ActorCheckpointEngine,
     stats: &ActorWalStats,
 ) -> Result<Option<(PersistenceId, StreamEntry)>, ActorPersistenceError> {
     // 1. Clean up orphan *.tmp artifacts before inspecting committed files.
     let mut wal_files: Vec<(u64, PathBuf)> = Vec::new();
+    let mut has_sst_kvs = false;
     for item in fs::read_dir(slot_dir)? {
         let item = item?;
         let path = item.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
-            let _ = fs::remove_file(&path);
-            stats.orphan_tmps_removed.fetch_add(1, Ordering::Relaxed);
-            continue;
-        }
+        let imeta = fs::symlink_metadata(&path)?;
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if name == SST_KVS_DIR_NAME {
+                if imeta.file_type().is_symlink() || !imeta.file_type().is_dir() {
+                    return Err(ActorPersistenceError::CorruptSnapshot(format!(
+                        "{SST_KVS_DIR_NAME} is a symlink or non-directory in {}",
+                        slot_dir.display()
+                    )));
+                }
+                has_sst_kvs = true;
+                continue;
+            }
+            if name.ends_with(".tmp") && imeta.file_type().is_file() {
+                let _ = fs::remove_file(&path);
+                stats.orphan_tmps_removed.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             if name.starts_with("wal_") || name.ends_with(".log") {
                 let seg_seq = parse_wal_segment_file_name(name).ok_or_else(|| {
                     ActorPersistenceError::CorruptWal(format!(
@@ -2187,8 +2829,15 @@ fn recover_stream_dir(
     let has_meta = meta_path.exists();
     let has_snap = snap_path.exists();
 
-    // 2. Empty directory cleanup vs missing id.bin check.
-    if !has_id && wal_files.is_empty() && !has_meta && !has_snap {
+    if has_snap && has_sst_kvs {
+        return Err(ActorPersistenceError::CorruptSnapshot(format!(
+            "mixed snapshot.dat and sst_kvs/ in {}",
+            slot_dir.display()
+        )));
+    }
+
+    // 2. Empty directory cleanup vs missing id.bin check (never remove sst_kvs-only dir).
+    if !has_id && wal_files.is_empty() && !has_meta && !has_snap && !has_sst_kvs {
         let _ = fs::remove_dir(slot_dir);
         return Ok(None);
     }
@@ -2199,6 +2848,13 @@ fn recover_stream_dir(
         )));
     }
     let id = read_identity_file(&id_path)?;
+
+    if has_snap && checkpoint_engine.is_tiered_sst_kvs() {
+        return Err(ActorPersistenceError::CorruptSnapshot(format!(
+            "refusing to open TieredSstKvs on existing AtomicSnapshot stream {}",
+            slot_dir.display()
+        )));
+    }
 
     // 3. Load and verify meta.bin when present.
     let mut meta = if has_meta {
@@ -2287,8 +2943,28 @@ fn recover_stream_dir(
         write_meta_atomic(slot_dir, &meta, fsync)?;
     }
 
-    // 6. Verify snapshot.dat integrity and check snapshot <= WAL head when stream has WAL/meta.
-    let has_snapshot = if has_snap {
+    // 6. Verify snapshot.dat OR sst_kvs/ integrity and check next_seq_no <= WAL head.
+    let (has_snapshot, uses_sst_kvs, sst_kvs) = if has_sst_kvs {
+        let kvs = TieredSstKvs::open(
+            checkpoint_engine.sst_config_for(slot_dir.join(SST_KVS_DIR_NAME), fsync),
+        )
+        .map_err(map_sst_err)?;
+        let st = kvs.stats();
+        stats
+            .torn_tails_truncated
+            .fetch_add(st.torn_tails_truncated, Ordering::Relaxed);
+        stats
+            .orphan_tmps_removed
+            .fetch_add(st.orphan_tmps_removed, Ordering::Relaxed);
+        let m_seq = kvs.manifest().next_seq_no;
+        if (has_meta || !wal_files.is_empty()) && m_seq > recovered_head {
+            return Err(ActorPersistenceError::CorruptSnapshot(format!(
+                "sst_kvs MANIFEST next_seq_no ({m_seq}) exceeds durable WAL head ({recovered_head}) in {}",
+                slot_dir.display()
+            )));
+        }
+        (true, true, Some(Arc::new(kvs)))
+    } else if has_snap {
         if let Some(snap) = read_snapshot_file(&snap_path)? {
             if (has_meta || !wal_files.is_empty()) && snap.next_seq_no.as_u64() > recovered_head {
                 return Err(ActorPersistenceError::CorruptSnapshot(format!(
@@ -2297,12 +2973,12 @@ fn recover_stream_dir(
                     slot_dir.display()
                 )));
             }
-            true
+            (true, false, None)
         } else {
-            false
+            (false, false, None)
         }
     } else {
-        false
+        (false, checkpoint_engine.is_tiered_sst_kvs(), None)
     };
 
     Ok(Some((
@@ -2317,6 +2993,9 @@ fn recover_stream_dir(
             has_meta: has_meta || recovered_head > 0,
             has_events: recovered_head > 0 || !batches.is_empty(),
             has_snapshot,
+            uses_sst_kvs,
+            sst_kvs,
+            sst_last_committed: None,
             batches,
         },
     )))
@@ -3116,6 +3795,7 @@ fn recover_shared_wal_root(
     shared_dir: &Path,
     streams_root: &Path,
     fsync: bool,
+    checkpoint_engine: &ActorCheckpointEngine,
     stats: &ActorWalStats,
 ) -> Result<(HashMap<PersistenceId, Arc<Mutex<StreamEntry>>>, SharedLogState), ActorPersistenceError> {
     // 1. Scan shared_wal/ strictly with symlink_metadata.
@@ -3199,8 +3879,10 @@ fn recover_shared_wal_root(
     }
 
     // 4. Discover existing snapshot stream directories under streams/<bucket>/<slot>/.
-    let mut stream_dirs: HashMap<PersistenceId, (PathBuf, bool, Option<StoredSnapshot>)> =
-        HashMap::new();
+    let mut stream_dirs: HashMap<
+        PersistenceId,
+        (PathBuf, bool, Option<StoredSnapshot>, Option<Arc<TieredSstKvs>>),
+    > = HashMap::new();
     for bucket_entry in fs::read_dir(streams_root)? {
         let bucket_entry = bucket_entry?;
         let bucket_path = bucket_entry.path();
@@ -3237,6 +3919,7 @@ fn recover_shared_wal_root(
             }
             let mut has_id = false;
             let mut has_snap = false;
+            let mut has_sst_kvs = false;
             for item in fs::read_dir(&slot_path)? {
                 let item = item?;
                 let ipath = item.path();
@@ -3248,7 +3931,23 @@ fn recover_shared_wal_root(
                         slot_path.display()
                     )));
                 };
-                if imeta.file_type().is_symlink() || !imeta.file_type().is_file() {
+                if imeta.file_type().is_symlink() {
+                    return Err(ActorPersistenceError::CorruptIdentity(format!(
+                        "unexpected symlink '{iname}' in {}",
+                        slot_path.display()
+                    )));
+                }
+                if iname == SST_KVS_DIR_NAME {
+                    if !imeta.file_type().is_dir() {
+                        return Err(ActorPersistenceError::CorruptSnapshot(format!(
+                            "{SST_KVS_DIR_NAME} is not a directory in {}",
+                            slot_path.display()
+                        )));
+                    }
+                    has_sst_kvs = true;
+                    continue;
+                }
+                if !imeta.file_type().is_file() {
                     return Err(ActorPersistenceError::CorruptIdentity(format!(
                         "unexpected non-file '{iname}' in {}",
                         slot_path.display()
@@ -3268,8 +3967,14 @@ fn recover_shared_wal_root(
                     )));
                 }
             }
+            if has_snap && has_sst_kvs {
+                return Err(ActorPersistenceError::CorruptSnapshot(format!(
+                    "mixed snapshot.dat and sst_kvs/ in {}",
+                    slot_path.display()
+                )));
+            }
             if !has_id {
-                if has_snap {
+                if has_snap || has_sst_kvs {
                     return Err(ActorPersistenceError::CorruptIdentity(format!(
                         "stream dir {} lacks id.bin",
                         slot_path.display()
@@ -3283,12 +3988,34 @@ fn recover_shared_wal_root(
                     "duplicate stream directory for {id}"
                 )));
             }
+            if has_snap && checkpoint_engine.is_tiered_sst_kvs() {
+                return Err(ActorPersistenceError::CorruptSnapshot(format!(
+                    "refusing to open TieredSstKvs on existing AtomicSnapshot stream {}",
+                    slot_path.display()
+                )));
+            }
             let snap = if has_snap {
                 read_snapshot_file(&slot_path.join(SNAP_FILE_NAME))?
             } else {
                 None
             };
-            stream_dirs.insert(id, (slot_path, has_snap, snap));
+            let kvs_opt = if has_sst_kvs {
+                let kvs = TieredSstKvs::open(
+                    checkpoint_engine.sst_config_for(slot_path.join(SST_KVS_DIR_NAME), fsync),
+                )
+                .map_err(map_sst_err)?;
+                let st = kvs.stats();
+                stats
+                    .torn_tails_truncated
+                    .fetch_add(st.torn_tails_truncated, Ordering::Relaxed);
+                stats
+                    .orphan_tmps_removed
+                    .fetch_add(st.orphan_tmps_removed, Ordering::Relaxed);
+                Some(Arc::new(kvs))
+            } else {
+                None
+            };
+            stream_dirs.insert(id, (slot_path, has_snap || has_sst_kvs, snap, kvs_opt));
         }
     }
 
@@ -3449,22 +4176,31 @@ fn recover_shared_wal_root(
         let floor = stream_gc_floors.get(&id).copied().unwrap_or(0);
         let batches = stream_batches.remove(&id).unwrap_or_default();
         let has_events = head > 0 || !batches.is_empty();
-        let (dir, has_snapshot) = if let Some((dir, _, snap_opt)) = stream_dirs.remove(&id) {
-            if let Some(snap) = snap_opt {
-                if has_events && snap.next_seq_no.as_u64() > head {
-                    return Err(ActorPersistenceError::CorruptSnapshot(format!(
-                        "snapshot next_seq_no ({}) exceeds shared WAL head ({head}) for {id}",
-                        snap.next_seq_no
-                    )));
+        let (dir, has_snapshot, uses_sst_kvs, sst_kvs) =
+            if let Some((dir, _, snap_opt, kvs_opt)) = stream_dirs.remove(&id) {
+                if let Some(kvs) = kvs_opt {
+                    let m_seq = kvs.manifest().next_seq_no;
+                    if has_events && m_seq > head {
+                        return Err(ActorPersistenceError::CorruptSnapshot(format!(
+                            "sst_kvs MANIFEST next_seq_no ({m_seq}) exceeds shared WAL head ({head}) for {id}"
+                        )));
+                    }
+                    (dir, true, true, Some(kvs))
+                } else if let Some(snap) = snap_opt {
+                    if has_events && snap.next_seq_no.as_u64() > head {
+                        return Err(ActorPersistenceError::CorruptSnapshot(format!(
+                            "snapshot next_seq_no ({}) exceeds shared WAL head ({head}) for {id}",
+                            snap.next_seq_no
+                        )));
+                    }
+                    (dir, true, false, None)
+                } else {
+                    (dir, false, checkpoint_engine.is_tiered_sst_kvs(), None)
                 }
-                (dir, true)
             } else {
-                (dir, false)
-            }
-        } else {
-            let dir = allocate_stream_dir(root, &id, fsync)?;
-            (dir, false)
-        };
+                let dir = allocate_stream_dir(root, &id, fsync)?;
+                (dir, false, checkpoint_engine.is_tiered_sst_kvs(), None)
+            };
         streams.insert(
             id,
             Arc::new(Mutex::new(StreamEntry {
@@ -3477,6 +4213,9 @@ fn recover_shared_wal_root(
                 has_meta: false,
                 has_events,
                 has_snapshot,
+                uses_sst_kvs,
+                sst_kvs,
+                sst_last_committed: None,
                 batches,
             })),
         );
@@ -3931,5 +4670,259 @@ mod tests {
         assert!(ActorWalStore::open(ActorWalConfig::new(&dir)).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn actor_wal_store_tiered_sst_kvs_passes_tellus_contracts() {
+        for (tag, layout) in [
+            ("sst-perstream-contract", ActorWalLayout::PerStream),
+            ("sst-shared-contract", ActorWalLayout::SharedLog),
+        ] {
+            let dir = temp_wal_dir(tag);
+            let store = ActorWalStore::open(
+                ActorWalConfig::new(&dir)
+                    .with_layout(layout)
+                    .with_checkpoint_engine(ActorCheckpointEngine::tiered_default())
+                    .with_fsync(false),
+            )
+            .unwrap();
+            tellus::persistence_tests::event_store_contract(store.clone()).await;
+            tellus::persistence_tests::snapshot_store_contract(store.clone()).await;
+            tellus::persistence_tests::snapshot_with_event_tail(store.clone(), store).await;
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn actor_wal_store_tiered_sst_kvs_delta_reconfig_compaction_and_inspect() {
+        use crate::cluster::actor::wal_inspect::{inspect_actor_wal_dir, ActorWalVerifyStatus};
+
+        let dir = temp_wal_dir("sst-full");
+        let id = shard_persistence_id(1, 5);
+        let cfg = ActorWalConfig::new(&dir)
+            .with_layout(ActorWalLayout::SharedLog)
+            .with_checkpoint_engine(ActorCheckpointEngine::TieredSstKvs {
+                kv_sep_threshold_bytes: 128,
+                l0_compaction_trigger: 2,
+                hot_memory_budget_bytes: None,
+            })
+            .with_segment_max_bytes(160)
+            .with_fsync(true);
+        let store = ActorWalStore::open(cfg.clone()).unwrap();
+        let mk_ev = |b: u8| EncodedEvent {
+            manifest: ShardWalEvent::MANIFEST.into(),
+            schema_version: SchemaVersion::new(1),
+            payload: vec![b; 48],
+        };
+        store.append(&id, SeqNo::ZERO, vec![mk_ev(1)]).await.unwrap();
+        store.append(&id, SeqNo::new(1), vec![mk_ev(2)]).await.unwrap();
+        store.append(&id, SeqNo::new(2), vec![mk_ev(3)]).await.unwrap();
+
+        // 1. Raw legacy ShardReplicaSnapshot with large Bytes + small Bytes + Int64.
+        let big = vec![b'B'; 4096];
+        let stamp1 = ReplicaStamp {
+            hlc_ts_ms: 100,
+            origin_node_id: 1,
+            origin_seq: 1,
+        };
+        let stamp2 = ReplicaStamp {
+            hlc_ts_ms: 101,
+            origin_node_id: 1,
+            origin_seq: 2,
+        };
+        let rep = ShardReplicaSnapshot {
+            logical_clock_ms: 101,
+            max_stamp: stamp2,
+            entries: vec![
+                (
+                    b"a_big".to_vec(),
+                    stamp1,
+                    Some(EntryRecord {
+                        value: DataValue::Bytes(big.clone()),
+                        version: 1,
+                        expires_at_ms: None,
+                    }),
+                ),
+                (
+                    b"b_small".to_vec(),
+                    stamp2,
+                    Some(EntryRecord {
+                        value: DataValue::Bytes(b"tiny".to_vec()),
+                        version: 2,
+                        expires_at_ms: Some(99999),
+                    }),
+                ),
+                (
+                    b"c_int".to_vec(),
+                    stamp2,
+                    Some(EntryRecord {
+                        value: DataValue::Int64(7),
+                        version: 3,
+                        expires_at_ms: None,
+                    }),
+                ),
+            ],
+            fence_ballot: Ballot::default(),
+            committed_seq: 2,
+            linearizable_keys: Vec::new(),
+            dedup: DedupTable::default(),
+        };
+        let durable1 = ShardDurableSnapshot {
+            epoch: 1,
+            origin_seq: 2,
+            next_slot_seq: 2,
+            committed_seq: 2,
+            promised_fence: Ballot::default(),
+            persisted_event_count: 2,
+            replica_snapshot_bincode: bincode::serialize(&rep).unwrap(),
+        };
+        let payload1 = bincode::serialize(&durable1).unwrap();
+        store
+            .save(
+                &id,
+                SeqNo::new(2),
+                EncodedSnapshot {
+                    manifest: ShardDurableSnapshot::MANIFEST.into(),
+                    schema_version: SchemaVersion::new(1),
+                    payload: payload1.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let written_after_first = store.sst_kvs_stats().blob_bytes_written;
+        assert!(written_after_first >= 4096);
+        assert_eq!(store.load(&id).await.unwrap().unwrap().snapshot.payload, payload1);
+
+        // 2. Second save keeping a_big unchanged -> 0 additional blob bytes written & triggers compaction!
+        let mut rep2 = rep.clone();
+        rep2.entries[1].2 = Some(EntryRecord {
+            value: DataValue::Bytes(b"tiny2".to_vec()),
+            version: 4,
+            expires_at_ms: None,
+        });
+        let durable2 = ShardDurableSnapshot {
+            replica_snapshot_bincode: bincode::serialize(&rep2).unwrap(),
+            ..durable1.clone()
+        };
+        let payload2 = bincode::serialize(&durable2).unwrap();
+        store
+            .save(
+                &id,
+                SeqNo::new(2),
+                EncodedSnapshot {
+                    manifest: ShardDurableSnapshot::MANIFEST.into(),
+                    schema_version: SchemaVersion::new(1),
+                    payload: payload2.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let st2 = store.sst_kvs_stats();
+        assert_eq!(st2.blob_bytes_written, written_after_first);
+        assert_eq!(st2.blob_bytes_rewritten_compaction, 0);
+        assert!(st2.compactions_run >= 1);
+        assert_eq!(store.load(&id).await.unwrap().unwrap().snapshot.payload, payload2);
+
+        // 3. SharedLog WAL compaction MUST advance from sst_kvs/MANIFEST.next_seq_no!
+        assert!(store.compact_before_snapshot(&id).unwrap());
+        assert!(!dir.join(SHARED_WAL_DIR_NAME).join(wal_segment_file_name(0)).exists());
+        assert!(dir.join(SHARED_WAL_DIR_NAME).join(GC_FLOOR_FILE_NAME).exists());
+
+        // 4. RECONFIG_TAG_WITH_SNAPSHOT (2) round-trip verbatim.
+        let rc_bytes = vec![0xAA, 0xBB, 0xCC];
+        let snap_bytes = bincode::serialize(&rep2).unwrap();
+        let env_body = bincode::serialize(&(rc_bytes.clone(), snap_bytes)).unwrap();
+        let mut env_with = Vec::with_capacity(RECONFIG_ENVELOPE_MAGIC.len() + 1 + env_body.len());
+        env_with.extend_from_slice(RECONFIG_ENVELOPE_MAGIC);
+        env_with.push(RECONFIG_TAG_WITH_SNAPSHOT);
+        env_with.extend_from_slice(&env_body);
+        let durable_rc2 = ShardDurableSnapshot {
+            replica_snapshot_bincode: env_with,
+            ..durable2.clone()
+        };
+        let payload_rc2 = bincode::serialize(&durable_rc2).unwrap();
+        store
+            .save(
+                &id,
+                SeqNo::new(2),
+                EncodedSnapshot {
+                    manifest: ShardDurableSnapshot::MANIFEST.into(),
+                    schema_version: SchemaVersion::new(1),
+                    payload: payload_rc2.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.load(&id).await.unwrap().unwrap().snapshot.payload, payload_rc2);
+
+        // 5. RECONFIG_TAG_ONLY (1) round-trip verbatim.
+        let mut env_only = Vec::with_capacity(RECONFIG_ENVELOPE_MAGIC.len() + 1 + rc_bytes.len());
+        env_only.extend_from_slice(RECONFIG_ENVELOPE_MAGIC);
+        env_only.push(RECONFIG_TAG_ONLY);
+        env_only.extend_from_slice(&rc_bytes);
+        let durable_rc1 = ShardDurableSnapshot {
+            replica_snapshot_bincode: env_only,
+            ..durable2.clone()
+        };
+        let payload_rc1 = bincode::serialize(&durable_rc1).unwrap();
+        store
+            .save(
+                &id,
+                SeqNo::new(2),
+                EncodedSnapshot {
+                    manifest: ShardDurableSnapshot::MANIFEST.into(),
+                    schema_version: SchemaVersion::new(1),
+                    payload: payload_rc1.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.load(&id).await.unwrap().unwrap().snapshot.payload, payload_rc1);
+
+        // 6. Auto-detect with default AtomicSnapshot config + zero-mutation wal_inspect!
+        let sdir = store.stream_dir(&id).unwrap();
+        drop(store);
+        let reopened = ActorWalStore::open(ActorWalConfig::new(&dir).with_fsync(true)).unwrap();
+        assert_eq!(reopened.load(&id).await.unwrap().unwrap().snapshot.payload, payload_rc1);
+        drop(reopened);
+
+        let root_rep = inspect_actor_wal_dir(&dir).unwrap();
+        assert_eq!(root_rep.status, ActorWalVerifyStatus::Ok);
+        let direct_rep = inspect_actor_wal_dir(&sdir.join(SST_KVS_DIR_NAME)).unwrap();
+        assert_eq!(direct_rep.layout, "sst_kvs");
+        assert_eq!(direct_rep.status, ActorWalVerifyStatus::Ok);
+
+        // 7. Mixed snapshot.dat + sst_kvs/ MUST fail closed in both open() and wal_inspect!
+        fs::write(sdir.join(SNAP_FILE_NAME), b"HKVASN01").unwrap();
+        assert!(ActorWalStore::open(ActorWalConfig::new(&dir)).is_err());
+        assert_eq!(
+            inspect_actor_wal_dir(&dir).unwrap().status,
+            ActorWalVerifyStatus::Corrupt
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+
+        // 8. TieredSstKvs config opening existing AtomicSnapshot stream fails closed.
+        let dir2 = temp_wal_dir("sst-mismatch");
+        let snap_store = ActorWalStore::open(ActorWalConfig::new(&dir2).with_fsync(false)).unwrap();
+        snap_store
+            .save(
+                &id,
+                SeqNo::ZERO,
+                EncodedSnapshot {
+                    manifest: ShardDurableSnapshot::MANIFEST.into(),
+                    schema_version: SchemaVersion::new(1),
+                    payload: vec![9, 9],
+                },
+            )
+            .await
+            .unwrap();
+        drop(snap_store);
+        assert!(ActorWalStore::open(
+            ActorWalConfig::new(&dir2)
+                .with_checkpoint_engine(ActorCheckpointEngine::tiered_default())
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

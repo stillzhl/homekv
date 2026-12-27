@@ -19,12 +19,12 @@
     "actor_cluster" "vopr_simulation" "release_readiness"
     "cluster_v1_consensus" "transport_security" "gateway_and_admin_ops"
     "v1_release_certification" "tunable_consistency" "actor_write_amp"
-    "range_scan_index"))
+    "range_scan_index" "tiered_sst_kvs"))
 
 (defun model-path (name)
   (merge-pathnames (make-pathname :directory '(:relative "models")
                                   :name name
-                                  :type (if (member name '("client_e2e" "vopr_simulation" "release_readiness" "cluster_v1_consensus" "transport_security" "gateway_and_admin_ops" "v1_release_certification" "tunable_consistency" "actor_write_amp" "range_scan_index")
+                                  :type (if (member name '("client_e2e" "vopr_simulation" "release_readiness" "cluster_v1_consensus" "transport_security" "gateway_and_admin_ops" "v1_release_certification" "tunable_consistency" "actor_write_amp" "range_scan_index" "tiered_sst_kvs")
                                                     :test #'string=)
                                             "axl"
                                             "edn"))

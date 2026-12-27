@@ -1,0 +1,940 @@
+;;; HomeKV Spec 0020 (Pluggable Tiered KV-Separated SST Checkpoint & Cold-Storage Engine
+;;; + Full --release Comparative Re-Benchmarking)
+;;; Shared Axiom meta-harness macro (byte-identical across defer/deny/allow).
+;;; Stage 1 (defer): 0 observations + 1 quarantined :claim-asserted -> exit 3 (:defer).
+;;; Stage 2 (deny): concrete counterexamples falsifying all 5 invariants -> exit 2 (:deny).
+;;; Stage 3 (allow): complete compliant trace facts + evidence -> exit 0 (:allow).
+
+(defmacro deftiered-sst-kvs-harness [pid events]
+  (let [mk-dup-rule (fn [prefix pred to-pred arity idx]
+                      (let [make-row (fn [v]
+                                       (into [pred :?id]
+                                             (vec (for [i (range 1 arity)]
+                                                    (if (= i idx) v :?_)))))]
+                        {:id (keyword (str prefix "-dup-c" idx))
+                         :head [to-pred :duplicate-conflicting-id :?id]
+                         :body [(make-row :?a)
+                                (make-row :?b)
+                                [:not= :?a :?b]]}))
+        dup-ks (vec (for [i (range 1 14)]
+                      (mk-dup-rule "ks" :kvsep-check
+                                   :kv-separation-rewrite-amplification 14 i)))
+        dup-ic (vec (for [i (range 1 11)]
+                      (mk-dup-rule "ic" :integrity-check
+                                   :sst-or-blob-corruption-undetected 11 i)))
+        dup-ec (vec (for [i (range 1 14)]
+                      (mk-dup-rule "ec" :evict-check
+                                   :cold-eviction-hydration-loss-or-wrong-version 14 i)))
+        dup-bc (vec (for [i (range 1 11)]
+                      (mk-dup-rule "bc" :bench-check
+                                   :benchmark-regression-or-unbounded-rss 11 i)))
+        dup-cb (vec (for [i (range 1 17)]
+                      (mk-dup-rule "cb" :compat-check
+                                   :broken-repo-compat-boundary 17 i)))
+        all-dups (into (into (into (into dup-ks dup-ic) dup-ec) dup-bc) dup-cb)
+        base-rules
+        (quote [
+;;; Predicate Positional Column Schemas (1-based after predicate keyword):
+;;; :kvsep-check (14 args):
+;;;   [1]id [2]kind [3]val-type [4]val-bytes [5]threshold [6]stored-mode
+;;;   [7]blob-rewritten-bytes [8]manifest-atomic? [9]unlink-after-manifest?
+;;;   [10]live-ratio-pct [11]gc-triggered? [12]sealed-only?
+;;;   [13]older-l1-overlaps? [14]tombstone-dropped?
+;;; :integrity-check (11 args):
+;;;   [1]id [2]kind [3]artifact [4]fault [5]referenced? [6]newest-blob?
+;;;   [7]detected-status [8]exit-code [9]mutated-bytes [10]rejected-prealloc?
+;;;   [11]symlink-or-name-ok?
+;;; :evict-check (14 args):
+;;;   [1]id [2]kind [3]val-type [4]val-bytes [5]threshold [6]dirty?
+;;;   [7]evicted? [8]meta-preserved? [9]pread-ok? [10]bytes-match?
+;;;   [11]checksum-valid? [12]fail-closed? [13]within-budget? [14]post-evict-dirty-ok?
+;;; :bench-check (11 args):
+;;;   [1]id [2]kind [3]artifact-non-auth? [4]reasons-non-empty?
+;;;   [5]digest-in-report? [6]prior-14-intact? [7]overwrites
+;;;   [8]rss-growth-pct [9]blob-write-amp-x100 [10]honest-disclosure?
+;;;   [11]l0-l1-merge-blob-rewrite-bytes
+;;; :compat-check (17 args):
+;;;   [1]id [2]kind [3]cargo-pkgs [4]parking-lot [5]dm-diff [6]raft-diff
+;;;   [7]client-imp-ok? [8]raft-dp-imp-ok? [9]metrics-ok? [10]default-cfg-ok?
+;;;   [11]roadmap-cnt [12]probes-cnt [13]z3-cnt [14]stdio-cnt
+;;;   [15]pinned-sha1-ok? [16]spec0017-adr-ok? [17]vopr-mutations-cnt
+
+          ;; --- 1. Derived expected catalogs (gated on observation headers for K3 non-vacuity) ---
+          {:id :req-ks-small
+           :head [:expected-ks-item "ks-inline-small" :inline-small-bytes]
+           :body [[:ts/kv-sep-compaction :?_]]}
+          {:id :req-ks-rich
+           :head [:expected-ks-item "ks-inline-rich" :inline-rich-value]
+           :body [[:ts/kv-sep-compaction :?_]]}
+          {:id :req-ks-large
+           :head [:expected-ks-item "ks-sep-large" :separate-large-bytes]
+           :body [[:ts/kv-sep-compaction :?_]]}
+          {:id :req-ks-merge
+           :head [:expected-ks-item "ks-l0-l1-merge" :l0-l1-merge-no-blob-rewrite]
+           :body [[:ts/kv-sep-compaction :?_]]}
+          {:id :req-ks-tomb
+           :head [:expected-ks-item "ks-tombstone-drop" :tombstone-drop-bottommost]
+           :body [[:ts/kv-sep-compaction :?_]]}
+          {:id :req-ks-tomb-keep
+           :head [:expected-ks-item "ks-tombstone-keep" :tombstone-keep-overlapping]
+           :body [[:ts/kv-sep-compaction :?_]]}
+          {:id :req-ks-gc-hot
+           :head [:expected-ks-item "ks-gc-skip-hot" :gc-skip-above-50pct-live]
+           :body [[:ts/kv-sep-compaction :?_]]}
+          {:id :req-ks-gc-reclaim
+           :head [:expected-ks-item "ks-gc-reclaim" :gc-reclaim-below-50pct-live]
+           :body [[:ts/kv-sep-compaction :?_]]}
+          {:id :req-ks-gc-active
+           :head [:expected-ks-item "ks-gc-never-active" :gc-skip-active-segment]
+           :body [[:ts/kv-sep-compaction :?_]]}
+          {:id :req-ks-manifest
+           :head [:expected-ks-item "ks-manifest-atomic" :manifest-atomic-before-unlink]
+           :body [[:ts/kv-sep-compaction :?_]]}
+          {:id :req-ks-id
+           :head [:expected-ks-item-id :?eid]
+           :body [[:expected-ks-item :?eid :?_]]}
+
+          {:id :req-ic-clean
+           :head [:expected-ic-item "ic-clean-ok" :clean-store-ok]
+           :body [[:ts/integrity-and-inspect :?_]]}
+          {:id :req-ic-manifest
+           :head [:expected-ic-item "ic-manifest-flip" :manifest-bitflip]
+           :body [[:ts/integrity-and-inspect :?_]]}
+          {:id :req-ic-sst-blk
+           :head [:expected-ic-item "ic-sst-block-flip" :sst-block-bitflip]
+           :body [[:ts/integrity-and-inspect :?_]]}
+          {:id :req-ic-sst-idx
+           :head [:expected-ic-item "ic-sst-index-flip" :sst-index-bitflip]
+           :body [[:ts/integrity-and-inspect :?_]]}
+          {:id :req-ic-sst-blm
+           :head [:expected-ic-item "ic-sst-bloom-flip" :sst-bloom-bitflip]
+           :body [[:ts/integrity-and-inspect :?_]]}
+          {:id :req-ic-sst-ftr
+           :head [:expected-ic-item "ic-sst-footer-flip" :sst-footer-bitflip]
+           :body [[:ts/integrity-and-inspect :?_]]}
+          {:id :req-ic-miss-sst
+           :head [:expected-ic-item "ic-missing-sst" :missing-referenced-sst]
+           :body [[:ts/integrity-and-inspect :?_]]}
+          {:id :req-ic-miss-blob
+           :head [:expected-ic-item "ic-missing-blob" :missing-referenced-blob]
+           :body [[:ts/integrity-and-inspect :?_]]}
+          {:id :req-ic-dup-key
+           :head [:expected-ic-item "ic-dup-misorder-key" :duplicate-or-misordered-sst-key]
+           :body [[:ts/integrity-and-inspect :?_]]}
+          {:id :req-ic-mixed
+           :head [:expected-ic-item "ic-mixed-snap-sst" :mixed-snapshot-and-sst-kvs]
+           :body [[:ts/integrity-and-inspect :?_]]}
+          {:id :req-ic-blob-flip
+           :head [:expected-ic-item "ic-blob-ref-flip" :referenced-blob-bitflip]
+           :body [[:ts/integrity-and-inspect :?_]]}
+          {:id :req-ic-blob-trunc
+           :head [:expected-ic-item "ic-blob-ref-trunc" :referenced-blob-truncated]
+           :body [[:ts/integrity-and-inspect :?_]]}
+          {:id :req-ic-sealed-tail
+           :head [:expected-ic-item "ic-blob-sealed-tail" :sealed-blob-torn-tail]
+           :body [[:ts/integrity-and-inspect :?_]]}
+          {:id :req-ic-newest-tail
+           :head [:expected-ic-item "ic-blob-newest-tail" :newest-unref-blob-torn-tail]
+           :body [[:ts/integrity-and-inspect :?_]]}
+          {:id :req-ic-symlink
+           :head [:expected-ic-item "ic-symlink-upper" :symlink-or-uppercase-rejected]
+           :body [[:ts/integrity-and-inspect :?_]]}
+          {:id :req-ic-oversize
+           :head [:expected-ic-item "ic-oversize-hdr" :oversize-blob-header-rejected]
+           :body [[:ts/integrity-and-inspect :?_]]}
+          {:id :req-ic-id
+           :head [:expected-ic-item-id :?eid]
+           :body [[:expected-ic-item :?eid :?_]]}
+
+          {:id :req-ec-evict
+           :head [:expected-ec-item "ec-evict-clean" :evict-clean-large-bytes]
+           :body [[:ts/cold-eviction-hydration :?_]]}
+          {:id :req-ec-dirty
+           :head [:expected-ec-item "ec-skip-dirty" :skip-dirty-unflushed]
+           :body [[:ts/cold-eviction-hydration :?_]]}
+          {:id :req-ec-small
+           :head [:expected-ec-item "ec-skip-small" :skip-small-bytes]
+           :body [[:ts/cold-eviction-hydration :?_]]}
+          {:id :req-ec-rich
+           :head [:expected-ec-item "ec-skip-rich" :skip-rich-value]
+           :body [[:ts/cold-eviction-hydration :?_]]}
+          {:id :req-ec-get
+           :head [:expected-ec-item "ec-hydrate-get" :hydrate-point-get]
+           :body [[:ts/cold-eviction-hydration :?_]]}
+          {:id :req-ec-scan
+           :head [:expected-ec-item "ec-hydrate-scan" :hydrate-ordered-scan]
+           :body [[:ts/cold-eviction-hydration :?_]]}
+          {:id :req-ec-ttl
+           :head [:expected-ec-item "ec-preserve-ttl" :preserve-ttl-version-stamp]
+           :body [[:ts/cold-eviction-hydration :?_]]}
+          {:id :req-ec-ttl-exp
+           :head [:expected-ec-item "ec-ttl-expired-no-pread" :ttl-expired-no-pread]
+           :body [[:ts/cold-eviction-hydration :?_]]}
+          {:id :req-ec-post-evict
+           :head [:expected-ec-item "ec-post-evict-dirty" :post-evict-put-del-dirty]
+           :body [[:ts/cold-eviction-hydration :?_]]}
+          {:id :req-ec-corrupt
+           :head [:expected-ec-item "ec-corrupt-pread" :corrupt-pread-fail-closed]
+           :body [[:ts/cold-eviction-hydration :?_]]}
+          {:id :req-ec-id
+           :head [:expected-ec-item-id :?eid]
+           :body [[:expected-ec-item :?eid :?_]]}
+
+          {:id :req-bc-wamp
+           :head [:expected-bc-item "bc-write-amp-json" :actor-write-amp-and-rss-json]
+           :body [[:ts/benchmarks-and-rss :?_]]}
+          {:id :req-bc-scale
+           :head [:expected-bc-item "bc-scaling-json" :cluster-scaling-json]
+           :body [[:ts/benchmarks-and-rss :?_]]}
+          {:id :req-bc-scan
+           :head [:expected-bc-item "bc-scan-json" :range-scan-and-index-json]
+           :body [[:ts/benchmarks-and-rss :?_]]}
+          {:id :req-bc-rss
+           :head [:expected-bc-item "bc-500k-rss" :bounded-rss-500k-overwrites]
+           :body [[:ts/benchmarks-and-rss :?_]]}
+          {:id :req-bc-adr
+           :head [:expected-bc-item "bc-adr-report" :honest-report-and-adr-0006]
+           :body [[:ts/benchmarks-and-rss :?_]]}
+          {:id :req-bc-id
+           :head [:expected-bc-item-id :?eid]
+           :body [[:expected-bc-item :?eid :?_]]}
+
+          {:id :req-cb-deps
+           :head [:expected-cb-item "cb-deps-files" :deps-and-protected-files]
+           :body [[:ts/repo-compat-boundary :?_]]}
+          {:id :req-cb-imp
+           :head [:expected-cb-item "cb-imports" :client-and-raft-imports]
+           :body [[:ts/repo-compat-boundary :?_]]}
+          {:id :req-cb-metrics
+           :head [:expected-cb-item "cb-metrics-cfg" :metrics-and-default-config]
+           :body [[:ts/repo-compat-boundary :?_]]}
+          {:id :req-cb-probes
+           :head [:expected-cb-item "cb-probes-z3" :probes-z3-and-pinned-sha1]
+           :body [[:ts/repo-compat-boundary :?_]]}
+          {:id :req-cb-docs
+           :head [:expected-cb-item "cb-docs-stdio" :roadmap-stdio-and-adr0006]
+           :body [[:ts/repo-compat-boundary :?_]]}
+          {:id :req-cb-id
+           :head [:expected-cb-item-id :?eid]
+           :body [[:expected-cb-item :?eid :?_]]}
+
+          ;; --- 2. Subject sets derived from observed facts ---
+          {:id :subj-ks
+           :head [:ks-subject :?id]
+           :body [[:kvsep-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :subj-ic
+           :head [:ic-subject :?id]
+           :body [[:integrity-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :subj-ec
+           :head [:ec-subject :?id]
+           :body [[:evict-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :subj-bc
+           :head [:bc-subject :?id]
+           :body [[:bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :subj-cb
+           :head [:cb-subject :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+
+          ;; --- 3. Positive item-ok rules (stratum 1, no negation) ---
+          {:id :ok-ks-small
+           :head [:ks-item-ok :inline-small-bytes]
+           :body [[:kvsep-check :?_ :inline-small-bytes :bytes :?vb :?th :inline 0 true true :?lr false true false false]
+                  [:> :?th 0] [:>= :?vb 0] [:< :?vb :?th] [:>= :?lr 0] [:<= :?lr 100]]}
+          {:id :ok-ks-rich
+           :head [:ks-item-ok :inline-rich-value]
+           :body [[:kvsep-check :?_ :inline-rich-value :rich :?vb :?th :inline 0 true true :?lr false true false false]
+                  [:> :?th 0] [:>= :?vb :?th] [:>= :?lr 0] [:<= :?lr 100]]}
+          {:id :ok-ks-sep-std
+           :head [:ks-item-ok :?kind]
+           :body [[:kvsep-check :?_ :?kind :bytes :?vb :?th :separated 0 true true :?lr false true false false]
+                  [:in :?kind #{:separate-large-bytes :l0-l1-merge-no-blob-rewrite :manifest-atomic-before-unlink}]
+                  [:> :?th 0] [:>= :?vb :?th] [:>= :?lr 0] [:<= :?lr 100]]}
+          {:id :ok-ks-tomb
+           :head [:ks-item-ok :tombstone-drop-bottommost]
+           :body [[:kvsep-check :?_ :tombstone-drop-bottommost :tombstone 0 :?th :tombstone 0 true true :?lr false true false true]
+                  [:> :?th 0] [:>= :?lr 0] [:<= :?lr 100]]}
+          {:id :ok-ks-tomb-keep
+           :head [:ks-item-ok :tombstone-keep-overlapping]
+           :body [[:kvsep-check :?_ :tombstone-keep-overlapping :tombstone 0 :?th :tombstone 0 true true :?lr false true true false]
+                  [:> :?th 0] [:>= :?lr 0] [:<= :?lr 100]]}
+          {:id :ok-ks-gc-hot
+           :head [:ks-item-ok :gc-skip-above-50pct-live]
+           :body [[:kvsep-check :?_ :gc-skip-above-50pct-live :bytes :?vb :?th :separated 0 true true :?lr false true false false]
+                  [:> :?th 0] [:>= :?vb :?th] [:>= :?lr 50] [:<= :?lr 100]]}
+          {:id :ok-ks-gc-reclaim
+           :head [:ks-item-ok :gc-reclaim-below-50pct-live]
+           :body [[:kvsep-check :?_ :gc-reclaim-below-50pct-live :bytes :?vb :?th :separated :?rw true true :?lr true true false false]
+                  [:> :?th 0] [:>= :?vb :?th] [:>= :?rw 0] [:>= :?lr 0] [:< :?lr 50]]}
+          {:id :ok-ks-gc-active
+           :head [:ks-item-ok :gc-skip-active-segment]
+           :body [[:kvsep-check :?_ :gc-skip-active-segment :bytes :?vb :?th :separated 0 true true :?lr false true false false]
+                  [:> :?th 0] [:>= :?vb :?th] [:>= :?lr 0] [:< :?lr 50]]}
+
+          {:id :ok-ic-clean
+           :head [:ic-item-ok :clean-store-ok]
+           :body [[:integrity-check :?_ :clean-store-ok :store :none true false :ok 0 0 true true]]}
+          {:id :ok-ic-corrupt-bitflip
+           :head [:ic-item-ok :?kind]
+           :body [[:integrity-check :?_ :?kind :?art :bitflip true false :corrupt 2 0 true true]
+                  [:in :?kind #{:manifest-bitflip :sst-block-bitflip :sst-index-bitflip
+                                :sst-bloom-bitflip :sst-footer-bitflip :referenced-blob-bitflip}]
+                  [:in :?art #{:manifest :sst-block :sst-index :sst-bloom :sst-footer :blob-log}]]}
+          {:id :ok-ic-missing
+           :head [:ic-item-ok :?kind]
+           :body [[:integrity-check :?_ :?kind :?art :missing true false :corrupt 2 0 true true]
+                  [:in :?kind #{:missing-referenced-sst :missing-referenced-blob}]
+                  [:in :?art #{:sst-table :blob-log}]]}
+          {:id :ok-ic-dup-key
+           :head [:ic-item-ok :duplicate-or-misordered-sst-key]
+           :body [[:integrity-check :?_ :duplicate-or-misordered-sst-key :sst-block :bad-key-order true false :corrupt 2 0 true true]]}
+          {:id :ok-ic-mixed
+           :head [:ic-item-ok :mixed-snapshot-and-sst-kvs]
+           :body [[:integrity-check :?_ :mixed-snapshot-and-sst-kvs :store :bad-entry false false :corrupt 2 0 true false]]}
+          {:id :ok-ic-ref-trunc
+           :head [:ic-item-ok :referenced-blob-truncated]
+           :body [[:integrity-check :?_ :referenced-blob-truncated :blob-log :truncation true true :corrupt 2 0 true true]]}
+          {:id :ok-ic-sealed-tail
+           :head [:ic-item-ok :sealed-blob-torn-tail]
+           :body [[:integrity-check :?_ :sealed-blob-torn-tail :blob-log :torn-tail false false :corrupt 2 0 true true]]}
+          {:id :ok-ic-newest-tail
+           :head [:ic-item-ok :newest-unref-blob-torn-tail]
+           :body [[:integrity-check :?_ :newest-unref-blob-torn-tail :blob-log :torn-tail false true :torn-tail 0 0 true true]]}
+          {:id :ok-ic-symlink
+           :head [:ic-item-ok :symlink-or-uppercase-rejected]
+           :body [[:integrity-check :?_ :symlink-or-uppercase-rejected :tree :bad-entry false false :corrupt 2 0 true false]]}
+          {:id :ok-ic-oversize
+           :head [:ic-item-ok :oversize-blob-header-rejected]
+           :body [[:integrity-check :?_ :oversize-blob-header-rejected :blob-log :oversize-header false true :corrupt 2 0 true true]]}
+
+          {:id :ok-ec-evicted
+           :head [:ec-item-ok :?kind]
+           :body [[:evict-check :?_ :?kind :bytes :?vb :?th false true true true true true true true true]
+                  [:in :?kind #{:evict-clean-large-bytes :hydrate-point-get
+                                :hydrate-ordered-scan :preserve-ttl-version-stamp}]
+                  [:> :?th 0] [:>= :?vb :?th]]}
+          {:id :ok-ec-ttl-exp
+           :head [:ec-item-ok :ttl-expired-no-pread]
+           :body [[:evict-check :?_ :ttl-expired-no-pread :bytes :?vb :?th false true true false true true true true true]
+                  [:> :?th 0] [:>= :?vb :?th]]}
+          {:id :ok-ec-post-evict
+           :head [:ec-item-ok :post-evict-put-del-dirty]
+           :body [[:evict-check :?_ :post-evict-put-del-dirty :bytes :?vb :?th true false true true true true true true true]
+                  [:> :?th 0] [:>= :?vb :?th]]}
+          {:id :ok-ec-skip-dirty
+           :head [:ec-item-ok :skip-dirty-unflushed]
+           :body [[:evict-check :?_ :skip-dirty-unflushed :bytes :?vb :?th true false true true true true true true true]
+                  [:> :?th 0] [:>= :?vb :?th]]}
+          {:id :ok-ec-skip-small
+           :head [:ec-item-ok :skip-small-bytes]
+           :body [[:evict-check :?_ :skip-small-bytes :bytes :?vb :?th false false true true true true true true true]
+                  [:> :?th 0] [:>= :?vb 0] [:< :?vb :?th]]}
+          {:id :ok-ec-skip-rich
+           :head [:ec-item-ok :skip-rich-value]
+           :body [[:evict-check :?_ :skip-rich-value :rich :?vb :?th false false true true true true true true true]
+                  [:> :?th 0] [:>= :?vb :?th]]}
+          {:id :ok-ec-corrupt
+           :head [:ec-item-ok :corrupt-pread-fail-closed]
+           :body [[:evict-check :?_ :corrupt-pread-fail-closed :bytes :?vb :?th false true true false false false true true true]
+                  [:> :?th 0] [:>= :?vb :?th]]}
+
+          {:id :ok-bc-wamp
+           :head [:bc-item-ok :?kind]
+           :body [[:bench-check :?_ :?kind true true true true :?ow :?rss :?amp true 0]
+                  [:in :?kind #{:actor-write-amp-and-rss-json :bounded-rss-500k-overwrites}]
+                  [:>= :?ow 500000]
+                  [:<= :?rss 15]
+                  [:>= :?amp 100] [:<= :?amp 120]]}
+          {:id :ok-bc-other
+           :head [:bc-item-ok :?kind]
+           :body [[:bench-check :?_ :?kind true true true true :?ow :?rss :?amp true 0]
+                  [:in :?kind #{:cluster-scaling-json :range-scan-and-index-json :honest-report-and-adr-0006}]
+                  [:>= :?ow 0]
+                  [:<= :?rss 15]
+                  [:>= :?amp 0] [:<= :?amp 120]]}
+
+          {:id :ok-cb-item
+           :head [:cb-item-ok :?kind]
+           :body [[:compat-check :?_ :?kind 330 0 0 0 true true true true 6 :?pr 72 0 true true 6]
+                  [:in :?kind #{:deps-and-protected-files :client-and-raft-imports
+                                :metrics-and-default-config :probes-z3-and-pinned-sha1
+                                :roadmap-stdio-and-adr0006}]
+                  [:>= :?pr 27]]}
+
+          ;; --- 4. Violation Predicate 1: kv-separation-rewrite-amplification ---
+          {:id :ks-v-kind
+           :head [:kv-separation-rewrite-amplification :unknown-kind :?id]
+           :body [[:kvsep-check :?id :?k :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?k #{:inline-small-bytes :inline-rich-value
+                                   :separate-large-bytes :l0-l1-merge-no-blob-rewrite
+                                   :tombstone-drop-bottommost :tombstone-keep-overlapping
+                                   :gc-skip-above-50pct-live :gc-reclaim-below-50pct-live
+                                   :gc-skip-active-segment :manifest-atomic-before-unlink}]]]}
+          {:id :ks-v-vtype
+           :head [:kv-separation-rewrite-amplification :unknown-val-type :?id]
+           :body [[:kvsep-check :?id :?_ :?vt :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?vt #{:bytes :rich :tombstone}]]]}
+          {:id :ks-v-mode
+           :head [:kv-separation-rewrite-amplification :unknown-stored-mode :?id]
+           :body [[:kvsep-check :?id :?_ :?_ :?_ :?_ :?m :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?m #{:inline :separated :tombstone}]]]}
+          {:id :ks-v-small-sep
+           :head [:kv-separation-rewrite-amplification :small-bytes-separated :?id]
+           :body [[:kvsep-check :?id :?_ :bytes :?vb :?th :separated :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:< :?vb :?th]]}
+          {:id :ks-v-rich-sep
+           :head [:kv-separation-rewrite-amplification :rich-value-separated :?id]
+           :body [[:kvsep-check :?id :?_ :rich :?_ :?_ :separated :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :ks-v-large-inline
+           :head [:kv-separation-rewrite-amplification :large-bytes-inlined :?id]
+           :body [[:kvsep-check :?id :?_ :bytes :?vb :?th :inline :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:>= :?vb :?th]]}
+          {:id :ks-v-bad-th
+           :head [:kv-separation-rewrite-amplification :non-positive-threshold :?id]
+           :body [[:kvsep-check :?id :?_ :?_ :?_ :?th :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:<= :?th 0]]}
+          {:id :ks-v-merge-rewrite
+           :head [:kv-separation-rewrite-amplification :blob-rewritten-during-l0-l1-merge :?id]
+           :body [[:kvsep-check :?id :l0-l1-merge-no-blob-rewrite :?_ :?_ :?_ :?_ :?rw :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:> :?rw 0]]}
+          {:id :ks-v-premature-tomb
+           :head [:kv-separation-rewrite-amplification :premature-tombstone-drop-overlapping-l1 :?id]
+           :body [[:kvsep-check :?id :?_ :tombstone :?_ :?_ :tombstone :?_ :?_ :?_ :?_ :?_ :?_ true true]]}
+          {:id :ks-v-non-atomic
+           :head [:kv-separation-rewrite-amplification :non-atomic-manifest-commit :?id]
+           :body [[:kvsep-check :?id :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :ks-v-early-unlink
+           :head [:kv-separation-rewrite-amplification :unlink-before-manifest-commit :?id]
+           :body [[:kvsep-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?_]]}
+          {:id :ks-v-gc-hot
+           :head [:kv-separation-rewrite-amplification :gc-triggered-above-50pct-live :?id]
+           :body [[:kvsep-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?lr true :?_ :?_ :?_]
+                  [:>= :?lr 50]]}
+          {:id :ks-v-gc-missed
+           :head [:kv-separation-rewrite-amplification :gc-skipped-sealed-below-50pct-live :?id]
+           :body [[:kvsep-check :?id :gc-reclaim-below-50pct-live :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?lr false :?_ :?_ :?_]
+                  [:< :?lr 50]]}
+          {:id :ks-v-gc-active
+           :head [:kv-separation-rewrite-amplification :gc-touched-active-blob-segment :?id]
+           :body [[:kvsep-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_]]}
+          {:id :ks-v-lr-bounds
+           :head [:kv-separation-rewrite-amplification :live-ratio-out-of-range :?id]
+           :body [[:kvsep-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?lr :?_ :?_ :?_ :?_]
+                  [:or [:< :?lr 0] [:> :?lr 100]]]}
+          {:id :ks-v-missing
+           :head [:kv-separation-rewrite-amplification :missing-item :?eid]
+           :body [[:expected-ks-item :?eid :?it]
+                  [:not [:ks-item-ok :?it]]]}
+
+          ;; --- 5. Violation Predicate 2: sst-or-blob-corruption-undetected ---
+          {:id :ic-v-kind
+           :head [:sst-or-blob-corruption-undetected :unknown-kind :?id]
+           :body [[:integrity-check :?id :?k :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?k #{:clean-store-ok :manifest-bitflip :sst-block-bitflip
+                                   :sst-index-bitflip :sst-bloom-bitflip :sst-footer-bitflip
+                                   :missing-referenced-sst :missing-referenced-blob
+                                   :duplicate-or-misordered-sst-key :mixed-snapshot-and-sst-kvs
+                                   :referenced-blob-bitflip :referenced-blob-truncated
+                                   :sealed-blob-torn-tail :newest-unref-blob-torn-tail
+                                   :symlink-or-uppercase-rejected
+                                   :oversize-blob-header-rejected}]]]}
+          {:id :ic-v-art
+           :head [:sst-or-blob-corruption-undetected :unknown-artifact :?id]
+           :body [[:integrity-check :?id :?_ :?a :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?a #{:store :manifest :sst-table :sst-block :sst-index
+                                   :sst-bloom :sst-footer :blob-log :tree}]]]}
+          {:id :ic-v-fault
+           :head [:sst-or-blob-corruption-undetected :unknown-fault :?id]
+           :body [[:integrity-check :?id :?_ :?_ :?f :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?f #{:none :bitflip :truncation :torn-tail :bad-entry
+                                   :oversize-header :missing :bad-key-order}]]]}
+          {:id :ic-v-status
+           :head [:sst-or-blob-corruption-undetected :unknown-status :?id]
+           :body [[:integrity-check :?id :?_ :?_ :?_ :?_ :?_ :?st :?_ :?_ :?_ :?_]
+                  [:not [:in :?st #{:ok :torn-tail :corrupt}]]]}
+          {:id :ic-v-clean-rej
+           :head [:sst-or-blob-corruption-undetected :clean-store-falsely-rejected :?id]
+           :body [[:integrity-check :?id :clean-store-ok :?_ :?_ :?_ :?_ :?st :?ec :?_ :?_ :?_]
+                  [:or [:not= :?st :ok] [:not= :?ec 0]]]}
+          {:id :ic-v-hard-corrupt
+           :head [:sst-or-blob-corruption-undetected :hard-corruption-undetected :?id]
+           :body [[:integrity-check :?id :?_ :?_ :?f :?_ :?_ :?st :?_ :?_ :?_ :?_]
+                  [:in :?f #{:bitflip :truncation :oversize-header :bad-entry :missing :bad-key-order}]
+                  [:not= :?st :corrupt]]}
+          {:id :ic-v-corrupt-exit
+           :head [:sst-or-blob-corruption-undetected :corrupt-wrong-exit-code :?id]
+           :body [[:integrity-check :?id :?_ :?_ :?_ :?_ :?_ :corrupt :?ec :?_ :?_ :?_]
+                  [:not= :?ec 2]]}
+          {:id :ic-v-ref-trunc
+           :head [:sst-or-blob-corruption-undetected :referenced-blob-truncation-not-corrupt :?id]
+           :body [[:integrity-check :?id :?_ :blob-log :?f true :?_ :?st :?_ :?_ :?_ :?_]
+                  [:in :?f #{:truncation :torn-tail :missing}]
+                  [:not= :?st :corrupt]]}
+          {:id :ic-v-sealed-tail
+           :head [:sst-or-blob-corruption-undetected :sealed-blob-torn-tail-not-corrupt :?id]
+           :body [[:integrity-check :?id :?_ :blob-log :torn-tail :?_ false :?st :?_ :?_ :?_ :?_]
+                  [:not= :?st :corrupt]]}
+          {:id :ic-v-newest-tail
+           :head [:sst-or-blob-corruption-undetected :newest-unref-torn-tail-misclassified :?id]
+           :body [[:integrity-check :?id :?_ :blob-log :torn-tail false true :?st :?ec :?_ :?_ :?_]
+                  [:or [:not= :?st :torn-tail] [:not= :?ec 0]]]}
+          {:id :ic-v-mutated
+           :head [:sst-or-blob-corruption-undetected :hkvwal-mutated-disk :?id]
+           :body [[:integrity-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?mb :?_ :?_]
+                  [:> :?mb 0]]}
+          {:id :ic-v-prealloc
+           :head [:sst-or-blob-corruption-undetected :missing-prealloc-length-guard :?id]
+           :body [[:integrity-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_]]}
+          {:id :ic-v-bad-entry
+           :head [:sst-or-blob-corruption-undetected :symlink-or-uppercase-entry-accepted :?id]
+           :body [[:integrity-check :?id :?_ :?_ :?_ :?_ :?_ :?st :?_ :?_ :?_ false]
+                  [:not= :?st :corrupt]]}
+          {:id :ic-v-missing
+           :head [:sst-or-blob-corruption-undetected :missing-item :?eid]
+           :body [[:expected-ic-item :?eid :?it]
+                  [:not [:ic-item-ok :?it]]]}
+
+          ;; --- 6. Violation Predicate 3: cold-eviction-hydration-loss-or-wrong-version ---
+          {:id :ec-v-kind
+           :head [:cold-eviction-hydration-loss-or-wrong-version :unknown-kind :?id]
+           :body [[:evict-check :?id :?k :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?k #{:evict-clean-large-bytes :skip-dirty-unflushed
+                                   :skip-small-bytes :skip-rich-value
+                                   :hydrate-point-get :hydrate-ordered-scan
+                                   :preserve-ttl-version-stamp :ttl-expired-no-pread
+                                   :post-evict-put-del-dirty :corrupt-pread-fail-closed}]]]}
+          {:id :ec-v-vtype
+           :head [:cold-eviction-hydration-loss-or-wrong-version :unknown-val-type :?id]
+           :body [[:evict-check :?id :?_ :?vt :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?vt #{:bytes :rich}]]]}
+          {:id :ec-v-dirty-evict
+           :head [:cold-eviction-hydration-loss-or-wrong-version :dirty-unflushed-entry-evicted :?id]
+           :body [[:evict-check :?id :?_ :?_ :?_ :?_ true true :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :ec-v-small-evict
+           :head [:cold-eviction-hydration-loss-or-wrong-version :small-bytes-evicted :?id]
+           :body [[:evict-check :?id :?_ :bytes :?vb :?th :?_ true :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:< :?vb :?th]]}
+          {:id :ec-v-rich-evict
+           :head [:cold-eviction-hydration-loss-or-wrong-version :rich-value-evicted :?id]
+           :body [[:evict-check :?id :?_ :rich :?_ :?_ :?_ true :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :ec-v-not-evicted
+           :head [:cold-eviction-hydration-loss-or-wrong-version :clean-large-entry-not-evicted :?id]
+           :body [[:evict-check :?id :evict-clean-large-bytes :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :ec-v-meta
+           :head [:cold-eviction-hydration-loss-or-wrong-version :ttl-version-or-stamp-lost :?id]
+           :body [[:evict-check :?id :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :ec-v-ttl-pread
+           :head [:cold-eviction-hydration-loss-or-wrong-version :expired-ttl-issued-pread :?id]
+           :body [[:evict-check :?id :ttl-expired-no-pread :?_ :?_ :?_ :?_ :?_ :?_ true :?_ :?_ :?_ :?_ :?_]]}
+          {:id :ec-v-over-budget
+           :head [:cold-eviction-hydration-loss-or-wrong-version :hot-payload-exceeded-budget :?id]
+           :body [[:evict-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_]]}
+          {:id :ec-v-post-evict
+           :head [:cold-eviction-hydration-loss-or-wrong-version :post-evict-write-kept-stale-ptr :?id]
+           :body [[:evict-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false]]}
+          {:id :ec-v-corrupt-open
+           :head [:cold-eviction-hydration-loss-or-wrong-version :corrupt-pread-not-failed-closed :?id]
+           :body [[:evict-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false false :?_ :?_]]}
+          {:id :ec-v-corrupt-ok
+           :head [:cold-eviction-hydration-loss-or-wrong-version :corrupt-pread-returned-ok :?id]
+           :body [[:evict-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ true :?_ false :?_ :?_ :?_]]}
+          {:id :ec-v-mismatch
+           :head [:cold-eviction-hydration-loss-or-wrong-version :hydrated-bytes-mismatch :?id]
+           :body [[:evict-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ true false :?_ :?_ :?_ :?_]]}
+          {:id :ec-v-missing
+           :head [:cold-eviction-hydration-loss-or-wrong-version :missing-item :?eid]
+           :body [[:expected-ec-item :?eid :?it]
+                  [:not [:ec-item-ok :?it]]]}
+
+          ;; --- 7. Violation Predicate 4: benchmark-regression-or-unbounded-rss ---
+          {:id :bc-v-kind
+           :head [:benchmark-regression-or-unbounded-rss :unknown-kind :?id]
+           :body [[:bench-check :?id :?k :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?k #{:actor-write-amp-and-rss-json :cluster-scaling-json
+                                   :range-scan-and-index-json :bounded-rss-500k-overwrites
+                                   :honest-report-and-adr-0006}]]]}
+          {:id :bc-v-auth
+           :head [:benchmark-regression-or-unbounded-rss :artifact-marked-authoritative :?id]
+           :body [[:bench-check :?id :?_ false :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :bc-v-reasons
+           :head [:benchmark-regression-or-unbounded-rss :missing-non-authoritative-reasons :?id]
+           :body [[:bench-check :?id :?_ :?_ false :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :bc-v-digest
+           :head [:benchmark-regression-or-unbounded-rss :sha256-digest-missing-in-report :?id]
+           :body [[:bench-check :?id :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :bc-v-prior14
+           :head [:benchmark-regression-or-unbounded-rss :prior-14-jsons-modified :?id]
+           :body [[:bench-check :?id :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?_]]}
+          {:id :bc-v-rss
+           :head [:benchmark-regression-or-unbounded-rss :unbounded-rss-growth :?id]
+           :body [[:bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?rss :?_ :?_ :?_]
+                  [:> :?rss 15]]}
+          {:id :bc-v-wamp
+           :head [:benchmark-regression-or-unbounded-rss :excessive-blob-write-amp :?id]
+           :body [[:bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?amp :?_ :?_]
+                  [:or [:< :?amp 0] [:> :?amp 120]]]}
+          {:id :bc-v-merge-rw
+           :head [:benchmark-regression-or-unbounded-rss :nonzero-l0-l1-merge-blob-rewrite :?id]
+           :body [[:bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?mrw]
+                  [:not= :?mrw 0]]}
+          {:id :bc-v-ow
+           :head [:benchmark-regression-or-unbounded-rss :insufficient-overwrite-count :?id]
+           :body [[:bench-check :?id :?k :?_ :?_ :?_ :?_ :?ow :?_ :?_ :?_ :?_]
+                  [:in :?k #{:actor-write-amp-and-rss-json :bounded-rss-500k-overwrites}]
+                  [:< :?ow 500000]]}
+          {:id :bc-v-disc
+           :head [:benchmark-regression-or-unbounded-rss :missing-honest-disclosure :?id]
+           :body [[:bench-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_]]}
+          {:id :bc-v-missing
+           :head [:benchmark-regression-or-unbounded-rss :missing-item :?eid]
+           :body [[:expected-bc-item :?eid :?it]
+                  [:not [:bc-item-ok :?it]]]}
+
+          ;; --- 8. Violation Predicate 5: broken-repo-compat-boundary ---
+          {:id :cb-v-kind
+           :head [:broken-repo-compat-boundary :unknown-kind :?id]
+           :body [[:compat-check :?id :?k :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not [:in :?k #{:deps-and-protected-files :client-and-raft-imports
+                                   :metrics-and-default-config :probes-z3-and-pinned-sha1
+                                   :roadmap-stdio-and-adr0006}]]]}
+          {:id :cb-v-lock
+           :head [:broken-repo-compat-boundary :cargo-lock-package-count-drifted :?id]
+           :body [[:compat-check :?id :?_ :?pkgs :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not= :?pkgs 330]]}
+          {:id :cb-v-pl
+           :head [:broken-repo-compat-boundary :parking-lot-introduced :?id]
+           :body [[:compat-check :?id :?_ :?_ :?pl :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:> :?pl 0]]}
+          {:id :cb-v-dm
+           :head [:broken-repo-compat-boundary :data-model-modified :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?d :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not= :?d 0]]}
+          {:id :cb-v-raft
+           :head [:broken-repo-compat-boundary :raft-rs-modified :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?r :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not= :?r 0]]}
+          {:id :cb-v-client-imp
+           :head [:broken-repo-compat-boundary :client-import-set-drifted :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :cb-v-raft-imp
+           :head [:broken-repo-compat-boundary :raft-data-plane-import-set-drifted :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :cb-v-metrics
+           :head [:broken-repo-compat-boundary :metrics-cardinality-drifted :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :cb-v-defcfg
+           :head [:broken-repo-compat-boundary :default-actor-wal-config-drifted :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_ :?_ :?_ :?_ :?_ :?_]]}
+          {:id :cb-v-roadmap
+           :head [:broken-repo-compat-boundary :roadmap-verified-count-drifted :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?rm :?_ :?_ :?_ :?_ :?_ :?_]
+                  [:not= :?rm 6]]}
+          {:id :cb-v-probes
+           :head [:broken-repo-compat-boundary :existing-probes-regressed :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?pr :?_ :?_ :?_ :?_ :?_]
+                  [:< :?pr 27]]}
+          {:id :cb-v-z3
+           :head [:broken-repo-compat-boundary :z3-formal-suite-regressed :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?z3 :?_ :?_ :?_ :?_]
+                  [:not= :?z3 72]]}
+          {:id :cb-v-stdio
+           :head [:broken-repo-compat-boundary :gateway-println-or-eprintln-added :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?st :?_ :?_ :?_]
+                  [:> :?st 0]]}
+          {:id :cb-v-sha1
+           :head [:broken-repo-compat-boundary :pinned-requirements-sha1-drifted :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_ :?_]]}
+          {:id :cb-v-adr
+           :head [:broken-repo-compat-boundary :spec0017-adr-strings-drifted :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ false :?_]]}
+          {:id :cb-v-vopr
+           :head [:broken-repo-compat-boundary :vopr-mutation-count-drifted :?id]
+           :body [[:compat-check :?id :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?_ :?vm]
+                  [:not= :?vm 6]]}
+          {:id :cb-v-missing
+           :head [:broken-repo-compat-boundary :missing-item :?eid]
+           :body [[:expected-cb-item :?eid :?it]
+                  [:not [:cb-item-ok :?it]]]}
+
+          ;; --- 9. Overall Horn goal (only derivable from real observations, never :claim-asserted) ---
+          {:id :goal-ts-complete
+           :head [:tiered-sst-kvs-verification-complete :?spec]
+           :body [[:ts/kv-sep-compaction :?spec]
+                  [:ts/integrity-and-inspect :?spec]
+                  [:ts/cold-eviction-hydration :?spec]
+                  [:ts/benchmarks-and-rss :?spec]
+                  [:ts/repo-compat-boundary :?spec]
+                  [:ks-item-ok :inline-small-bytes]
+                  [:ks-item-ok :inline-rich-value]
+                  [:ks-item-ok :separate-large-bytes]
+                  [:ks-item-ok :l0-l1-merge-no-blob-rewrite]
+                  [:ks-item-ok :tombstone-drop-bottommost]
+                  [:ks-item-ok :tombstone-keep-overlapping]
+                  [:ks-item-ok :gc-skip-above-50pct-live]
+                  [:ks-item-ok :gc-reclaim-below-50pct-live]
+                  [:ks-item-ok :gc-skip-active-segment]
+                  [:ks-item-ok :manifest-atomic-before-unlink]
+                  [:ic-item-ok :clean-store-ok]
+                  [:ic-item-ok :manifest-bitflip]
+                  [:ic-item-ok :sst-block-bitflip]
+                  [:ic-item-ok :sst-index-bitflip]
+                  [:ic-item-ok :sst-bloom-bitflip]
+                  [:ic-item-ok :sst-footer-bitflip]
+                  [:ic-item-ok :missing-referenced-sst]
+                  [:ic-item-ok :missing-referenced-blob]
+                  [:ic-item-ok :duplicate-or-misordered-sst-key]
+                  [:ic-item-ok :mixed-snapshot-and-sst-kvs]
+                  [:ic-item-ok :referenced-blob-bitflip]
+                  [:ic-item-ok :referenced-blob-truncated]
+                  [:ic-item-ok :sealed-blob-torn-tail]
+                  [:ic-item-ok :newest-unref-blob-torn-tail]
+                  [:ic-item-ok :symlink-or-uppercase-rejected]
+                  [:ic-item-ok :oversize-blob-header-rejected]
+                  [:ec-item-ok :evict-clean-large-bytes]
+                  [:ec-item-ok :skip-dirty-unflushed]
+                  [:ec-item-ok :skip-small-bytes]
+                  [:ec-item-ok :skip-rich-value]
+                  [:ec-item-ok :hydrate-point-get]
+                  [:ec-item-ok :hydrate-ordered-scan]
+                  [:ec-item-ok :preserve-ttl-version-stamp]
+                  [:ec-item-ok :ttl-expired-no-pread]
+                  [:ec-item-ok :post-evict-put-del-dirty]
+                  [:ec-item-ok :corrupt-pread-fail-closed]
+                  [:bc-item-ok :actor-write-amp-and-rss-json]
+                  [:bc-item-ok :cluster-scaling-json]
+                  [:bc-item-ok :range-scan-and-index-json]
+                  [:bc-item-ok :bounded-rss-500k-overwrites]
+                  [:bc-item-ok :honest-report-and-adr-0006]
+                  [:cb-item-ok :deps-and-protected-files]
+                  [:cb-item-ok :client-and-raft-imports]
+                  [:cb-item-ok :metrics-and-default-config]
+                  [:cb-item-ok :probes-z3-and-pinned-sha1]
+                  [:cb-item-ok :roadmap-stdio-and-adr0006]]}])
+        all-rules (into base-rules all-dups)
+        all-invs
+        (quote [
+          {:id :kv-sep-and-compaction-sound
+           :severity :deny
+           :expr [:and
+             [:forall [:?id :ks-subject]
+               [:not [:kv-separation-rewrite-amplification :?_ :?id]]]
+             [:forall [:?eid :expected-ks-item-id]
+               [:not [:kv-separation-rewrite-amplification :missing-item :?eid]]]]}
+          {:id :sst-blob-integrity-fail-closed
+           :severity :deny
+           :expr [:and
+             [:forall [:?id :ic-subject]
+               [:not [:sst-or-blob-corruption-undetected :?_ :?id]]]
+             [:forall [:?eid :expected-ic-item-id]
+               [:not [:sst-or-blob-corruption-undetected :missing-item :?eid]]]]}
+          {:id :cold-eviction-hydration-exact
+           :severity :deny
+           :expr [:and
+             [:forall [:?id :ec-subject]
+               [:not [:cold-eviction-hydration-loss-or-wrong-version :?_ :?id]]]
+             [:forall [:?eid :expected-ec-item-id]
+               [:not [:cold-eviction-hydration-loss-or-wrong-version :missing-item :?eid]]]]}
+          {:id :benchmarks-non-auth-and-rss-bounded
+           :severity :deny
+           :expr [:and
+             [:forall [:?id :bc-subject]
+               [:not [:benchmark-regression-or-unbounded-rss :?_ :?id]]]
+             [:forall [:?eid :expected-bc-item-id]
+               [:not [:benchmark-regression-or-unbounded-rss :missing-item :?eid]]]]}
+          {:id :repo-compat-boundary
+           :severity :deny
+           :expr [:and
+             [:forall [:?id :cb-subject]
+               [:not [:broken-repo-compat-boundary :?_ :?id]]]
+             [:forall [:?eid :expected-cb-item-id]
+               [:not [:broken-repo-compat-boundary :missing-item :?eid]]]]}])]
+    `(defharness ~pid
+       ;; Models the post-approval :accepted target contract for Spec 0020;
+       ;; Spec 0020 docs remain Status: Draft pending strict Claude Opus 5.5 review gate (Wave 2).
+       :specs [(defspec "spec-0020-tiered-sst-kvs-and-benchmarks" "r1" :accepted)]
+       :required-observations #{:ts/kv-sep-compaction
+                                :ts/integrity-and-inspect
+                                :ts/cold-eviction-hydration
+                                :ts/benchmarks-and-rss
+                                :ts/repo-compat-boundary}
+       :obligations
+       (into [(defobligation "ob-tiered-sst-kvs-suite" :test-suite
+                :suite "homekv-tiered-sst-kvs"
+                :profile "sst-kvs-actor-hkvwal-and-bench")
+              (defobligation "ob-kv-sep-and-compaction-sound" :trace-invariant
+                :invariant :kv-sep-and-compaction-sound)
+              (defobligation "ob-sst-blob-integrity-fail-closed" :trace-invariant
+                :invariant :sst-blob-integrity-fail-closed)
+              (defobligation "ob-cold-eviction-hydration-exact" :trace-invariant
+                :invariant :cold-eviction-hydration-exact)
+              (defobligation "ob-benchmarks-non-auth-and-rss-bounded" :trace-invariant
+                :invariant :benchmarks-non-auth-and-rss-bounded)
+              (defobligation "ob-repo-compat-boundary" :trace-invariant
+                :invariant :repo-compat-boundary)
+              (defobligation "ob-tiered-sst-kvs-verification-complete" :horn-goal
+                :goal [:tiered-sst-kvs-verification-complete "spec-0020"])]
+             (deffault-matrix "fm-ts"
+               {:faults [:blob-torn-tail-and-bitflip
+                         :manifest-or-sst-corruption]
+                :topologies [:per-stream-tiered-sst-kvs
+                             :shared-log-tiered-sst-kvs]
+                :durations [5000]
+                :suite "homekv-tiered-sst-kvs"
+                :profile "tiered-sst-kvs-recovery-matrix"}))
+       :rules (quote ~all-rules)
+       :invariants (quote ~all-invs)
+       :tasks
+       (quote [{:id "T1-sst-kvs-storage-engine"
+                :spec "spec-0020-tiered-sst-kvs-and-benchmarks"
+                :depends-on #{}
+                :scope #{"src/storage/sst_kvs.rs"
+                         "src/storage/mod.rs"}
+                :obligations #{"ob-kv-sep-and-compaction-sound"
+                               "ob-cold-eviction-hydration-exact"}}
+               {:id "T2-actor-checkpoint-engine-integration"
+                :spec "spec-0020-tiered-sst-kvs-and-benchmarks"
+                :depends-on #{"T1-sst-kvs-storage-engine"}
+                :scope #{"src/cluster/actor/persistence.rs"
+                         "src/cluster/actor/mod.rs"
+                         "src/bin/homekv.rs"}
+                :obligations #{"ob-kv-sep-and-compaction-sound"
+                               "ob-cold-eviction-hydration-exact"}}
+               {:id "T3-hkvwal-sst-kvs-inspector"
+                :spec "spec-0020-tiered-sst-kvs-and-benchmarks"
+                :depends-on #{"T2-actor-checkpoint-engine-integration"}
+                :scope #{"src/cluster/actor/wal_inspect.rs"
+                         "src/bin/hkvwal.rs"}
+                :obligations #{"ob-sst-blob-integrity-fail-closed"
+                               "fm-ts-0"
+                               "fm-ts-1"
+                               "fm-ts-2"
+                               "fm-ts-3"}}
+               {:id "T4-comparative-release-benchmarks-and-docs"
+                :spec "spec-0020-tiered-sst-kvs-and-benchmarks"
+                :depends-on #{"T2-actor-checkpoint-engine-integration"}
+                :scope #{"src/bin/hkvv1bench.rs"
+                         "benchmarks/results/spec-0020/"
+                         "docs/v1-benchmark-report.md"
+                         "docs/adr/0006-v1-hot-path-and-rust-evaluation.md"
+                         "README.md"
+                         "CHANGELOG.md"}
+                :obligations #{"ob-benchmarks-non-auth-and-rss-bounded"}}
+               {:id "T5-tests-and-axiom-gate"
+                :spec "spec-0020-tiered-sst-kvs-and-benchmarks"
+                :depends-on #{"T3-hkvwal-sst-kvs-inspector"
+                              "T4-comparative-release-benchmarks-and-docs"}
+                :scope #{"tests/"
+                         "symbolics/models/"
+                         "symbolics/probes/"
+                         "symbolics/axl/"
+                         "symbolics/models.lisp"
+                         "symbolics/probe"
+                         "symbolics/tests/"
+                         "symbolics/README.md"
+                         "specs/0020-tiered-sst-kvs-and-benchmarks/"}
+                :obligations #{"ob-tiered-sst-kvs-suite"
+                               "ob-repo-compat-boundary"
+                               "ob-tiered-sst-kvs-verification-complete"}}])
+       :events ~events)))
+
+(deftiered-sst-kvs-harness "homekv-tiered-sst-kvs-allow"
+  [{:id "ev-ob-tiered-sst-kvs-suite"
+    :type :evidence-recorded
+    :payload {:obligation "ob-tiered-sst-kvs-suite"
+              :passed? true
+              :fresh? true
+              :contract-digest :auto}}
+   {:id "ev-obs-ks-ok"
+    :type :observation-recorded
+    :payload {:kind :ts/kv-sep-compaction
+              :complete? true
+              :facts [[:ts/kv-sep-compaction "spec-0020"]
+                      [:kvsep-check "ks-inline-small" :inline-small-bytes :bytes 64 128 :inline 0 true true 100 false true false false]
+                      [:kvsep-check "ks-inline-rich" :inline-rich-value :rich 512 128 :inline 0 true true 100 false true false false]
+                      [:kvsep-check "ks-sep-large" :separate-large-bytes :bytes 4096 128 :separated 0 true true 100 false true false false]
+                      [:kvsep-check "ks-l0-l1-merge" :l0-l1-merge-no-blob-rewrite :bytes 4096 128 :separated 0 true true 80 false true false false]
+                      [:kvsep-check "ks-tombstone-drop" :tombstone-drop-bottommost :tombstone 0 128 :tombstone 0 true true 60 false true false true]
+                      [:kvsep-check "ks-tombstone-keep" :tombstone-keep-overlapping :tombstone 0 128 :tombstone 0 true true 60 false true true false]
+                      [:kvsep-check "ks-gc-skip-hot" :gc-skip-above-50pct-live :bytes 4096 128 :separated 0 true true 50 false true false false]
+                      [:kvsep-check "ks-gc-reclaim" :gc-reclaim-below-50pct-live :bytes 4096 128 :separated 1024 true true 25 true true false false]
+                      [:kvsep-check "ks-gc-never-active" :gc-skip-active-segment :bytes 4096 128 :separated 0 true true 10 false true false false]
+                      [:kvsep-check "ks-manifest-atomic" :manifest-atomic-before-unlink :bytes 4096 128 :separated 0 true true 75 false true false false]]}}
+   {:id "ev-obs-ic-ok"
+    :type :observation-recorded
+    :payload {:kind :ts/integrity-and-inspect
+              :complete? true
+              :facts [[:ts/integrity-and-inspect "spec-0020"]
+                      [:integrity-check "ic-clean-ok" :clean-store-ok :store :none true false :ok 0 0 true true]
+                      [:integrity-check "ic-manifest-flip" :manifest-bitflip :manifest :bitflip true false :corrupt 2 0 true true]
+                      [:integrity-check "ic-sst-block-flip" :sst-block-bitflip :sst-block :bitflip true false :corrupt 2 0 true true]
+                      [:integrity-check "ic-sst-index-flip" :sst-index-bitflip :sst-index :bitflip true false :corrupt 2 0 true true]
+                      [:integrity-check "ic-sst-bloom-flip" :sst-bloom-bitflip :sst-bloom :bitflip true false :corrupt 2 0 true true]
+                      [:integrity-check "ic-sst-footer-flip" :sst-footer-bitflip :sst-footer :bitflip true false :corrupt 2 0 true true]
+                      [:integrity-check "ic-missing-sst" :missing-referenced-sst :sst-table :missing true false :corrupt 2 0 true true]
+                      [:integrity-check "ic-missing-blob" :missing-referenced-blob :blob-log :missing true false :corrupt 2 0 true true]
+                      [:integrity-check "ic-dup-misorder-key" :duplicate-or-misordered-sst-key :sst-block :bad-key-order true false :corrupt 2 0 true true]
+                      [:integrity-check "ic-mixed-snap-sst" :mixed-snapshot-and-sst-kvs :store :bad-entry false false :corrupt 2 0 true false]
+                      [:integrity-check "ic-blob-ref-flip" :referenced-blob-bitflip :blob-log :bitflip true false :corrupt 2 0 true true]
+                      [:integrity-check "ic-blob-ref-trunc" :referenced-blob-truncated :blob-log :truncation true true :corrupt 2 0 true true]
+                      [:integrity-check "ic-blob-sealed-tail" :sealed-blob-torn-tail :blob-log :torn-tail false false :corrupt 2 0 true true]
+                      [:integrity-check "ic-blob-newest-tail" :newest-unref-blob-torn-tail :blob-log :torn-tail false true :torn-tail 0 0 true true]
+                      [:integrity-check "ic-symlink-upper" :symlink-or-uppercase-rejected :tree :bad-entry false false :corrupt 2 0 true false]
+                      [:integrity-check "ic-oversize-hdr" :oversize-blob-header-rejected :blob-log :oversize-header false true :corrupt 2 0 true true]]}}
+   {:id "ev-obs-ec-ok"
+    :type :observation-recorded
+    :payload {:kind :ts/cold-eviction-hydration
+              :complete? true
+              :facts [[:ts/cold-eviction-hydration "spec-0020"]
+                      [:evict-check "ec-evict-clean" :evict-clean-large-bytes :bytes 4096 128 false true true true true true true true true]
+                      [:evict-check "ec-skip-dirty" :skip-dirty-unflushed :bytes 4096 128 true false true true true true true true true]
+                      [:evict-check "ec-skip-small" :skip-small-bytes :bytes 64 128 false false true true true true true true true]
+                      [:evict-check "ec-skip-rich" :skip-rich-value :rich 512 128 false false true true true true true true true]
+                      [:evict-check "ec-hydrate-get" :hydrate-point-get :bytes 4096 128 false true true true true true true true true]
+                      [:evict-check "ec-hydrate-scan" :hydrate-ordered-scan :bytes 4096 128 false true true true true true true true true]
+                      [:evict-check "ec-preserve-ttl" :preserve-ttl-version-stamp :bytes 4096 128 false true true true true true true true true]
+                      [:evict-check "ec-ttl-expired-no-pread" :ttl-expired-no-pread :bytes 4096 128 false true true false true true true true true]
+                      [:evict-check "ec-post-evict-dirty" :post-evict-put-del-dirty :bytes 4096 128 true false true true true true true true true]
+                      [:evict-check "ec-corrupt-pread" :corrupt-pread-fail-closed :bytes 4096 128 false true true false false false true true true]]}}
+   {:id "ev-obs-bc-ok"
+    :type :observation-recorded
+    :payload {:kind :ts/benchmarks-and-rss
+              :complete? true
+              :facts [[:ts/benchmarks-and-rss "spec-0020"]
+                      [:bench-check "bc-write-amp-json" :actor-write-amp-and-rss-json true true true true 500000 -2 100 true 0]
+                      [:bench-check "bc-scaling-json" :cluster-scaling-json true true true true 0 0 0 true 0]
+                      [:bench-check "bc-scan-json" :range-scan-and-index-json true true true true 0 0 0 true 0]
+                      [:bench-check "bc-500k-rss" :bounded-rss-500k-overwrites true true true true 500000 4 100 true 0]
+                      [:bench-check "bc-adr-report" :honest-report-and-adr-0006 true true true true 0 0 0 true 0]]}}
+   {:id "ev-obs-cb-ok"
+    :type :observation-recorded
+    :payload {:kind :ts/repo-compat-boundary
+              :complete? true
+              :facts [[:ts/repo-compat-boundary "spec-0020"]
+                      [:compat-check "cb-deps-files" :deps-and-protected-files 330 0 0 0 true true true true 6 27 72 0 true true 6]
+                      [:compat-check "cb-imports" :client-and-raft-imports 330 0 0 0 true true true true 6 27 72 0 true true 6]
+                      [:compat-check "cb-metrics-cfg" :metrics-and-default-config 330 0 0 0 true true true true 6 27 72 0 true true 6]
+                      [:compat-check "cb-probes-z3" :probes-z3-and-pinned-sha1 330 0 0 0 true true true true 6 27 72 0 true true 6]
+                      [:compat-check "cb-docs-stdio" :roadmap-stdio-and-adr0006 330 0 0 0 true true true true 6 27 72 0 true true 6]]}}
+   {:id "ev-fm-ts-0"
+    :type :evidence-recorded
+    :payload {:obligation "fm-ts-0"
+              :passed? true
+              :fresh? true
+              :contract-digest :auto}}
+   {:id "ev-fm-ts-1"
+    :type :evidence-recorded
+    :payload {:obligation "fm-ts-1"
+              :passed? true
+              :fresh? true
+              :contract-digest :auto}}
+   {:id "ev-fm-ts-2"
+    :type :evidence-recorded
+    :payload {:obligation "fm-ts-2"
+              :passed? true
+              :fresh? true
+              :contract-digest :auto}}
+   {:id "ev-fm-ts-3"
+    :type :evidence-recorded
+    :payload {:obligation "fm-ts-3"
+              :passed? true
+              :fresh? true
+              :contract-digest :auto}}])

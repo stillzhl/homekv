@@ -156,6 +156,10 @@ Add `rustls` TLS/mTLS and RBAC auth across Data Plane v2, gRPC `homekv.v1`, HTTP
   --actor_routing forward \
   --actor_data_dir ./homekv-actor \
   --actor_snapshot_interval 128 \
+  # Optional WiscKey-style KV-separated SST/BlobLog checkpoint engine (default: snapshot)
+  # --actor_checkpoint_engine tiered-sst-kvs \
+  # --actor_kv_sep_threshold_bytes 128 \
+  # --actor_hot_memory_budget_bytes <BYTES> \
   --actor_tls_cert ./node.crt --actor_tls_key ./node.key \
   --actor_tls_roots ./ca.crt --actor_tls_server_name node-1 \
   --data_port 20003 \
