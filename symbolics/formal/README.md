@@ -1,15 +1,39 @@
-# Fixed-membership safety and the merge gate
+# HomeKV safety proofs and the merge gate
 
-Run [the commands in the parent guide](../README.md) from a committed,
-trusted HomeKV checkout. Set `AXIOM_DIR` to an Axiom clone containing the
-pinned revision if necessary. `prove REF` runs the solver and Rust extraction.
-`gate REF` also runs the checker tests, compiles the candidate in a fresh
-directory, gathers and rechecks all eighteen Rust relations, then evaluates
-[the obligations](obligations.edn) with Axiom. Both commands use the
-**committed controller at HEAD** and the Git object named by REF.
-Uncommitted edits are outside both inputs.
+Use the [parent guide](../README.md) to set up the pinned Axiom revision
+and Z3 4.13.3. From a trusted HomeKV checkout, run either command with
+`HEAD` or another candidate commit. Both use the **committed controller at
+HEAD** and a fresh export of the candidate. Uncommitted edits are outside
+both inputs.
 
-## What the induction establishes
+```bash
+bash symbolics/run prove HEAD
+bash symbolics/run gate HEAD
+```
+
+`prove` extracts Rust snapshot guards, runs the three solver suites and
+tests the actor failover witness. In the printed evidence directory, open
+the Markdown files below to review the premises, conclusions and solver
+results from the same run. [The runner](prove.lisp) also writes the full
+`formal-report.edn` and, on success, the ID-to-kind map in `proofs.edn`.
+
+| Suite | Review file | Proofs | Witnesses | Mutants |
+| --- | --- | ---: | ---: | ---: |
+| [Fixed three-voter shard](replication.axl) | `replication.md` | 38 | 3 | 5 |
+| [Rust snapshot admission](admission.axl) | `admission.md` | 2 | 0 | 1 |
+| [Actor leases and fences](actor_leases.axl) | `actor_leases.md` | 15 | 3 | 5 |
+| **Total** | | **55** | **6** | **11** |
+
+A proof requires a satisfiable premise and no counterexample to the
+conclusion. A witness needs one solution satisfying both. A mutant must
+admit a counterexample. Some mutants start in arbitrary invariant states,
+so the solver's example need not come from an execution starting at boot.
+
+`gate` repeats these checks, compares all 72 IDs and kinds with
+[the manifest](obligations.edn), verifies four pinned requirement blobs,
+runs checker and design tests, and checks independent Rust observations.
+
+## Fixed-membership induction
 
 [replication.axl](replication.axl) models one shard with three stable voters
 as an Axiom SMT suite (`axsmt`, evaluated by [prove.lisp](prove.lisp) via
@@ -22,10 +46,10 @@ voters. Role zero represents the current authority. Election permutes
 replica state and advances the ordered ballot.
 
 For every K, Z3 checks the initial invariant and each transition from an
-arbitrary state satisfying that invariant. Each guarded premise must also
-be satisfiable. The negation of every conclusion must be unsatisfiable.
-Thus the checked invariant holds for every finite execution of these
-transitions, without an execution-length cutoff.
+arbitrary state satisfying that invariant. The guarded premise must be
+satisfiable. Adding the negated conclusion must make it unsatisfiable.
+Thus the invariant holds for every finite execution of these transitions,
+without an execution-length cutoff.
 
 | Event | Safety argument |
 | --- | --- |
@@ -36,27 +60,74 @@ transitions, without an execution-length cutoff.
 | Read | A distinguished GET records the largest version returned before invocation. It acquires a quorum barrier in the current ballot and waits for local application. A completed read sees the committed image at a position between that barrier and the current commit. |
 | Snapshot and reopen | Saving copies the applied projection. Installing a matching committed image advances local state. Reopen restores the last saved prefix, discards a local pending read and preserves durable log entries. |
 
-The solver checks 55 proof obligations and 17 controls (40 Raft + 15 `cluster-actor` proofs; 6 witnesses; 11 mutants; 72 total). Three Raft concrete
-traces witness normal operation across restart and election, delayed commit
-after connectivity returns, and replacement of a timed-out command by
-another leader; three actor witnesses cover 0-RTT backup reads, crash/reboot
-failover, and joint-quorum `N=5, RF=3` reconfiguration. Eleven deliberately broken predicates (six Raft, five actor) must admit
-a violating state. Some negative controls start from arbitrary inductive states,
-so their models need not be reachable traces.
+The three witnesses exercise restart and election, delayed commit after
+connectivity returns, and replacement of a timed-out command by another
+leader. The induction assumes one authorized leader per ballot, log
+matching, faithful durable storage and deterministic application. It
+abstracts away message scheduling, partial transfers, concurrent elections
+and changes to uncommitted suffixes during restart. Membership stays fixed.
 
-[actor_leases.axl](actor_leases.axl) proves real-time non-overlap of Bodega
-subleases, primary failover fences, and same-`node_id` reboot quiet guards
-under bounded +/-5% monotonic clock rate skew (`L=120`, `DELTA=15`, `EPS=1/20`),
-along with inductive 3-replica durable-before-promise fence safety, dirty-slot
-read holding, majority recovery quorum intersection, 5-node `N=5, RF=3`
-joint-quorum reconfiguration (`actor-joint-quorum-intersection`,
-`actor-joint-fence-handover`, `actor-joint-bodega-read-safe`,
-`actor-joint-reconfig-reachable`), and 5 adversarial mutants
-(`bad-actor-same-node-zero-guard`, `bad-actor-delayed-clear-dirty`,
-`bad-actor-unpersisted-promise`, `bad-actor-zero-drift-margin`,
-`bad-actor-direct-switch-no-joint`).
+## Actor leases and fences
 
-## Connecting proof to Rust
+Read [actor_leases.axl](actor_leases.axl) in three parts. The timing
+lemmas assume clock rates between 0.95 and 1.05, a 120 ms lease and a
+15 ms drift margin. A backup lease ends before its roster guard, which
+ends by primary expiry. A successor waiting out the remaining fence guard
+or a full guard after reboot starts after the old primary lease expires.
+
+The three-replica invariant equates each promised fence with its durable
+copy. The model checks initialization and preservation by atomic election,
+slot accept, commit, sublease grant and non-owner reopen. A majority enables
+election, then the model installs the new fence and history on all three
+replicas atomically. The model assumes durable updates and skips the
+intermediate network and disk operations.
+
+| Declaration | What the conclusion establishes |
+| --- | --- |
+| `actor-no-split-brain` | In an invariant state a majority has promised at least the active fence. The state has a single owner field. |
+| `actor-bodega-read-linearizable` | Each clean, leased backup has the history value. The invariant already requires this agreement. The lemma does not order concurrent client histories. |
+| `actor-recovery-quorum-safety` | Any two majorities of the same three replicas intersect. |
+| `actor-joint-quorum-intersection` | For groups {0,1,2} and {2,3,4}, two joint majorities intersect in each group. A joint majority also meets any majority of either group. |
+| `actor-joint-fence-handover` | If one group has accepted the history slot on a majority, no slot is higher and equal slots agree, the maximum from a joint quorum recovers history. Durable updates on responders seal both majorities. Finalization assumes learners have caught up. |
+| `actor-joint-bodega-read-safe` | Given the joint invariant, timing bounds and catch-up barrier, clean leased backups agree with history, the old lease expires before takeover and finalized learners match history. |
+
+The five-node checks use a separate invariant. Their scope excludes
+sequences of configuration changes. The `actor-0rtt-backup-read-reachable`
+and `actor-joint-reconfig-reachable` witnesses each exhibit one satisfying
+state. Their names do not imply a path from initialization.
+
+### Reviewing the failover witness
+
+`actor-crash-reboot-failover-reachable` checks one connected execution
+at unit clock rates. Follow `failover-trace` in the actor suite. Each step
+consumes the previous step's output, checks its guard and checks the
+three-replica invariant on the result.
+
+1. Owner 0 starts at fence 1. It crashes during its lease, goes offline
+   and loses its volatile lease.
+2. The same node reopens later, restores its nonzero durable promise
+   and starts a fresh 135 ms guard.
+3. At or after the deadline, a different owner takes over at fence 2.
+4. During the new lease, replica 0 rejects a delayed fence-1 request and
+   permits fence 2 through the fence check.
+
+Compare the reboot guard and `HandleLinearizableSlotAccept` in
+[the shard actor](../../src/cluster/actor/shard_actor.rs). The trace models
+the fence comparison under stable membership. It neither runs the Rust
+handler nor proves eventual recovery or safety under every crash schedule.
+
+[The regression test](../tests/actor_witness.py) requires the actual witness
+to succeed and eight restricted versions to be unreachable. For example,
+the early-election case asks whether takeover can occur at any time less
+than 135 ms after reboot. These tests are separate from the 72 declarations.
+To check a **working-tree** edit with the matching Axiom CLI and Z3 on
+`PATH`, run
+
+```bash
+python3 -I symbolics/tests/actor_witness.py
+```
+
+## Snapshot admission in Rust
 
 [The syn extractor](../probes/structure/examples/admission.rs) reads the
 candidate's `RaftStateMachine::install_snapshot`. It exports the four
@@ -76,25 +147,34 @@ features, and the current field types. Removing the independent index
 comparison leaves a counterexample even when the incoming leader ballot is
 greater.
 
-The eighteen additional Rust reports cover 306 observations (including 18
-`client_e2e` measurements and 10 `homekv/actor-cluster-persistence` rows). They
-exercise the actual request, storage, snapshot, client history, and
-`cluster-actor` `EventSourced` persistence paths and inspect source dependencies.
-The induction abstracts away message scheduling, partial transfers,
-uncommitted suffixes on restart and concurrent elections. It assumes one
-authorized leader per ordered ballot, faithful durable storage, log matching
-and deterministic state-machine application. No machine-checked refinement
-of all Rust or OpenRaft code is claimed. The proof does not cover progress,
-joint membership, arbitrary overlapping client histories, torn writes or
-cross-shard transactions.
+## Bounded observations
+
+The [28 relation models](../models.lisp) declare 198 rules and require 341
+observation rows. The gate recomputes `relations.edn` from the raw probe
+data. Each model requires one row per input tuple. These checks cover
+selected Rust behaviors and source structure. They cannot establish full
+refinement of Rust or OpenRaft, progress, arbitrary concurrent histories,
+power-loss behavior or cross-shard transaction safety.
+
+Separately, [the conditional-key model](../systems/conditional-key.axl)
+checks 12 state/input pairs against [a Rust probe](../probes/conditional_key.rs).
+It covers one unexpired `Bytes` key, three states (absent, Alice, Bob) and
+four inputs (create, replace, conditional delete, read). Compare the
+measured replies and next states in `conditional-key.json` with the path
+results in `conditional-key.md` and `conditional-key-decision.json`.
+After replacing Alice with Bob, deleting only if the value is Alice must
+fail and a read must return Bob. The forbidden path accepts that stale
+delete and loses Bob. Exhaustiveness applies only to this projection.
 
 ## Evidence and enforcement
 
-A proof failure, solver timeout, solver version mismatch, unsupported syntax,
-drift in a pinned requirements file (legacy base controllers only), incomplete observations or an Axiom result
-other than allow fails the job. Inspect `proofs.edn`, `formal-report.edn`,
-`relations.edn`, `scenario.edn` and `decision.edn` in the printed evidence
-directory. The Axiom scenario checks a single tree. Its base and head are
+A proof failure, solver timeout, version mismatch, unsupported syntax,
+changed requirement pin, incomplete observations or a gate verdict other
+than allow fails the job. Inspect `gate.json` for the summary,
+`scenario.edn` for the input and `decision.edn` for the decision.
+Generated reviews have no decision authority.
+
+The Axiom scenario checks a single tree. Its base and head are
 identical because no patch is applied by this read-only task. The workflow uses
 the base controller for the proposed merge tree and also exercises a changed
 candidate controller.
@@ -102,7 +182,7 @@ The initial installation bootstraps at base 8863b10. Treat subsequent
 changes to workflows, proof assumptions and probes as trust-boundary changes.
 
 [The workflow](../../.github/workflows/safety.yml) runs on pull requests
-to main, merge groups and pushes to main. It uses a read-only token.
+to `main` or `codex/**`, merge groups and pushes to `main`. It uses a read-only token.
 [The separate ruleset](main.ruleset.json) requires a PR, an up-to-date
 branch, and both GitHub Actions checks, `build` and `HomeKV Axiom safety`.
 It also blocks branch deletion and non-fast-forward updates. It defines no

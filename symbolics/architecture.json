@@ -1,0 +1,25 @@
+{
+  "system": "HomeKV",
+  "context": "Applications issue key operations. Operators configure nodes and inspect persistence. Peer nodes exchange replication messages.",
+  "containers": [
+    {"name": "Client SDK", "role": "Routes calls to HomeKV nodes", "components": [
+      {"name": "Client routing", "source": "src/client.rs", "relations": ["client_sdk", "client_e2e"]}
+    ]},
+    {"name": "HomeKV node", "role": "Accepts requests and applies the configured replication and storage policies", "components": [
+      {"name": "Protocol and access", "source": "src/data_plane.rs", "relations": ["protocol_v2_wire", "protocol_v2_ingress", "transport_security", "gateway_and_admin_ops"]},
+      {"name": "Raft requests", "source": "src/raft_data_plane.rs", "relations": ["requests", "replicated_data", "cluster_v1_consensus"]},
+      {"name": "Snapshot admission", "source": "src/raft.rs", "relations": ["snapshot", "snapshot_lifecycle"]},
+      {"name": "Raft log", "source": "src/raft_storage.rs", "relations": ["wal", "corruption", "recovery_ops"]},
+      {"name": "Actor replication", "source": "src/cluster/actor/shard_actor.rs", "relations": ["actor_cluster", "actor_write_amp", "tunable_consistency"]},
+      {"name": "Shard data", "source": "src/data_model.rs", "relations": ["data_model", "deterministic_ttl", "idempotency_and_metrics"],
+       "operations": [
+        {"input":"create", "symbol":"apply_set", "request":"SET Alice NX", "requirement":"REQ-DM-CAS-001"},
+        {"input":"replace", "symbol":"apply_set", "request":"SET Bob XX", "requirement":"REQ-DM-CAS-001"},
+        {"input":"remove", "symbol":"apply_del", "request":"DEL if value equals Alice", "requirement":"REQ-DM-CAS-002"},
+        {"input":"read", "symbol":"read_at", "request":"GET", "requirement":"REQ-DM-TYPE-001"}
+       ]},
+      {"name": "Storage engine", "source": "src/storage/shard_engine.rs", "relations": ["shard_engine", "range_scan_index", "tiered_sst_kvs"]}
+    ]}
+  ],
+  "crosscutting": ["architecture", "structure", "vopr_simulation", "release_readiness", "v1_release_certification"]
+}

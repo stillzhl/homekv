@@ -3,7 +3,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 engine=$(cd "${AXIOM_DIR:-"$root/../Axiom"}" && pwd)
-pin=b02cdeed6ab976862dba1df75456d29762a40030
+pin=e6f2a30c0785468534bdf13122a38567902f50f2
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export GIT_NO_REPLACE_OBJECTS=1
@@ -11,8 +11,8 @@ cd "$root"
 case "${1-}:$#" in
   next:2|check:2|prove:2|gate:2) base=$2; head=$base ;;
   verify:4) base=$3; head=$4 ;;
-  test:1|replay:2) ;;
-  *) echo 'usage: bash symbolics/run test | next BASE | prove REF | gate REF | check REF | replay DIR | verify M5-T3-install BASE HEAD' >&2; exit 4 ;;
+  test:1|design:1|replay:2) ;;
+  *) echo 'usage: bash symbolics/run design | test | next BASE | prove REF | gate REF | check REF | replay DIR | verify M9-T5-verification-evidence BASE HEAD' >&2; exit 4 ;;
 esac
 
 # Ignore edits in the evaluator working tree and use the pinned engine commit.
@@ -21,10 +21,39 @@ git -C "$engine" archive "$pin" | tar -x -C "$tmp/engine"
 export AXIOM_ENGINE_DIR="$tmp/engine"
 export AXIOM_FASL_CACHE=${AXIOM_FASL_CACHE:-"$engine/.cache/cl-fasl/$pin"}
 sbcl="$tmp/engine/scripts/sbcl"
+axiom="$tmp/engine/scripts/axiom"
+design_checks() {
+  local controller=$1 dest=$2
+  "$axiom" lang-spec --format json > /dev/null
+  local binary="$tmp/engine/.cache/cl-out/bin/axiom"
+  python3 -I "$controller/tests/design_scenarios.py" "$binary" > "$dest/design-scenarios.json"
+  python3 -I "$controller/tests/conditional_key.py" "$binary"
+}
+review() {
+  local controller=$1 dest=$2
+  "$sbcl" --disable-debugger --load "$controller/inventory.lisp" --end-toplevel-options > "$dest/contracts.json"
+  python3 -I "$controller/review.py" "$dest"
+}
+if [[ $1 == design ]]; then
+  mkdir -p "$root/target"
+  out=$(mktemp -d "$root/target/axiom-design-XXXXXXXX")
+  echo "Local design: $out" >&2
+  design_checks "$root/symbolics" "$out"
+  rc=0
+  "$axiom" evaluate --input "$root/symbolics/systems/conditional-key.axl" --format json > "$out/conditional-key-decision.json" || rc=$?
+  test "$rc" -eq 3 || { echo "Missing candidate must defer" >&2; exit 4; }
+  review "$root/symbolics" "$out"
+  exit 0
+fi
 if [[ $1 == test || $1 == replay ]]; then
   dir=test
   if [[ $1 == replay ]]; then dir=$(cd "$2" && pwd); fi
   "$sbcl" --disable-debugger --load "$root/symbolics/check.lisp" --end-toplevel-options "$dir"
+  if [[ $1 == test ]]; then
+    design_checks "$root/symbolics" "$tmp"
+  else
+    "$sbcl" --disable-debugger --load "$root/symbolics/systems/check.lisp" --end-toplevel-options "$dir" replay
+  fi
   exit
 fi
 
@@ -67,12 +96,15 @@ if [[ $1 == check || $1 == prove || $1 == gate ]]; then
   cd "$tmp/base"
   if [[ $1 != check ]]; then
     bash "$checker/formal/check" "$out" "$sbcl"
+    python3 -I "$checker/tests/actor_witness.py" "$axiom"
     if [[ $1 == prove ]]; then exit 0; fi
+    design_checks "$checker" "$out"
     "$sbcl" --disable-debugger --load "$checker/check.lisp" --end-toplevel-options test
   fi
   bash "$checker/probe" "$out" "$sbcl"
   if [[ $1 == gate ]]; then
     "$sbcl" --disable-debugger --load "$checker/formal/gate.lisp" --end-toplevel-options "$out" "$controller"
+    review "$checker" "$out"
   fi
 else
   "$sbcl" --disable-debugger --load "$root/symbolics/drive.lisp" --end-toplevel-options "$root" "$tmp/base" "$pin" "$base" "$head" "$1" "$2" "$sbcl"

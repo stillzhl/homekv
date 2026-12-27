@@ -1,129 +1,101 @@
-;;; Spec 0013 — Bounded v1.0 consensus wire transport and actor joint-quorum
-;;; reconfiguration contracts. Evaluated inside Axiom's trusted AXL VM via
-;;; `axrel:check`; candidate probe observations emitted by
-;;; `symbolics/probes/cluster_v1_consensus.rs` are always parsed as strict
-;;; bounded EDN.
+;;; Spec 0013. Raft wire framing, process failover and the actor joint-quorum
+;;; barrier use separate probe rows. Both report the manifest inventory.
+;;; This probe also counts movement_admission.rs, giving 17 protected modules.
 
-(def expected-wire-version 1)
-(def expected-header-bytes 60)
-(def expected-max-rpc-frame-bytes 4194304)
-(def expected-max-snapshot-frame-bytes 16777216)
-(def min-raft-processes 3)
-(def min-actor-nodes 5)
-(def min-actor-rf 3)
-(def expected-base-mutations 6)
-(def expected-reconfig-scenarios 3)
-(def max-mutation-catch-seeds 32)
-(def expected-formal-proofs 55)
-(def expected-formal-witnesses 6)
-(def expected-formal-mutants 11)
-(def expected-formal-total 72)
-(def expected-actor-series-count 24)
-(def expected-protected-modules 17)
-(def expected-pinned-requirements 4)
+(defrelation "homekv/cluster-v1-consensus-contracts"
+  :domains {:surface ["raft-wire" "actor-reconfig"]}
+  :observations {:wire-magic-ok :bool
+                 :wire-version :nat
+                 :header-bytes :nat
+                 :max-rpc-frame-bytes :nat
+                 :max-snapshot-frame-bytes :nat
+                 :tcp-nodelay-enabled :bool
+                 :connect-deadline-enforced :bool
+                 :io-deadline-enforced :bool
+                 :rpc-deadline-enforced :bool
+                 :drop-cancel-permit-leaks :nat
+                 :wrong-cluster-id-rejected :bool
+                 :spoofed-source-node-rejected :bool
+                 :spoofed-target-node-rejected :bool
+                 :zero-request-id-rejected :bool
+                 :oversize-prealloc-rejected :bool
+                 :saturation-retryable-network :bool
+                 :cli-raft-flags-ok :bool
+                 :multiprocess-nodes :nat
+                 :leader-sigkill-failover-ok :bool
+                 :restarted-node-catchup-ok :bool
+                 :clean-sigterm-all-zero :bool
+                 :actor-nodes :nat
+                 :actor-rf :nat
+                 :joint-quorum-enforced :bool
+                 :learner-barrier-rejected-premature :bool
+                 :transfer-guard-wait-ok :bool
+                 :drain-handoff-ok :bool
+                 :split-brain-count :nat
+                 :stale-read-count :nat
+                 :lost-key-count :nat
+                 :vopr-base-mutations-len :nat
+                 :vopr-reconfig-scenarios-ok :nat
+                 :vopr-reconfig-mutant-caught :bool
+                 :vopr-reconfig-mutant-seeds :nat
+                 :formal-proofs :nat
+                 :formal-witnesses :nat
+                 :formal-mutants :nat
+                 :formal-total :nat
+                 :actor-series-count :nat
+                 :protected-modules-present :nat
+                 :pinned-requirements-matched :nat}
+  :invariants
+  [(on-surface "raft-wire"
+      "REQ-C1-001/wire-framing-and-spoofing-fail-closed"
+      :wire-magic-ok
+      [:= :wire-version 1]
+      [:= :header-bytes 60]
+      [:= :max-rpc-frame-bytes 4194304]
+      [:= :max-snapshot-frame-bytes 16777216]
+      :wrong-cluster-id-rejected :spoofed-source-node-rejected
+      :spoofed-target-node-rejected :zero-request-id-rejected
+      :oversize-prealloc-rejected)
 
-(def surfaces ["raft-wire" "actor-reconfig"])
+   (on-surface "raft-wire"
+      "REQ-C1-002/transport-nodelay-deadlines-cancel-and-backpressure"
+      :tcp-nodelay-enabled :connect-deadline-enforced :io-deadline-enforced
+      :rpc-deadline-enforced
+      [:= :drop-cancel-permit-leaks 0]
+      :saturation-retryable-network)
 
-(def invariants
-  [{:id "REQ-C1-001/wire-framing-and-spoofing-fail-closed"
-    :assert [:implies [:= :surface "raft-wire"]
-             [:and [:= :wire-magic-ok true]
-                   [:= :wire-version expected-wire-version]
-                   [:= :header-bytes expected-header-bytes]
-                   [:= :max-rpc-frame-bytes expected-max-rpc-frame-bytes]
-                   [:= :max-snapshot-frame-bytes expected-max-snapshot-frame-bytes]
-                   [:= :wrong-cluster-id-rejected true]
-                   [:= :spoofed-source-node-rejected true]
-                   [:= :spoofed-target-node-rejected true]
-                   [:= :zero-request-id-rejected true]
-                   [:= :oversize-prealloc-rejected true]]]}
-   {:id "REQ-C1-002/transport-nodelay-deadlines-cancel-and-backpressure"
-    :assert [:implies [:= :surface "raft-wire"]
-             [:and [:= :tcp-nodelay-enabled true]
-                   [:= :connect-deadline-enforced true]
-                   [:= :io-deadline-enforced true]
-                   [:= :rpc-deadline-enforced true]
-                   [:= :drop-cancel-permit-leaks 0]
-                   [:= :saturation-retryable-network true]]]}
-   {:id "REQ-C1-003/multiprocess-raft-cli-failover-and-catchup"
-    :assert [:implies [:= :surface "raft-wire"]
-             [:and [:= :cli-raft-flags-ok true]
-                   [:<= min-raft-processes :multiprocess-nodes]
-                   [:= :leader-sigkill-failover-ok true]
-                   [:= :restarted-node-catchup-ok true]
-                   [:= :clean-sigterm-all-zero true]]]}
-   {:id "REQ-C1-004/actor-joint-quorum-barrier-and-handoff"
-    :assert [:implies [:= :surface "actor-reconfig"]
-             [:and [:= :actor-rf min-actor-rf]
-                   [:<= min-actor-nodes :actor-nodes]
-                   [:= :joint-quorum-enforced true]
-                   [:= :learner-barrier-rejected-premature true]
-                   [:= :transfer-guard-wait-ok true]
-                   [:= :drain-handoff-ok true]
-                   [:= :split-brain-count 0]
-                   [:= :stale-read-count 0]
-                   [:= :lost-key-count 0]]]}
-   {:id "REQ-C1-006/vopr-reconfig-scenarios-and-mutant-catch"
-    :assert [:implies [:= :surface "actor-reconfig"]
-             [:and [:= :vopr-base-mutations-len expected-base-mutations]
-                   [:= :vopr-reconfig-scenarios-ok expected-reconfig-scenarios]
-                   [:= :vopr-reconfig-mutant-caught true]
-                   [:<= 1 :vopr-reconfig-mutant-seeds]
-                   [:<= :vopr-reconfig-mutant-seeds max-mutation-catch-seeds]]]}
-   {:id "REQ-C1-005-007/formal-obligations-series-and-boundaries"
-    :assert [:and [:= :formal-proofs expected-formal-proofs]
-                  [:= :formal-witnesses expected-formal-witnesses]
-                  [:= :formal-mutants expected-formal-mutants]
-                  [:= :formal-total expected-formal-total]
-                  [:= :actor-series-count expected-actor-series-count]
-                  [:= :protected-modules-present expected-protected-modules]
-                  [:= :pinned-requirements-matched expected-pinned-requirements]]}
-   {:id "control/consensus-v1-surface-separation"
-    :assert [:implies [:= :surface "raft-wire"]
-             [:= :actor-nodes 0]]}])
+   (on-surface "raft-wire"
+      "REQ-C1-003/multiprocess-raft-cli-failover-and-catchup"
+      :cli-raft-flags-ok
+      [:<= 3 :multiprocess-nodes]
+      :leader-sigkill-failover-ok :restarted-node-catchup-ok
+      :clean-sigterm-all-zero)
 
-{:schema/version 1
- :id "homekv/cluster-v1-consensus-contracts"
- :domains {:surface surfaces}
- :observations {:wire-magic-ok :bool
-                :wire-version :nat
-                :header-bytes :nat
-                :max-rpc-frame-bytes :nat
-                :max-snapshot-frame-bytes :nat
-                :tcp-nodelay-enabled :bool
-                :connect-deadline-enforced :bool
-                :io-deadline-enforced :bool
-                :rpc-deadline-enforced :bool
-                :drop-cancel-permit-leaks :nat
-                :wrong-cluster-id-rejected :bool
-                :spoofed-source-node-rejected :bool
-                :spoofed-target-node-rejected :bool
-                :zero-request-id-rejected :bool
-                :oversize-prealloc-rejected :bool
-                :saturation-retryable-network :bool
-                :cli-raft-flags-ok :bool
-                :multiprocess-nodes :nat
-                :leader-sigkill-failover-ok :bool
-                :restarted-node-catchup-ok :bool
-                :clean-sigterm-all-zero :bool
-                :actor-nodes :nat
-                :actor-rf :nat
-                :joint-quorum-enforced :bool
-                :learner-barrier-rejected-premature :bool
-                :transfer-guard-wait-ok :bool
-                :drain-handoff-ok :bool
-                :split-brain-count :nat
-                :stale-read-count :nat
-                :lost-key-count :nat
-                :vopr-base-mutations-len :nat
-                :vopr-reconfig-scenarios-ok :nat
-                :vopr-reconfig-mutant-caught :bool
-                :vopr-reconfig-mutant-seeds :nat
-                :formal-proofs :nat
-                :formal-witnesses :nat
-                :formal-mutants :nat
-                :formal-total :nat
-                :actor-series-count :nat
-                :protected-modules-present :nat
-                :pinned-requirements-matched :nat}
- :invariants invariants}
+   (on-surface "actor-reconfig"
+      "REQ-C1-004/actor-joint-quorum-barrier-and-handoff"
+      [:= :actor-rf 3]
+      [:<= 5 :actor-nodes]
+      :joint-quorum-enforced :learner-barrier-rejected-premature
+      :transfer-guard-wait-ok :drain-handoff-ok
+      [:= :split-brain-count 0]
+      [:= :stale-read-count 0]
+      [:= :lost-key-count 0])
+
+   (on-surface "actor-reconfig"
+      "REQ-C1-006/vopr-reconfig-scenarios-and-mutant-catch"
+      [:= :vopr-base-mutations-len 6]
+      [:= :vopr-reconfig-scenarios-ok 3]
+      :vopr-reconfig-mutant-caught
+      [:<= 1 :vopr-reconfig-mutant-seeds]
+      [:<= :vopr-reconfig-mutant-seeds 32])
+
+   (requirement "REQ-C1-005-007/formal-obligations-series-and-boundaries"
+     (together
+       (concat formal-counts
+               [[:= :actor-series-count 24]
+                [:= :protected-modules-present 17]
+                [:= :pinned-requirements-matched 4]])))
+
+   (on-surface "raft-wire"
+      "control/consensus-v1-surface-separation"
+      [:= :actor-nodes 0])])

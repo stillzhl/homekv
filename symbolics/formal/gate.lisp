@@ -7,6 +7,8 @@
 (load (merge-pathnames #P"../engine.lisp" *gate-here*) :verbose nil :print nil)
 (load (merge-pathnames #P"../models.lisp" *gate-here*) :verbose nil :print nil)
 
+(load (merge-pathnames #P"../systems/evaluate.lisp" *gate-here*) :verbose nil :print nil)
+
 (defun check! (ok msg)
   (unless ok
     (error "~A" msg)))
@@ -110,13 +112,22 @@
             do (check! (axv:ax-equal blob (axv:ax-map-get actual-reqs path))
                        (format nil "Review changed requirement ~A" (axv:ax-str-val path)))))
     (let* ((observations (hkv-models:report dir))
-           (recorded (funcall read! "relations.edn")))
+           (recorded (funcall read! "relations.edn"))
+           (system (conditional-key-decision dir-path))
+           (system-id (axv:ax-map-get-kw system "decision/id")))
+      (check! (string= (axc:json-str system)
+                       (uiop:read-file-string (merge-pathnames #P"conditional-key-decision.json" dir-path)
+                                              :external-format :utf-8))
+              "Conditional key evidence changed after capture")
+      (check! (axv:kw-is (axv:ax-map-get-kw system "verdict") nil "allow")
+              "Conditional key system did not allow. Inspect conditional-key.md.")
       (check! (axv:ax-equal observations recorded) "Rust evidence changed after capture")
       (check! (axv:kw-is (axv:ax-map-get-kw observations "result") nil "allow")
               "Rust observations must all pass")
       (let* ((model-ids (coerce (axv:ax-vec-items (hkv-models:ids)) 'list))
              (suites
                (append
+                (list (cons "homekv/conditional-key" "finite-system"))
                 (mapcar (lambda (p)
                           (cons (concatenate 'string "proof/" (axv:ax-str-val p))
                                 "induction-or-equivalence"))
@@ -163,7 +174,7 @@
              (recipe (axv:make-ax-str
                       (axc:digest (axv:ax-vec-of (axv:make-ax-str controller)
                                                  (axv:make-ax-str engine)
-                                                 manifest))))
+                                                 manifest system-id))))
              (policy
                (axv:ax-map-of
                 "schema/version" (axv:make-ax-int 1)
@@ -226,12 +237,18 @@
                 "tree" (axv:make-ax-str tree)
                 "controller" (axv:make-ax-str controller)
                 "axiom" (axv:make-ax-str engine)
+                "conditional-key" system-id
                 "theorems" (axv:make-ax-int (length proof-list))
                 "controls" (axv:make-ax-int (length controls))
                 "observations" (axv:make-ax-int obs-count)
                 "decision" (axv:ax-map-get-kw decision "result"))))
         (axfs:write-file-utf8 (merge-pathnames #P"scenario.edn" dir-path) (axc:edn-str input))
         (axfs:write-file-utf8 (merge-pathnames #P"decision.edn" dir-path) (axc:edn-str decision))
+        (axfs:write-file-utf8 (merge-pathnames #P"relations.json" dir-path)
+                              (axc:json-str observations))
+        (axfs:write-file-utf8 (merge-pathnames #P"gate.json" dir-path)
+                              (axc:json-str (axv:ax-map-assoc-kw
+                                              summary "decision/id" (axv:ax-map-get-kw decision "decision/id"))))
         (write-line (axc:edn-str summary) *standard-output*)
         (check! (axv:kw-is (axv:ax-map-get-kw decision "result") nil "allow")
                 "Axiom did not allow the candidate")))))

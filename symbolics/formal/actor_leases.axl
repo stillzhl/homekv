@@ -1,10 +1,7 @@
-;;; Pure-Axiom SMT formal proof suite for HomeKV cluster-actor epoch-fenced
-;;; primaries, Bodega monotonic Roster Leases (+/-5% clock rate skew),
-;;; durable-before-promise recovery, and majority-sealed fence handover.
-;;;
-;;; 1-to-1 mathematical translation of symbolics/formal/actor_leases.py
-;;; extended with Spec 0013 joint-quorum dynamic reconfiguration
-;;; (23 obligations: 15 proofs, 3 witnesses, 5 mutants).
+;;; Specs 0010 (REQ-ACT-006/008/009) and 0013 (REQ-C1-004/005).
+;;; Time is in milliseconds. Ordered integers abstract Rust Ballot pairs.
+;;; The three-node state and the five-node joint configuration have separate
+;;; invariants. Neither predicate includes elapsed time or process liveness.
 
 (def L [:rat 120 1])
 (def DELTA [:rat 15 1])
@@ -99,6 +96,55 @@
    :pf_1 :df_1 :as_1 :cs_1 :av_1 :cv_1 :dirty_1 :lease_1
    :pf_2 :df_2 :as_2 :cs_2 :av_2 :cv_2 :dirty_2 :lease_2])
 
+;; Name the fields a step changes, then pack them in the invariant's order.
+;; pf/df are promised/durable fences, as/cs accepted/committed slots and
+;; av/cv the corresponding values. A missing field fails SMT validation.
+(def symbolic-state (into {} (for [k (keys state-sorts)] [k k])))
+
+(defn invariant [s]
+  (into [:state-inv] (for [k (rest state-inv-s)] (get s k))))
+
+(defn at-fence [fence owner slot value leases]
+  {:active_fence fence :active_owner owner :primary_leased true
+   :history_slot slot :history_val value
+   :roster_0 false :roster_1 false :roster_2 false
+   :pf_0 fence :df_0 fence :as_0 slot :cs_0 slot :av_0 value :cv_0 value
+   :pf_1 fence :df_1 fence :as_1 slot :cs_1 slot :av_1 value :cv_1 value
+   :pf_2 fence :df_2 fence :as_2 slot :cs_2 slot :av_2 value :cv_2 value
+   :dirty_0 false :dirty_1 false :dirty_2 false
+   :lease_0 (nth leases 0) :lease_1 (nth leases 1) :lease_2 (nth leases 2)})
+
+(def initial (at-fence 1 0 0 0 [true false false]))
+
+;; The election lemma assumes a majority can promise the successor fence.
+;; Its atomic post-state installs that fence and history on all three nodes.
+(defn elect [s owner fence]
+  {:guard [:and (invariant s) [:>= owner 0] [:< owner 3]
+           [:majority [:< (get s :pf_0) fence]
+                      [:< (get s :pf_1) fence]
+                      [:< (get s :pf_2) fence]]]
+   :after (at-fence fence owner (get s :history_slot) (get s :history_val)
+                    [[:= 0 owner] [:= 1 owner] [:= 2 owner]])})
+
+(def election (elect symbolic-state :new_owner :nf))
+
+;; Frame convention for the other atomic steps. Unmentioned fields keep
+;; their values from the arbitrary symbolic pre-state.
+(defn invariant-after [changes]
+  (invariant (merge symbolic-state changes)))
+
+(defn promised-majority [fence]
+  [:majority [:>= :pf_0 fence] [:>= :pf_1 fence] [:>= :pf_2 fence]])
+
+;; Shared by the three-node and joint read lemmas.
+(defn stale-backup [i]
+  [:and [:not= i :active_owner] (keyword (str "lease_" i))
+   [:not (keyword (str "dirty_" i))]
+   [:not= (keyword (str "cv_" i)) :history_val]])
+
+(defn clean-backups-agree [nodes]
+  [:not (into [:or] (map stale-backup nodes))])
+
 ;; --- 5-node (N=5, RF=3) joint-quorum definitions: C_old={0,1,2}, C_new={2,3,4} ---
 (def joint-state-inv-def
   {:name :joint-state-inv
@@ -152,11 +198,75 @@
 
 (def t-old-exp [:+ :t_p_send [rdiv L :r_p]])
 
+(defn reboot-deadline [time rate]
+  [:+ time [rdiv [:+ L DELTA] rate]])
+
+;; One possible execution at unit clock rates. The crash takes the primary
+;; offline and clears volatile leases. The durable image survives. A restart
+;; with a nonzero promise arms a new full quiet period on that same node.
+(defn crash-primary [s time]
+  {:guard [:and (get s :online) (get s :primary_leased) (get s :lease_0)
+           [:= (get s :active_owner) 0] [:> time (get s :time)]
+           [:< time (get s :lease_until)]]
+   :after (assoc s :online false :time time :primary_leased false :lease_0 false)})
+
+(defn reboot-primary [s time]
+  {:guard [:and [:not (get s :online)] [:not (get s :lease_0)]
+           [:> time (get s :time)] [:> (get s :df_0) 0]]
+   :after (assoc s :online true :time time :pf_0 (get s :df_0)
+                 :guard_until (reboot-deadline time R1))})
+
+(defn take-over [s time owner]
+  (let [step (elect s owner [:+ (get s :active_fence) 1])]
+    {:guard [:and (get s :online) [:not (get s :primary_leased)]
+             [:>= time (get s :guard_until)] [:not= owner (get s :active_owner)]
+             (get step :guard)]
+     :after (assoc (get step :after) :online (get s :online) :time time
+                   :lease_until [:+ time L])}))
+
+;; The fence branch of HandleLinearizableSlotAccept on replica 0, assuming
+;; stable membership. A delayed request carries its original fence.
+(defn passes-slot-fence [receiver requested]
+  [:>= requested (get receiver :pf_0)])
+
+(defn checked-step [step]
+  [:and (get step :guard) (invariant (get step :after))])
+
+(def failover-trace
+  (let [start (assoc initial :online true :time R0 :lease_until L)
+        crash (crash-primary start :t_crash)
+        reboot (reboot-primary (get crash :after) :t_reboot)
+        takeover (take-over (get reboot :after) :t_elect :new_owner)
+        current (get takeover :after)]
+    [:and
+     (invariant start)
+     [:= :old_owner (get start :active_owner)]
+     [:= :old_fence (get start :active_fence)]
+     (passes-slot-fence start :old_fence)
+     (checked-step crash)
+     (checked-step reboot)
+     [:= :recovered_fence (get (get reboot :after) :pf_0)]
+     [:= :recovered_fence :old_fence]
+     [:= :guard_until (get (get reboot :after) :guard_until)]
+     (checked-step takeover)
+     [:= :new_owner (get current :active_owner)]
+     [:not= :new_owner :old_owner]
+     [:= :new_fence (get current :active_fence)]
+     [:> :new_fence :old_fence]
+     [:> :t_delivery (get current :time)]
+     [:< :t_delivery (get current :lease_until)]
+     (get current :online)
+     (passes-slot-fence current :new_fence)
+     [:= :old_request_accepted (passes-slot-fence current :old_fence)]
+     [:not :old_request_accepted]]))
+
 (defformal-suite "actor_leases"
+  :description "Actor lease timing, fence and slot invariants, and joint-quorum conditions."
   :declarations
   [;; --- 1. Bounded clock-skew real-time lease proofs ---
 
    (defproof "actor-sublease-non-overlap"
+     :description "The backup expires before the roster guard, which ends by primary expiry."
      :sorts {:r_p :real :r_b :real
              :t_p_send :real :t_b_send :real :t_p_grant :real
              :g :real :rem_local :real}
@@ -178,6 +288,7 @@
                     [:<= :t_rg_exp :t_p_exp]]])
 
    (defproof "actor-primary-fence-non-overlap"
+     :description "Waiting out the remaining guard places takeover after old primary expiry."
      :sorts {:r_p :real :r_a :real :r_n :real
              :t_p_send :real :t_a_recv :real
              :d_elapsed :real :wait_local :real}
@@ -194,6 +305,7 @@
                    [:< t-old-exp [:+ :t_a_recv2 [rdiv :wait_local :r_n]]]])
 
    (defproof "actor-reboot-guard-non-overlap"
+     :description "A full guard starting at reboot outlasts the old primary lease."
      :sorts {:r_p :real :r_n :real
              :t_p_send :real :t_a_recv :real :t_reboot :real}
      :defs rate-defs
@@ -202,39 +314,28 @@
                [:valid-rate :r_n]
                [:<= :t_p_send :t_a_recv]
                [:<= :t_a_recv :t_reboot]]
-     :conclusion [:< t-old-exp [:+ :t_reboot [rdiv [:+ L DELTA] :r_n]]])
+     :conclusion [:< t-old-exp (reboot-deadline :t_reboot :r_n)])
 
    ;; --- 2. Inductive 3-replica protocol & persistence proofs ---
 
    (defproof "actor-init"
+     :description "The initial state with owner 0 and fence 1 satisfies the three-node invariant."
      :sorts {}
      :defs state-defs
      :premise true
-     :conclusion [:state-inv
-                  1 0 true 0 0
-                  false false false
-                  1 1 0 0 0 0 false true
-                  1 1 0 0 0 0 false false
-                  1 1 0 0 0 0 false false])
+     :conclusion (invariant initial))
 
    (defproof "actor-fence-elect"
+     :description "A majority enables election. Installing the next fence everywhere preserves the invariant."
      :sorts (merge state-sorts {:new_owner :int})
      :defs state-defs
      :premise [:let [[:nf [:+ :active_fence 1]]]
-                [:and
-                 state-inv-s
-                 [:>= :new_owner 0]
-                 [:< :new_owner 3]
-                 [:majority [:< :pf_0 :nf] [:< :pf_1 :nf] [:< :pf_2 :nf]]]]
+                (get election :guard)]
      :conclusion [:let [[:nf [:+ :active_fence 1]]]
-                   [:state-inv
-                    :nf :new_owner true :history_slot :history_val
-                    false false false
-                    :nf :nf :history_slot :history_slot :history_val :history_val false [:= 0 :new_owner]
-                    :nf :nf :history_slot :history_slot :history_val :history_val false [:= 1 :new_owner]
-                    :nf :nf :history_slot :history_slot :history_val :history_val false [:= 2 :new_owner]]])
+                   (invariant (get election :after))])
 
    (defproof "actor-slot-accept"
+     :description "Accepting the next value and marking owner and roster dirty preserves the invariant."
      :sorts (merge state-sorts {:new_val :int})
      :defs state-defs
      :premise [:and
@@ -243,14 +344,13 @@
                [:= :active_owner 0]
                [:not= :new_val :history_val]]
      :conclusion [:let [[:ns [:+ :history_slot 1]]]
-                   [:state-inv
-                    :active_fence :active_owner :primary_leased :history_slot :history_val
-                    :roster_0 :roster_1 :roster_2
-                    :pf_0 :df_0 :ns :cs_0 :new_val :cv_0 true :lease_0
-                    :pf_1 :df_1 :ns :cs_1 :new_val :cv_1 [:ite :roster_1 true :dirty_1] :lease_1
-                    :pf_2 :df_2 :ns :cs_2 :new_val :cv_2 [:ite :roster_2 true :dirty_2] :lease_2]])
+                   (invariant-after
+                     {:as_0 :ns :av_0 :new_val :dirty_0 true
+                      :as_1 :ns :av_1 :new_val :dirty_1 [:ite :roster_1 true :dirty_1]
+                      :as_2 :ns :av_2 :new_val :dirty_2 [:ite :roster_2 true :dirty_2]})])
 
    (defproof "actor-slot-commit"
+     :description "Applying an accepted value to owner and roster preserves the invariant."
      :sorts (merge state-sorts {:new_val :int})
      :defs state-defs
      :premise [:and
@@ -263,20 +363,22 @@
                [:implies :roster_1 :dirty_1]
                [:implies :roster_2 :dirty_2]]
      :conclusion [:let [[:ns [:+ :history_slot 1]]]
-                   [:state-inv
-                    :active_fence :active_owner :primary_leased :ns :new_val
-                    :roster_0 :roster_1 :roster_2
-                    :pf_0 :df_0 :ns :ns :new_val :new_val false :lease_0
-                    :pf_1 :df_1
-                    [:ite :roster_1 :ns :as_1] [:ite :roster_1 :ns :cs_1]
-                    [:ite :roster_1 :new_val :av_1] [:ite :roster_1 :new_val :cv_1]
-                    [:ite :roster_1 false :dirty_1] :lease_1
-                    :pf_2 :df_2
-                    [:ite :roster_2 :ns :as_2] [:ite :roster_2 :ns :cs_2]
-                    [:ite :roster_2 :new_val :av_2] [:ite :roster_2 :new_val :cv_2]
-                    [:ite :roster_2 false :dirty_2] :lease_2]])
+                   (invariant-after
+                     {:history_slot :ns :history_val :new_val
+                      :as_0 :ns :cs_0 :ns :av_0 :new_val :cv_0 :new_val :dirty_0 false
+                      :as_1 [:ite :roster_1 :ns :as_1]
+                      :cs_1 [:ite :roster_1 :ns :cs_1]
+                      :av_1 [:ite :roster_1 :new_val :av_1]
+                      :cv_1 [:ite :roster_1 :new_val :cv_1]
+                      :dirty_1 [:ite :roster_1 false :dirty_1]
+                      :as_2 [:ite :roster_2 :ns :as_2]
+                      :cs_2 [:ite :roster_2 :ns :cs_2]
+                      :av_2 [:ite :roster_2 :new_val :av_2]
+                      :cv_2 [:ite :roster_2 :new_val :cv_2]
+                      :dirty_2 [:ite :roster_2 false :dirty_2]})])
 
    (defproof "actor-sublease-grant"
+     :description "Catching replica 1 up before granting it a sublease preserves the invariant."
      :sorts state-sorts
      :defs state-defs
      :premise [:and
@@ -285,46 +387,36 @@
                [:= :active_owner 0]
                [:not :dirty_0]
                [:= :pf_1 :active_fence]]
-     :conclusion [:state-inv
-                  :active_fence :active_owner :primary_leased :history_slot :history_val
-                  :roster_0 true :roster_2
-                  :pf_0 :df_0 :as_0 :cs_0 :av_0 :cv_0 :dirty_0 :lease_0
-                  :pf_1 :df_1 :history_slot :history_slot :history_val :history_val false true
-                  :pf_2 :df_2 :as_2 :cs_2 :av_2 :cv_2 :dirty_2 :lease_2])
+     :conclusion (invariant-after
+                   {:roster_1 true :lease_1 true :dirty_1 false
+                    :as_1 :history_slot :cs_1 :history_slot
+                    :av_1 :history_val :cv_1 :history_val}))
 
    (defproof "actor-crash-reopen"
+     :description "Non-owner 1 restores its durable promise and drops its lease without breaking the invariant."
      :sorts state-sorts
      :defs state-defs
      :premise [:and
                state-inv-s
                [:not= :active_owner 1]]
-     :conclusion [:state-inv
-                  :active_fence :active_owner :primary_leased :history_slot :history_val
-                  :roster_0 :roster_1 :roster_2
-                  :pf_0 :df_0 :as_0 :cs_0 :av_0 :cv_0 :dirty_0 :lease_0
-                  :df_1 :df_1 :as_1 :cs_1 :av_1 :cv_1 :dirty_1 false
-                  :pf_2 :df_2 :as_2 :cs_2 :av_2 :cv_2 :dirty_2 :lease_2])
+     :conclusion (invariant-after {:pf_1 :df_1 :lease_1 false}))
 
    (defproof "actor-no-split-brain"
+     :description "A majority has promised the active fence or higher in every state satisfying the invariant."
      :sorts state-sorts
      :defs state-defs
      :premise state-inv-s
-     :conclusion [:majority
-                  [:>= :pf_0 :active_fence]
-                  [:>= :pf_1 :active_fence]
-                  [:>= :pf_2 :active_fence]])
+     :conclusion (promised-majority :active_fence))
 
    (defproof "actor-bodega-read-linearizable"
+     :description "In an invariant state every clean leased backup holds the history value."
      :sorts state-sorts
      :defs state-defs
      :premise state-inv-s
-     :conclusion [:not
-                  [:or
-                   [:and [:not= 0 :active_owner] :lease_0 [:not :dirty_0] [:not= :cv_0 :history_val]]
-                   [:and [:not= 1 :active_owner] :lease_1 [:not :dirty_1] [:not= :cv_1 :history_val]]
-                   [:and [:not= 2 :active_owner] :lease_2 [:not :dirty_2] [:not= :cv_2 :history_val]]]])
+     :conclusion (clean-backups-agree [0 1 2]))
 
    (defproof "actor-recovery-quorum-safety"
+     :description "Any two majorities of the same three replicas share a voter."
      :sorts {:q1_0 :bool :q1_1 :bool :q1_2 :bool
              :q2_0 :bool :q2_1 :bool :q2_2 :bool}
      :premise [:and
@@ -338,6 +430,7 @@
    ;; --- 2b. Spec 0013 N=5, RF=3 joint-quorum reconfiguration proofs ---
 
    (defproof "actor-joint-quorum-intersection"
+     :description "Two joint quorums overlap in each group. Each also meets every single-group majority."
      :sorts {:q1_0 :bool :q1_1 :bool :q1_2 :bool :q1_3 :bool :q1_4 :bool
              :q2_0 :bool :q2_1 :bool :q2_2 :bool :q2_3 :bool :q2_4 :bool
              :s_old_0 :bool :s_old_1 :bool :s_old_2 :bool
@@ -356,6 +449,7 @@
                   [:or [:and :q1_2 :s_new_2] [:and :q1_3 :s_new_3] [:and :q1_4 :s_new_4]]])
 
    (defproof "actor-joint-fence-handover"
+     :description "Under the slot and barrier assumptions, a joint maximum recovers history and both groups seal the new fence."
      :sorts (merge joint-state-sorts
                    {:q_0 :bool :q_1 :bool :q_2 :bool :q_3 :bool :q_4 :bool
                     :nf :int :recovered_slot :int :recovered_val :int
@@ -408,6 +502,7 @@
                   [:implies :finalize_ok [:and [:= :cs_3 :history_slot] [:= :cs_4 :history_slot]]]])
 
    (defproof "actor-joint-bodega-read-safe"
+     :description "Clean leased backups match history, the old lease expires in time and finalized learners match history."
      :sorts (merge joint-state-sorts
                    {:r_p :real :r_a :real :r_n :real
                     :t_p_send :real :t_a_recv :real
@@ -425,21 +520,16 @@
                [:>= :wait_local R0]
                [:implies :finalize_ok [:and [:>= :cs_3 :history_slot] [:>= :cs_4 :history_slot]]]]
      :conclusion [:and
-                  [:not
-                   [:or
-                    [:and [:not= 0 :active_owner] :lease_0 [:not :dirty_0] [:not= :cv_0 :history_val]]
-                    [:and [:not= 1 :active_owner] :lease_1 [:not :dirty_1] [:not= :cv_1 :history_val]]
-                    [:and [:not= 2 :active_owner] :lease_2 [:not :dirty_2] [:not= :cv_2 :history_val]]
-                    [:and [:not= 3 :active_owner] :lease_3 [:not :dirty_3] [:not= :cv_3 :history_val]]
-                    [:and [:not= 4 :active_owner] :lease_4 [:not :dirty_4] [:not= :cv_4 :history_val]]]]
+                  (clean-backups-agree [0 1 2 3 4])
                   [:< t-old-exp [:+ [:+ :t_a_recv :d_elapsed] [rdiv :wait_local :r_n]]]
                   [:implies :finalize_ok
                    [:and [:= :cs_3 :history_slot] [:= :cv_3 :history_val]
                          [:= :cs_4 :history_slot] [:= :cv_4 :history_val]]]])
 
-   ;; --- 3. Reachability witnesses ---
+   ;; --- 3. Two example states and one connected execution ---
 
    (defwitness "actor-0rtt-backup-read-reachable"
+     :description "Example state with a clean leased backup matching a nonempty history."
      :sorts state-sorts
      :defs state-defs
      :premise [:and
@@ -452,17 +542,17 @@
                   [:= :cv_1 :history_val]])
 
    (defwitness "actor-crash-reboot-failover-reachable"
-     :sorts state-sorts
+     :description "A primary crashes and reopens. After its guard a different owner takes over and a delayed old request fails."
+     :sorts {:t_crash :real :t_reboot :real :guard_until :real
+             :t_elect :real :t_delivery :real
+             :old_owner :int :old_fence :int :recovered_fence :int
+             :new_owner :int :new_fence :int :old_request_accepted :bool}
      :defs state-defs
-     :premise [:and
-               state-inv-s
-               [:= :active_owner 0]
-               [:= :df_0 :active_fence]]
-     :conclusion [:and
-                  [:= :active_fence :active_fence]
-                  [:not false]])
+     :premise true
+     :conclusion failover-trace)
 
    (defwitness "actor-joint-reconfig-reachable"
+     :description "Example joint state with caught-up learners and disjoint single-group majorities."
      :sorts (merge joint-state-sorts
                    {:q_old_0 :bool :q_old_1 :bool :q_old_2 :bool
                     :q_new_2 :bool :q_new_3 :bool :q_new_4 :bool
@@ -491,6 +581,7 @@
    ;; --- 4. Adversarial mutants (must produce SAT counterexamples) ---
 
    (defmutant "bad-actor-same-node-zero-guard"
+     :description "Immediate takeover can overlap the old primary lease."
      :sorts {:r_p :real :r_a :real :r_n :real
              :t_p_send :real :t_a_recv :real
              :d_elapsed :real :wait_local :real}
@@ -505,6 +596,7 @@
      :conclusion [:< t-old-exp [:+ :t_a_recv :d_elapsed [rdiv :wait_local :r_n]]])
 
    (defmutant "bad-actor-delayed-clear-dirty"
+     :description "Clearing a lagging roster member’s dirty flag can break the invariant."
      :sorts state-sorts
      :defs state-defs
      :premise [:and
@@ -512,14 +604,10 @@
                :roster_1
                :dirty_1
                [:< :cs_1 :history_slot]]
-     :conclusion [:state-inv
-                  :active_fence :active_owner :primary_leased :history_slot :history_val
-                  :roster_0 :roster_1 :roster_2
-                  :pf_0 :df_0 :as_0 :cs_0 :av_0 :cv_0 :dirty_0 :lease_0
-                  :pf_1 :df_1 :as_1 :cs_1 :av_1 :cv_1 false :lease_1
-                  :pf_2 :df_2 :as_2 :cs_2 :av_2 :cv_2 :dirty_2 :lease_2])
+     :conclusion (invariant-after {:dirty_1 false}))
 
    (defmutant "bad-actor-unpersisted-promise"
+     :description "A promised majority can disappear on restart without durable promises."
      :sorts {:active_fence :int
              :pf_0 :int :df_0 :int
              :pf_1 :int :df_1 :int
@@ -535,6 +623,7 @@
                   [:>= :df_2 2]])
 
    (defmutant "bad-actor-zero-drift-margin"
+     :description "A lease-length wait without the drift margin can be too short."
      :sorts {:r_p :real :r_a :real :r_n :real
              :t_p_send :real :t_a_recv :real
              :d_elapsed :real :wait_local :real}
@@ -549,6 +638,7 @@
      :conclusion [:< t-old-exp [:+ :t_a_recv [rdiv :wait_local :r_n]]])
 
    (defmutant "bad-actor-direct-switch-no-joint"
+     :description "Separate old and new majorities can be disjoint."
      :sorts {:q_old_0 :bool :q_old_1 :bool :q_old_2 :bool :q_old_3 :bool :q_old_4 :bool
              :q_new_0 :bool :q_new_1 :bool :q_new_2 :bool :q_new_3 :bool :q_new_4 :bool}
      :premise [:and

@@ -1,0 +1,159 @@
+;; Spec 0009 M9-T3. Bounded 2x6 transport x scenario matrix over real HomeKvClient
+;; + PlacementNode / PlacementNodeDataPlaneHandler (and ShardStore DST replay)
+;; across SimClientTransport ("sim-transport") and TcpClientTransport ("tcp-loopback",
+;; using a real 127.0.0.1 TCP drop-after-forward proxy for post-commit disconnects).
+;; Exercises concurrent pipelining & mid-flight future cancellation without stream
+;; corruption, coalesced cold-start TopologyQuery & monotonic RouteRedirect
+;; convergence, default IdempotencySession token reuse & at-most-once retry under
+;; post-commit disconnect, fail-closed AmbiguousOutcome under IdempotencyMode::Disabled,
+;; fast-fail DataError::WrongType & Status::WrongShard, AST/source DST purity of
+;; src/client.rs, same-seed DST ShardData::state_digest() & metrics parity, and
+;; fixed 17-series HomeKvClientMetricsSnapshot cardinality.
+
+(def transports ["sim-transport" "tcp-loopback"])
+;; Scenario and required status for each transport in order.
+(def outcomes
+  [["pipelined-cancel-safety"
+    "sim-pipelined-cancel-ok" "tcp-pipelined-cancel-ok"]
+   ["monotonic-route-convergence"
+    "sim-monotonic-route-ok" "tcp-monotonic-route-ok"]
+   ["default-dedup-retry-once"
+    "sim-dedup-retry-once-ok" "tcp-dedup-retry-once-ok"]
+   ["untokenized-ambiguous-fail-closed"
+    "sim-ambiguous-fail-closed-ok" "tcp-ambiguous-fail-closed-ok"]
+   ["domain-error-fast-fail"
+    "sim-domain-fast-fail-ok" "tcp-domain-fast-fail-ok"]
+   ["dst-purity-and-fixed-metrics"
+    "sim-dst-purity-metrics-ok" "tcp-purity-metrics-ok"]])
+
+(defrelation "homekv/client-sdk-contracts"
+  :domains {:transport transports :scenario (map first outcomes)}
+  :observations {:status :text
+                 :in-flight-at-rest :nat
+                 :pipelined-concurrent-ok :bool
+                 :cancelled-mid-flight :bool
+                 :sibling-after-cancel-ok :bool
+                 :no-reconnect-on-cancel :bool
+                 :coalesced-topology-ok :bool
+                 :topology-refreshes :nat
+                 :nonvoter-redirect-converged :bool
+                 :follower-redirect-converged :bool
+                 :redirects-received :nat
+                 :epoch-regressed :bool
+                 :stale-redirect-rejected :bool
+                 :token-reused-identical :bool
+                 :dedup-hits :nat
+                 :double-applied :bool
+                 :ambiguous-fail-closed :bool
+                 :ambiguous-retries :nat
+                 :safe-read-write-retried :bool
+                 :wrong-type-fast-fail :bool
+                 :wrong-shard-fast-fail :bool
+                 :domain-errors-received :nat
+                 :retries-transport :nat
+                 :retries-total :nat
+                 :tokens-minted :nat
+                 :purity-audit-ok :bool
+                 :dst-replay-parity :bool
+                 :churn-verified :bool
+                 :metrics-series-count :nat
+                 :metrics-json-key-count :nat
+                 :metrics-keys-match :bool}
+  :invariants
+  [(requirement "REQ-P2-SDK-003/pipelined-cancel-safety"
+     [:and
+       [:= :in-flight-at-rest 0]
+       (in-scenario "pipelined-cancel-safety"
+         [:= :pipelined-concurrent-ok true]
+         [:= :cancelled-mid-flight true]
+         [:= :sibling-after-cancel-ok true]
+         [:= :no-reconnect-on-cancel true]
+         [:= :retries-transport 0]
+         [:= :retries-total 0])])
+
+   (requirement "REQ-P2-SDK-002/monotonic-route-convergence"
+     [:and
+       [:= :epoch-regressed false]
+       (in-scenario "monotonic-route-convergence"
+         [:= :coalesced-topology-ok true]
+         [:= :topology-refreshes 1]
+         [:= :nonvoter-redirect-converged true]
+         [:= :follower-redirect-converged true]
+         [:<= 2 :redirects-received]
+         [:= :stale-redirect-rejected true]
+         [:= :retries-transport 0])])
+
+   (requirement "REQ-P2-SDK-001/default-dedup-retry-once"
+     [:and
+       [:= :double-applied false]
+       (in-scenario "default-dedup-retry-once"
+         [:= :token-reused-identical true]
+         [:<= 2 :dedup-hits]
+         [:<= 2 :retries-transport]
+         [:<= 2 :retries-total]
+         [:<= 2 :tokens-minted])])
+
+   (requirement "REQ-P2-SDK-004/untokenized-ambiguous-and-fast-fail"
+     [:and
+       [:= :double-applied false]
+       (in-scenario "untokenized-ambiguous-fail-closed"
+         [:= :ambiguous-fail-closed true]
+         [:= :ambiguous-retries 0]
+         [:= :safe-read-write-retried true]
+         [:= :retries-transport 2]
+         [:<= 2 :retries-total]
+         [:= :tokens-minted 0])
+       (in-scenario "domain-error-fast-fail"
+         [:= :wrong-type-fast-fail true]
+         [:= :wrong-shard-fast-fail true]
+         [:<= 1 :domain-errors-received]
+         [:= :retries-total 0]
+         [:= :retries-transport 0])])
+
+   (requirement "REQ-P2-BASE-005/dst-purity-and-replay-parity"
+     (in-scenario "dst-purity-and-fixed-metrics"
+       [:= :purity-audit-ok true]
+       [:= :churn-verified true]
+       (given [:= :transport "sim-transport"]
+         [:= :dst-replay-parity true]
+         [:<= 1 :retries-transport]
+         [:<= 1 :tokens-minted])
+       (given [:= :transport "tcp-loopback"]
+         [:= :dst-replay-parity false]
+         [:= :retries-transport 0]
+         [:<= 1 :tokens-minted])))
+
+   (requirement "REQ-P2-OPS-002/fixed-client-metrics-cardinality"
+     (fixed-metrics :metrics-series-count :metrics-json-key-count :metrics-keys-match 17))
+
+   (requirement "control/client-sdk-matrix-completeness"
+     (together
+       (concat
+         [(outside-scenario "pipelined-cancel-safety"
+            [:= :pipelined-concurrent-ok false]
+            [:= :cancelled-mid-flight false]
+            [:= :sibling-after-cancel-ok false]
+            [:= :no-reconnect-on-cancel false])
+          (outside-scenario "monotonic-route-convergence"
+            [:= :coalesced-topology-ok false]
+            [:= :topology-refreshes 0]
+            [:= :nonvoter-redirect-converged false]
+            [:= :follower-redirect-converged false]
+            [:= :redirects-received 0]
+            [:= :stale-redirect-rejected false])
+          (outside-scenario "default-dedup-retry-once"
+            [:= :token-reused-identical false]
+            [:= :dedup-hits 0])
+          (outside-scenario "untokenized-ambiguous-fail-closed"
+            [:= :ambiguous-fail-closed false]
+            [:= :ambiguous-retries 0]
+            [:= :safe-read-write-retried false])
+          (outside-scenario "domain-error-fast-fail"
+            [:= :wrong-type-fast-fail false]
+            [:= :wrong-shard-fast-fail false]
+            [:= :domain-errors-received 0])
+          (outside-scenario "dst-purity-and-fixed-metrics"
+            [:= :purity-audit-ok false]
+            [:= :dst-replay-parity false]
+            [:= :churn-verified false])]
+         (status-matrix :transport transports :scenario outcomes))))])
