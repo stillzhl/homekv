@@ -2601,10 +2601,35 @@ fn validate_actor_wal_mode_option(opt: &Opt) -> Result<ActorWalModeArg, String> 
     }
 }
 
-fn validate_actor_checkpoint_options(
-    opt: &Opt,
-) -> Result<homekv::cluster::actor::ActorCheckpointEngine, String> {
-    use homekv::cluster::actor::ActorCheckpointEngine;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValidatedActorCheckpointConfig {
+    AtomicSnapshot,
+    TieredSstKvs {
+        kv_sep_threshold_bytes: usize,
+        l0_compaction_trigger: usize,
+        hot_memory_budget_bytes: Option<usize>,
+    },
+}
+
+#[cfg(feature = "cluster-actor")]
+impl ValidatedActorCheckpointConfig {
+    fn into_actor_engine(self) -> homekv::cluster::actor::ActorCheckpointEngine {
+        match self {
+            Self::AtomicSnapshot => homekv::cluster::actor::ActorCheckpointEngine::AtomicSnapshot,
+            Self::TieredSstKvs {
+                kv_sep_threshold_bytes,
+                l0_compaction_trigger,
+                hot_memory_budget_bytes,
+            } => homekv::cluster::actor::ActorCheckpointEngine::TieredSstKvs {
+                kv_sep_threshold_bytes,
+                l0_compaction_trigger,
+                hot_memory_budget_bytes,
+            },
+        }
+    }
+}
+
+fn validate_actor_checkpoint_options(opt: &Opt) -> Result<ValidatedActorCheckpointConfig, String> {
     use homekv::storage::{DEFAULT_KV_SEP_THRESHOLD_BYTES, DEFAULT_L0_COMPACTION_TRIGGER};
 
     let any_flag = opt.actor_checkpoint_engine.is_some()
@@ -2617,7 +2642,7 @@ fn validate_actor_checkpoint_options(
                     .to_string(),
             );
         }
-        return Ok(ActorCheckpointEngine::AtomicSnapshot);
+        return Ok(ValidatedActorCheckpointConfig::AtomicSnapshot);
     }
     if opt.actor_ephemeral_memory && any_flag {
         return Err(
@@ -2638,7 +2663,7 @@ fn validate_actor_checkpoint_options(
                         .to_string(),
                 );
             }
-            Ok(ActorCheckpointEngine::AtomicSnapshot)
+            Ok(ValidatedActorCheckpointConfig::AtomicSnapshot)
         }
         ActorCheckpointEngineArg::TieredSstKvs => {
             let threshold = opt
@@ -2650,7 +2675,7 @@ fn validate_actor_checkpoint_options(
             if opt.actor_hot_memory_budget_bytes == Some(0) {
                 return Err("--actor_hot_memory_budget_bytes must be >= 1".to_string());
             }
-            Ok(ActorCheckpointEngine::TieredSstKvs {
+            Ok(ValidatedActorCheckpointConfig::TieredSstKvs {
                 kv_sep_threshold_bytes: threshold,
                 l0_compaction_trigger: DEFAULT_L0_COMPACTION_TRIGGER,
                 hot_memory_budget_bytes: opt.actor_hot_memory_budget_bytes,
@@ -5823,7 +5848,7 @@ async fn run_actor(
     use tellus::cluster::transport::QuicConfig;
 
     let wal_mode = validate_actor_wal_mode_option(&opt)?;
-    let checkpoint_engine = validate_actor_checkpoint_options(&opt)?;
+    let checkpoint_engine = validate_actor_checkpoint_options(&opt)?.into_actor_engine();
     let validated = validate_actor_cli_options(
         opt.actor_bind,
         opt.actor_rf,
@@ -7163,8 +7188,6 @@ mod tests {
 
     #[test]
     fn actor_checkpoint_engine_options_default_and_fail_closed() {
-        use homekv::cluster::actor::ActorCheckpointEngine;
-
         let default_opt = Opt::try_parse_from([
             "homekv",
             "--cluster_mode",
@@ -7173,10 +7196,8 @@ mod tests {
             "/tmp/hkv-ckpt-test",
         ])
         .unwrap();
-        assert_eq!(
-            validate_actor_checkpoint_options(&default_opt).unwrap(),
-            ActorCheckpointEngine::AtomicSnapshot
-        );
+        let default_cfg = validate_actor_checkpoint_options(&default_opt).unwrap();
+        assert_eq!(default_cfg, ValidatedActorCheckpointConfig::AtomicSnapshot);
 
         let tiered_opt = Opt::try_parse_from([
             "homekv",
@@ -7192,14 +7213,32 @@ mod tests {
             "65536",
         ])
         .unwrap();
+        let tiered_cfg = validate_actor_checkpoint_options(&tiered_opt).unwrap();
         assert_eq!(
-            validate_actor_checkpoint_options(&tiered_opt).unwrap(),
-            ActorCheckpointEngine::TieredSstKvs {
+            tiered_cfg,
+            ValidatedActorCheckpointConfig::TieredSstKvs {
                 kv_sep_threshold_bytes: 256,
                 l0_compaction_trigger: homekv::storage::DEFAULT_L0_COMPACTION_TRIGGER,
                 hot_memory_budget_bytes: Some(65536),
             }
         );
+
+        #[cfg(feature = "cluster-actor")]
+        {
+            use homekv::cluster::actor::ActorCheckpointEngine;
+            assert_eq!(
+                default_cfg.into_actor_engine(),
+                ActorCheckpointEngine::AtomicSnapshot
+            );
+            assert_eq!(
+                tiered_cfg.into_actor_engine(),
+                ActorCheckpointEngine::TieredSstKvs {
+                    kv_sep_threshold_bytes: 256,
+                    l0_compaction_trigger: homekv::storage::DEFAULT_L0_COMPACTION_TRIGGER,
+                    hot_memory_budget_bytes: Some(65536),
+                }
+            );
+        }
 
         // Threshold/budget without tiered-sst-kvs rejected.
         let orphan_th = Opt::try_parse_from([
