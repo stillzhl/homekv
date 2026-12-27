@@ -294,7 +294,7 @@ All 3 Spec 0020 `--release` artifacts live under `benchmarks/results/spec-0020/`
 All 12 HomeKV rows recorded `128/128` convergence.
 
 > **Honest Disclosures (Write-Amp & RSS)**:
-> 1. In `strong` (`linearizable`) mode, every committed write resides in `ShardReplicaSnapshot.linearizable_keys` (`self.lin_keys`), which Spec 0020 keeps inside `MANIFEST.snapshot_meta_bytes` (only `rep.entries` is separated into `SstTable`/`BlobLog`). Accordingly, `actor-wal-tiered-sst-kvs` created `3,072` `sst_kvs/` directories (`1,024` shards × `3` nodes) with `sst=0, blob=0`, matching `actor-wal` disk usage (`1.25 GB` `v64`, `5.19 GB` `v1024`) and WAF (`58.18x` vs `56.93x` `v64`; `23.39x` vs `23.36x` `v1024`).
+> 1. In `strong` (`linearizable`) mode, every committed write resides in `ShardReplicaSnapshot.linearizable_keys` (`self.lin_keys`), which Spec 0020 keeps inside `MANIFEST.snapshot_meta_bytes` (only `rep.entries` is separated into `SstTable`/`BlobLog`). Accordingly, `actor-wal-tiered-sst-kvs` created `3,072` `sst_kvs/` directories (`1,024` shards × `3` nodes) with `sst=0, blob=0`, matching `actor-wal` disk usage (`1.22 GiB` / `1.31 GB` decimal `v64`, `5.06–5.07 GiB` / `5.44 GB` decimal `v1024`) and WAF (`58.18x` vs `56.93x` `v64`; `23.39x` vs `23.36x` `v1024`).
 > 2. `actor-wal-tiered-sst-kvs` showed elevated RSS delta (`+377.9 MiB` `v64`, **`+1655.5 MiB` `v1024`** vs `actor-wal` `+209.2 MiB` / `+282.7 MiB`) because `SstKvsInner` retains `manifest.snapshot_meta_bytes` in RAM across `3,072` streams; `actor-strong-mem` also grew `+1370.2 MiB` on `v1024` (vs `actor-eventual-mem` `+0.9 MiB` `v64` / `+24.5 MiB` `v1024` at `RF=2`).
 > 3. Durable `fsync=true` cells on virtio-blk saw minor transient errors (`6–74` out of `500k`, `<= 0.015%`); `redis-cluster-n3` and `valkey-cluster-n3` write-amp preload cells hit a transient `redis cluster preload error node 0 key 2 errs=1 moved=0` during `50k`-key startup and are omitted from `v1-phase123-actor-write-amp-and-rss.json` rather than fabricated.
 
@@ -325,14 +325,14 @@ Disclosed anomalies: contended `read80_write20` saw `err=1` on `actor-wal-n6/n9/
 ### 5C.3 Range Scan, Ordered Index & `TieredKvEngine` Hydration
 
 - **`TieredKvEngine` (`512` × `4 KiB` values)**:
-  - `hot_ram`: **`1,591,807 ops/s`** (`p50=0.415µs`, `p99=0.967µs`, `hot_bytes_payload=2,097,152 B`).
-  - `cold_pread` (`hot_memory_budget_bytes=1024`): **`354,994 ops/s`** (`p50=2.463µs`, `p99=3.839µs`, `cold_evictions=512`, `cold_hydrations=512`, `hot_bytes_payload=0 B`).
+  - `hot_ram`: **`1,892,462 ops/s`** (`p50=0.415µs`, `p99=0.879µs`, `hot_bytes_payload=2,097,152 B`).
+  - `cold_pread` (`hot_memory_budget_bytes=1024`): **`342,117 ops/s`** (`p50=2.495µs`, `p99=11.775µs`, `cold_evictions=512`, `cold_hydrations=512`, `hot_bytes_payload=0 B`).
 - **End-to-End Scans (`0` errors across all `14` rows)**:
   - `single-node`: `compact_v2_shard_scan` `12,776 ops/s`, `resp3_scan` `3,421 ops/s`, `resp3_hkv_scan` `228 ops/s` (full 1,024-shard scatter-gather), `http_kv_scan` `169 ops/s`.
-  - `actor-cluster-n3-strong`: `compact_v2_shard_scan` `12,536 ops/s`, `resp3_scan` `126 ops/s`, `http_kv_scan` **`4 ops/s`** (disclosed sequential 1,024-shard linearizable scatter-gather bottleneck).
+  - `actor-cluster-n3-strong`: `compact_v2_shard_scan` `12,537 ops/s`, `resp3_scan` `127 ops/s`, `http_kv_scan` **`4.14 ops/s`** (disclosed sequential 1,024-shard linearizable scatter-gather bottleneck).
   - `actor-cluster-n3-eventual`: `compact_v2_shard_scan` `11,192 ops/s`, `resp3_scan` `10,039 ops/s`, `http_kv_scan` `1,410 ops/s`.
-  - `redis-single` (`7.0.15`): `resp3_scan` `12,863 ops/s`, `resp3_zrangebylex` `14,800 ops/s`.
-  - `valkey-single` (`7.2.14`): `resp3_scan` `10,300 ops/s`, `resp3_zrangebylex` `13,455 ops/s`.
+  - `redis-single` (`7.0.15`): `resp3_scan` `12,863 ops/s`, `resp3_zrangebylex` `14,801 ops/s`.
+  - `valkey-single` (`7.2.14`): `resp3_scan` `10,301 ops/s`, `resp3_zrangebylex` `13,455 ops/s`.
 - All `15` `ADR 0004` `ordered_index_report` rows are embedded inside `v1-phase123-range-scan-and-index.json`.
 
 ## 6. Tier-4 Live Reconfiguration & Crash Failover (`v1-tier4-failover.json`)
