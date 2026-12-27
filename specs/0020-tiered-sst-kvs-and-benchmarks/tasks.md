@@ -70,5 +70,5 @@ T1-sst-kvs-storage-engine
 - **Checklist**:
   - [x] Add integration test suite (`tests/tiered_sst_kvs.rs`) covering `hkvwal` zero-mutation R3 matrix (`exit 0`/`2`), `homekv` CLI fail-closed validation, snapshot-ahead refusal, and corrupt `pread` fail-closed alongside unit/contract suites in `sst_kvs.rs`, `persistence.rs`, and `homekv.rs`.
   - [x] Register 28th bounded Axiom model & probe (`tiered_sst_kvs`).
-  - [ ] Run `bash symbolics/run test`, candidate gate (`28/28 :allow`, `72/72` Z3), and unmodified base-controller gate (`origin/main:symbolics`, `27/27 :allow`, `72/72` Z3).
-  - [ ] Update [`verification.md`](verification.md) with final gate outputs and task status before PR creation.
+  - [x] Run `bash symbolics/run test` (`30` tests / `615` assertions / `0` failures), candidate gate (`28/28 :allow`, `72/72` Z3 on `9a30e0e6ec1ff1e2ed5619a29720e21e76c498a0`), and unmodified base-controller gate (`origin/main:symbolics`, `27/27 :allow`, `72/72` Z3 on `9a30e0e6ec1ff1e2ed5619a29720e21e76c498a0`).
+  - [x] Update [`verification.md`](verification.md) with final gate outputs and task status (Wave 2 Claude Opus 5.5 review checkbox remains honestly unchecked).
