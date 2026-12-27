@@ -1,4 +1,5 @@
 """Exercise the conditional key model with independent design fixtures."""
+from itertools import product
 from pathlib import Path
 import json
 import subprocess
@@ -52,6 +53,28 @@ class ConditionalKey(unittest.TestCase):
         self.assertEqual(report["observed"], 12)
         self.assertEqual(report["expected"], 12)
         self.assertEqual([r["result"] for r in report["requirements"]], ["allow"] * 4)
+
+    def test_every_transition_matters(self):
+        initial, rows = fixture()
+        states = sorted({row[0] for row in rows})
+        replies = sorted({row[2] for row in rows})
+        self.assertEqual((len(rows), len(states), len(replies)), (12, 3, 5))
+        for start in states:
+            if start != initial:
+                self.check([start, rows], 2)
+        for i, (state, action, reply, after) in enumerate(rows):
+            # Leave all other pairs unchanged, including their replies.
+            others = rows[:i] + rows[i + 1:]
+            with self.subTest(state=state, action=action):
+                report = self.check([initial, others], 3)
+                self.assertEqual(report["missing"], [[state, action]])
+                self.check([initial, rows + [rows[i]]], 4)
+                for output, successor in product(replies, states):
+                    if (output, successor) == (reply, after):
+                        continue
+                    bad = others + [[state, action, output, successor]]
+                    where = self.check([initial, bad], 2)["counterexample"]
+                    self.assertEqual((where["state"], where["input"]), (state, action))
 
     def test_stale_delete(self):
         bad = fixture()

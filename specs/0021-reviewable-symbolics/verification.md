@@ -9,7 +9,10 @@ No production implementation or external model review is claimed.
 ## Before candidate admission
 
 - `bash symbolics/run test` passed 30 relation tests with 615 assertions and
-  four conditional-key fixture tests.
+  four initial conditional-key fixture tests. The expanded five-test suite
+  also passed through both Axiom CLI entry points. It changed each
+  transition in 14 ways, tried both incorrect starting states and
+  independently removed and duplicated each row.
 - `bash symbolics/run design` checked 36 scenarios across 12 families.
   The finite system deferred without a candidate as required.
 - The original and rewritten definitions produced byte-identical canonical
