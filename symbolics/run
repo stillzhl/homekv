@@ -21,13 +21,20 @@ git -C "$engine" archive "$pin" | tar -x -C "$tmp/engine"
 export AXIOM_ENGINE_DIR="$tmp/engine"
 export AXIOM_FASL_CACHE=${AXIOM_FASL_CACHE:-"$engine/.cache/cl-fasl/$pin"}
 sbcl="$tmp/engine/scripts/sbcl"
-axiom="$tmp/engine/scripts/axiom"
+# Compile once from the pinned export. The actor witness deadline covers the
+# solver invocation, independently of cold CLI build time on the runner.
+axiom="$tmp/engine/.cache/cl-out/bin/axiom"
+prepare_cli() {
+  if [[ ! -x $axiom ]]; then
+    "$tmp/engine/scripts/axiom" lang-spec --format json > /dev/null
+    test -x "$axiom"
+  fi
+}
 design_checks() {
   local controller=$1 dest=$2
-  "$axiom" lang-spec --format json > /dev/null
-  local binary="$tmp/engine/.cache/cl-out/bin/axiom"
-  python3 -I "$controller/tests/design_scenarios.py" "$binary" > "$dest/design-scenarios.json"
-  python3 -I "$controller/tests/conditional_key.py" "$binary"
+  prepare_cli
+  python3 -I "$controller/tests/design_scenarios.py" "$axiom" > "$dest/design-scenarios.json"
+  python3 -I "$controller/tests/conditional_key.py" "$axiom"
 }
 review() {
   local controller=$1 dest=$2
@@ -96,6 +103,7 @@ if [[ $1 == check || $1 == prove || $1 == gate ]]; then
   cd "$tmp/base"
   if [[ $1 != check ]]; then
     bash "$checker/formal/check" "$out" "$sbcl"
+    prepare_cli
     python3 -I "$checker/tests/actor_witness.py" "$axiom"
     if [[ $1 == prove ]]; then exit 0; fi
     design_checks "$checker" "$out"
