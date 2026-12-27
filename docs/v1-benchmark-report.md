@@ -264,6 +264,77 @@ Captured from base commit `5d8487de7359e5f931fb21b9877902939956d1be` + Spec 0017
 | `valkey-cluster-n6` | `resp3_cluster` | 2 | `ephemeral_memory` | 6 | 2,620,363.31 | 0 | 117.759 | 266.239 | 409.599 | 1,687.551 | 80.50 | 270.99 | 87.78 | — | — | — |
 | `valkey-cluster-n12` | `resp3_cluster` | 2 | `ephemeral_memory` | 12 | 2,920,926.77 | 0 | 202.751 | 581.631 | 1,294.335 | 3,080.191 | 141.07 | 331.78 | 98.21 | — | — | — |
 
+## 5C. Spec 0020 Tiered SST-KVS & Phase 1–3 Comparative Re-Benchmarks
+
+All 3 Spec 0020 `--release` artifacts live under `benchmarks/results/spec-0020/` (preserving top-level `benchmarks/results/*.json == 14` for the unmodified `origin/main:symbolics` base-controller gate) with `authoritative_performance_result: false` and `4` `host.non_authoritative_reasons` on this shared 4-vCPU KVM VM:
+
+| Artifact | Exact SHA-256 | Suite |
+| --- | --- | --- |
+| `benchmarks/results/spec-0020/v1-phase123-actor-write-amp-and-rss.json` | `f3695b047079d25be9410a9ec240b6d77fc2f9cdd6412b1d5dc30cdc8869fe88` | `phase123-write-amp` (`N=3`, `50k` keys, `500k` overwrites, `64 B` & `1 KiB`, `fsync=true` on WAL modes) |
+| `benchmarks/results/spec-0020/v1-phase123-cluster-scaling.json` | `9dabc31703b68d92acba7cdbad965f453f22aa1f533a82f6dc15714e9e17ec47` | `phase123-cluster-scaling` (`N=3,6,9,12`, `read80_write20` / `set` / `get`, `wal_no_fsync` on WAL modes) |
+| `benchmarks/results/spec-0020/v1-phase123-range-scan-and-index.json` | `e6567f6ffeb17b301b8a322741b8215f5993a8ed8ad7818a37c3de5a0025f210` | `phase123-range-scan` (`ordered-index` + `TieredKvEngine` hydration + HTTP / Compact v2 / RESP3 / Redis / Valkey scans) |
+
+### 5C.1 Sustained `500k` Overwrites (`50k` keys, `N=3`, `snapshot_interval=128`)
+
+| Cell | Completed | Errors | `ops/s` | `p50 (µs)` | `p99 (µs)` | RSS Delta | Disk Dir | WAF (`/proc/io`) | `sst_kvs` (`dirs/sst/blob`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `actor-strong-mem-n3-rf3-v64` | 500,004 | 0 | 17,344 | 655.4 | 1409.0 | +166.7 MiB | 0.0 MiB | 0.00x | 0/0/0 |
+| `actor-eventual-mem-rf3-n3-rf3-v64` | 500,004 | 0 | 1,123,031 | 6.8 | 59.9 | +2.6 MiB | 0.0 MiB | 0.00x | 0/0/0 |
+| `actor-eventual-mem-rf2-n3-rf2-v64` | 500,004 | 0 | 1,262,988 | 6.4 | 48.1 | +0.9 MiB | 0.0 MiB | 0.00x | 0/0/0 |
+| `actor-strong-mem-n3-rf3-v1024` | 500,004 | 0 | 9,770 | 1179.6 | 2457.6 | +1370.2 MiB | 0.0 MiB | 0.00x | 0/0/0 |
+| `actor-eventual-mem-rf3-n3-rf3-v1024` | 500,004 | 0 | 215,834 | 32.0 | 278.5 | +72.3 MiB | 0.0 MiB | 0.00x | 0/0/0 |
+| `actor-eventual-mem-rf2-n3-rf2-v1024` | 500,004 | 0 | 385,796 | 16.6 | 186.4 | +24.5 MiB | 0.0 MiB | 0.00x | 0/0/0 |
+| `actor-wal-n3-rf3-v64` | 499,940 | 64 | 1,551 | 4718.6 | 44040.2 | +209.2 MiB | 1247.4 MiB | 56.93x | 0/0/0 |
+| `actor-wal-tiered-sst-kvs-n3-rf3-v64` | 499,930 | 74 | 1,533 | 4653.1 | 48758.8 | +377.9 MiB | 1247.8 MiB | 58.18x | 3072/0/0 |
+| `actor-eventual-wal-n3-rf3-v64` | 499,998 | 6 | 3,666 | 1769.5 | 31457.3 | +99.7 MiB | 657.6 MiB | 22.81x | 0/0/0 |
+| `actor-wal-n3-rf3-v1024` | 499,972 | 32 | 1,681 | 4849.7 | 34603.0 | +282.7 MiB | 5185.3 MiB | 23.36x | 0/0/0 |
+| `actor-wal-tiered-sst-kvs-n3-rf3-v1024` | 499,953 | 51 | 1,646 | 5046.3 | 35127.3 | +1655.5 MiB | 5187.1 MiB | 23.39x | 3072/0/0 |
+| `actor-eventual-wal-n3-rf3-v1024` | 499,989 | 15 | 3,085 | 2129.9 | 31981.6 | +148.0 MiB | 3976.7 MiB | 9.41x | 0/0/0 |
+
+All 12 HomeKV rows recorded `128/128` convergence.
+
+> **Honest Disclosures (Write-Amp & RSS)**:
+> 1. In `strong` (`linearizable`) mode, every committed write resides in `ShardReplicaSnapshot.linearizable_keys` (`self.lin_keys`), which Spec 0020 keeps inside `MANIFEST.snapshot_meta_bytes` (only `rep.entries` is separated into `SstTable`/`BlobLog`). Accordingly, `actor-wal-tiered-sst-kvs` created `3,072` `sst_kvs/` directories (`1,024` shards × `3` nodes) with `sst=0, blob=0`, matching `actor-wal` disk usage (`1.22 GiB` / `1.31 GB` decimal `v64`, `5.06–5.07 GiB` / `5.44 GB` decimal `v1024`) and WAF (`58.18x` vs `56.93x` `v64`; `23.39x` vs `23.36x` `v1024`).
+> 2. `actor-wal-tiered-sst-kvs` showed elevated RSS delta (`+377.9 MiB` `v64`, **`+1655.5 MiB` `v1024`** vs `actor-wal` `+209.2 MiB` / `+282.7 MiB`) because `SstKvsInner` retains `manifest.snapshot_meta_bytes` in RAM across `3,072` streams; `actor-strong-mem` also grew `+1370.2 MiB` on `v1024` (vs `actor-eventual-mem` `+0.9 MiB` `v64` / `+24.5 MiB` `v1024` at `RF=2`).
+> 3. Durable `fsync=true` cells on virtio-blk saw minor transient errors (`6–74` out of `500k`, `<= 0.015%`); `redis-cluster-n3` and `valkey-cluster-n3` write-amp preload cells hit a transient `redis cluster preload error node 0 key 2 errs=1 moved=0` during `50k`-key startup and are omitted from `v1-phase123-actor-write-amp-and-rss.json` rather than fabricated.
+
+### 5C.2 Cluster Scaling (`N=3, 6, 9, 12`, `wal_no_fsync` on WAL modes)
+
+Representative `N=6` and `N=12` cells (full `72` rows in `v1-phase123-cluster-scaling.json`, all HomeKV cells `conv=128/128`):
+
+| Workload | Cell | `ops/s` | `p50 (µs)` | `p99 (µs)` | Errors |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `read80_write20` | `actor-eventual-mem-rf2-n6-rf2` | 2,563,522 | 112.6 | 704.5 | 0 |
+| `read80_write20` | `actor-eventual-mem-n6-rf3` | 2,268,533 | 116.7 | 811.0 | 0 |
+| `read80_write20` | `valkey-cluster-n6` / `redis-cluster-n6` | 1,725,282 / 1,614,054 | 93.2 / 100.4 | 315.4 / 315.4 | 0 / 0 |
+| `read80_write20` | `actor-eventual-mem-rf2-n12-rf2` | 2,169,823 | 260.1 | 1507.3 | 0 |
+| `read80_write20` | `valkey-cluster-n12` / `redis-cluster-n12` | 2,241,129 / 2,202,031 | 133.1 / 143.4 | 671.7 / 639.0 | 0 / 0 |
+| `read80_write20` | `actor-wal-n12-rf3` / `actor-strong-mem-n12-rf3` | 32,410 / 72,163 | 21758.0 / 9699.3 | 61866.0 / 29098.0 | 1 / 1 |
+| `set` | `actor-eventual-mem-rf2-n6-rf2` | 1,964,730 | 120.8 | 1114.1 | 0 |
+| `set` | `valkey-cluster-n6` / `redis-cluster-n6` | 1,575,364 / 1,472,071 | 103.4 / 108.5 | 299.0 / 327.7 | 0 / 0 |
+| `set` | `actor-eventual-mem-rf2-n12-rf2` | 1,582,835 | 360.4 | 2129.9 | 0 |
+| `set` | `valkey-cluster-n12` / `redis-cluster-n12` | 1,768,882 / 1,847,589 | 188.4 / 180.2 | 704.5 / 712.7 | 0 / 0 |
+| `get` | `actor-eventual-mem-n12-rf3` | **2,956,592** | 210.9 | 1196.0 | 0 |
+| `get` | `actor-eventual-mem-rf2-n12-rf2` | **2,926,028** | 217.1 | 1212.4 | 0 |
+| `get` | `actor-eventual-wal-n12-rf3` | **2,399,554** | 266.2 | 1163.3 | 0 |
+| `get` | `actor-wal-n12-rf3` / `actor-strong-mem-n12-rf3` | 2,168,886 / 2,094,462 | 274.4 / 282.6 | 1507.3 / 1556.5 | 0 / 0 |
+| `get` | `redis-cluster-n12` / `valkey-cluster-n12` | 2,361,161 / 2,334,915 | 135.2 / 137.2 | 565.2 / 589.8 | 0 / 0 |
+
+Disclosed anomalies: contended `read80_write20` saw `err=1` on `actor-wal-n6/n9/n12` and `actor-strong-mem-n9/n12` (whereas `0` errors occurred on all `actor-eventual-*`, `set`, and `get` cells), and `N=12` `actor-eventual-mem-rf2` trailed Redis/Valkey slightly on `read80_write20` (`-1.5%` / `-3.2%`) and `set` (`-14.3%` / `-10.5%`) on this 4-vCPU VM while leading decisively at `N=6` and on `N=12` `100% GET` (`+25.2%` / `+26.6%`).
+
+### 5C.3 Range Scan, Ordered Index & `TieredKvEngine` Hydration
+
+- **`TieredKvEngine` (`512` × `4 KiB` values)**:
+  - `hot_ram`: **`1,892,462 ops/s`** (`p50=0.415µs`, `p99=0.879µs`, `hot_bytes_payload=2,097,152 B`).
+  - `cold_pread` (`hot_memory_budget_bytes=1024`): **`342,117 ops/s`** (`p50=2.495µs`, `p99=11.775µs`, `cold_evictions=512`, `cold_hydrations=512`, `hot_bytes_payload=0 B`).
+- **End-to-End Scans (`0` errors across all `14` rows)**:
+  - `single-node`: `compact_v2_shard_scan` `12,776 ops/s`, `resp3_scan` `3,421 ops/s`, `resp3_hkv_scan` `228 ops/s` (full 1,024-shard scatter-gather), `http_kv_scan` `169 ops/s`.
+  - `actor-cluster-n3-strong`: `compact_v2_shard_scan` `12,537 ops/s`, `resp3_scan` `127 ops/s`, `http_kv_scan` **`4.14 ops/s`** (disclosed sequential 1,024-shard linearizable scatter-gather bottleneck).
+  - `actor-cluster-n3-eventual`: `compact_v2_shard_scan` `11,192 ops/s`, `resp3_scan` `10,039 ops/s`, `http_kv_scan` `1,410 ops/s`.
+  - `redis-single` (`7.0.15`): `resp3_scan` `12,863 ops/s`, `resp3_zrangebylex` `14,801 ops/s`.
+  - `valkey-single` (`7.2.14`): `resp3_scan` `10,301 ops/s`, `resp3_zrangebylex` `13,455 ops/s`.
+- All `15` `ADR 0004` `ordered_index_report` rows are embedded inside `v1-phase123-range-scan-and-index.json`.
+
 ## 6. Tier-4 Live Reconfiguration & Crash Failover (`v1-tier4-failover.json`)
 
 | Event | Engine | Transition | Duration (ms) | Max Outage Gap (ms) | Probe OK | Probe Errors | Lost Keys | Split-Brain | p99 During Event (µs) | Notes |

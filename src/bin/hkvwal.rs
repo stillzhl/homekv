@@ -93,19 +93,18 @@ fn looks_like_actor_dir(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    let shared_dir = dir.join("shared_wal");
-    if std::fs::symlink_metadata(&shared_dir).is_ok_and(|m| m.is_dir()) {
-        return true;
-    }
-    let streams_dir = dir.join("streams");
-    if std::fs::symlink_metadata(&streams_dir).is_ok_and(|m| m.is_dir()) {
-        return true;
+    for sub in ["shared_wal", "streams", "sst_kvs"] {
+        let sub_dir = dir.join(sub);
+        if std::fs::symlink_metadata(&sub_dir).is_ok_and(|m| m.is_dir()) {
+            return true;
+        }
     }
     for (name, magic) in [
         ("id.bin", b"HKVAID01"),
         ("meta.bin", b"HKVAMT01"),
         ("snapshot.dat", b"HKVASN01"),
         ("gc_floor.bin", b"HKVAGF01"),
+        ("MANIFEST", b"HKVMNF01"),
     ] {
         if file_starts_with_magic(&dir.join(name), magic) {
             return true;
@@ -119,6 +118,18 @@ fn looks_like_actor_dir(dir: &Path) -> bool {
                     && s.ends_with(".log")
                     && (file_starts_with_magic(&entry.path(), b"HKVAWL01")
                         || file_starts_with_magic(&entry.path(), b"HKVASW01"))
+                {
+                    return true;
+                }
+                if s.starts_with("sst_")
+                    && s.ends_with(".sst")
+                    && file_starts_with_magic(&entry.path(), b"HKVSST01")
+                {
+                    return true;
+                }
+                if s.starts_with("blob_")
+                    && s.ends_with(".log")
+                    && file_starts_with_magic(&entry.path(), b"HKVBLB01")
                 {
                     return true;
                 }
@@ -385,6 +396,19 @@ mod actor_cmd {
                 print!(" error={err:?}");
             }
             println!();
+            if let Some(ref kvs) = stream.sst_kvs {
+                println!(
+                    "sst_kvs manifest_valid={} next_seq={} l0={} l1={} blob_segments={} blob_live_bytes={} blob_total_bytes={}",
+                    kvs.manifest_valid,
+                    kvs.manifest_next_seq_no
+                        .map_or_else(|| "none".to_string(), |v| v.to_string()),
+                    kvs.l0_count,
+                    kvs.l1_count,
+                    kvs.blob_segment_count,
+                    kvs.blob_live_bytes,
+                    kvs.blob_total_bytes,
+                );
+            }
 
             for seg in &stream.segments {
                 let range = match (seg.first_seq, seg.next_seq) {

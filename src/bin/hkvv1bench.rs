@@ -42,7 +42,7 @@ const HIST_TOTAL_BUCKETS: usize = (HIST_MAX_EXP + 1) * HIST_SUB_BUCKETS;
     about = "HomeKV v1.0.0 multi-protocol comparative benchmark harness"
 )]
 struct Cli {
-    /// Optional shortcut suite name (e.g. `ordered-index` for ADR 0004 benchmark).
+    /// Optional shortcut suite name (`ordered-index`, `phase123-write-amp`, `phase123-cluster-scaling`, `phase123-range-scan`).
     #[arg(long)]
     suite: Option<String>,
     #[arg(long, default_value_t = 10_000)]
@@ -55,6 +55,26 @@ struct Cli {
     seed: u64,
     #[arg(long)]
     output: Option<PathBuf>,
+    #[arg(long)]
+    homekv_bin: Option<PathBuf>,
+    #[arg(long, default_value = "release")]
+    cargo_profile: String,
+    #[arg(long)]
+    nodes: Option<String>,
+    #[arg(long, default_value_t = 500_000)]
+    overwrites: usize,
+    #[arg(long, default_value_t = 128)]
+    kv_sep_threshold_bytes: usize,
+    #[arg(long)]
+    wal_no_fsync: bool,
+    #[arg(long, default_value_t = 500)]
+    warmup_ms: u64,
+    #[arg(long, default_value_t = 3_000)]
+    measured_ms: u64,
+    #[arg(long)]
+    modes: Option<String>,
+    #[arg(long)]
+    value_sizes: Option<String>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -3455,6 +3475,42 @@ async fn spawn_actor_cluster(
     consistency: Option<&str>,
     enable_resp_cluster: bool,
 ) -> Result<ActorClusterHandle, Box<dyn std::error::Error>> {
+    spawn_actor_cluster_with_ckpt(
+        homekv_bin,
+        n,
+        rf,
+        az_labels,
+        use_wal,
+        wal_fsync,
+        min_nodes,
+        tokio_threads,
+        consistency,
+        enable_resp_cluster,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_actor_cluster_with_ckpt(
+    homekv_bin: &Path,
+    n: usize,
+    rf: usize,
+    az_labels: &[String],
+    use_wal: bool,
+    wal_fsync: bool,
+    min_nodes: usize,
+    tokio_threads: Option<usize>,
+    consistency: Option<&str>,
+    enable_resp_cluster: bool,
+    wal_mode: Option<&str>,
+    checkpoint_engine: Option<&str>,
+    kv_sep_threshold_bytes: Option<usize>,
+    snapshot_interval: Option<u64>,
+) -> Result<ActorClusterHandle, Box<dyn std::error::Error>> {
     let tmp = if use_wal {
         Some(TempDirGuard::new("hkv-actor-wal")?)
     } else {
@@ -3528,7 +3584,7 @@ async fn spawn_actor_cluster(
             "--actor_cluster_id".into(),
             "homekv-v1bench01".into(),
             "--actor_snapshot_interval".into(),
-            "4096".into(),
+            snapshot_interval.unwrap_or(4096).to_string(),
         ];
         if let Some(c) = consistency {
             args.push("--consistency".into());
@@ -3545,6 +3601,20 @@ async fn spawn_actor_cluster(
             args.push(dir.path().join(format!("node-{id}")).to_string_lossy().into_owned());
             if !wal_fsync {
                 args.push("--actor_no_fsync".into());
+            }
+            if let Some(wm) = wal_mode {
+                args.push("--actor_wal_mode".into());
+                args.push(wm.into());
+            }
+            if let Some(ce) = checkpoint_engine {
+                args.push("--actor_checkpoint_engine".into());
+                args.push(ce.into());
+                if ce == "tiered-sst-kvs" {
+                    if let Some(th) = kv_sep_threshold_bytes {
+                        args.push("--actor_kv_sep_threshold_bytes".into());
+                        args.push(th.to_string());
+                    }
+                }
             }
         } else {
             args.push("--actor_ephemeral_memory".into());
@@ -4880,23 +4950,1210 @@ fn cmd_ordered_index(
     Ok(())
 }
 
+fn read_proc_io_write_bytes(pids: &[u32]) -> Option<u64> {
+    let mut sum = 0u64;
+    let mut any = false;
+    for &pid in pids {
+        if let Ok(text) = fs::read_to_string(format!("/proc/{pid}/io")) {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("write_bytes:") {
+                    if let Ok(val) = rest.trim().parse::<u64>() {
+                        sum = sum.saturating_add(val);
+                        any = true;
+                    }
+                }
+            }
+        }
+    }
+    any.then_some(sum)
+}
+
+fn dir_stats_recursive(dir: &Path) -> (u64, usize, usize, usize) {
+    let mut total_bytes = 0u64;
+    let mut sst_kvs_dirs = 0usize;
+    let mut sst_files = 0usize;
+    let mut blob_files = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_dir() {
+                if entry.file_name().to_str() == Some("sst_kvs") {
+                    sst_kvs_dirs += 1;
+                }
+                stack.push(path);
+            } else if meta.file_type().is_file() {
+                total_bytes = total_bytes.saturating_add(meta.len());
+                if let Some(name) = entry.file_name().to_str() {
+                    if name.starts_with("sst_") && name.ends_with(".sst") {
+                        sst_files += 1;
+                    } else if name.starts_with("blob_") && name.ends_with(".log") {
+                        blob_files += 1;
+                    }
+                }
+            }
+        }
+    }
+    (total_bytes, sst_kvs_dirs, sst_files, blob_files)
+}
+
+fn default_homekv_bin(opt: Option<PathBuf>, profile: &str) -> PathBuf {
+    if let Some(p) = opt {
+        return p;
+    }
+    let dir = if profile == "release" { "release" } else { "debug" };
+    PathBuf::from(format!("target/{dir}/homekv"))
+}
+
+fn spec0020_out_path(opt: Option<PathBuf>, filename: &str) -> PathBuf {
+    opt.unwrap_or_else(|| PathBuf::from(format!("benchmarks/results/spec-0020/{filename}")))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Phase123WriteAmpRow {
+    cell_id: String,
+    mode: String,
+    value_size: usize,
+    node_count: usize,
+    replication_factor: usize,
+    num_keys: usize,
+    overwrites_requested: usize,
+    overwrites_completed: u64,
+    errors: u64,
+    elapsed_ms: f64,
+    ops_per_sec: f64,
+    p50_us: f64,
+    p95_us: f64,
+    p99_us: f64,
+    p999_us: f64,
+    cpu_pct: f64,
+    post_preload_rss_bytes: Option<u64>,
+    post_run_rss_bytes: Option<u64>,
+    rss_bytes_per_key: Option<f64>,
+    overwrite_rss_delta_bytes: Option<i64>,
+    rss_growth_pct: Option<f64>,
+    logical_bytes_written: u64,
+    disk_write_bytes_proc_io: Option<u64>,
+    data_dir_bytes: u64,
+    write_amp_ratio: Option<f64>,
+    sst_kvs_dirs: usize,
+    sst_files: usize,
+    blob_files: usize,
+    actor_verification: Option<ActorVerificationStats>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Phase123WriteAmpBundle {
+    schema_version: u32,
+    suite: String,
+    authoritative_performance_result: bool,
+    host: HostMetadata,
+    rows: Vec<Phase123WriteAmpRow>,
+}
+
+async fn run_fixed_overwrites_compact(
+    map: Arc<CompactClusterMap>,
+    corpus: Arc<Corpus>,
+    total_overwrites: usize,
+    conns_per_node: usize,
+    pipeline: usize,
+) -> (u64, u64, f64, HdrHist) {
+    let n_nodes = map.node_addrs.len().max(1);
+    let total_conns = (n_nodes * conns_per_node).max(1);
+    let per_conn = total_overwrites.div_ceil(total_conns);
+    let limits = CodecLimitsV2::default();
+    let start = Instant::now();
+    let mut handles = Vec::with_capacity(total_conns);
+    for cidx in 0..total_conns {
+        let map = Arc::clone(&map);
+        let corpus = Arc::clone(&corpus);
+        let node_addr = map.node_addrs[cidx % n_nodes].clone();
+        let node_idx = cidx % n_nodes;
+        handles.push(tokio::spawn(async move {
+            let mut local_ops = 0u64;
+            let mut local_errs = 0u64;
+            let mut hist = HdrHist::new();
+            let Ok(mut stream) = connect_nodelay(&node_addr).await else {
+                return (0u64, per_conn as u64, hist);
+            };
+            let key_count = corpus.keys.len().max(1);
+            let mut keys_for_node: Vec<usize> = (0..key_count)
+                .filter(|&i| map.shard_primary_idx[corpus.shards[i] as usize] == node_idx)
+                .collect();
+            if keys_for_node.is_empty() {
+                keys_for_node = (0..key_count).collect();
+            }
+            let mut rbuf = Vec::with_capacity(64 * 1024);
+            let mut tmp = vec![0u8; 32 * 1024];
+            let mut sent = 0usize;
+            let mut req_id = (cidx as u64 + 1) * 1_000_000_000;
+            while sent < per_conn {
+                let batch = (per_conn - sent).min(pipeline.max(1));
+                let mut wbuf = Vec::with_capacity(batch * 256);
+                for b in 0..batch {
+                    let ki = keys_for_node[(cidx * 131 + sent + b) % keys_for_node.len()];
+                    let start = wbuf.len();
+                    wbuf.extend_from_slice(&corpus.compact_set_frames[ki]);
+                    req_id += 1;
+                    patch_req_id(&mut wbuf[start..], req_id);
+                }
+                let t0 = Instant::now();
+                if stream.write_all(&wbuf).await.is_err() {
+                    local_errs += batch as u64;
+                    break;
+                }
+                let mut got = 0usize;
+                let mut ok_flag = true;
+                while got < batch {
+                    while rbuf.len() < FRAME_PREFIX_LEN {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => {
+                                ok_flag = false;
+                                break;
+                            }
+                            Ok(n) => rbuf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    if !ok_flag {
+                        break;
+                    }
+                    let mut prefix = [0u8; FRAME_PREFIX_LEN];
+                    prefix.copy_from_slice(&rbuf[..FRAME_PREFIX_LEN]);
+                    let Ok(decoded) = decode_prefix_versioned(&prefix, limits.base) else {
+                        ok_flag = false;
+                        break;
+                    };
+                    let total_len = FRAME_PREFIX_LEN + decoded.payload_len as usize;
+                    while rbuf.len() < total_len {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => {
+                                ok_flag = false;
+                                break;
+                            }
+                            Ok(n) => rbuf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    if !ok_flag {
+                        break;
+                    }
+                    let st = u16::from_be_bytes([
+                        rbuf[FRAME_PREFIX_LEN + 8],
+                        rbuf[FRAME_PREFIX_LEN + 9],
+                    ]);
+                    if st == Status::Ok as u16 {
+                        local_ops += 1;
+                    } else {
+                        local_errs += 1;
+                    }
+                    rbuf.drain(..total_len);
+                    got += 1;
+                }
+                let us = t0.elapsed().as_nanos();
+                hist.record((us / batch.max(1) as u128).min(u64::MAX as u128) as u64);
+                if !ok_flag {
+                    local_errs += (batch - got) as u64;
+                    break;
+                }
+                sent += batch;
+            }
+            (local_ops, local_errs, hist)
+        }));
+    }
+    let mut ops = 0u64;
+    let mut errs = 0u64;
+    let mut merged = HdrHist::new();
+    for h in handles {
+        if let Ok((o, e, lh)) = h.await {
+            ops += o;
+            errs += e;
+            merged.merge(&lh);
+        }
+    }
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    (ops, errs, elapsed_ms, merged)
+}
+
+async fn run_fixed_overwrites_redis(
+    nodes: Arc<Vec<String>>,
+    slot_to_node: Arc<Vec<usize>>,
+    corpus: Arc<Corpus>,
+    total_overwrites: usize,
+    conns_per_node: usize,
+    pipeline: usize,
+) -> (u64, u64, f64, HdrHist) {
+    let n_nodes = nodes.len().max(1);
+    let total_conns = (n_nodes * conns_per_node).max(1);
+    let per_conn = total_overwrites.div_ceil(total_conns);
+    let start = Instant::now();
+    let mut handles = Vec::with_capacity(total_conns);
+    for cidx in 0..total_conns {
+        let node_idx = cidx % n_nodes;
+        let addr = nodes[node_idx].clone();
+        let slot_to_node = Arc::clone(&slot_to_node);
+        let corpus = Arc::clone(&corpus);
+        handles.push(tokio::spawn(async move {
+            let mut local_ops = 0u64;
+            let mut local_errs = 0u64;
+            let mut hist = HdrHist::new();
+            let Ok(mut stream) = connect_nodelay(&addr).await else {
+                return (0u64, per_conn as u64, hist);
+            };
+            let mut rbuf = Vec::with_capacity(64 * 1024);
+            let mut tmp = vec![0u8; 32 * 1024];
+            if resp_hello3(&mut stream, &mut rbuf).await.is_err() {
+                return (0u64, per_conn as u64, hist);
+            }
+            let keys_for_node: Vec<usize> = (0..corpus.keys.len())
+                .filter(|&i| slot_to_node[corpus.slots[i] as usize] == node_idx)
+                .collect();
+            let keys_for_node = if keys_for_node.is_empty() {
+                (0..corpus.keys.len()).collect()
+            } else {
+                keys_for_node
+            };
+            let mut sent = 0usize;
+            while sent < per_conn {
+                let batch = (per_conn - sent).min(pipeline.max(1));
+                let mut wbuf = Vec::with_capacity(batch * 128);
+                for b in 0..batch {
+                    let ki = keys_for_node[(cidx * 131 + sent + b) % keys_for_node.len()];
+                    let mut itoa_buf = itoa::Buffer::new();
+                    write_resp_set(&mut wbuf, &corpus.keys[ki], &corpus.values[ki % corpus.values.len()], &mut itoa_buf);
+                }
+                let t0 = Instant::now();
+                if stream.write_all(&wbuf).await.is_err() {
+                    local_errs += batch as u64;
+                    break;
+                }
+                let (ok, er, _moved) = match read_resp_batch(&mut stream, &mut rbuf, &mut tmp, batch).await {
+                    Ok(v) => v,
+                    Err(_) => (0, batch as u64, Vec::new()),
+                };
+                hist.record((t0.elapsed().as_nanos() / batch.max(1) as u128).min(u64::MAX as u128) as u64);
+                local_ops += ok;
+                local_errs += er;
+                if er == batch as u64 {
+                    break;
+                }
+                sent += batch;
+            }
+            (local_ops, local_errs, hist)
+        }));
+    }
+    let mut ops = 0u64;
+    let mut errs = 0u64;
+    let mut merged = HdrHist::new();
+    for h in handles {
+        if let Ok((o, e, lh)) = h.await {
+            ops += o;
+            errs += e;
+            merged.merge(&lh);
+        }
+    }
+    (ops, errs, start.elapsed().as_secs_f64() * 1000.0, merged)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_phase123_write_amp(
+    homekv_bin: PathBuf,
+    cargo_profile: String,
+    output_path: PathBuf,
+    num_keys: usize,
+    overwrites: usize,
+    seed: u64,
+    kv_sep_threshold_bytes: usize,
+    wal_no_fsync: bool,
+    modes_filter: Option<String>,
+    value_sizes_filter: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let host = collect_host_metadata(&cargo_profile);
+    let az_labels = vec!["az-a".to_string(), "az-b".to_string(), "az-c".to_string()];
+    let wal_fsync = !wal_no_fsync;
+    let allowed_modes: Option<Vec<String>> = modes_filter
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect());
+    let value_sizes: Vec<usize> = match value_sizes_filter {
+        Some(s) => s.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
+        None => vec![64usize, 1024usize],
+    };
+    let mut rows = Vec::new();
+    let actor_modes: &[(&str, bool, Option<&str>, usize, Option<&str>, Option<&str>)] = &[
+        ("actor-strong-mem", false, Some("strong"), 3, None, None),
+        ("actor-wal", true, Some("strong"), 3, Some("shared"), Some("snapshot")),
+        (
+            "actor-wal-tiered-sst-kvs",
+            true,
+            Some("strong"),
+            3,
+            Some("shared"),
+            Some("tiered-sst-kvs"),
+        ),
+        ("actor-eventual-mem-rf3", false, Some("eventual"), 3, None, None),
+        ("actor-eventual-mem-rf2", false, Some("eventual"), 2, None, None),
+        ("actor-eventual-wal", true, Some("eventual"), 3, Some("shared"), Some("snapshot")),
+    ];
+
+    for value_size in value_sizes {
+        let corpus = Arc::new(Corpus::generate(seed, num_keys, 16, value_size));
+        for &(mode, use_wal, cons, rf, wal_mode, ckpt) in actor_modes {
+            if let Some(ref allow) = allowed_modes {
+                if !allow.iter().any(|m| m == mode) {
+                    continue;
+                }
+            }
+            let mut cluster = spawn_actor_cluster_with_ckpt(
+                &homekv_bin,
+                3,
+                rf,
+                &az_labels,
+                use_wal,
+                wal_fsync,
+                3,
+                None,
+                cons,
+                false,
+                wal_mode,
+                ckpt,
+                ckpt.filter(|c| *c == "tiered-sst-kvs")
+                    .map(|_| kv_sep_threshold_bytes),
+                Some(128),
+            )
+            .await?;
+            let pids = cluster.pids();
+            let snap = query_compact_topology(&cluster.compact_addrs[0]).await?;
+            let map = Arc::new(CompactClusterMap::from_actor_snapshot(&snap, rf));
+            preload_compact_cluster(&map, &corpus).await?;
+            if cons == Some("eventual") {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            let (post_preload_rss, _) = read_proc_rss_bytes(&pids);
+            let io_before = read_proc_io_write_bytes(&pids);
+            let t_before = read_proc_cpu_ticks(&pids);
+            let (ops, errs, elapsed_ms, hist) =
+                run_fixed_overwrites_compact(Arc::clone(&map), Arc::clone(&corpus), overwrites, 4, 16)
+                    .await;
+            let t_after = read_proc_cpu_ticks(&pids);
+            let io_after = read_proc_io_write_bytes(&pids);
+            let (post_run_rss, _) = read_proc_rss_bytes(&pids);
+            let verif = verify_actor_cluster_after_run(
+                &cluster.metrics_ports,
+                &map,
+                &corpus,
+                cons.unwrap_or("strong"),
+                rf,
+            )
+            .await?;
+            let (data_dir_bytes, sst_kvs_dirs, sst_files, blob_files) = cluster
+                ._tmp
+                .as_ref()
+                .map_or((0, 0, 0, 0), |t| dir_stats_recursive(t.path()));
+            let disk_write_bytes_proc_io = match (io_before, io_after) {
+                (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+                _ => None,
+            };
+            let logical_bytes_written = ops.saturating_mul((16 + value_size) as u64);
+            let write_amp_ratio = disk_write_bytes_proc_io
+                .filter(|_| logical_bytes_written > 0)
+                .map(|w| w as f64 / logical_bytes_written as f64);
+            let rss_bytes_per_key = post_run_rss.map(|r| r as f64 / num_keys.max(1) as f64);
+            let overwrite_rss_delta_bytes = match (post_preload_rss, post_run_rss) {
+                (Some(pre), Some(post)) => Some(post as i64 - pre as i64),
+                _ => None,
+            };
+            let rss_growth_pct = match (post_preload_rss, post_run_rss) {
+                (Some(pre), Some(post)) if pre > 0 => Some((post as f64 - pre as f64) * 100.0 / pre as f64),
+                _ => None,
+            };
+            let cpu = build_cpu_stats(t_before, t_after, elapsed_ms / 1000.0, host.logical_cpus);
+            let ops_per_sec = if elapsed_ms > 0.0 { ops as f64 / (elapsed_ms / 1000.0) } else { 0.0 };
+            let st = hist.to_stats();
+            let cell_id = format!("{mode}-n3-rf{rf}-v{value_size}");
+            println!(
+                "[write-amp] {:<36} ops={} err={} {:.1}s {:>8.0} ops/s p99={:>7.1}us rss_delta={:?}B dir={}B waf={:?} sst={} blob={} conv={}/{}",
+                cell_id,
+                ops,
+                errs,
+                elapsed_ms / 1000.0,
+                ops_per_sec,
+                st.p99_us,
+                overwrite_rss_delta_bytes,
+                data_dir_bytes,
+                write_amp_ratio,
+                sst_files,
+                blob_files,
+                verif.convergence_checked_keys - verif.convergence_mismatches as usize,
+                verif.convergence_checked_keys,
+            );
+            rows.push(Phase123WriteAmpRow {
+                cell_id,
+                mode: mode.into(),
+                value_size,
+                node_count: 3,
+                replication_factor: rf,
+                num_keys,
+                overwrites_requested: overwrites,
+                overwrites_completed: ops,
+                errors: errs,
+                elapsed_ms,
+                ops_per_sec,
+                p50_us: st.p50_us,
+                p95_us: st.p95_us,
+                p99_us: st.p99_us,
+                p999_us: st.p999_us,
+                cpu_pct: cpu.cpu_utilization_pct.unwrap_or(0.0),
+                post_preload_rss_bytes: post_preload_rss,
+                post_run_rss_bytes: post_run_rss,
+                rss_bytes_per_key,
+                overwrite_rss_delta_bytes,
+                rss_growth_pct,
+                logical_bytes_written,
+                disk_write_bytes_proc_io,
+                data_dir_bytes,
+                write_amp_ratio,
+                sst_kvs_dirs,
+                sst_files,
+                blob_files,
+                actor_verification: Some(verif),
+            });
+            for p in &mut cluster.procs {
+                p.kill_and_wait();
+            }
+        }
+
+        for (mode, kind, bin) in [
+            ("redis-cluster-n3", "redis", "redis-server"),
+            ("valkey-cluster-n3", "valkey", "valkey-server"),
+        ] {
+            if let Some(ref allow) = allowed_modes {
+                if !allow.iter().any(|m| m == mode) {
+                    continue;
+                }
+            }
+            if run_capture(bin, &["--version"]).is_none() {
+                continue;
+            }
+            let (mut procs, primaries, slot_map, _tmp) = spawn_redis_like_cluster(kind, 6).await?;
+            let pids: Vec<u32> = procs.iter().map(|p| p.pid()).collect();
+            preload_redis_cluster(&primaries, &slot_map, &corpus).await?;
+            let (post_preload_rss, _) = read_proc_rss_bytes(&pids);
+            let io_before = read_proc_io_write_bytes(&pids);
+            let t_before = read_proc_cpu_ticks(&pids);
+            let (ops, errs, elapsed_ms, hist) = run_fixed_overwrites_redis(
+                Arc::new(primaries),
+                Arc::new(slot_map),
+                Arc::clone(&corpus),
+                overwrites,
+                4,
+                16,
+            )
+            .await;
+            let t_after = read_proc_cpu_ticks(&pids);
+            let io_after = read_proc_io_write_bytes(&pids);
+            let (post_run_rss, _) = read_proc_rss_bytes(&pids);
+            let disk_write_bytes_proc_io = match (io_before, io_after) {
+                (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+                _ => None,
+            };
+            let logical_bytes_written = ops.saturating_mul((16 + value_size) as u64);
+            let write_amp_ratio = disk_write_bytes_proc_io
+                .filter(|_| logical_bytes_written > 0)
+                .map(|w| w as f64 / logical_bytes_written as f64);
+            let rss_bytes_per_key = post_run_rss.map(|r| r as f64 / num_keys.max(1) as f64);
+            let overwrite_rss_delta_bytes = match (post_preload_rss, post_run_rss) {
+                (Some(pre), Some(post)) => Some(post as i64 - pre as i64),
+                _ => None,
+            };
+            let rss_growth_pct = match (post_preload_rss, post_run_rss) {
+                (Some(pre), Some(post)) if pre > 0 => Some((post as f64 - pre as f64) * 100.0 / pre as f64),
+                _ => None,
+            };
+            let cpu = build_cpu_stats(t_before, t_after, elapsed_ms / 1000.0, host.logical_cpus);
+            let ops_per_sec = if elapsed_ms > 0.0 { ops as f64 / (elapsed_ms / 1000.0) } else { 0.0 };
+            let st = hist.to_stats();
+            rows.push(Phase123WriteAmpRow {
+                cell_id: format!("{mode}-v{value_size}"),
+                mode: mode.into(),
+                value_size,
+                node_count: 6,
+                replication_factor: 2,
+                num_keys,
+                overwrites_requested: overwrites,
+                overwrites_completed: ops,
+                errors: errs,
+                elapsed_ms,
+                ops_per_sec,
+                p50_us: st.p50_us,
+                p95_us: st.p95_us,
+                p99_us: st.p99_us,
+                p999_us: st.p999_us,
+                cpu_pct: cpu.cpu_utilization_pct.unwrap_or(0.0),
+                post_preload_rss_bytes: post_preload_rss,
+                post_run_rss_bytes: post_run_rss,
+                rss_bytes_per_key,
+                overwrite_rss_delta_bytes,
+                rss_growth_pct,
+                logical_bytes_written,
+                disk_write_bytes_proc_io,
+                data_dir_bytes: 0,
+                write_amp_ratio,
+                sst_kvs_dirs: 0,
+                sst_files: 0,
+                blob_files: 0,
+                actor_verification: None,
+            });
+            for p in &mut procs {
+                p.kill_and_wait();
+            }
+        }
+    }
+
+    let bundle = Phase123WriteAmpBundle {
+        schema_version: 1,
+        suite: "phase123-write-amp".into(),
+        authoritative_performance_result: false,
+        host,
+        rows,
+    };
+    write_json_bundle(&output_path, &bundle)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Phase123ClusterScalingBundle {
+    schema_version: u32,
+    suite: String,
+    authoritative_performance_result: bool,
+    host: HostMetadata,
+    workloads: BTreeMap<String, Vec<BenchCellResult>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_phase123_cluster_scaling(
+    homekv_bin: PathBuf,
+    cargo_profile: String,
+    output_path: PathBuf,
+    nodes: Option<String>,
+    warmup_ms: u64,
+    measured_ms: u64,
+    wal_no_fsync: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let host = collect_host_metadata(&cargo_profile);
+    let nodes_arg = nodes.unwrap_or_else(|| "3,6,9,12".to_string());
+    let modes_arg = "actor-strong-mem,actor-wal,actor-eventual-mem,actor-eventual-mem-rf2,actor-eventual-wal,redis-cluster,valkey-cluster".to_string();
+    let mut workloads = BTreeMap::new();
+    let tmp = TempDirGuard::new("hkv-p123-scale")?;
+    for wl in ["read80_write20", "set", "get"] {
+        let tmp_out = tmp.path().join(format!("{wl}.json"));
+        cmd_cluster_suite(
+            PathBuf::from("benchmarks/configs/v1-cluster-scaling.json"),
+            tmp_out.clone(),
+            homekv_bin.clone(),
+            cargo_profile.clone(),
+            Some(nodes_arg.clone()),
+            Some(modes_arg.clone()),
+            Some(warmup_ms),
+            Some(measured_ms),
+            Some(wl.to_string()),
+            None,
+            None,
+            None,
+            wal_no_fsync,
+        )
+        .await?;
+        let bundle: SuiteBundle = serde_json::from_slice(&fs::read(&tmp_out)?)?;
+        workloads.insert(wl.to_string(), bundle.results);
+    }
+    let out = Phase123ClusterScalingBundle {
+        schema_version: 1,
+        suite: "phase123-cluster-scaling".into(),
+        authoritative_performance_result: false,
+        host,
+        workloads,
+    };
+    write_json_bundle(&output_path, &out)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Phase123RangeScanRow {
+    target: String,
+    protocol: String,
+    mode: String,
+    measured_ops: u64,
+    rows_returned: u64,
+    errors: u64,
+    elapsed_ms: f64,
+    ops_per_sec: f64,
+    p50_us: f64,
+    p95_us: f64,
+    p99_us: f64,
+    p999_us: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TieredHydrationRow {
+    phase: String,
+    ops: u64,
+    elapsed_ms: f64,
+    ops_per_sec: f64,
+    p50_us: f64,
+    p99_us: f64,
+    cold_evictions: u64,
+    cold_hydrations: u64,
+    hot_bytes_payload: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Phase123RangeScanBundle {
+    schema_version: u32,
+    suite: String,
+    authoritative_performance_result: bool,
+    host: HostMetadata,
+    ordered_index_report: homekv::storage::OrderedIndexBenchReport,
+    tiered_hydration_rows: Vec<TieredHydrationRow>,
+    scan_rows: Vec<Phase123RangeScanRow>,
+}
+
+async fn bench_compact_shard_scan(
+    addr: &str,
+    shard_id: u16,
+    prefix: &[u8],
+    limit: u32,
+    iters: usize,
+) -> Phase123RangeScanRow {
+    let limits = CodecLimitsV2::default();
+    let mut hist = HdrHist::new();
+    let mut ops = 0u64;
+    let mut errs = 0u64;
+    let mut rows = 0u64;
+    let start = Instant::now();
+    let Ok(mut stream) = connect_nodelay(addr).await else {
+        return Phase123RangeScanRow {
+            target: addr.into(),
+            protocol: "compact_v2_shard_scan".into(),
+            mode: "error".into(),
+            measured_ops: 0,
+            rows_returned: 0,
+            errors: iters as u64,
+            elapsed_ms: 0.0,
+            ops_per_sec: 0.0,
+            p50_us: 0.0,
+            p95_us: 0.0,
+            p99_us: 0.0,
+            p999_us: 0.0,
+        };
+    };
+    let mut rbuf = Vec::with_capacity(64 * 1024);
+    let mut tmp = vec![0u8; 32 * 1024];
+    for seq in 0..iters {
+        let req = RequestV2 {
+            request_id: seq as u64 + 1,
+            shard_id,
+            token: None,
+            payload: RequestPayloadV2::ShardScan(homekv::data_plane::ShardScanQuery {
+                start_key: Vec::new(),
+                end_key: None,
+                prefix: Some(prefix.to_vec()),
+                limit,
+                include_values: true,
+            }),
+        };
+        let Ok(frame) = encode_request_v2(&req, limits) else {
+            errs += 1;
+            continue;
+        };
+        let t0 = Instant::now();
+        if stream.write_all(&frame).await.is_err() {
+            errs += 1;
+            break;
+        }
+        let mut ok = true;
+        while rbuf.len() < FRAME_PREFIX_LEN {
+            match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => {
+                    ok = false;
+                    break;
+                }
+                Ok(n) => rbuf.extend_from_slice(&tmp[..n]),
+            }
+        }
+        if !ok {
+            errs += 1;
+            break;
+        }
+        let mut pfx = [0u8; FRAME_PREFIX_LEN];
+        pfx.copy_from_slice(&rbuf[..FRAME_PREFIX_LEN]);
+        let Ok(dec) = decode_prefix_versioned(&pfx, limits.base) else {
+            errs += 1;
+            break;
+        };
+        let total = FRAME_PREFIX_LEN + dec.payload_len as usize;
+        while rbuf.len() < total {
+            match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => {
+                    ok = false;
+                    break;
+                }
+                Ok(n) => rbuf.extend_from_slice(&tmp[..n]),
+            }
+        }
+        if !ok {
+            errs += 1;
+            break;
+        }
+        let msg = rbuf.drain(..total).collect::<Vec<_>>();
+        hist.record(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        if let Ok(resp) = homekv::data_plane::decode_response_v2(&msg, limits) {
+            if resp.status == Status::Ok {
+                ops += 1;
+                if let homekv::data_plane::ResponsePayloadV2::ShardScan(page) = resp.payload {
+                    rows += page.entries.len() as u64;
+                }
+            } else {
+                errs += 1;
+            }
+        } else {
+            errs += 1;
+        }
+    }
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let st = hist.to_stats();
+    Phase123RangeScanRow {
+        target: addr.into(),
+        protocol: "compact_v2_shard_scan".into(),
+        mode: String::new(),
+        measured_ops: ops,
+        rows_returned: rows,
+        errors: errs,
+        elapsed_ms,
+        ops_per_sec: if elapsed_ms > 0.0 { ops as f64 / (elapsed_ms / 1000.0) } else { 0.0 },
+        p50_us: st.p50_us,
+        p95_us: st.p95_us,
+        p99_us: st.p99_us,
+        p999_us: st.p999_us,
+    }
+}
+
+async fn bench_http_scan(
+    port: u16,
+    prefix: &str,
+    limit: usize,
+    iters: usize,
+) -> Phase123RangeScanRow {
+    let mut hist = HdrHist::new();
+    let mut ops = 0u64;
+    let mut errs = 0u64;
+    let start = Instant::now();
+    let path = format!("/v1/kv/scan?prefix={prefix}&limit={limit}");
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        if http_get_text(port, &path).is_ok() {
+            ops += 1;
+        } else {
+            errs += 1;
+        }
+        hist.record(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+    }
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let st = hist.to_stats();
+    Phase123RangeScanRow {
+        target: format!("127.0.0.1:{port}"),
+        protocol: "http_kv_scan".into(),
+        mode: String::new(),
+        measured_ops: ops,
+        rows_returned: 0,
+        errors: errs,
+        elapsed_ms,
+        ops_per_sec: if elapsed_ms > 0.0 { ops as f64 / (elapsed_ms / 1000.0) } else { 0.0 },
+        p50_us: st.p50_us,
+        p95_us: st.p95_us,
+        p99_us: st.p99_us,
+        p999_us: st.p999_us,
+    }
+}
+
+async fn bench_resp_scan_cmd(
+    addr: &str,
+    protocol: &str,
+    cmd_bytes: &[u8],
+    iters: usize,
+) -> Phase123RangeScanRow {
+    let mut hist = HdrHist::new();
+    let mut ops = 0u64;
+    let mut errs = 0u64;
+    let start = Instant::now();
+    let Ok(mut stream) = connect_nodelay(addr).await else {
+        return Phase123RangeScanRow {
+            target: addr.into(),
+            protocol: protocol.into(),
+            mode: String::new(),
+            measured_ops: 0,
+            rows_returned: 0,
+            errors: iters as u64,
+            elapsed_ms: 0.0,
+            ops_per_sec: 0.0,
+            p50_us: 0.0,
+            p95_us: 0.0,
+            p99_us: 0.0,
+            p999_us: 0.0,
+        };
+    };
+    let mut rbuf = Vec::with_capacity(64 * 1024);
+    let mut tmp = vec![0u8; 32 * 1024];
+    let _ = resp_hello3(&mut stream, &mut rbuf).await;
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        if stream.write_all(cmd_bytes).await.is_err() {
+            errs += 1;
+            break;
+        }
+        let mut ok = false;
+        loop {
+            if let Some(len) = parse_generic_resp_len(&rbuf) {
+                ok = !rbuf.starts_with(b"-");
+                rbuf.drain(..len);
+                break;
+            }
+            match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => rbuf.extend_from_slice(&tmp[..n]),
+            }
+        }
+        hist.record(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        if ok {
+            ops += 1;
+        } else {
+            errs += 1;
+        }
+    }
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let st = hist.to_stats();
+    Phase123RangeScanRow {
+        target: addr.into(),
+        protocol: protocol.into(),
+        mode: String::new(),
+        measured_ops: ops,
+        rows_returned: 0,
+        errors: errs,
+        elapsed_ms,
+        ops_per_sec: if elapsed_ms > 0.0 { ops as f64 / (elapsed_ms / 1000.0) } else { 0.0 },
+        p50_us: st.p50_us,
+        p95_us: st.p95_us,
+        p99_us: st.p99_us,
+        p999_us: st.p999_us,
+    }
+}
+
+fn bench_tiered_hydration_local(seed: u64) -> Result<Vec<TieredHydrationRow>, Box<dyn std::error::Error>> {
+    use homekv::data_model::DataValue;
+    use homekv::storage::{TieredKvEngine, TieredSstKvsConfig};
+
+    let tmp_hot = TempDirGuard::new("hkv-tier-hot")?;
+    let tmp_cold = TempDirGuard::new("hkv-tier-cold")?;
+    let n_keys = 512usize;
+    let payload = vec![b'X'; 4096];
+    let mut rows = Vec::new();
+    for (phase, budget) in [("hot_ram", None), ("cold_pread", Some(1024usize))] {
+        let dir = if budget.is_none() { tmp_hot.path() } else { tmp_cold.path() };
+        let mut engine = TieredKvEngine::open(
+            TieredSstKvsConfig::new(dir)
+                .with_fsync(false)
+                .with_kv_sep_threshold_bytes(128)
+                .with_hot_memory_budget_bytes(budget),
+        )?;
+        for i in 0..n_keys {
+            let key = format!("tk:{i:06}").into_bytes();
+            engine.put(key, DataValue::Bytes(payload.clone()), 1, None, i as u64 + seed);
+        }
+        engine.flush(1)?;
+        let mut hist = HdrHist::new();
+        let start = Instant::now();
+        let mut ops = 0u64;
+        for i in 0..n_keys {
+            let key = format!("tk:{i:06}").into_bytes();
+            let t0 = Instant::now();
+            if engine.get(&key, 0)?.is_some() {
+                ops += 1;
+            }
+            hist.record(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let st = hist.to_stats();
+        let est = engine.stats();
+        rows.push(TieredHydrationRow {
+            phase: phase.into(),
+            ops,
+            elapsed_ms,
+            ops_per_sec: if elapsed_ms > 0.0 { ops as f64 / (elapsed_ms / 1000.0) } else { 0.0 },
+            p50_us: st.p50_us,
+            p99_us: st.p99_us,
+            cold_evictions: est.cold_evictions,
+            cold_hydrations: est.cold_hydrations,
+            hot_bytes_payload: est.hot_bytes_payload,
+        });
+    }
+    Ok(rows)
+}
+
+fn resp_cmd(parts: &[&[u8]]) -> Vec<u8> {
+    let mut out = format!("*{}\r\n", parts.len()).into_bytes();
+    for p in parts {
+        out.extend_from_slice(format!("${}\r\n", p.len()).as_bytes());
+        out.extend_from_slice(p);
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
+async fn cmd_phase123_range_scan(
+    homekv_bin: PathBuf,
+    cargo_profile: String,
+    output_path: PathBuf,
+    num_keys: usize,
+    ops_per_thread: usize,
+    value_size: usize,
+    seed: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let host = collect_host_metadata(&cargo_profile);
+    let ordered_index_report =
+        homekv::storage::run_ordered_index_bench(num_keys, ops_per_thread, value_size, seed);
+    let tiered_hydration_rows = bench_tiered_hydration_local(seed)?;
+    let mut scan_rows = Vec::new();
+    let iters = 200usize;
+    let scan_keys = 1024usize;
+    let az_labels = vec!["az-a".to_string(), "az-b".to_string(), "az-c".to_string()];
+
+    // Single-node HomeKV (HTTP + Compact v2 + RESP3)
+    let ports = free_unique_ports(4);
+    let mut single = spawn_proc(
+        "single-scan",
+        homekv_bin.to_str().unwrap(),
+        &[
+            "--cluster_mode".into(),
+            "single".into(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            ports[0].to_string(),
+            "--data_port".into(),
+            ports[1].to_string(),
+            "--metrics_port".into(),
+            ports[2].to_string(),
+            "--resp_port".into(),
+            ports[3].to_string(),
+        ],
+    )?;
+    wait_http_ready(ports[2], &mut single, Duration::from_secs(20))?;
+    let single_resp = format!("127.0.0.1:{}", ports[3]);
+    let single_compact = format!("127.0.0.1:{}", ports[1]);
+    // Preload sorted scan keys via RESP3.
+    {
+        let mut s = connect_nodelay(&single_resp).await?;
+        let mut rb = Vec::new();
+        let mut tmp = vec![0u8; 8192];
+        let _ = resp_hello3(&mut s, &mut rb).await;
+        for i in 0..scan_keys {
+            let k = format!("scan:{i:06}");
+            let cmd = resp_cmd(&[b"SET", k.as_bytes(), b"value-scan-payload-0123456789"]);
+            s.write_all(&cmd).await?;
+            let _ = read_resp_batch(&mut s, &mut rb, &mut tmp, 1).await;
+        }
+    }
+    let mut r_http = bench_http_scan(ports[2], "scan:", 100, iters).await;
+    r_http.mode = "single-node".into();
+    scan_rows.push(r_http);
+    let shard0 = shard_for_key(b"scan:000000").as_u16();
+    let mut r_cmp = bench_compact_shard_scan(&single_compact, shard0, b"scan:", 100, iters).await;
+    r_cmp.mode = "single-node".into();
+    scan_rows.push(r_cmp);
+    let scan_cmd = resp_cmd(&[b"SCAN", b"0", b"MATCH", b"scan:*", b"COUNT", b"100"]);
+    let mut r_rscan = bench_resp_scan_cmd(&single_resp, "resp3_scan", &scan_cmd, iters).await;
+    r_rscan.mode = "single-node".into();
+    scan_rows.push(r_rscan);
+    let hkv_scan_cmd = resp_cmd(&[b"HKV.SCAN", b"scan:000000", b"scan:999999", b"LIMIT", b"100"]);
+    let mut r_hscan = bench_resp_scan_cmd(&single_resp, "resp3_hkv_scan", &hkv_scan_cmd, iters).await;
+    r_hscan.mode = "single-node".into();
+    scan_rows.push(r_hscan);
+    single.kill_and_wait();
+
+    // Cluster-actor N=3 strong (0-RTT Bodega lease) and eventual scan
+    for mode in ["strong", "eventual"] {
+        let mut cluster = spawn_actor_cluster_with_ckpt(
+            &homekv_bin,
+            3,
+            3,
+            &az_labels,
+            false,
+            false,
+            3,
+            None,
+            Some(mode),
+            true,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        let resp_addr = cluster.resp_addrs.as_ref().unwrap()[0].clone();
+        let compact_addr = cluster.compact_addrs[0].clone();
+        let metrics_p = cluster.metrics_ports[0];
+        let snap = query_compact_topology(&compact_addr).await?;
+        let map = CompactClusterMap::from_actor_snapshot(&snap, 3);
+        let target_node = map.shard_primary_idx[shard0 as usize];
+        let primary_compact = cluster.compact_addrs[target_node].clone();
+        {
+            let mut s = connect_nodelay(&cluster.resp_addrs.as_ref().unwrap()[target_node]).await?;
+            let mut rb = Vec::new();
+            let mut tmp = vec![0u8; 8192];
+            let _ = resp_hello3(&mut s, &mut rb).await;
+            for i in 0..64 {
+                let k = format!("scan:{i:06}");
+                let cmd = resp_cmd(&[b"SET", k.as_bytes(), b"value-scan-payload-0123456789"]);
+                let _ = s.write_all(&cmd).await;
+                let _ = read_resp_batch(&mut s, &mut rb, &mut tmp, 1).await;
+            }
+        }
+        let mut r_c = bench_compact_shard_scan(&primary_compact, shard0, b"scan:", 100, iters).await;
+        r_c.mode = format!("actor-cluster-n3-{mode}");
+        scan_rows.push(r_c);
+        let mut r_h = bench_http_scan(metrics_p, "scan:", 100, 50).await;
+        r_h.mode = format!("actor-cluster-n3-{mode}");
+        scan_rows.push(r_h);
+        let mut r_rs = bench_resp_scan_cmd(&resp_addr, "resp3_scan", &scan_cmd, 50).await;
+        r_rs.mode = format!("actor-cluster-n3-{mode}");
+        scan_rows.push(r_rs);
+        for p in &mut cluster.procs {
+            p.kill_and_wait();
+        }
+    }
+
+    // Redis & Valkey single-node SCAN / ZRANGEBYLEX baselines if installed.
+    for (label, bin) in [("redis-single", "redis-server"), ("valkey-single", "valkey-server")] {
+        if run_capture(bin, &["--version"]).is_none() {
+            continue;
+        }
+        let p = free_port();
+        let addr = format!("127.0.0.1:{p}");
+        let mut proc = spawn_proc(
+            label,
+            bin,
+            &[
+                "--port".into(),
+                p.to_string(),
+                "--save".into(),
+                "".into(),
+                "--appendonly".into(),
+                "no".into(),
+            ],
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if connect_nodelay(&addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        {
+            let mut s = connect_nodelay(&addr).await?;
+            let mut rb = Vec::new();
+            let mut tmp = vec![0u8; 8192];
+            let _ = resp_hello3(&mut s, &mut rb).await;
+            for i in 0..scan_keys {
+                let k = format!("scan:{i:06}");
+                let cmd1 = resp_cmd(&[b"SET", k.as_bytes(), b"value-scan-payload-0123456789"]);
+                let _ = s.write_all(&cmd1).await;
+                let _ = read_resp_batch(&mut s, &mut rb, &mut tmp, 1).await;
+                let cmd2 = resp_cmd(&[b"ZADD", b"zscan", b"0", k.as_bytes()]);
+                let _ = s.write_all(&cmd2).await;
+                let _ = read_resp_batch(&mut s, &mut rb, &mut tmp, 1).await;
+            }
+        }
+        let mut r_s = bench_resp_scan_cmd(&addr, "resp3_scan", &scan_cmd, iters).await;
+        r_s.mode = label.into();
+        scan_rows.push(r_s);
+        let zlex_cmd = resp_cmd(&[b"ZRANGEBYLEX", b"zscan", b"[scan:000000", b"[scan:999999", b"LIMIT", b"0", b"100"]);
+        let mut r_z = bench_resp_scan_cmd(&addr, "resp3_zrangebylex", &zlex_cmd, iters).await;
+        r_z.mode = label.into();
+        scan_rows.push(r_z);
+        proc.kill_and_wait();
+    }
+
+    let bundle = Phase123RangeScanBundle {
+        schema_version: 1,
+        suite: "phase123-range-scan".into(),
+        authoritative_performance_result: false,
+        host,
+        ordered_index_report,
+        tiered_hydration_rows,
+        scan_rows,
+    };
+    write_json_bundle(&output_path, &bundle)?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     if let Some(ref suite) = cli.suite {
-        if suite == "ordered-index" {
-            return cmd_ordered_index(
+        let bin = default_homekv_bin(cli.homekv_bin.clone(), &cli.cargo_profile);
+        return match suite.as_str() {
+            "ordered-index" => cmd_ordered_index(
                 cli.num_keys,
                 cli.ops_per_thread,
                 cli.value_size,
                 cli.seed,
                 cli.output,
-            );
-        }
-        return Err(format!("unknown --suite value: {suite}").into());
+            ),
+            "phase123-write-amp" => {
+                cmd_phase123_write_amp(
+                    bin,
+                    cli.cargo_profile,
+                    spec0020_out_path(cli.output, "v1-phase123-actor-write-amp-and-rss.json"),
+                    cli.num_keys,
+                    cli.overwrites,
+                    cli.seed,
+                    cli.kv_sep_threshold_bytes,
+                    cli.wal_no_fsync,
+                    cli.modes,
+                    cli.value_sizes,
+                )
+                .await
+            }
+            "phase123-cluster-scaling" => {
+                cmd_phase123_cluster_scaling(
+                    bin,
+                    cli.cargo_profile,
+                    spec0020_out_path(cli.output, "v1-phase123-cluster-scaling.json"),
+                    cli.nodes,
+                    cli.warmup_ms,
+                    cli.measured_ms,
+                    cli.wal_no_fsync,
+                )
+                .await
+            }
+            "phase123-range-scan" => {
+                cmd_phase123_range_scan(
+                    bin,
+                    cli.cargo_profile,
+                    spec0020_out_path(cli.output, "v1-phase123-range-scan-and-index.json"),
+                    cli.num_keys,
+                    cli.ops_per_thread,
+                    cli.value_size,
+                    cli.seed,
+                )
+                .await
+            }
+            other => Err(format!("unknown --suite value: {other}").into()),
+        };
     }
     let Some(command) = cli.command else {
-        return Err("missing subcommand (or pass --suite ordered-index)".into());
+        return Err("missing subcommand (or pass --suite ordered-index|phase123-write-amp|phase123-cluster-scaling|phase123-range-scan)".into());
     };
     match command {
         Commands::OrderedIndex {

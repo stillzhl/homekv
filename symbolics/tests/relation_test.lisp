@@ -871,7 +871,7 @@
          (mem-cor (funcall t-find-row (axv:make-ax-str "memory") (axv:make-ax-str "corruption-and-torn-tail-matrix")))
          (disk-pass (funcall t-find-row (axv:make-ax-str "disk-fsync") (axv:make-ax-str "passivation-guard-and-fixed-metrics"))))
     (is (clj-= (axv:make-ax-int 10) (clj-count t-rows)))
-    (is (clj-= (axv:make-ax-int 27) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:make-ax-int 28) (clj-count hkv-models:*models*)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
     (is (clj-= (axv:make-ax-str "REQ-ACT-004/bodega-0rtt-and-dirty-hold") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "zero-rtt-backup-reads") (axv:make-ax-int 0)))))
     (is (clj-= (axv:make-ax-str "REQ-ACT-004/bodega-0rtt-and-dirty-hold") (violated (axv:make-ax-str "actor_cluster") (clj-assoc mem-bodega (axv:kw "stale-read-observed") axv:+true+))))
@@ -1621,7 +1621,7 @@
                 (axv:kw "protected-modules-present") (axv:make-ax-int 16)
                 (axv:kw "pinned-requirements-matched") (axv:make-ax-int 4)))
          (t-rows (axv:ax-vec-of r-is r-bb)))
-    (is (clj-= (axv:make-ax-int 27) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:make-ax-int 28) (clj-count hkv-models:*models*)))
     (is (clj-= (axv:make-ax-int 2) (clj-count t-rows)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
     (is (clj-= (axv:kw "defer") (clj-kw-get (axv:kw "result") (axrel:check t-spec (axv:ax-vec-of r-is)))))
@@ -1685,7 +1685,7 @@
                 (axv:kw "protected-modules-present") (axv:make-ax-int 16)
                 (axv:kw "pinned-requirements-matched") (axv:make-ax-int 4)))
          (t-rows (axv:ax-vec-of r-mc r-sb)))
-    (is (clj-= (axv:make-ax-int 27) (clj-count hkv-models:*models*)))
+    (is (clj-= (axv:make-ax-int 28) (clj-count hkv-models:*models*)))
     (is (clj-= (axv:make-ax-int 2) (clj-count t-rows)))
     (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
     (is (clj-= (axv:kw "defer") (clj-kw-get (axv:kw "result") (axrel:check t-spec (axv:ax-vec-of r-mc)))))
@@ -1778,7 +1778,7 @@
                          "docs-and-adr0004-ok" axv:+true+
                          "stdio-hygiene-ok" axv:+true+))
            (t-rows (axv:ax-vec-of r-sl r-so r-ar r-wr r-ma r-rc)))
-      (is (clj-= (axv:make-ax-int 27) (clj-count hkv-models:*models*)))
+      (is (clj-= (axv:make-ax-int 28) (clj-count hkv-models:*models*)))
       (is (clj-= (axv:make-ax-int 6) (clj-count t-rows)))
       (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
       (is (clj-= (axv:kw "defer") (clj-kw-get (axv:kw "result") (axrel:check t-spec (axv:ax-vec-of r-sl)))))
@@ -1798,3 +1798,62 @@
                  (violated (axv:make-ax-str "range_scan_index") (clj-assoc r-sl (axv:kw "lock-package-count") (axv:make-ax-int 331)))))
       (is (clj-= (axv:make-ax-str "control/range-scan-index-surface-separation")
                  (violated (axv:make-ax-str "range_scan_index") (clj-assoc r-sl (axv:kw "axl-macro-parity-ok") axv:+true+)))))))
+
+(deftest tiered-sst-kvs-contracts
+  (flet ((mk-row (surface &rest overrides)
+           (let ((base (axv:ax-map-of
+                        (axv:kw "surface") (axv:make-ax-str surface)
+                        (axv:kw "kv-sep-and-compaction-ok") axv:+false+
+                        (axv:kw "gc-drains-l0-no-resurrect-ok") axv:+false+
+                        (axv:kw "r3-integrity-zero-mut-ok") axv:+false+
+                        (axv:kw "cold-eviction-hydration-ok") axv:+false+
+                        (axv:kw "footer-53b-and-overflow-guard-ok") axv:+false+
+                        (axv:kw "actor-sst-kvs-contracts-ok") axv:+false+
+                        (axv:kw "default-atomic-snapshot-compat-ok") axv:+false+
+                        (axv:kw "checkpoint-cli-fail-closed-ok") axv:+false+
+                        (axv:kw "axl-macro-parity-ok") axv:+false+
+                        (axv:kw "prior-bench-jsons-count") (axv:make-ax-int 0)
+                        (axv:kw "spec0020-bench-jsons-ok") axv:+false+
+                        (axv:kw "spec0020-bench-jsons-count") (axv:make-ax-int 0)
+                        (axv:kw "docs-and-adr0006-ok") axv:+false+
+                        (axv:kw "cargo-version-100") axv:+true+
+                        (axv:kw "lock-package-count") (axv:make-ax-int 330)
+                        (axv:kw "parking-lot-count") (axv:make-ax-int 0)
+                        (axv:kw "dp-series-count") (axv:make-ax-int 24)
+                        (axv:kw "actor-series-count") (axv:make-ax-int 24)
+                        (axv:kw "vopr-base-mutations-len") (axv:make-ax-int 6)
+                        (axv:kw "formal-total") (axv:make-ax-int 72)
+                        (axv:kw "protected-modules-present") (axv:make-ax-int 16)
+                        (axv:kw "pinned-requirements-matched") (axv:make-ax-int 4))))
+             (loop for (k v) on overrides by #'cddr
+                   do (setf base (clj-assoc base (axv:kw k) v)))
+             base)))
+    (let* ((t-spec (hkv-models:model "tiered_sst_kvs"))
+           (r-ei (mk-row "engine-and-integrity"
+                         "kv-sep-and-compaction-ok" axv:+true+
+                         "gc-drains-l0-no-resurrect-ok" axv:+true+
+                         "r3-integrity-zero-mut-ok" axv:+true+
+                         "cold-eviction-hydration-ok" axv:+true+
+                         "footer-53b-and-overflow-guard-ok" axv:+true+))
+           (r-ab (mk-row "actor-bench-and-boundaries"
+                         "actor-sst-kvs-contracts-ok" axv:+true+
+                         "default-atomic-snapshot-compat-ok" axv:+true+
+                         "checkpoint-cli-fail-closed-ok" axv:+true+
+                         "axl-macro-parity-ok" axv:+true+
+                         "prior-bench-jsons-count" (axv:make-ax-int 14)
+                         "spec0020-bench-jsons-ok" axv:+true+
+                         "spec0020-bench-jsons-count" (axv:make-ax-int 3)
+                         "docs-and-adr0006-ok" axv:+true+))
+           (t-rows (axv:ax-vec-of r-ei r-ab)))
+      (is (clj-= (axv:make-ax-int 28) (clj-count hkv-models:*models*)))
+      (is (clj-= (axv:make-ax-int 2) (clj-count t-rows)))
+      (is (clj-= (axv:kw "allow") (clj-kw-get (axv:kw "result") (axrel:check t-spec t-rows))))
+      (is (clj-= (axv:kw "defer") (clj-kw-get (axv:kw "result") (axrel:check t-spec (axv:ax-vec-of r-ei)))))
+      (is (clj-= (axv:make-ax-str "REQ-TS-001-003/sst-kvs-engine-r3-and-eviction")
+                 (violated (axv:make-ax-str "tiered_sst_kvs") (clj-assoc r-ei (axv:kw "gc-drains-l0-no-resurrect-ok") axv:+false+))))
+      (is (clj-= (axv:make-ax-str "REQ-TS-004-006/actor-cli-bench-parity-and-docs")
+                 (violated (axv:make-ax-str "tiered_sst_kvs") (clj-assoc r-ab (axv:kw "spec0020-bench-jsons-count") (axv:make-ax-int 2)))))
+      (is (clj-= (axv:make-ax-str "REQ-TS-006/boundaries-and-invariants")
+                 (violated (axv:make-ax-str "tiered_sst_kvs") (clj-assoc r-ei (axv:kw "lock-package-count") (axv:make-ax-int 331)))))
+      (is (clj-= (axv:make-ax-str "control/tiered-sst-kvs-surface-separation")
+                 (violated (axv:make-ax-str "tiered_sst_kvs") (clj-assoc r-ei (axv:kw "actor-sst-kvs-contracts-ok") axv:+true+)))))))

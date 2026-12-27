@@ -31,7 +31,12 @@ use crate::cluster::actor::persistence::{
     decode_gc_floor_bytes, decode_shared_batch_body, parse_wal_segment_file_name,
     GC_FLOOR_FILE_NAME, GC_FLOOR_MAGIC, HEADER_LEN, ID_FILE_NAME, ID_MAGIC, MAX_FRAME_BODY_BYTES,
     META_FILE_NAME, META_MAGIC, SHARED_WAL_DIR_NAME, SHARED_WAL_MAGIC, SNAP_FILE_NAME, SNAP_MAGIC,
-    STREAMS_DIR_NAME, WAL_MAGIC,
+    SST_KVS_DIR_NAME, STREAMS_DIR_NAME, WAL_MAGIC,
+};
+use crate::storage::sst_kvs::{
+    inspect_sst_kvs_dir_read_only, parse_blob_segment_file_name, parse_sst_table_file_name,
+    SstKvsInspectReport, SstKvsVerifyStatus, BLOB_DIR_NAME, BLOB_MAGIC, MANIFEST_FILE_NAME,
+    MANIFEST_MAGIC, SST_DIR_NAME, SST_MAGIC,
 };
 
 /// Overall verification status for an Actor WAL store or stream directory.
@@ -114,6 +119,8 @@ pub struct ActorWalStreamReport {
     pub identity: ActorWalIdentitySummary,
     pub metadata: ActorWalMetaSummary,
     pub snapshot: ActorWalSnapshotSummary,
+    #[serde(default)]
+    pub sst_kvs: Option<SstKvsInspectReport>,
     pub recovered_head_seq_no: u64,
     pub segments: Vec<ActorWalSegmentReport>,
     pub orphan_segments: Vec<String>,
@@ -143,24 +150,24 @@ fn default_layout_per_stream() -> String {
 }
 
 /// Fast read-only magic/layout probe detecting whether `path` looks like an
-/// `ActorWalStore` root or single stream directory without mutating anything.
+/// `ActorWalStore` root, single stream directory, or standalone `sst_kvs/` dir
+/// without mutating anything.
 pub fn looks_like_actor_wal_dir(path: &Path) -> bool {
     if !path.is_dir() {
         return false;
     }
-    let shared_dir = path.join(SHARED_WAL_DIR_NAME);
-    if fs::symlink_metadata(&shared_dir).is_ok_and(|m| m.is_dir()) {
-        return true;
-    }
-    let streams_dir = path.join(STREAMS_DIR_NAME);
-    if fs::symlink_metadata(&streams_dir).is_ok_and(|m| m.is_dir()) {
-        return true;
+    for sub in [SHARED_WAL_DIR_NAME, STREAMS_DIR_NAME, SST_KVS_DIR_NAME] {
+        let d = path.join(sub);
+        if fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir()) {
+            return true;
+        }
     }
     for (file_name, magic) in [
         (ID_FILE_NAME, ID_MAGIC),
         (META_FILE_NAME, META_MAGIC),
         (SNAP_FILE_NAME, SNAP_MAGIC),
         (GC_FLOOR_FILE_NAME, GC_FLOOR_MAGIC),
+        (MANIFEST_FILE_NAME, MANIFEST_MAGIC),
     ] {
         let candidate = path.join(file_name);
         if file_starts_with_magic(&candidate, magic) {
@@ -174,6 +181,16 @@ pub fn looks_like_actor_wal_dir(path: &Path) -> bool {
                 if parse_wal_segment_file_name(s).is_some()
                     && (file_starts_with_magic(&entry.path(), WAL_MAGIC)
                         || file_starts_with_magic(&entry.path(), SHARED_WAL_MAGIC))
+                {
+                    return true;
+                }
+                if parse_sst_table_file_name(s).is_some()
+                    && file_starts_with_magic(&entry.path(), SST_MAGIC)
+                {
+                    return true;
+                }
+                if parse_blob_segment_file_name(s).is_some()
+                    && file_starts_with_magic(&entry.path(), BLOB_MAGIC)
                 {
                     return true;
                 }
@@ -722,6 +739,7 @@ fn inspect_actor_stream_dir_inner(
     let mut corruption_findings = Vec::new();
     let mut wal_files: Vec<(u64, String, std::path::PathBuf)> = Vec::new();
     let mut has_any_state_marker = false;
+    let mut has_sst_kvs = false;
 
     for item in fs::read_dir(slot_dir)? {
         let item = item?;
@@ -743,6 +761,11 @@ fn inspect_actor_stream_dir_inner(
             continue;
         }
         if entry_meta.file_type().is_dir() {
+            if name == SST_KVS_DIR_NAME {
+                has_any_state_marker = true;
+                has_sst_kvs = true;
+                continue;
+            }
             corruption_findings.push(format!("unexpected subdirectory '{name}' in {directory}"));
             continue;
         }
@@ -779,6 +802,27 @@ fn inspect_actor_stream_dir_inner(
     let (identity, parsed_id) = inspect_id_file(&slot_dir.join(ID_FILE_NAME));
     let metadata = inspect_meta_file(&slot_dir.join(META_FILE_NAME));
     let snapshot = inspect_snapshot_file(&slot_dir.join(SNAP_FILE_NAME));
+    if snapshot.exists && has_sst_kvs {
+        corruption_findings.push(format!(
+            "mixed snapshot.dat and sst_kvs/ in {directory}"
+        ));
+    }
+    let sst_kvs = if has_sst_kvs {
+        let rep = inspect_sst_kvs_dir_read_only(&slot_dir.join(SST_KVS_DIR_NAME))?;
+        for s in &rep.staging_files {
+            staging_files.push(format!("{SST_KVS_DIR_NAME}/{s}"));
+        }
+        for t in &rep.torn_tail_candidates {
+            torn_tail_candidates.push(format!("{directory}:{SST_KVS_DIR_NAME}/{t}"));
+        }
+        for c in &rep.corruption_findings {
+            corruption_findings.push(format!("{SST_KVS_DIR_NAME}: {c}"));
+        }
+        staging_files.sort();
+        Some(rep)
+    } else {
+        None
+    };
 
     if !has_any_state_marker && corruption_findings.is_empty() {
         return Ok((
@@ -788,6 +832,7 @@ fn inspect_actor_stream_dir_inner(
                 identity,
                 metadata,
                 snapshot,
+                sst_kvs,
                 recovered_head_seq_no: 0,
                 segments: Vec::new(),
                 orphan_segments,
@@ -915,6 +960,17 @@ fn inspect_actor_stream_dir_inner(
             }
         }
     }
+    if let Some(ref kvs_rep) = sst_kvs {
+        if kvs_rep.manifest_valid && (metadata.exists || !segments.is_empty()) {
+            if let Some(m_next) = kvs_rep.manifest_next_seq_no {
+                if m_next > recovered_head {
+                    corruption_findings.push(format!(
+                        "sst_kvs MANIFEST next_seq_no ({m_next}) exceeds durable WAL head ({recovered_head}) in {directory}"
+                    ));
+                }
+            }
+        }
+    }
 
     let status = if !corruption_findings.is_empty() {
         ActorWalVerifyStatus::Corrupt
@@ -931,6 +987,7 @@ fn inspect_actor_stream_dir_inner(
             identity,
             metadata,
             snapshot,
+            sst_kvs,
             recovered_head_seq_no: recovered_head,
             segments,
             orphan_segments,
@@ -944,7 +1001,7 @@ fn inspect_actor_stream_dir_inner(
 }
 
 /// Inspect a single Actor WAL stream directory (`id.bin` / `meta.bin` /
-/// `snapshot.dat` / `wal_*.log`) strictly read-only.
+/// `snapshot.dat` / `wal_*.log` / `sst_kvs/`) strictly read-only.
 pub fn inspect_actor_stream_dir(path: impl AsRef<Path>) -> io::Result<ActorWalStreamReport> {
     let dir = path.as_ref();
     if !dir.exists() {
@@ -963,8 +1020,8 @@ pub fn inspect_actor_stream_dir(path: impl AsRef<Path>) -> io::Result<ActorWalSt
     Ok(report)
 }
 
-/// Inspect either an `ActorWalStore` root directory (`streams/<bucket>/<slot>/`)
-/// or a single stream directory strictly read-only.
+/// Inspect either an `ActorWalStore` root directory (`streams/<bucket>/<slot>/`),
+/// a single stream directory, or a standalone `sst_kvs/` directory strictly read-only.
 pub fn inspect_actor_wal_dir(path: impl AsRef<Path>) -> io::Result<ActorWalInspectionReport> {
     let dir = path.as_ref();
     if !dir.exists() {
@@ -1046,6 +1103,71 @@ pub fn inspect_actor_wal_dir(path: impl AsRef<Path>) -> io::Result<ActorWalInspe
         if meta.file_type().is_dir() {
             return inspect_store_root(dir, &streams_root);
         }
+    }
+
+    // Standalone direct sst_kvs/ directory (contains MANIFEST, sst/, or blobs/ without id.bin).
+    let is_standalone_sst = !dir.join(ID_FILE_NAME).exists()
+        && (dir.join(MANIFEST_FILE_NAME).exists()
+            || dir.join(SST_DIR_NAME).exists()
+            || dir.join(BLOB_DIR_NAME).exists());
+    if is_standalone_sst {
+        let rep = inspect_sst_kvs_dir_read_only(dir)?;
+        let status = match rep.status {
+            SstKvsVerifyStatus::Ok => ActorWalVerifyStatus::Ok,
+            SstKvsVerifyStatus::TornTail => ActorWalVerifyStatus::TornTail,
+            SstKvsVerifyStatus::Corrupt => ActorWalVerifyStatus::Corrupt,
+        };
+        let staging_files = rep.staging_files.clone();
+        let torn_tail_candidates = rep.torn_tail_candidates.clone();
+        let corruption_findings = rep.corruption_findings.clone();
+        let stream_report = ActorWalStreamReport {
+            directory: directory.clone(),
+            status,
+            identity: ActorWalIdentitySummary {
+                exists: false,
+                valid: false,
+                entity_type: None,
+                entity_id: None,
+                size_bytes: 0,
+                error: None,
+            },
+            metadata: ActorWalMetaSummary {
+                exists: false,
+                valid: true,
+                size_bytes: 0,
+                acked_next_seq_no: 0,
+                active_segment: 0,
+                compacted_up_to_seq_no: 0,
+                error: None,
+            },
+            snapshot: ActorWalSnapshotSummary {
+                exists: false,
+                valid: true,
+                size_bytes: 0,
+                next_seq_no: rep.manifest_next_seq_no,
+                manifest: None,
+                schema_version: None,
+                error: None,
+            },
+            sst_kvs: Some(rep),
+            recovered_head_seq_no: 0,
+            segments: Vec::new(),
+            orphan_segments: Vec::new(),
+            staging_files: staging_files.clone(),
+            torn_tail_candidates: torn_tail_candidates.clone(),
+            corruption_findings: corruption_findings.clone(),
+        };
+        return Ok(ActorWalInspectionReport {
+            directory,
+            engine: "actor".to_string(),
+            layout: "sst_kvs".to_string(),
+            status,
+            streams: vec![stream_report],
+            shared_segments: Vec::new(),
+            staging_files,
+            torn_tail_candidates,
+            corruption_findings,
+        });
     }
 
     // Single stream directory layout.
@@ -1590,9 +1712,11 @@ fn inspect_shared_wal_root(
 
                 for (sname, spath) in slot_paths {
                     let mut slot_corrupt: Vec<String> = Vec::new();
+                    let mut slot_torn: Vec<String> = Vec::new();
                     let mut slot_staging: Vec<String> = Vec::new();
                     let mut has_id = false;
                     let mut has_snap = false;
+                    let mut has_sst_kvs = false;
                     for ie in fs::read_dir(&spath)? {
                         let ie = ie?;
                         let ipath = ie.path();
@@ -1605,7 +1729,23 @@ fn inspect_shared_wal_root(
                             ));
                             continue;
                         };
-                        if imeta.file_type().is_symlink() || !imeta.file_type().is_file() {
+                        if imeta.file_type().is_symlink() {
+                            slot_corrupt.push(format!(
+                                "unexpected symlink '{iname}' in {STREAMS_DIR_NAME}/{bname}/{sname}"
+                            ));
+                            continue;
+                        }
+                        if iname == SST_KVS_DIR_NAME {
+                            if !imeta.file_type().is_dir() {
+                                slot_corrupt.push(format!(
+                                    "{SST_KVS_DIR_NAME} is not a directory in {STREAMS_DIR_NAME}/{bname}/{sname}"
+                                ));
+                            } else {
+                                has_sst_kvs = true;
+                            }
+                            continue;
+                        }
+                        if !imeta.file_type().is_file() {
                             slot_corrupt.push(format!(
                                 "unexpected non-file or symlink '{iname}' in {STREAMS_DIR_NAME}/{bname}/{sname}"
                             ));
@@ -1628,6 +1768,11 @@ fn inspect_shared_wal_root(
                             ));
                         }
                     }
+                    if has_snap && has_sst_kvs {
+                        slot_corrupt.push(format!(
+                            "mixed snapshot.dat and sst_kvs/ in {STREAMS_DIR_NAME}/{bname}/{sname}"
+                        ));
+                    }
                     let id_summary = if has_id {
                         inspect_id_file(&spath.join(ID_FILE_NAME)).0
                     } else {
@@ -1637,10 +1782,10 @@ fn inspect_shared_wal_root(
                             entity_type: None,
                             entity_id: None,
                             size_bytes: 0,
-                            error: has_snap.then(|| "missing id.bin".to_string()),
+                            error: (has_snap || has_sst_kvs).then(|| "missing id.bin".to_string()),
                         }
                     };
-                    if has_snap && !has_id {
+                    if (has_snap || has_sst_kvs) && !has_id {
                         slot_corrupt.push(format!(
                             "stream dir {STREAMS_DIR_NAME}/{bname}/{sname} lacks id.bin"
                         ));
@@ -1682,6 +1827,26 @@ fn inspect_shared_wal_root(
                             snap_summary.error.as_deref().unwrap_or("invalid")
                         ));
                     }
+                    let sst_kvs = if has_sst_kvs {
+                        let rep = inspect_sst_kvs_dir_read_only(&spath.join(SST_KVS_DIR_NAME))?;
+                        for s in &rep.staging_files {
+                            slot_staging.push(format!("{SST_KVS_DIR_NAME}/{s}"));
+                            staging_files.push(format!(
+                                "{STREAMS_DIR_NAME}/{bname}/{sname}/{SST_KVS_DIR_NAME}/{s}"
+                            ));
+                        }
+                        for t in &rep.torn_tail_candidates {
+                            let label = format!("{STREAMS_DIR_NAME}/{bname}/{sname}:{SST_KVS_DIR_NAME}/{t}");
+                            slot_torn.push(label.clone());
+                            torn_tail_candidates.push(label);
+                        }
+                        for c in &rep.corruption_findings {
+                            slot_corrupt.push(format!("{SST_KVS_DIR_NAME}: {c}"));
+                        }
+                        Some(rep)
+                    } else {
+                        None
+                    };
                     let recovered_head = id_key
                         .as_ref()
                         .and_then(|k| stream_heads.get(k).copied())
@@ -1693,11 +1858,24 @@ fn inspect_shared_wal_root(
                             ));
                         }
                     }
-                    if !has_id && !has_snap && slot_corrupt.is_empty() {
+                    if let Some(ref kvs_rep) = sst_kvs {
+                        if kvs_rep.manifest_valid && recovered_head > 0 {
+                            if let Some(m_seq) = kvs_rep.manifest_next_seq_no {
+                                if m_seq > recovered_head {
+                                    slot_corrupt.push(format!(
+                                        "sst_kvs MANIFEST next_seq_no ({m_seq}) exceeds shared WAL head ({recovered_head}) in {STREAMS_DIR_NAME}/{bname}/{sname}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if !has_id && !has_snap && !has_sst_kvs && slot_corrupt.is_empty() {
                         continue;
                     }
                     let s_status = if !slot_corrupt.is_empty() {
                         ActorWalVerifyStatus::Corrupt
+                    } else if !slot_torn.is_empty() {
+                        ActorWalVerifyStatus::TornTail
                     } else {
                         ActorWalVerifyStatus::Ok
                     };
@@ -1719,11 +1897,12 @@ fn inspect_shared_wal_root(
                             error: None,
                         },
                         snapshot: snap_summary,
+                        sst_kvs,
                         recovered_head_seq_no: recovered_head,
                         segments: Vec::new(),
                         orphan_segments: Vec::new(),
                         staging_files: slot_staging,
-                        torn_tail_candidates: Vec::new(),
+                        torn_tail_candidates: slot_torn,
                         corruption_findings: slot_corrupt,
                     });
                 }
