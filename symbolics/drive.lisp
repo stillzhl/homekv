@@ -248,23 +248,19 @@
                                row-list))
               "obligations" gates))
            (recipe-files
-             '("plan.edn" "engine.lisp" "drive.lisp" "run" "propose" "verify"
-               "check.lisp" "models.lisp" "probe"
-               "models/architecture.edn" "models/structure.edn" "models/requests.edn"
-               "models/snapshot.edn" "models/snapshot_lifecycle.edn" "models/wal.edn"
-               "models/corruption.edn" "models/recovery_ops.edn" "models/data_model.edn"
-               "models/shard_engine.edn" "models/replicated_data.edn" "models/deterministic_ttl.edn"
-               "models/idempotency_and_metrics.edn" "models/protocol_v2_wire.edn"
-               "models/protocol_v2_ingress.edn" "models/client_sdk.edn" "models/client_e2e.axl"
-               "models/actor_cluster.edn" "models/vopr_simulation.axl"
-               "probes/observations.rs" "probes/wal.rs" "probes/snapshot_lifecycle.rs"
-               "probes/corruption.rs" "probes/recovery_ops.rs" "probes/data_model.rs"
-               "probes/shard_engine.rs" "probes/replicated_data.rs" "probes/deterministic_ttl.rs"
-               "probes/idempotency_and_metrics.rs" "probes/protocol_v2_wire.rs"
-               "probes/protocol_v2_ingress.rs" "probes/client_sdk.rs" "probes/client_e2e.rs"
-               "probes/actor_cluster.rs" "probes/vopr_simulation.rs"
-               "probes/structure/Cargo.toml" "probes/structure/Cargo.lock"
-               "probes/structure/src/imports.rs" "probes/structure/src/main.rs"))
+             (append
+              '("plan.edn" "engine.lisp" "drive.lisp" "run" "propose" "verify"
+                "check.lisp" "models.lisp" "probe" "models/contracts.axl"
+                "probes/structure/Cargo.toml" "probes/structure/Cargo.lock"
+                "probes/structure/src/imports.rs" "probes/structure/src/main.rs"
+                "probes/observations.rs" "probes/conditional_key.rs"
+                "systems/conditional-key.axl" "systems/evaluate.lisp" "systems/check.lisp")
+              (loop for name in hkv-models:*models*
+                    collect (concatenate 'string "models/" (file-namestring (hkv-models:model-path name))))
+              (loop for name in hkv-models:*models*
+                    unless (member name '("architecture" "structure" "requests" "snapshot")
+                                   :test #'string=)
+                    collect (format nil "probes/~A.rs" name))))
            (recipe
              (axv:make-ax-str
               (axc:digest

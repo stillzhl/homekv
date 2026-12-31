@@ -1,5 +1,4 @@
 ;;; HomeKV install_snapshot admission control equivalence proofs.
-;;; Exact 1-to-1 Axiom SMT translation of symbolics/formal/admission.py.
 ;;; Verifies the syn-extracted Rust control-flow frame SHA-256 fail-closed
 ;;; before translating the four extracted guard ASTs into SMT constraints.
 
@@ -73,8 +72,13 @@
       (error "Expected exactly four extracted install_snapshot guard predicates.")))
 
 (def radix [:pow2 64])
-(def new-id [:+ [:* [:+ [:* :t radix] :node] radix] :i])
-(def old-id [:+ [:* [:+ [:* :t0 radix] :node0] radix] :i0])
+;; Pack the three u64 fields to model OpenRaft's lexicographic LogId order.
+;; The independent contract below compares the fields directly.
+(defn log-id [term node index]
+  [:+ [:* [:+ [:* term radix] node] radix] index])
+
+(def new-id (log-id :t :node :i))
+(def old-id (log-id :t0 :node0 :i0))
 (def nullable [:ite :has_incoming new-id -1])
 
 (def leaves
@@ -123,7 +127,7 @@
 
 ;; Condition on successful decode and persistence. The pinned Rust frame
 ;; contains both Option branches and the early returns for all four guards.
-(def accept
+(def rust-accepts
   [:and [:not oversized] [:not mismatch]
    [:implies :has_current [:and :has_incoming [:not regress] [:not conflict]]]])
 
@@ -141,7 +145,7 @@
   [:and [:= :i :i0] [:= :t :t0] [:= :node :node0]
    [:= :membership :prior] [:= :payload :old_payload]])
 
-(def ideal
+(def contract-admits
   [:and [:<= :size :limit] metadata
    [:implies :has_current [:and :has_incoming [:or newer retry]]]])
 
@@ -150,15 +154,18 @@
   :timeout-ms 20000
   :declarations
   [(defproof "rust-install-equivalence"
+     :description "The extracted Rust guards admit exactly the snapshots allowed by the independent contract."
      :sorts sorts
      :premise bounds
-     :conclusion [:iff accept ideal])
+     :conclusion [:iff rust-accepts contract-admits])
    (defproof "rust-install-retry"
+     :description "An exact retry with matching metadata succeeds at the receive limit."
      :sorts sorts
      :premise [:and bounds :has_current :has_incoming retry [:= :size :limit] metadata]
-     :conclusion accept)
+     :conclusion rust-accepts)
    (defmutant "bad-term-only"
+     :description "A higher log ID can still move the applied index backward."
      :sorts sorts
      :premise [:and bounds :has_current :has_incoming metadata
                [:<= :size :limit] [:> new-id old-id] [:< :i :i0]]
-     :conclusion ideal)])
+     :conclusion contract-admits)])

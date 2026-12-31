@@ -2,6 +2,8 @@
 ;;; Defines the 4-task DAG (T1 -> {T2, T3} -> T4), quarantines an unverified self-claim,
 ;;; and blocks admission until all 5 required observation domains are supplied.
 
+;;; The pin, suite counts and frame digest describe the historical Wave 4B fixture.
+;;; See symbolics/run and formal/obligations.edn for the current verification inputs.
 (defmacro defhomekv-formal-migration-harness [project-id events]
   (let [axiom-pin "b02cdeed6ab976862dba1df75456d29762a40030"
         z3-pin "4.13.3"

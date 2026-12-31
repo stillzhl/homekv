@@ -1,112 +1,74 @@
-;;; Spec 0019 — 27th bounded Axiom model for Ordered Range Scanning & Unified
-;;; Ordered Shard Index Benchmark (ADR 0004):
-;;; 6 surfaces covering `seqlock`, `scan-order-ttl`, `actor-raft-modes`,
-;;; `wire-rbac`, `memory-accounting`, and `repo-compat`, including
-;;; `defrange-scan-index-harness` macro SHA-256 parity across `defer`/`deny`/`allow`
-;;; and preserved `origin/main` invariants.
+;;; Spec 0019. Exercise scan ordering and admission across both cluster
+;;; modes. The index lifetime checks include reclamation and drop cleanup.
 
-(def expected-cargo-lock-packages 330)
-(def expected-parking-lot-count 0)
-(def expected-dp-series-count 24)
-(def expected-actor-series-count 24)
-(def expected-base-mutations 6)
-(def expected-formal-total 72)
-(def expected-protected-modules 16)
-(def expected-pinned-requirements 4)
-(def expected-bench-jsons 14)
+(defrelation "homekv/range-scan-index-contracts"
+  :domains {:surface ["seqlock"
+                      "scan-order-ttl"
+                      "actor-raft-modes"
+                      "wire-rbac"
+                      "memory-accounting"
+                      "repo-compat"]}
+  :observations (merge repository-observations
+    {:seqlock-atomic-batch-ok :bool
+     :seqlock-epoch-pin-reentrancy-ok :bool
+     :seqlock-poison-fail-closed-ok :bool
+     :seqlock-drop-cleanup-ok :bool
+     :scan-order-and-ttl-ok :bool
+     :scan-prefix-ff-and-empty-ok :bool
+     :scan-cursor-bounds-ok :bool
+     :scan-kway-merge-ok :bool
+     :actor-fast-view-lease-and-scope-ok :bool
+     :actor-local-one-and-eventual-ok :bool
+     :actor-quorum-primary-fallback-ok :bool
+     :actor-held-range-lifecycle-ok :bool
+     :raft-linearizable-barrier-ok :bool
+     :wire-tags-and-prealloc-ok :bool
+     :wire-frame-budget-ok :bool
+     :security-shard-scan-readonly-ok :bool
+     :http-grpc-resp-proto-ok :bool
+     :btree-accounting-exact-ok :bool
+     :skiplist-replace-retires-value-only-ok :bool
+     :skiplist-reclaim-drains-zero-ok :bool
+     :axl-macro-parity-ok :bool
+     :bench-jsons-count :nat
+     :docs-and-adr0004-ok :bool
+     :stdio-hygiene-ok :bool})
+  :invariants
+  [(on-surface "seqlock"
+      "REQ-RS-001/seqlock-batch-epoch-poison-and-drop"
+      :seqlock-atomic-batch-ok :seqlock-epoch-pin-reentrancy-ok
+      :seqlock-poison-fail-closed-ok :seqlock-drop-cleanup-ok)
 
-(def surfaces ["seqlock"
-               "scan-order-ttl"
-               "actor-raft-modes"
-               "wire-rbac"
-               "memory-accounting"
-               "repo-compat"])
+   (on-surface "scan-order-ttl"
+      "REQ-RS-002/scan-order-ttl-prefix-cursor-and-kway"
+      :scan-order-and-ttl-ok :scan-prefix-ff-and-empty-ok :scan-cursor-bounds-ok
+      :scan-kway-merge-ok)
 
-(def invariants
-  [{:id "REQ-RS-001/seqlock-batch-epoch-poison-and-drop"
-    :assert [:implies [:= :surface "seqlock"]
-             [:and [:= :seqlock-atomic-batch-ok true]
-                   [:= :seqlock-epoch-pin-reentrancy-ok true]
-                   [:= :seqlock-poison-fail-closed-ok true]
-                   [:= :seqlock-drop-cleanup-ok true]]]}
-   {:id "REQ-RS-002/scan-order-ttl-prefix-cursor-and-kway"
-    :assert [:implies [:= :surface "scan-order-ttl"]
-             [:and [:= :scan-order-and-ttl-ok true]
-                   [:= :scan-prefix-ff-and-empty-ok true]
-                   [:= :scan-cursor-bounds-ok true]
-                   [:= :scan-kway-merge-ok true]]]}
-   {:id "REQ-RS-003/actor-and-raft-scan-modes"
-    :assert [:implies [:= :surface "actor-raft-modes"]
-             [:and [:= :actor-fast-view-lease-and-scope-ok true]
-                   [:= :actor-local-one-and-eventual-ok true]
-                   [:= :actor-quorum-primary-fallback-ok true]
-                   [:= :actor-held-range-lifecycle-ok true]
-                   [:= :raft-linearizable-barrier-ok true]]]}
-   {:id "REQ-RS-004-005/wire-rbac-and-public-gateways"
-    :assert [:implies [:= :surface "wire-rbac"]
-             [:and [:= :wire-tags-and-prealloc-ok true]
-                   [:= :wire-frame-budget-ok true]
-                   [:= :security-shard-scan-readonly-ok true]
-                   [:= :http-grpc-resp-proto-ok true]]]}
-   {:id "REQ-RS-001/memory-accounting-exact"
-    :assert [:implies [:= :surface "memory-accounting"]
-             [:and [:= :btree-accounting-exact-ok true]
-                   [:= :skiplist-replace-retires-value-only-ok true]
-                   [:= :skiplist-reclaim-drains-zero-ok true]]]}
-   {:id "REQ-RS-006/repo-compat-and-axl-parity"
-    :assert [:implies [:= :surface "repo-compat"]
-             [:and [:= :axl-macro-parity-ok true]
-                   [:= :bench-jsons-count expected-bench-jsons]
-                   [:= :docs-and-adr0004-ok true]
-                   [:= :stdio-hygiene-ok true]]]}
-   {:id "REQ-RS-006/boundaries-and-invariants"
-    :assert [:and [:= :cargo-version-100 true]
-                  [:= :lock-package-count expected-cargo-lock-packages]
-                  [:= :parking-lot-count expected-parking-lot-count]
-                  [:= :dp-series-count expected-dp-series-count]
-                  [:= :actor-series-count expected-actor-series-count]
-                  [:= :vopr-base-mutations-len expected-base-mutations]
-                  [:= :formal-total expected-formal-total]
-                  [:= :protected-modules-present expected-protected-modules]
-                  [:= :pinned-requirements-matched expected-pinned-requirements]]}
-   {:id "control/range-scan-index-surface-separation"
-    :assert [:implies [:= :surface "seqlock"]
-             [:= :axl-macro-parity-ok false]]}])
+   (on-surface "actor-raft-modes"
+      "REQ-RS-003/actor-and-raft-scan-modes"
+      :actor-fast-view-lease-and-scope-ok :actor-local-one-and-eventual-ok
+      :actor-quorum-primary-fallback-ok :actor-held-range-lifecycle-ok
+      :raft-linearizable-barrier-ok)
 
-{:schema/version 1
- :id "homekv/range-scan-index-contracts"
- :domains {:surface surfaces}
- :observations {:seqlock-atomic-batch-ok :bool
-                :seqlock-epoch-pin-reentrancy-ok :bool
-                :seqlock-poison-fail-closed-ok :bool
-                :seqlock-drop-cleanup-ok :bool
-                :scan-order-and-ttl-ok :bool
-                :scan-prefix-ff-and-empty-ok :bool
-                :scan-cursor-bounds-ok :bool
-                :scan-kway-merge-ok :bool
-                :actor-fast-view-lease-and-scope-ok :bool
-                :actor-local-one-and-eventual-ok :bool
-                :actor-quorum-primary-fallback-ok :bool
-                :actor-held-range-lifecycle-ok :bool
-                :raft-linearizable-barrier-ok :bool
-                :wire-tags-and-prealloc-ok :bool
-                :wire-frame-budget-ok :bool
-                :security-shard-scan-readonly-ok :bool
-                :http-grpc-resp-proto-ok :bool
-                :btree-accounting-exact-ok :bool
-                :skiplist-replace-retires-value-only-ok :bool
-                :skiplist-reclaim-drains-zero-ok :bool
-                :axl-macro-parity-ok :bool
-                :bench-jsons-count :nat
-                :docs-and-adr0004-ok :bool
-                :stdio-hygiene-ok :bool
-                :cargo-version-100 :bool
-                :lock-package-count :nat
-                :parking-lot-count :nat
-                :dp-series-count :nat
-                :actor-series-count :nat
-                :vopr-base-mutations-len :nat
-                :formal-total :nat
-                :protected-modules-present :nat
-                :pinned-requirements-matched :nat}
- :invariants invariants}
+   (on-surface "wire-rbac"
+      "REQ-RS-004-005/wire-rbac-and-public-gateways"
+      :wire-tags-and-prealloc-ok :wire-frame-budget-ok
+      :security-shard-scan-readonly-ok :http-grpc-resp-proto-ok)
+
+   (on-surface "memory-accounting"
+      "REQ-RS-001/memory-accounting-exact"
+      :btree-accounting-exact-ok :skiplist-replace-retires-value-only-ok
+      :skiplist-reclaim-drains-zero-ok)
+
+   (on-surface "repo-compat"
+      "REQ-RS-006/repo-compat-and-axl-parity"
+      :axl-macro-parity-ok
+      [:= :bench-jsons-count 14]
+      :docs-and-adr0004-ok :stdio-hygiene-ok)
+
+   (requirement "REQ-RS-006/boundaries-and-invariants"
+     repository-checks)
+
+   (on-surface "seqlock"
+      "control/range-scan-index-surface-separation"
+      [:= :axl-macro-parity-ok false])])

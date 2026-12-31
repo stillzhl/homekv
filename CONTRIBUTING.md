@@ -6,7 +6,7 @@ Thank you for contributing to HomeKV. Because HomeKV is a strongly consistent di
 
 - **Rust toolchain**: pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (`1.100.0`, `minimal` profile; add `rustfmt` and `clippy` components for local checks).
 - **Protobuf compiler**: `protoc` and headers (`sudo apt-get install protobuf-compiler libprotobuf-dev` on Ubuntu/Debian).
-- **Formal & Axiom gate tools** (for `symbolics/run`): Bash, Git, `tar`, SBCL, `libsqlite3-0`, Z3 `4.13.3` on `PATH`, and a local clone of [`stillzhl/Axiom`](https://github.com/stillzhl/Axiom) (defaults to `../Axiom`; override with `AXIOM_DIR`). `symbolics/run` pins Axiom commit `b02cdeed6ab976862dba1df75456d29762a40030` regardless of your local checkout.
+- **Formal & Axiom gate tools** (for `symbolics/run`): Bash, Git, `tar`, Python 3.10+, SBCL, `libsqlite3-0`, Z3 `4.13.3` on `PATH`, and a local clone of [`stillzhl/Axiom`](https://github.com/stillzhl/Axiom) (defaults to `../Axiom`; override with `AXIOM_DIR`). `symbolics/run` pins Axiom commit `e6f2a30c0785468534bdf13122a38567902f50f2` regardless of your local checkout.
 
 Keep `Cargo.lock` synchronized without adding unreviewed external crates; CI and verification checks run with `--locked`.
 
@@ -104,6 +104,7 @@ cargo test --locked --no-fail-fast
 export AXIOM_DIR="$(cd ../Axiom && pwd)"
 
 # Unit tests for the Axiom checker and models
+bash symbolics/run design  # Inspect contract coverage before collecting Rust observations
 bash symbolics/run test
 
 # Formal SMT suites (.axl via Z3 4.13.3) + syn snapshot-admission equivalence

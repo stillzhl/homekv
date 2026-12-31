@@ -31,7 +31,9 @@
                     "src/logic.lisp"
                     "src/relation.lisp"
                     "src/smt.lisp"
+                    "src/system.lisp"
                     "src/harness.lisp"
+                    "src/review.lisp"
                     "src/ingest.lisp"
                     "src/git.lisp"
                     "src/runner.lisp"
@@ -83,11 +85,15 @@
             (load fasl :verbose nil :print nil)))))
 
     (let ((prelude-sym (find-symbol "*EMBEDDED-PRELUDE-AXL*" "AXIOM.AXL"))
+          (template-sym (find-symbol "*SYSTEM-TEMPLATE*" "AXIOM.HARNESS"))
           (registry-sym (find-symbol "*EMBEDDED-RUN-REGISTRY-EDN*" "AXIOM.ADAPTERS.RUNNER")))
-      (unless (and prelude-sym registry-sym)
+      (unless (and prelude-sym template-sym registry-sym)
         (error "Missing expected Axiom embedded resource symbols"))
       (setf (symbol-value prelude-sym)
             (uiop:read-file-string (merge-pathnames #P"stdlib/prelude.axl" engine-dir)
+                                   :external-format :utf-8))
+      (setf (symbol-value template-sym)
+            (uiop:read-file-string (merge-pathnames #P"examples/system-completeness/service.axl" engine-dir)
                                    :external-format :utf-8))
       (setf (symbol-value registry-sym)
             (uiop:read-file-string (merge-pathnames #P"resources/axiom/run-registry.edn" engine-dir)

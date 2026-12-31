@@ -1,0 +1,86 @@
+;; Spec 0008 M8-T2. Bounded 2x6 route x operation matrix over local ShardEngine.
+;; Exercises owned vs wrong-shard admission isolation, inline logical_bytes and
+;; per-type key accounting, empty-container cleanup, SimClock TTL determinism,
+;; idempotency token deduplication, and fixed 22-field metrics cardinality.
+
+(defrelation "homekv/local-shard-contracts"
+  :domains {:route ["owned" "wrong-shard"]
+            :op ["put-get-legacy" "cas-if-absent" "incr" "hset-hdel-empty"
+                 "ttl-expire-simclock" "dedup-retry"]}
+  :observations {:status :text
+                 :secondary-status :text
+                 :wrong-shard-rejected :bool
+                 :before-mutations :nat
+                 :after-mutations :nat
+                 :before-digest :text
+                 :after-digest :text
+                 :replay-digest :text
+                 :shard-key-count :nat
+                 :v2-type-sum :nat
+                 :shard-logical-bytes :nat
+                 :v2-logical-bytes :nat
+                 :expected-bytes :nat
+                 :empty-metrics-keys :nat
+                 :after-metrics-keys :nat
+                 :metrics-keys-match :bool
+                 :cas-succeeded :nat
+                 :active-expirations :nat
+                 :dedup-hits :nat}
+  :invariants
+  [(requirement "REQ-DM-BASE-002/wrong-shard-isolation"
+     (given [:or [:= :route "wrong-shard"] :wrong-shard-rejected]
+       :wrong-shard-rejected
+       [:= :status "wrong-shard"]
+       [:= :after-mutations :before-mutations]
+       [:= :after-digest :before-digest]))
+
+   (requirement "REQ-DM-TYPE-009/inline-logical-bytes"
+     [:and
+       [:= :shard-logical-bytes :v2-logical-bytes]
+       [:= :shard-logical-bytes :expected-bytes]
+       [:= :shard-key-count :v2-type-sum]])
+
+   (requirement "REQ-DM-BASE-006/dst-clock-determinism"
+     [:and
+       (nonempty :before-digest)
+       (nonempty :after-digest)
+       [:= :replay-digest :after-digest]])
+
+   (requirement "REQ-DM-OPS-001/fixed-metrics-keys"
+     (fixed-metrics :empty-metrics-keys :after-metrics-keys :metrics-keys-match 22))
+
+   (requirement "control/route-completeness"
+     [:and
+       (given [:= :route "owned"]
+         [:= :status "applied"]
+         [:not :wrong-shard-rejected]
+         [:= :before-mutations 0]
+         [:< :before-mutations :after-mutations]
+         [:not [:= :after-digest :before-digest]]
+         (given [:= :op "put-get-legacy"] [:= :secondary-status "found"])
+         (given [:= :op "cas-if-absent"]
+           [:= :secondary-status "none"]
+           [:= :cas-succeeded 1])
+         (given [:= :op "incr"] [:= :secondary-status "none"])
+         (given [:= :op "hset-hdel-empty"] [:= :secondary-status "emptied"])
+         (given [:= :op "ttl-expire-simclock"]
+           [:= :secondary-status "expired"]
+           [:= :active-expirations 1])
+         (given [:= :op "dedup-retry"]
+           [:= :secondary-status "replayed"]
+           [:= :dedup-hits 1]
+           [:= :after-mutations 1])
+         (given [:member #{"put-get-legacy" "cas-if-absent" "incr" "dedup-retry"} :op]
+           [:= :shard-key-count 1]
+           [:< 0 :shard-logical-bytes])
+         (given [:member #{"hset-hdel-empty" "ttl-expire-simclock"} :op]
+           [:= :shard-key-count 0]
+           [:= :shard-logical-bytes 0]))
+       (given [:= :route "wrong-shard"]
+         [:= :before-mutations 1]
+         [:= :shard-key-count 1]
+         [:< 0 :shard-logical-bytes]
+         (given [:member #{"put-get-legacy" "hset-hdel-empty" "ttl-expire-simclock" "dedup-retry"} :op]
+           [:= :secondary-status "wrong-shard"])
+         (given [:member #{"cas-if-absent" "incr"} :op]
+           [:= :secondary-status "none"]))])])

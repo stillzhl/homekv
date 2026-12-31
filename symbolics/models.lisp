@@ -4,7 +4,7 @@
 (defpackage #:homekv.symbolics.models
   (:nicknames #:hkv-models)
   (:use #:cl)
-  (:export #:*here* #:*models* #:data #:model #:check-all #:ids #:decide #:report))
+  (:export #:*here* #:*models* #:data #:model-path #:model #:check-all #:ids #:decide #:report))
 
 (in-package #:homekv.symbolics.models)
 
@@ -22,12 +22,11 @@
     "range_scan_index" "tiered_sst_kvs"))
 
 (defun model-path (name)
+  (unless (member name *models* :test #'string=)
+    (error "Unknown HomeKV relation ~S" name))
   (merge-pathnames (make-pathname :directory '(:relative "models")
                                   :name name
-                                  :type (if (member name '("client_e2e" "vopr_simulation" "release_readiness" "cluster_v1_consensus" "transport_security" "gateway_and_admin_ops" "v1_release_certification" "tunable_consistency" "actor_write_amp" "range_scan_index" "tiered_sst_kvs")
-                                                    :test #'string=)
-                                            "axl"
-                                            "edn"))
+                                  :type (if (string= name "architecture") "edn" "axl"))
                    *here*))
 
 (defun observation-path (dir name)
@@ -43,10 +42,15 @@
 ;; Only trusted controller modules may run in the bounded AXL VM.
 ;; Candidate observations always go through the strict data reader.
 (defun model (name)
+  "Return a registered relation as strict data. Each AXL model gets a fresh VM."
   (let ((path (model-path name)))
-    (if (string= (pathname-type path) "axl")
-        (axl:eval-module-to-data (uiop:read-file-string path :external-format :utf-8))
-        (data path))))
+    (if (string= (pathname-type path) "edn")
+        (data path)
+        (axl:eval-module-to-data
+         (format nil "~A~%~A"
+                 (uiop:read-file-string (merge-pathnames #P"models/contracts.axl" *here*)
+                                        :external-format :utf-8)
+                 (uiop:read-file-string path :external-format :utf-8))))))
 
 (defun check-all (dir)
   (axv:seq->ax-vec

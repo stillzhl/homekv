@@ -1,10 +1,75 @@
 # Executable architecture for HomeKV
 
-Axiom chooses eligible work and supervises a candidate patch. This directory
-defines what HomeKV may do. The EDN models and trusted Axiom language (AXL) modules specify
-these checks. The Rust probes produce observations. Axiom's built-in relation
-checker (`axrel`) evaluates those observations, and the supervised run gives each
-relation its own Axiom obligation. Production builds have no Lisp runtime dependency.
+Start with a behavior, locate its owner, then read the evidence. The
+[model guide](models/README.md) explains the project language. The
+[formal guide](formal/README.md) gives the assumptions behind each suite.
+Production builds have no Lisp runtime dependency.
+
+## Define a system before implementation
+
+Run `bash symbolics/run design` from the repository root with a trusted
+controller and Axiom clone. Inspect `review.md` in the printed directory.
+It maps operations to requirements and source locations, inventories the
+evaluated relation contracts and replays all 36 design scenarios. The
+conditional-key verdict must be **defer** until the Rust probe supplies
+a candidate. An agent can read `review.json` to find the same rules.
+
+The [architecture map](architecture.json) uses three [C4 views](https://c4model.com/diagrams).
+Client applications and operators interact with HomeKV. A client SDK
+and a HomeKV node form the two software containers in this view.
+The component view below follows one conditional operation inside a node.
+
+```mermaid
+flowchart LR
+    app["Application"] -->|conditional request| sdk["Client SDK"]
+    sdk -->|request| node["HomeKV node"]
+    ops["Operator"] -->|configures| node
+    node -->|replicates| peer["Peer node"]
+    subgraph components["Node components · selected path"]
+      handler["Request handler"] -->|committed mutation| shard["ShardData"]
+      shard -->|checks value| del["apply_del"]
+      shard -->|checks presence| set["apply_set"]
+    end
+    node -.->|component detail| handler
+```
+
+**Can a stale conditional delete erase a replacement?** In the
+[conditional-key contract](systems/conditional-key.axl), Alice and Bob are
+byte values stored under one key. Anyone can inspect the state table, the
+required paths and the exact forbidden word. Here is the required path.
+
+```mermaid
+sequenceDiagram
+    participant C as Caller
+    participant K as ShardData
+    C->>K: SET Alice NX
+    K-->>C: applied
+    C->>K: SET Bob XX
+    K-->>C: applied
+    C->>K: DEL if value equals Alice
+    K-->>C: rejected
+    C->>K: GET
+    K-->>C: Bob
+```
+
+The [Rust probe](probes/conditional_key.rs) measures all 12 state/input
+pairs on fresh shards and checks three connected histories against those
+measurements. It also checks failed writes preserve the observed entry,
+version and expiry. Axiom compares both reply and successor, then replays
+the declared paths. This checks an unexpired Bytes key with two possible
+values. Other value types, expiration and concurrent histories have
+separate obligations. The C4 links are author-maintained navigation.
+
+The design tests vary one row at a time. Each of the 12 pairs has 14
+alternative combinations of reply and next state. All 168 changes must
+be denied. Each missing pair must defer and each duplicate must be
+invalid. These tests use fixtures to check the controller. Only the
+separate Rust probe supplies candidate data.
+
+For a failing check, find the input in `review.json` under `operations`.
+For example, `remove` identifies `ShardData::apply_del` and all traces that
+mention a delete, even after an early failure. Keep the controller fixed
+while changing the candidate. Review any scope changes separately.
 
 ## Prove safety and check a merge candidate
 
@@ -12,7 +77,8 @@ relation its own Axiom obligation. Production builds have no Lisp runtime depend
 (`replication.axl`, `admission.axl`, and `actor_leases.axl`) through Axiom's
 `axsmt`/`axadz3` engine and pinned Z3 `4.13.3`, proves equivalence of the
 extracted Rust snapshot rejection guards to the admission specification,
-executes the twenty-five Rust models, and requires Axiom to allow the tested tree.
+checks the 28 probe-backed relations and the conditional-key projection,
+and requires Axiom to allow the tested tree.
 See the linked guide for assumptions, counterexamples and the separate GitHub
 ruleset.
 
@@ -22,11 +88,18 @@ bash symbolics/run prove HEAD
 bash symbolics/run gate HEAD
 ```
 
+The full gate writes `review.md` and `review.json` after a successful
+decision. Inspect `actor_leases.md`, `replication.md` and `admission.md`
+for the actual proof statements and solver outcomes. `conditional-key.md`
+shows the transition table and replay diagrams. `gate.json` binds the
+tested commit, tree, controller, engine and finite decision. A failing
+run retains the available intermediate evidence in its printed directory.
+
 ## Run the bounded checks separately
 
 Use a trusted checkout containing this directory. The controller reads
 committed Git objects and ignores uncommitted candidate changes. It needs
-Bash, Git, tar, SBCL, `libsqlite3-0`, Z3 `4.13.3` (for `prove`/`gate`),
+Bash, Git, tar, Python 3.10+, SBCL, `libsqlite3-0`, Z3 `4.13.3` (for `prove`/`gate`),
 HomeKV's pinned Rust toolchain with rustfmt and Clippy, and protoc with its
 standard includes. The first run compiles a local FASL cache for the pinned
 Axiom engine and downloads locked Cargo dependencies.
@@ -35,18 +108,17 @@ Axiom engine and downloads locked Cargo dependencies.
 # From the HomeKV root, with Axiom next to it
 git clone https://github.com/stillzhl/Axiom.git ../Axiom
 bash symbolics/run test
-bash symbolics/run next main
-bash symbolics/run check main
+bash symbolics/run check HEAD
 ```
 
 Set `AXIOM_DIR` to use a different local Axiom clone. The launcher exports
-Axiom commit `b02cdeed6ab976862dba1df75456d29762a40030`, regardless of
+Axiom commit `e6f2a30c0785468534bdf13122a38567902f50f2`, regardless of
 which version is checked out. It uses Axiom's bounded EDN reader, canonical
 digests, dependency and evidence evaluation, process supervisor, patch
 admission, finite relation checker (`axrel`), SMT compiler (`axsmt`), and
 bounded Z3 adapter (`axadz3`).
 
-`check` runs all twenty-five models on a commit. It prints the path to a fresh
+`check` runs the 28 relations and the finite projection on a commit. It prints the path to a fresh
 evidence directory, then the decision. Exit 0 means complete and allowed,
 2 means a counterexample, and 3 means insufficient coverage. Invalid data,
 setup failures and failed commands also return nonzero. Inspect
@@ -86,24 +158,24 @@ necessary conditions. The source requirements remain in
 
 | Model | Observations | What it constrains |
 | --- | --- | --- |
-| [Component boundaries](models/architecture.edn) | Direct crate and OpenRaft references in 15 modules | Separate routing, placement, membership, transport, state application, persistence and pure leaf `data_model`. The replicated handler cannot directly depend on the WAL. Gossip supplies no direct authority in these modules. |
-| [Method contracts](models/structure.edn) | Six impl entry points and WAL helpers parsed with syn | Check owners and call sites for leader detection, read barriers, client writes, direct or queued append completion, WAL and metadata sync sites, snapshot staging and publication order. |
-| [Requests](models/requests.edn) | 12 real RF=3 clusters | Cross leader/follower, one/two/three reachable voters, and correct/wrong shard. Issue a SET followed by GET. Inspect applied state at reply and each WAL after shutdown. |
-| [Snapshot installation](models/snapshot.edn) | 72 generated Rust transitions | Vary term, index, payload equality, metadata and byte budget. Compare live state, prior snapshot, installed state and reopened state. An exact retry must succeed. |
-| [WAL append and recovery](models/wal.edn) | 8 append and reopen cases | Append one or three entries to an existing prefix. Inject a write, sync or metadata error, or run without a fault. Compare the result and exact encoded entries in memory and on disk. |
-| [Snapshot crash lifecycle](models/snapshot_lifecycle.edn) | 10 build/install and reopen cases | Build or install a distinct snapshot under none, stage-write, before-rename, staged-corrupt and after-rename faults. Verify fail-closed outcomes, in-memory pointer preservation, pre-rename preservation and post-rename non-torn disk recovery. |
-| [Corruption and torn-tail discrimination](models/corruption.edn) | 20 surface × fault cases | Inject none, bitflip, trunc-acked, structural or torn-tail across sealed WAL, newest WAL, metadata and snapshot artifacts alongside a clean sibling store. Verify only newest WAL torn tails truncate and recover while all other corruption fails closed without disturbing siblings. |
-| [WAL inspection and bounded recovery](models/recovery_ops.edn) | 14 purge × scenario cases | Cross unpurged and purged WAL directories across healthy, orphan-staging, torn-tail, trunc-acked, bitflip-sealed, missing-segment and corrupt-meta states. Verify `inspect_wal_dir` never mutates disk, classifies torn tails distinctly from corruption, matches open admission, bounds post-purge replay and keeps storage metric keys fixed. |
-| [Data model v2 contracts](models/data_model.edn) | 36 initial × operation cases | Cross absent, bytes-text, bytes-int, int64, hash and zset states against set-nx, cas-ver-mismatch, incr, hset, zadd-gt-ch and dedup-retry. Verify monotonic live versions, failed CAS and WrongType preservation, runtime type isolation, exact `logical_bytes` and structural invariants, deterministic `state_digest()` replay and duplicate token deduplication. |
-| [Local shard contracts](models/shard_engine.edn) | 12 route × operation cases | Cross owned and wrong-shard routes against put-get-legacy, cas-if-absent, incr, hset-hdel-empty, ttl-expire-simclock and dedup-retry on local `ShardEngine`. Verify `WrongShard` isolation, inline `ShardMetrics`/`DataModelMetricsSnapshot` `logical_bytes` and type-count parity, `SimClock` deterministic replay, and fixed 22-field metrics cardinality. |
-| [Replicated data contracts](models/replicated_data.edn) | 12 path × scenario cases | Cross WAL replay and mid-stream Snapshot v2 + tail paths across rich-types, cas-version, wrong-type-isolation, v1-snapshot-upgrade, corrupt-v2-reject and expire-batch-parity on 3-replica `HomeKvStateMachine` + `HomeKvSnapshotBuilder` + `HomeKvRaftLogStore`. Verify 3-replica `state_digest()` and `last_applied` convergence, WAL vs Snapshot v2 parity, v1 upgrade and structural v2 rejection, and replicated `WrongType` isolation. |
-| [Deterministic TTL contracts](models/deterministic_ttl.edn) | 12 mode × scenario cases | Cross direct-cluster and snapshot-v2-failover modes across clock-skew-monotonic, read-barrier-no-zombie, ttl-command-matrix, cas-post-expiry, sweep-refresh-race and dst-seed-parity over RF=3 `ReplicatedDataRuntime` + `SimClock` + `ProposalClock` + `SeededRng` + `HomeKvStateMachine` + `HomeKvSnapshotBuilder`. Verify monotonic proposal clocks across backward jumps and lagging failovers, zero zombie resurrection after read barriers, post-expiry CAS semantics, refresh-safe active sweep, and identical-seed / Snapshot v2 replay parity. |
-| [Replicated dedup and metrics contracts](models/idempotency_and_metrics.edn) | 12 path × scenario cases | Cross wal-failover and snapshot-v2-install paths across non-idempotent-retry, cached-rejection-retry, payload-conflict, entry-window-eviction, byte-and-client-cap and fixed-metrics-series over RF=3 `ReplicatedDataRuntime` + `HomeKvStateMachine::{with_data_limits, open_with_data_limits}` + `IdempotencySession` + `DataModelMetricsSnapshot::series()` + `HomeKvSnapshotBuilder`. Verify at-most-once retry and payload conflict rejection, 3-voter and WAL/Snapshot v2 recovery parity preserving active dedup entries and `evicted_watermark`, bounded entry/byte/client caps with `IdempotencyWindowExpired`, and fixed 22-series metrics cardinality. |
-| [Protocol v2 wire contracts](models/protocol_v2_wire.edn) | 12 version × case cases | Cross `v2` and `v1-strict` codecs across rich-data-and-token, topology-snapshot, redirect-and-domain-err, prealloc-cap-reject, nonfinite-zset-reject and truncated-and-trailing over real `homekv::data_plane` v1/v2 codecs (`decode_prefix`, `decode_prefix_versioned`, `encode/decode_request_v2`, `encode/decode_response_v2`, `Status::try_from_v1`, `CodecLimitsV2`). Verify dual-version prefix coexistence, v1-strict rejection of `version = 2` & `Status::DomainError`, lossless rich command/token/response/topology/redirect round-trips, `TopologyQuery` and `Status <-> payload` validation, pre-allocation bounds without OOM on `u32::MAX` headers, and canonical/non-finite `TotalF64` enforcement. |
-| [Protocol v2 ingress contracts](models/protocol_v2_ingress.edn) | 12 ingress × scenario cases | Cross `local-adapter` (`ShardRequestHandler`) and `placement-multi-group` (`PlacementNode::data_plane_handler` wrapping `ReplicatedShardRequestHandler`) across v1-v2-mux, wrong-shard-first, not-owner-or-leader-redirect, ttl-barrier-and-dedup, topology-pending-isolation and fixed-metrics-series over `serve_stream_v2` / `serve_stream_v2_with_metrics`. Verify dual-version v1/v2 stream multiplexing, pre-routing `WrongShard` rejection before catalog/storage access, `NotCommittedVoter` & `NotLeader` `RouteRedirect` leader hints, replicated read-time `ExpireBatch` barrier (zero zombie resurrection) + `IdempotencyToken` deduplication, `TopologyQuery` isolation of `pending_movement` targets, and fixed 24-series `DataPlaneV2MetricsSnapshot` cardinality. |
-| [Client SDK contracts](models/client_sdk.edn) | 12 transport × scenario cases | Cross `sim-transport` (`SimClientTransport`) and `tcp-loopback` (`TcpClientTransport` with a real `127.0.0.1` TCP drop-after-forward proxy) across pipelined-cancel-safety, monotonic-route-convergence, default-dedup-retry-once, untokenized-ambiguous-fail-closed, domain-error-fast-fail and dst-purity-and-fixed-metrics over `HomeKvClient` + `PlacementNode` / `PlacementNodeDataPlaneHandler`. Verify concurrent out-of-order pipelining and mid-flight future cancellation without framing corruption, coalesced cold-start `TopologyQuery` & monotonic `RouteRedirect` convergence without epoch regression, default `IdempotencySession` token reuse & at-most-once retry under post-commit disconnect, fail-closed `AmbiguousOutcome` under `IdempotencyMode::Disabled`, fast-fail `DataError::WrongType` & `Status::WrongShard`, AST/source DST purity of `src/client.rs`, same-seed DST `ShardData::state_digest()` & metrics parity, and fixed 17-series `HomeKvClientMetricsSnapshot` cardinality. |
+| [Component boundaries](models/architecture.edn) | Direct crate and OpenRaft references in 16 modules | Separate routing, placement, membership, transport, state application, persistence and pure leaf `data_model`. The replicated handler cannot directly depend on the WAL. Gossip supplies no direct authority in these modules. |
+| [Method contracts](models/structure.axl) | Six impl entry points and WAL helpers parsed with syn | Check owners and call sites for leader detection, read barriers, client writes, direct or queued append completion, WAL and metadata sync sites, snapshot staging and publication order. |
+| [Requests](models/requests.axl) | 12 real RF=3 clusters | Cross leader/follower, one/two/three reachable voters, and correct/wrong shard. Issue a SET followed by GET. Inspect applied state at reply and each WAL after shutdown. |
+| [Snapshot installation](models/snapshot.axl) | 72 generated Rust transitions | Vary term, index, payload equality, metadata and byte budget. Compare live state, prior snapshot, installed state and reopened state. An exact retry must succeed. |
+| [WAL append and recovery](models/wal.axl) | 8 append and reopen cases | Append one or three entries to an existing prefix. Inject a write, sync or metadata error, or run without a fault. Compare the result and exact encoded entries in memory and on disk. |
+| [Snapshot crash lifecycle](models/snapshot_lifecycle.axl) | 10 build/install and reopen cases | Build or install a distinct snapshot under none, stage-write, before-rename, staged-corrupt and after-rename faults. Verify fail-closed outcomes, in-memory pointer preservation, pre-rename preservation and post-rename non-torn disk recovery. |
+| [Corruption and torn-tail discrimination](models/corruption.axl) | 20 surface × fault cases | Inject none, bitflip, trunc-acked, structural or torn-tail across sealed WAL, newest WAL, metadata and snapshot artifacts alongside a clean sibling store. Verify only newest WAL torn tails truncate and recover while all other corruption fails closed without disturbing siblings. |
+| [WAL inspection and bounded recovery](models/recovery_ops.axl) | 14 purge × scenario cases | Cross unpurged and purged WAL directories across healthy, orphan-staging, torn-tail, trunc-acked, bitflip-sealed, missing-segment and corrupt-meta states. Verify `inspect_wal_dir` never mutates disk, classifies torn tails distinctly from corruption, matches open admission, bounds post-purge replay and keeps storage metric keys fixed. |
+| [Data model v2 contracts](models/data_model.axl) | 36 initial × operation cases | Cross absent, bytes-text, bytes-int, int64, hash and zset states against set-nx, cas-ver-mismatch, incr, hset, zadd-gt-ch and dedup-retry. Verify monotonic live versions, failed CAS and WrongType preservation, runtime type isolation, exact `logical_bytes` and structural invariants, deterministic `state_digest()` replay and duplicate token deduplication. |
+| [Local shard contracts](models/shard_engine.axl) | 12 route × operation cases | Cross owned and wrong-shard routes against put-get-legacy, cas-if-absent, incr, hset-hdel-empty, ttl-expire-simclock and dedup-retry on local `ShardEngine`. Verify `WrongShard` isolation, inline `ShardMetrics`/`DataModelMetricsSnapshot` `logical_bytes` and type-count parity, `SimClock` deterministic replay, and fixed 22-field metrics cardinality. |
+| [Replicated data contracts](models/replicated_data.axl) | 12 path × scenario cases | Cross WAL replay and mid-stream Snapshot v2 + tail paths across rich-types, cas-version, wrong-type-isolation, v1-snapshot-upgrade, corrupt-v2-reject and expire-batch-parity on 3-replica `HomeKvStateMachine` + `HomeKvSnapshotBuilder` + `HomeKvRaftLogStore`. Verify 3-replica `state_digest()` and `last_applied` convergence, WAL vs Snapshot v2 parity, v1 upgrade and structural v2 rejection, and replicated `WrongType` isolation. |
+| [Deterministic TTL contracts](models/deterministic_ttl.axl) | 12 mode × scenario cases | Cross direct-cluster and snapshot-v2-failover modes across clock-skew-monotonic, read-barrier-no-zombie, ttl-command-matrix, cas-post-expiry, sweep-refresh-race and dst-seed-parity over RF=3 `ReplicatedDataRuntime` + `SimClock` + `ProposalClock` + `SeededRng` + `HomeKvStateMachine` + `HomeKvSnapshotBuilder`. Verify monotonic proposal clocks across backward jumps and lagging failovers, zero zombie resurrection after read barriers, post-expiry CAS semantics, refresh-safe active sweep, and identical-seed / Snapshot v2 replay parity. |
+| [Replicated dedup and metrics contracts](models/idempotency_and_metrics.axl) | 12 path × scenario cases | Cross wal-failover and snapshot-v2-install paths across non-idempotent-retry, cached-rejection-retry, payload-conflict, entry-window-eviction, byte-and-client-cap and fixed-metrics-series over RF=3 `ReplicatedDataRuntime` + `HomeKvStateMachine::{with_data_limits, open_with_data_limits}` + `IdempotencySession` + `DataModelMetricsSnapshot::series()` + `HomeKvSnapshotBuilder`. Verify at-most-once retry and payload conflict rejection, 3-voter and WAL/Snapshot v2 recovery parity preserving active dedup entries and `evicted_watermark`, bounded entry/byte/client caps with `IdempotencyWindowExpired`, and fixed 22-series metrics cardinality. |
+| [Protocol v2 wire contracts](models/protocol_v2_wire.axl) | 12 version × case cases | Cross `v2` and `v1-strict` codecs across rich-data-and-token, topology-snapshot, redirect-and-domain-err, prealloc-cap-reject, nonfinite-zset-reject and truncated-and-trailing over real `homekv::data_plane` v1/v2 codecs (`decode_prefix`, `decode_prefix_versioned`, `encode/decode_request_v2`, `encode/decode_response_v2`, `Status::try_from_v1`, `CodecLimitsV2`). Verify dual-version prefix coexistence, v1-strict rejection of `version = 2` & `Status::DomainError`, lossless rich command/token/response/topology/redirect round-trips, `TopologyQuery` and `Status <-> payload` validation, pre-allocation bounds without OOM on `u32::MAX` headers, and canonical/non-finite `TotalF64` enforcement. |
+| [Protocol v2 ingress contracts](models/protocol_v2_ingress.axl) | 12 ingress × scenario cases | Cross `local-adapter` (`ShardRequestHandler`) and `placement-multi-group` (`PlacementNode::data_plane_handler` wrapping `ReplicatedShardRequestHandler`) across v1-v2-mux, wrong-shard-first, not-owner-or-leader-redirect, ttl-barrier-and-dedup, topology-pending-isolation and fixed-metrics-series over `serve_stream_v2` / `serve_stream_v2_with_metrics`. Verify dual-version v1/v2 stream multiplexing, pre-routing `WrongShard` rejection before catalog/storage access, `NotCommittedVoter` & `NotLeader` `RouteRedirect` leader hints, replicated read-time `ExpireBatch` barrier (zero zombie resurrection) + `IdempotencyToken` deduplication, `TopologyQuery` isolation of `pending_movement` targets, and fixed 24-series `DataPlaneV2MetricsSnapshot` cardinality. |
+| [Client SDK contracts](models/client_sdk.axl) | 12 transport × scenario cases | Cross `sim-transport` (`SimClientTransport`) and `tcp-loopback` (`TcpClientTransport` with a real `127.0.0.1` TCP drop-after-forward proxy) across pipelined-cancel-safety, monotonic-route-convergence, default-dedup-retry-once, untokenized-ambiguous-fail-closed, domain-error-fast-fail and dst-purity-and-fixed-metrics over `HomeKvClient` + `PlacementNode` / `PlacementNodeDataPlaneHandler`. Verify concurrent out-of-order pipelining and mid-flight future cancellation without framing corruption, coalesced cold-start `TopologyQuery` & monotonic `RouteRedirect` convergence without epoch regression, default `IdempotencySession` token reuse & at-most-once retry under post-commit disconnect, fail-closed `AmbiguousOutcome` under `IdempotencyMode::Disabled`, fast-fail `DataError::WrongType` & `Status::WrongShard`, AST/source DST purity of `src/client.rs`, same-seed DST `ShardData::state_digest()` & metrics parity, and fixed 17-series `HomeKvClientMetricsSnapshot` cardinality. |
 | [Client end-to-end contracts](models/client_e2e.axl) | 18 measurements | AXL evaluates a counter and its token history, then emits the required relation. [The probe](probes/client_e2e.rs) observes independent default sessions, a lost reply across RF=3 failover, replay across live placement movement, an expired cold route and 32 endpoint changes. Only trusted controller code runs as AXL. Candidate output remains strict EDN. |
-| [Actor cluster and persistence contracts](models/actor_cluster.edn) | 10 backend × scenario cases | Cross `memory` (`InMemoryStore`) and `disk-fsync` (`ActorWalStore`) across bodega-0rtt-and-dirty-hold, fenced-failover-and-same-node-reboot, snapshot-tail-and-dedup-recovery, corruption-and-torn-tail-matrix and passivation-guard-and-fixed-metrics over `ActorClusterNode`, `ShardReplicaActor` (`EventSourced`), and `tellus::persistence_tests`. Verify Bodega 0-RTT local backup reads & dirty-slot hold, epoch-fenced failover & same-`node_id` quiet-guard enforcement, official `tellus` persistence contracts, snapshot + WAL-tail + shard-wide `DedupTable` reboot recovery, R3 newest-only torn-tail truncation vs fail-closed sealed/meta/snapshot/WAL/id corruption, passivation guard safety, and fixed 24-series `ActorClusterMetricsSnapshot` cardinality. |
+| [Actor cluster and persistence contracts](models/actor_cluster.axl) | 10 backend × scenario cases | Cross `memory` (`InMemoryStore`) and `disk-fsync` (`ActorWalStore`) across bodega-0rtt-and-dirty-hold, fenced-failover-and-same-node-reboot, snapshot-tail-and-dedup-recovery, corruption-and-torn-tail-matrix and passivation-guard-and-fixed-metrics over `ActorClusterNode`, `ShardReplicaActor` (`EventSourced`), and `tellus::persistence_tests`. Verify Bodega 0-RTT local backup reads & dirty-slot hold, epoch-fenced failover & same-`node_id` quiet-guard enforcement, official `tellus` persistence contracts, snapshot + WAL-tail + shard-wide `DedupTable` reboot recovery, R3 newest-only torn-tail truncation vs fail-closed sealed/meta/snapshot/WAL/id corruption, passivation guard safety, and fixed 24-series `ActorClusterMetricsSnapshot` cardinality. |
 | [VOPR failure-simulation contracts](models/vopr_simulation.axl) | 12 backend × profile × topology cells (`216` runs) | Cross `cluster-actor` (`24` seeds/cell = `144` runs) and `cluster-raft` (`12` seeds/cell = `72` runs) across `city-breeze`, `red-desert`, and `radioactive` on `rf3-multi-az` and `rf5-multi-region` (`>= 12` seeds/cell, `>= 2000` states/cell) via `hkvsim` / `homekv::cluster::sim` ([probe](probes/vopr_simulation.rs)). Verify bit-for-bit seed replay determinism, WGL real-time linearizability & exact-once dedup, fail-closed minority storage quarantine (`9` Actor + `8` Raft classes) & active torn-tail truncation, non-vacuous fault counts & Raft `InstallSnapshot` catch-ups, Phase 2 majority core-quorum liveness healing (0-RTT reads for Actor, heartbeat `ReadIndex` reads for Raft), all 12 negative controls (`6` Actor + `6` Raft), and the Actor `send_now` `disk-fsync` regression (`S4`). |
 | [v0.4.0 release-readiness contracts](models/release_readiness.axl) | 3 server modes (`single`, `actor`, `raft`) | Spawn real `homekv` and `hkvctl` subprocesses ([probe](probes/release_readiness.rs)) with filesystem-only checks (no `.git` dependency). Verify zero `todo!()`/`unimplemented!()` in `src/`, zero `println!`/`eprintln!` in `src/bin/homekv.rs`, `Cargo.toml` `0.4.0` + 8 metadata fields, `SERIES_COUNT == 24` constants, zero stdout payload leaks, clean `SIGTERM` (`single`/`actor`/`raft`) and `SIGINT` (`single`) exit `0`, fail-closed actor persistence XOR rejection & WAL restart durability, HTTP bounds (`/healthz` `200`, `/readyz` `200`, `/metrics` `200` `0.0.4`, `404`, `405`, `8192`B `200`, `8193`B `431`), fixed Prometheus series counts (`single=33`, `actor=61`, `raft=31`) across churn, all 6 `hkvctl` v2 command families & piped `repl`, Spec 0009 `Status: Verified` (`26` `PASS`, `0` pending), and all 8 release artifacts. |
 | [v1.0 consensus wire and reconfig contracts](models/cluster_v1_consensus.axl) | 2 surfaces (`raft-wire`, `actor-reconfig`) | Exercise `"HKRW"` v1 TCP framing, `TCP_NODELAY`, connect/IO/RPC deadlines, drop-cancel permit safety, separate `source_node_id`/`target_node_id` spoofing, wrong `cluster_id`, `request_id == 0`, oversize pre-alloc caps, `SharedPeerTransport` saturation -> `RPCError::Network`, CLI Raft flags, 3-OS-process `homekv --cluster_mode raft` leader `SIGKILL` failover + restart catch-up + clean `SIGTERM`, `cluster-actor` `N=5, RF=3` joint-quorum intersection, premature learner-barrier rejection, `transfer_shard_primary`, `drain_and_handoff`, `hkvsim` `:skip-joint-quorum-on-reconfig` caught in `<= 32` seeds (`VoprBugMutation::ALL` len `6`), `72/72` Z3 obligations (`55` proofs, `6` witnesses, `11` mutants), `SERIES_COUNT == 24`, `17` protected modules present, and `4/4` pinned `requirements.md` Git blob SHA-1 checks (filesystem-only, no `.git`) ([probe](probes/cluster_v1_consensus.rs)). |
@@ -115,13 +187,17 @@ necessary conditions. The source requirements remain in
 | [Ordered range scanning and unified ordered index](models/range_scan_index.axl) | 6 surfaces (`seqlock`, `scan-order-ttl`, `actor-raft-modes`, `wire-rbac`, `memory-accounting`, `repo-compat`) | Verify `CompactBTreeSeqlockIndex` and `ConcurrentSkipListSeqlockIndex` batch atomicity, Dekker per-thread epoch pinning & re-entrancy, fail-closed `poisoned` unwind, leak-free `Drop`, exact byte accounting (value-only replace retires old value only), ascending live TTL-filtered scans (`as_of_ts_ms >= exp`, `0xFF` prefix carry, empty/inverted ranges, inclusive `next_start_key`), `HomeKvClient::scan` `k`-way merge, actor 0-RTT Bodega lease + `SameRegion` + `local_lease_reads_total` gating + `LocalOne`/`EventualMemoryShard` + `Quorum`/`LocalQuorum` primary fallback + `held_range_scans` lifecycle hooks, Raft `ensure_linearizable().await`, Compact v2 tags `3`/`5` & pre-alloc/frame-budget bounds, `RequestPayloadV2::ShardScan => ReadOnly`, HTTP/gRPC/RESP proto surface, `defrange-scan-index-harness` macro SHA-256 parity (`26b3765b...`), and preserved `origin/main` invariants ([probe](probes/range_scan_index.rs)). |
 | [Pluggable tiered KV-separated SST checkpoint & cold-storage engine](models/tiered_sst_kvs.axl) | 2 surfaces (`engine-and-integrity`, `actor-bench-and-boundaries`) | Verify `BlobLog` (`HKVBLB01`), `SstTable` (`HKVSST01`, `53 B` footer), `MANIFEST` (`HKVMNF01`), `0` blob rewrite on `L0 -> L1` merge compaction, sealed-only `< 50%` Blob GC draining `L0 -> L1` first, R3 zero-mutation `hkvwal` matrix (`exit 2` corrupt, `exit 0` ok/`torn_tail`), `TieredKvEngine` clean-only cold eviction & fail-closed `pread`, `ActorWalStore` (`PerStream` & `SharedLog` + `TieredSstKvs` + default `AtomicSnapshot` compat), fail-closed CLI flags, `deftiered-sst-kvs-harness` macro parity, 3 non-authoritative Spec 0020 JSONs under `benchmarks/results/spec-0020/` (keeping top-level count `14`), ADR 0006 Addendum, and preserved `origin/main` invariants ([probe](probes/tiered_sst_kvs.rs)). |
 
-Declarative `.axl` design-first meta-harness models live under [`axl/`](axl/) (`actor_persistence_{defer,deny,allow}.axl`, `formal_migration_{defer,deny,allow}.axl`, `vopr_simulation_{defer,deny,allow}.axl`, `v040_release_{defer,deny,allow}.axl`, `consensus_v1_{defer,deny,allow}.axl`, `tls_auth_{defer,deny,allow}.axl`, `gateway_admin_{defer,deny,allow}.axl`, `v100_release_{defer,deny,allow}.axl`, `tunable_consistency_{defer,deny,allow}.axl`, `actor_write_amp_{defer,deny,allow}.axl`, `range_scan_index_{defer,deny,allow}.axl`, `tiered_sst_kvs_{defer,deny,allow}.axl`).
+The [design scenarios](axl/) cover 12 families. Each has a deferred
+bootstrap, a counterexample and a compliant fixture. The [scenario
+checks](tests/design_scenarios.py) verify the intended outcomes, including
+the missing recovery trace. A passing fixture says nothing about a
+particular Rust commit.
 
 ### One rule in use
 
-```edn
-{:id "REQ-CONS-005/minority"
- :assert [:implies :ack [:majority #{1 2 3} :reachable]]}
+```clojure
+(requirement "REQ-CONS-005/minority"
+  (given :ack [:majority #{1 2 3} :reachable]))
 ```
 
 If a write succeeds with only voter 1 reachable, this predicate fails even
@@ -159,7 +235,7 @@ Concurrent coalescing and per-caller timing need separate tests.
 1. Choose an accepted requirement and specify the possible input values and
    required observations in a model. Keep safety requirements and additional
    design constraints distinguishable by rule ID.
-2. Express the decision in EDN. Keywords name columns. Values can be `:nat`,
+2. Write a pure AXL relation using [the shared vocabulary](models/contracts.axl). Keywords name columns. Values can be `:nat`,
    `:bool`, `:text`, `:ids` or `:names`. Operators are `:=`, `:<`, `:<=`,
    `:member`, `:majority`, `:and`, `:or`, `:not` and `:implies`. No arbitrary
    code is evaluated from a model.
@@ -168,7 +244,7 @@ Concurrent coalescing and per-caller timing need separate tests.
    [syntax visitor](probes/structure/src/main.rs). The probe should report
    outcomes without deciding their legality.
 4. For a new model, register it in [models.lisp](models.lisp) and include its
-   file and probe in the recipe digest in [drive.lisp](drive.lisp). Rerun the
+   file and probe in the recipe digest in [drive.lisp](drive.lisp). Assign its component or cross-cutting role in [architecture.json](architecture.json). Rerun the
    old and proposed implementations. Review model changes separately from
    the candidate they are used to judge.
 
@@ -178,6 +254,10 @@ A model is limited to 4,096 cases and Axiom's strict EDN limits. A missing
 tuple defers unless an observed violation already denies the model.
 
 ## Spec 0009 handoff
+
+The historical plan has a stale Spec 0009 tree pin on the current
+base. `next` fails closed until that spec revision is reviewed.
+The design and safety checks above do not rely on this pilot.
 
 The plan records the T4 Rust merge in [#137](https://github.com/stillzhl/homekv/pull/137).
 The T5 evidence pilot admits only `docs/m9-verification-evidence.md`. Run

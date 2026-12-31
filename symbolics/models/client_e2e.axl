@@ -43,14 +43,15 @@
 
 (defn invariant [check]
   (let [measurement (first check) op (second check) bound (last check)]
-    {:id (str "M9-T4/" measurement)
-     :assert [:implies [:= :measurement measurement]
-               (cond
-                 (= op :minimum) [:<= bound :value]
-                 (= op :maximum) [:<= :value bound]
-                 :else [:= :value bound])]}))
+    (requirement (str "M9-T4/" measurement)
+      (given [:= :measurement measurement]
+        (cond
+          (= op :minimum) [:<= bound :value]
+          (= op :maximum) [:<= :value bound]
+          (= op :=) [:= :value bound]
+          :else (error "Unknown measurement comparison" check))))))
 
-{:schema/version 1 :id "homekv/client-e2e-contracts"
- :domains {:measurement (vec (map first checks))}
- :observations {:value :nat}
- :invariants (vec (map invariant checks))}
+(defrelation "homekv/client-e2e-contracts"
+  :domains {:measurement (map first checks)}
+  :observations {:value :nat}
+  :invariants (map invariant checks))

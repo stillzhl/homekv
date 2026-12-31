@@ -1,80 +1,41 @@
-;;; Spec 0020 — 28th bounded Axiom model for pluggable tiered KV-separated SST
-;;; checkpoint & cold-storage engine (`BlobLog` HKVBLB01, `SstTable` HKVSST01 53B footer,
-;;; `MANIFEST` HKVMNF01, L0->L1 merge 0-blob rewrite, sealed-only <50% GC draining L0,
-;;; R3 corruption & zero-mutation `hkvwal`, `TieredKvEngine` eviction/hydration,
-;;; `ActorCheckpointEngine::TieredSstKvs` + default `AtomicSnapshot` compat,
-;;; `homekv` fail-closed CLI flags, `deftiered-sst-kvs-harness` parity,
-;;; 3 non-authoritative Spec 0020 release JSONs under `benchmarks/results/spec-0020/`,
-;;; and preserved `origin/main` invariants).
+;;; Spec 0020. Check separated values, compaction and integrity independently
+;;; of actor checkpoint selection and the three recorded benchmark files.
 
-(def expected-cargo-lock-packages 330)
-(def expected-parking-lot-count 0)
-(def expected-dp-series-count 24)
-(def expected-actor-series-count 24)
-(def expected-base-mutations 6)
-(def expected-formal-total 72)
-(def expected-protected-modules 16)
-(def expected-pinned-requirements 4)
-(def expected-prior-bench-jsons 14)
-(def expected-spec0020-bench-jsons 3)
+(defrelation "homekv/tiered-sst-kvs-contracts"
+  :domains {:surface ["engine-and-integrity" "actor-bench-and-boundaries"]}
+  :observations (merge repository-observations
+    {:kv-sep-and-compaction-ok :bool
+     :gc-drains-l0-no-resurrect-ok :bool
+     :r3-integrity-zero-mut-ok :bool
+     :cold-eviction-hydration-ok :bool
+     :footer-53b-and-overflow-guard-ok :bool
+     :actor-sst-kvs-contracts-ok :bool
+     :default-atomic-snapshot-compat-ok :bool
+     :checkpoint-cli-fail-closed-ok :bool
+     :axl-macro-parity-ok :bool
+     :prior-bench-jsons-count :nat
+     :spec0020-bench-jsons-ok :bool
+     :spec0020-bench-jsons-count :nat
+     :docs-and-adr0006-ok :bool})
+  :invariants
+  [(on-surface "engine-and-integrity"
+      "REQ-TS-001-003/sst-kvs-engine-r3-and-eviction"
+      :kv-sep-and-compaction-ok :gc-drains-l0-no-resurrect-ok
+      :r3-integrity-zero-mut-ok :cold-eviction-hydration-ok
+      :footer-53b-and-overflow-guard-ok)
 
-(def surfaces ["engine-and-integrity" "actor-bench-and-boundaries"])
+   (on-surface "actor-bench-and-boundaries"
+      "REQ-TS-004-006/actor-cli-bench-parity-and-docs"
+      :actor-sst-kvs-contracts-ok :default-atomic-snapshot-compat-ok
+      :checkpoint-cli-fail-closed-ok :axl-macro-parity-ok
+      [:= :prior-bench-jsons-count 14]
+      :spec0020-bench-jsons-ok
+      [:= :spec0020-bench-jsons-count 3]
+      :docs-and-adr0006-ok)
 
-(def invariants
-  [{:id "REQ-TS-001-003/sst-kvs-engine-r3-and-eviction"
-    :assert [:implies [:= :surface "engine-and-integrity"]
-             [:and [:= :kv-sep-and-compaction-ok true]
-                   [:= :gc-drains-l0-no-resurrect-ok true]
-                   [:= :r3-integrity-zero-mut-ok true]
-                   [:= :cold-eviction-hydration-ok true]
-                   [:= :footer-53b-and-overflow-guard-ok true]]]}
-   {:id "REQ-TS-004-006/actor-cli-bench-parity-and-docs"
-    :assert [:implies [:= :surface "actor-bench-and-boundaries"]
-             [:and [:= :actor-sst-kvs-contracts-ok true]
-                   [:= :default-atomic-snapshot-compat-ok true]
-                   [:= :checkpoint-cli-fail-closed-ok true]
-                   [:= :axl-macro-parity-ok true]
-                   [:= :prior-bench-jsons-count expected-prior-bench-jsons]
-                   [:= :spec0020-bench-jsons-ok true]
-                   [:= :spec0020-bench-jsons-count expected-spec0020-bench-jsons]
-                   [:= :docs-and-adr0006-ok true]]]}
-   {:id "REQ-TS-006/boundaries-and-invariants"
-    :assert [:and [:= :cargo-version-100 true]
-                  [:= :lock-package-count expected-cargo-lock-packages]
-                  [:= :parking-lot-count expected-parking-lot-count]
-                  [:= :dp-series-count expected-dp-series-count]
-                  [:= :actor-series-count expected-actor-series-count]
-                  [:= :vopr-base-mutations-len expected-base-mutations]
-                  [:= :formal-total expected-formal-total]
-                  [:= :protected-modules-present expected-protected-modules]
-                  [:= :pinned-requirements-matched expected-pinned-requirements]]}
-   {:id "control/tiered-sst-kvs-surface-separation"
-    :assert [:implies [:= :surface "engine-and-integrity"]
-             [:= :actor-sst-kvs-contracts-ok false]]}])
+   (requirement "REQ-TS-006/boundaries-and-invariants"
+     repository-checks)
 
-{:schema/version 1
- :id "homekv/tiered-sst-kvs-contracts"
- :domains {:surface surfaces}
- :observations {:kv-sep-and-compaction-ok :bool
-                :gc-drains-l0-no-resurrect-ok :bool
-                :r3-integrity-zero-mut-ok :bool
-                :cold-eviction-hydration-ok :bool
-                :footer-53b-and-overflow-guard-ok :bool
-                :actor-sst-kvs-contracts-ok :bool
-                :default-atomic-snapshot-compat-ok :bool
-                :checkpoint-cli-fail-closed-ok :bool
-                :axl-macro-parity-ok :bool
-                :prior-bench-jsons-count :nat
-                :spec0020-bench-jsons-ok :bool
-                :spec0020-bench-jsons-count :nat
-                :docs-and-adr0006-ok :bool
-                :cargo-version-100 :bool
-                :lock-package-count :nat
-                :parking-lot-count :nat
-                :dp-series-count :nat
-                :actor-series-count :nat
-                :vopr-base-mutations-len :nat
-                :formal-total :nat
-                :protected-modules-present :nat
-                :pinned-requirements-matched :nat}
- :invariants invariants}
+   (on-surface "engine-and-integrity"
+      "control/tiered-sst-kvs-surface-separation"
+      [:= :actor-sst-kvs-contracts-ok false])])

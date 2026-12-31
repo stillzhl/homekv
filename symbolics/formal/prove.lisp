@@ -171,6 +171,14 @@
                                "z3-version" (axv:make-ax-str observed-z3)
                                "suites" (axv:seq->ax-vec reports))))
           (axfs:write-file-utf8 formal-report-path (axc:edn-str formal-report))
+          ;; Render the same evaluated declarations and solver reports. Never
+          ;; invoke a second solver to produce the review.
+          (loop for suite in all-suites
+                for report in reports
+                for filename in '("replication.md" "admission.md" "actor_leases.md")
+                do (axfs:write-file-utf8
+                    (merge-pathnames filename (uiop:pathname-directory-pathname formal-report-path))
+                    (axreview:proof-markdown suite report)))
           (unless (and (zerop exit-code) (axv:kw-is overall-verdict nil "allow") versions-ok-p)
             (log-non-allow-diagnostics reports)
             (return-from run-prove exit-code))

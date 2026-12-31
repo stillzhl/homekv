@@ -1,76 +1,35 @@
-;;; Spec 0018 — 26th bounded Axiom model for eliminating cluster-actor consensus/WAL write
-;;; & space amplification and adding the shared node-level group-commit WAL:
-;;; `EphemeralMemoryStore` bounded retention, slot-reference `LinearizableSlotCommitted`
-;;; (zero duplicate payload bytes on accepted slots, coordinator empty-hint branch before
-;;; `decode_bincode`, lagging-replica full fallback, slim `LinearizableKeyState` + `FxHashMap`),
-;;; unified single-copy `ShardReadFastView` (`Arc<RwLock<ShardData>>`, `AcqRel`+RAII seqlock,
-;;; clone isolation, detach on passivation), `ActorWalLayout::SharedLog` (group commit,
-;;; `0` `meta.bin` writes, cross-stream GC + `gc_floor.bin`, per-segment `RegisterStream`,
-;;; R3 recovery matrix, zero-mutation `hkvwal`, `--actor_wal_mode` fail-closed CLI),
-;;; `defactor-write-amp-harness` macro SHA-256 parity across `defer`/`deny`/`allow`,
-;;; and preserved `origin/main` invariants.
+;;; Spec 0018. Check slot references and shared read views on the memory
+;;; path. Check shared-log recovery and compatibility on the WAL path.
 
-(def expected-cargo-lock-packages 330)
-(def expected-parking-lot-count 0)
-(def expected-dp-series-count 24)
-(def expected-actor-series-count 24)
-(def expected-base-mutations 6)
-(def expected-formal-total 72)
-(def expected-protected-modules 16)
-(def expected-pinned-requirements 4)
-(def expected-bench-jsons 14)
+(defrelation "homekv/actor-write-amp-contracts"
+  :domains {:surface ["memory-and-consensus" "shared-wal-and-boundaries"]}
+  :observations (merge repository-observations
+    {:ephemeral-store-bounded-ok :bool
+     :slot-ref-commit-and-slim-state-ok :bool
+     :unified-fast-view-ok :bool
+     :actor-wal-mode-cli-ok :bool
+     :shared-wal-batch-and-gc-ok :bool
+     :shared-wal-r3-zero-mut-ok :bool
+     :default-per-stream-compat-ok :bool
+     :axl-macro-parity-ok :bool
+     :bench-jsons-count :nat
+     :docs-and-roadmap-ok :bool})
+  :invariants
+  [(on-surface "memory-and-consensus"
+      "REQ-WA-001-004/memory-slot-ref-and-fast-view"
+      :ephemeral-store-bounded-ok :slot-ref-commit-and-slim-state-ok
+      :unified-fast-view-ok :actor-wal-mode-cli-ok)
 
-(def surfaces ["memory-and-consensus" "shared-wal-and-boundaries"])
+   (on-surface "shared-wal-and-boundaries"
+      "REQ-WA-005-006/shared-wal-r3-parity-and-docs"
+      :shared-wal-batch-and-gc-ok :shared-wal-r3-zero-mut-ok
+      :default-per-stream-compat-ok :axl-macro-parity-ok
+      [:= :bench-jsons-count 14]
+      :docs-and-roadmap-ok)
 
-(def invariants
-  [{:id "REQ-WA-001-004/memory-slot-ref-and-fast-view"
-    :assert [:implies [:= :surface "memory-and-consensus"]
-             [:and [:= :ephemeral-store-bounded-ok true]
-                   [:= :slot-ref-commit-and-slim-state-ok true]
-                   [:= :unified-fast-view-ok true]
-                   [:= :actor-wal-mode-cli-ok true]]]}
-   {:id "REQ-WA-005-006/shared-wal-r3-parity-and-docs"
-    :assert [:implies [:= :surface "shared-wal-and-boundaries"]
-             [:and [:= :shared-wal-batch-and-gc-ok true]
-                   [:= :shared-wal-r3-zero-mut-ok true]
-                   [:= :default-per-stream-compat-ok true]
-                   [:= :axl-macro-parity-ok true]
-                   [:= :bench-jsons-count expected-bench-jsons]
-                   [:= :docs-and-roadmap-ok true]]]}
-   {:id "REQ-WA-006/boundaries-and-invariants"
-    :assert [:and [:= :cargo-version-100 true]
-                  [:= :lock-package-count expected-cargo-lock-packages]
-                  [:= :parking-lot-count expected-parking-lot-count]
-                  [:= :dp-series-count expected-dp-series-count]
-                  [:= :actor-series-count expected-actor-series-count]
-                  [:= :vopr-base-mutations-len expected-base-mutations]
-                  [:= :formal-total expected-formal-total]
-                  [:= :protected-modules-present expected-protected-modules]
-                  [:= :pinned-requirements-matched expected-pinned-requirements]]}
-   {:id "control/actor-write-amp-surface-separation"
-    :assert [:implies [:= :surface "memory-and-consensus"]
-             [:= :shared-wal-r3-zero-mut-ok false]]}])
+   (requirement "REQ-WA-006/boundaries-and-invariants"
+     repository-checks)
 
-{:schema/version 1
- :id "homekv/actor-write-amp-contracts"
- :domains {:surface surfaces}
- :observations {:ephemeral-store-bounded-ok :bool
-                :slot-ref-commit-and-slim-state-ok :bool
-                :unified-fast-view-ok :bool
-                :actor-wal-mode-cli-ok :bool
-                :shared-wal-batch-and-gc-ok :bool
-                :shared-wal-r3-zero-mut-ok :bool
-                :default-per-stream-compat-ok :bool
-                :axl-macro-parity-ok :bool
-                :bench-jsons-count :nat
-                :docs-and-roadmap-ok :bool
-                :cargo-version-100 :bool
-                :lock-package-count :nat
-                :parking-lot-count :nat
-                :dp-series-count :nat
-                :actor-series-count :nat
-                :vopr-base-mutations-len :nat
-                :formal-total :nat
-                :protected-modules-present :nat
-                :pinned-requirements-matched :nat}
- :invariants invariants}
+   (on-surface "memory-and-consensus"
+      "control/actor-write-amp-surface-separation"
+      [:= :shared-wal-r3-zero-mut-ok false])])

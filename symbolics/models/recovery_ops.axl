@@ -1,0 +1,51 @@
+(defrelation "homekv/wal-inspection-and-recovery"
+  :domains {:purge ["none" "purged"]
+            :scenario ["healthy" "orphan-staging" "torn-tail" "trunc-acked"
+                       "bitflip-sealed" "missing-segment" "corrupt-meta"]}
+  :observations {:read-only :bool
+                 :inspect-status :text
+                 :has-torn-candidate :bool
+                 :has-corrupt-finding :bool
+                 :orphan-reported :bool
+                 :opened :bool
+                 :expected-records :nat
+                 :recovered-records :nat
+                 :exact-prefix :bool
+                 :metrics-fixed :bool}
+  :invariants
+  [(requirement "control/nonempty-fixture"
+     [:< 0 :expected-records])
+
+   (requirement "REQ-M5-OPS-001/inspect-never-mutates-disk"
+     [:= :read-only true])
+
+   (requirement "REQ-M5-OPS-002/status-classification"
+     [:and
+       (given [:or [:= :scenario "healthy"] [:= :scenario "orphan-staging"]]
+         [:= :inspect-status "ok"])
+       (in-scenario "torn-tail" [:= :inspect-status "torn_tail"])
+       (given [:or
+                [:= :scenario "trunc-acked"]
+                [:= :scenario "bitflip-sealed"]
+                [:= :scenario "missing-segment"]
+                [:= :scenario "corrupt-meta"]]
+         [:= :inspect-status "corrupt"])])
+
+   (requirement "REQ-M5-OPS-002/torn-tail-distinct-from-corruption"
+     [:and
+       [:= :has-torn-candidate [:= :scenario "torn-tail"]]
+       [:= :has-corrupt-finding [:= :inspect-status "corrupt"]]])
+
+   (requirement "REQ-M5-OPS-001/orphan-and-staging-reported"
+     [:= :orphan-reported [:= :scenario "orphan-staging"]])
+
+   (requirement "REQ-M5-OPS-002/verify-matches-open-admission"
+     [:= :opened [:not [:= :inspect-status "corrupt"]]])
+
+   (requirement "REQ-M5-REC-001/bounded-post-purge-replay"
+     (given :opened
+       [:= :recovered-records :expected-records]
+       [:= :exact-prefix true]))
+
+   (requirement "REQ-M5-OPS-003/bounded-metrics-cardinality"
+     [:= :metrics-fixed true])])

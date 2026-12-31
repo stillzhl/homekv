@@ -37,6 +37,7 @@ cp "$here/probes/snapshot_lifecycle.rs" tests/nomos_snapshot_lifecycle.rs
 cp "$here/probes/corruption.rs" tests/nomos_corruption.rs
 cp "$here/probes/recovery_ops.rs" tests/nomos_recovery_ops.rs
 cp "$here/probes/data_model.rs" tests/nomos_data_model.rs
+cat "$here/probes/conditional_key.rs" >> tests/nomos_data_model.rs
 cp "$here/probes/shard_engine.rs" tests/nomos_shard_engine.rs
 cp "$here/probes/replicated_data.rs" tests/nomos_replicated_data.rs
 cp "$here/probes/deterministic_ttl.rs" tests/nomos_deterministic_ttl.rs
@@ -61,4 +62,5 @@ cargo test --locked --test nomos_probe --test nomos_wal --test nomos_snapshot_li
   tail -40 "$out/probes.log" >&2
   exit 4
 }
+"$sbcl" --disable-debugger --load "$here/systems/check.lisp" --end-toplevel-options "$out" capture
 "$sbcl" --disable-debugger --load "$here/check.lisp" --end-toplevel-options "$out" | tee "$out/relations.edn"
