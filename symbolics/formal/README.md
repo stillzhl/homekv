@@ -17,25 +17,33 @@ the Markdown files below to review the premises, conclusions and solver
 results from the same run. [The runner](prove.lisp) also writes the full
 `formal-report.edn` and, on success, the ID-to-kind map in `proofs.edn`.
 
-| Suite | Review file | Proofs | Witnesses | Mutants |
+| Suite | Review file | Proofs (`defproof-law`) | Witnesses | Mutants |
 | --- | --- | ---: | ---: | ---: |
-| [Fixed three-voter shard](replication.axl) | `replication.md` | 38 | 3 | 5 |
-| [Rust snapshot admission](admission.axl) | `admission.md` | 2 | 0 | 1 |
-| [Actor leases and fences](actor_leases.axl) | `actor_leases.md` | 15 | 3 | 5 |
+| [Fixed three-voter shard](replication.edn) ([source](replication.lisp)) | `replication.md` | 38 | 3 | 5 |
+| [Rust snapshot admission](admission.lisp) | `admission.md` | 2 | 0 | 1 |
+| [Actor leases and fences](actor_leases.edn) ([source](actor_leases.lisp)) | `actor_leases.md` | 15 | 3 | 5 |
 | **Total** | | **55** | **6** | **11** |
 
-A proof requires a satisfiable premise and no counterexample to the
-conclusion. A witness needs one solution satisfying both. A mutant must
-admit a counterexample. Some mutants start in arbitrary invariant states,
-so the solver's example need not come from an execution starting at boot.
+All 55 proofs use Axiom Spec 0020 `defproof-law` with explicit `:assumptions`
+and `:premise-witness? +ax-true+`, so pinned Z3 `4.13.3` verifies both a
+satisfiable premise (`:premise-witness`) and no counterexample to the
+conclusion (`unsat` on the negated conclusion). A witness needs one solution
+satisfying both. A mutant must admit a counterexample. Some mutants start in
+arbitrary invariant states, so the solver's example need not come from an
+execution starting at boot.
 
 `gate` repeats these checks, compares all 72 IDs and kinds with
 [the manifest](obligations.edn), verifies four pinned requirement blobs,
-runs checker and design tests, and checks independent Rust observations.
+runs checker and design tests, checks independent Rust observations (28 static
+`.edn` relation models + `conditional-key.edn`), and evaluates the flagship C4
+visual architecture review & failure-injection contract
+([`../contracts/actor_authority_visual_fault.edn`](../contracts/actor_authority_visual_fault.edn)).
 
 ## Fixed-membership induction
 
-[replication.axl](replication.axl) models one shard with three stable voters
+[`replication.edn`](replication.edn) (authored in [`replication.lisp`](replication.lisp)
+and emitted via `symbolics/emit`, loaded strictly via `axr:read-strict-data`
+with zero `.axl` VM evaluation) models one shard with three stable voters
 as an Axiom SMT suite (`axsmt`, evaluated by [prove.lisp](prove.lisp) via
 Axiom's bounded Z3 `4.13.3` adapter `axadz3`).
 Ballots and log indices are mathematical integers. Position zero is the
@@ -69,7 +77,9 @@ and changes to uncommitted suffixes during restart. Membership stays fixed.
 
 ## Actor leases and fences
 
-Read [actor_leases.axl](actor_leases.axl) in three parts. The timing
+Read [`actor_leases.lisp`](actor_leases.lisp) (emitted via `symbolics/emit` to
+static Canonical v1 [`actor_leases.edn`](actor_leases.edn) using native `:/`
+real division) in three parts. The timing
 lemmas assume clock rates between 0.95 and 1.05, a 120 ms lease and a
 15 ms drift margin. A backup lease ends before its roster guard, which
 ends by primary expiry. A successor waiting out the remaining fence guard
@@ -95,6 +105,15 @@ The five-node checks use a separate invariant. Their scope excludes
 sequences of configuration changes. The `actor-0rtt-backup-read-reachable`
 and `actor-joint-reconfig-reachable` witnesses each exhibit one satisfying
 state. Their names do not imply a path from initialization.
+
+Separately, the flagship C4 visual architecture & failure-injection contract
+[`../contracts/actor_authority_visual_fault.edn`](../contracts/actor_authority_visual_fault.edn)
+(authored in [`../contracts/actor_authority_visual_fault.lisp`](../contracts/actor_authority_visual_fault.lisp))
+embeds its own `defproof-law` suite (`actor-authority-epoch-laws`, proving
+unbounded epoch monotonicity across failover fencing and joint reconfiguration
+on pinned Z3 `4.13.3` with a non-vacuous premise witness) alongside its bounded
+`defcompleteness` transition table (`5 × 7 = 35` transitions) and 6-scenario
+`:fault-injection` campaign.
 
 ### Reviewing the failover witness
 
@@ -137,26 +156,29 @@ returns, persistence call and live-state publication. Unexpected method
 structure requires reviewing the translation. Never refresh this digest
 without inspecting the normalized method and its Rust types.
 
-[admission.axl](admission.axl) parses the exported AST inside the bounded AXL
-VM, verifies the frame SHA-256 fail-closed, interprets the supported
-expressions and checks equivalence to an independently written admission
-predicate over all u64 indices, terms, node IDs and size bounds. Equality of
-data and membership is abstracted by identity. The proof assumes successful
-decoding and I/O, the derived ordering of OpenRaft 0.9.25 with the checked
-features, and the current field types. Removing the independent index
-comparison leaves a counterexample even when the incoming leader ballot is
-greater.
+[`admission.lisp`](admission.lisp) executes strictly from the committed trusted
+controller (`HEAD:symbolics`, never from candidate edits, under `*read-eval* nil`
+and a clean readtable), verifies the frame SHA-256 fail-closed, parses the
+bounded `syn` JSON AST, emits a validated Canonical v1 `defproof-law` suite
+(`axv:check-strict-data!` + `axsmt:validate-suite!`), and checks equivalence to
+an independently written admission predicate over all u64 indices, terms, node
+IDs and size bounds. Equality of data and membership is abstracted by identity.
+The proof assumes successful decoding and I/O, the derived ordering of OpenRaft
+0.9.25 with the checked features, and the current field types. Removing the
+independent index comparison leaves a counterexample even when the incoming
+leader ballot is greater.
 
-## Bounded observations
+## Bounded observations vs formal proofs
 
-The [28 relation models](../models.lisp) declare 198 rules and require 341
-observation rows. The gate recomputes `relations.edn` from the raw probe
-data. Each model requires one row per input tuple. These checks cover
+The [28 static `.edn` relation models](../models.lisp) declare 198 rules and
+require 341 observation rows. The gate recomputes `relations.edn` from the raw
+probe data. Each model requires one row per input tuple. These checks cover
 selected Rust behaviors and source structure. They cannot establish full
 refinement of Rust or OpenRaft, progress, arbitrary concurrent histories,
 power-loss behavior or cross-shard transaction safety.
 
-Separately, [the conditional-key model](../systems/conditional-key.axl)
+Separately, [the conditional-key model](../systems/conditional-key.edn)
+(authored in [`../systems/conditional-key.lisp`](../systems/conditional-key.lisp))
 checks 12 state/input pairs against [a Rust probe](../probes/conditional_key.rs).
 It covers one unexpired `Bytes` key, three states (absent, Alice, Bob) and
 four inputs (create, replace, conditional delete, read). Compare the
@@ -166,18 +188,30 @@ After replacing Alice with Bob, deleting only if the value is Alice must
 fail and a read must return Bob. The forbidden path accepts that stale
 delete and loses Bob. Exhaustiveness applies only to this projection.
 
+Likewise, [`../contracts/actor_authority_visual_fault.edn`](../contracts/actor_authority_visual_fault.edn)
+pairs its `defcompleteness` (`5 × 7 = 35` transitions) and 6-scenario
+`:fault-injection` campaign (measured on real actor code by
+[`../probes/actor_authority_visual.rs`](../probes/actor_authority_visual.rs)
+with Spec 0018 digest-bound receipts) with explicit `:exclusions` separating
+bounded observations from the unbounded `defproof-law` SMT laws above.
+
 ## Evidence and enforcement
 
 A proof failure, solver timeout, version mismatch, unsupported syntax,
-changed requirement pin, incomplete observations or a gate verdict other
+changed requirement pin, incomplete observations, a surviving or un-tolerated
+fault-injection scenario, a stale digest-bound receipt, or a gate verdict other
 than allow fails the job. Inspect `gate.json` for the summary,
-`scenario.edn` for the input and `decision.edn` for the decision.
-Generated reviews have no decision authority.
+`scenario.edn` for the input, `decision.edn` for the decision, `review.md` /
+`review.json` for the contract inventory, and `visual-decision.json` /
+`visual-review.html` / `visual-review.md` for the C4 visual architecture review
+and failure-injection report (emitted unconditionally even on `:deny` or
+`:defer`). Generated reviews have no decision authority.
 
 The Axiom scenario checks a single tree. Its base and head are
 identical because no patch is applied by this read-only task. The workflow uses
-the base controller for the proposed merge tree and also exercises a changed
-candidate controller.
+the base controller for the proposed merge tree, also exercises a changed
+candidate controller, and appends `visual-review.md` to `$GITHUB_STEP_SUMMARY`
+(`if: always()`).
 The initial installation bootstraps at base 8863b10. Treat subsequent
 changes to workflows, proof assumptions and probes as trust-boundary changes.
 

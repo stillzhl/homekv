@@ -66,7 +66,7 @@ HomeKV `v1.0.0` remains **100% Rust** (`rustc 1.100.0`, pinned in [`rust-toolcha
 
 ## Spec-Driven & Axiom-Verified Development
 
-Significant changes start under [`specs/`](specs/README.md) with a **Requirements -> Design -> Tasks -> `.axl` Modeling & Review -> Implementation -> Verification** workflow, backed by executable checks and pure-Axiom formal proofs under [`symbolics/`](symbolics/README.md).
+Significant changes start under [`specs/`](specs/README.md) with a **Requirements -> Design -> Tasks -> Native Common Lisp (`axiom.dsl` -> static `.edn`) Modeling & Cross-Family Review -> Implementation -> Verification** workflow, backed by executable bounded relation checks, finite-system projections (`conditional-key`), `defproof-law` Z3 `4.13.3` formal proofs with non-vacuous premise witnesses, and offline C4 visual architecture review & failure-injection campaigns (`visual-review.{html,md}`) under [`symbolics/`](symbolics/README.md).
 
 | Spec | Title | Status |
 | --- | --- | --- |
@@ -85,7 +85,13 @@ Significant changes start under [`specs/`](specs/README.md) with a **Requirement
 | [`0013`](specs/0013-multiprocess-raft-and-actor-reconfig/verification.md) | Multi-Process Raft TCP Wire & Actor Joint-Quorum Reconfig | Verified (PR #146) |
 | [`0014`](specs/0014-tls-mtls-and-auth/verification.md) | `rustls` TLS/mTLS, RBAC Auth & Raft Peer mTLS | Verified (PR #147) |
 | [`0015`](specs/0015-v1-apis-resp3-wal-admin/verification.md) | Pure `/v1/*` APIs, `homekv.v1` gRPC, RESP2/3 & `hkvwal` Parity | Verified (PR #148) |
-| [`0016`](specs/0016-v100-benchmarks-and-release/verification.md) | Comparative Benchmarks, ADR 0006 & `v1.0.0` Release Cut | Certification in progress (`v1.0.0`) |
+| [`0016`](specs/0016-v100-benchmarks-and-release/verification.md) | Comparative Benchmarks, ADR 0006 & `v1.0.0` Release Cut | Verified (`v1.0.0`) |
+| [`0017`](specs/0017-tunable-consistency-and-eventual-bench/verification.md) | Tunable Consistency & Eventual Mode Benchmarks | Verified |
+| [`0018`](specs/0018-actor-write-amp-and-shared-wal/verification.md) | Cluster-Actor Write Amplification & Shared WAL | Verified |
+| [`0019`](specs/0019-range-scan-and-ordered-index/verification.md) | Ordered Range Scanning & Unified Ordered Index | Verified |
+| [`0020`](specs/0020-tiered-sst-kvs-and-cold-storage/verification.md) | Pluggable Tiered KV-Separated SST Checkpoint & Cold Storage | Verified |
+| [`0021`](specs/0021-reviewable-symbolics/verification.md) | Reviewable HomeKV Symbolics | Merged (PR #155) |
+| [`0022`](specs/0022-axiom-cl-dsl-and-c4-review/verification.md) | Native Common Lisp Axiom DSL, C4 Visual Architecture Review & Failure Injection | In Progress |
 
 See [docs/roadmap.md](docs/roadmap.md) for the completed `v0.1`–`v1.0.0` delivery summary and post-`v1.0.0` bare-metal benchmark follow-up. See [CHANGELOG.md](CHANGELOG.md) for release notes and [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
 

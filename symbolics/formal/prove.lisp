@@ -1,8 +1,11 @@
 ;;;; Pure-Axiom formal proof runner for HomeKV.
-;;;; Evaluates replication.axl, admission.axl (bound to the syn-extracted AST),
-;;;; and actor_leases.axl through Axiom's bounded AXL VM, SMT compiler, and
-;;;; pinned Z3 subprocess adapter. Fails closed on any non-:allow verdict,
-;;;; version mismatch, duplicate obligation name, or malformed input.
+;;;; Loads static Canonical v1 replication.edn and actor_leases.edn via
+;;;; `axr:read-strict-data` and evaluates trusted-controller admission.lisp
+;;;; (bound to the syn-extracted AST) via `AXIOM.DSL.USER` (zero `.axl` VM eval),
+;;;; compiling through Axiom's SMT compiler and pinned Z3 subprocess adapter.
+;;;; Renders human-review markdown from the same evaluated declarations and
+;;;; reports. Fails closed on any non-:allow verdict, version mismatch,
+;;;; duplicate obligation name, or malformed input.
 
 (defparameter *prove-here*
   (make-pathname :name nil :type nil :defaults *load-truename*))
@@ -44,12 +47,42 @@
                       (axv:ax-map-of "path" (axv:make-ax-str path))))
       (subseq buf 0 n))))
 
-(defun load-suite-axl (filename &key inputs)
+(defun load-suite-edn (filename)
   (let* ((path (merge-pathnames (pathname filename) *prove-here*))
          (bytes (read-bounded-regular-bytes (namestring path) axv:+max-bytes+ filename))
          (text (axr:decode-strict-utf8! bytes))
-         (raw (axl:eval-module-to-data text :inputs inputs)))
+         (raw (axr:read-strict-data text)))
     (axsmt:validate-suite! raw)))
+
+(defun load-suite-controller-dsl (filename &key inputs)
+  "Evaluate trusted controller-owned Common Lisp DSL file beside prove.lisp
+with *read-eval* nil, a clean readtable, and axdsl:*inputs* bound to INPUTS."
+  (let* ((path (merge-pathnames (pathname filename) *prove-here*))
+         (bytes (read-bounded-regular-bytes (namestring path) axv:+max-bytes+ filename))
+         (source-text (axr:decode-strict-utf8! bytes))
+         (user-pkg (or (find-package "AXIOM.DSL.USER")
+                       (make-package "AXIOM.DSL.USER"
+                                     :use (list "CL" "AXIOM.DSL"))))
+         (eof-sentinel (gensym "EOF"))
+         (forms
+           (let ((*read-eval* nil)
+                 (*readtable* (copy-readtable nil))
+                 (*package* user-pkg))
+             (with-input-from-string (in source-text)
+               (loop for form = (read in nil eof-sentinel)
+                     until (eq form eof-sentinel)
+                     collect form)))))
+    (when (null forms)
+      (axv:invalid! (format nil "Controller DSL file contains no forms: ~A" filename) nil))
+    (let ((val nil))
+      (let ((*standard-output* *error-output*)
+            (*package* user-pkg)
+            (axdsl:*inputs* (or inputs (axv:ax-map-of)))
+            (axdsl:*blobs-supplied-p* (not (null inputs))))
+        (dolist (form forms)
+          (setf val (eval form))))
+      (axv:check-strict-data! val)
+      (axsmt:validate-suite! val))))
 
 (defun collect-suite-obligations (suites)
   "Verify no duplicate declaration IDs across SUITES and return list of (id . kind)."
@@ -127,9 +160,9 @@
                                   (axv:ax-map-of "text" (axv:make-ax-str ast-text)
                                                  "sha256" adm-sha-ax)))))
          (adm-blobs (axv:pairs->ax-map (list (cons adm-name adm-sha-ax))))
-         (replication-suite (load-suite-axl "replication.axl"))
-         (admission-suite (load-suite-axl "admission.axl" :inputs adm-inputs))
-         (actor-leases-suite (load-suite-axl "actor_leases.axl"))
+         (replication-suite (load-suite-edn "replication.edn"))
+         (admission-suite (load-suite-controller-dsl "admission.lisp" :inputs adm-inputs))
+         (actor-leases-suite (load-suite-edn "actor_leases.edn"))
          (all-suites (list replication-suite admission-suite actor-leases-suite))
          (obligation-pairs (collect-suite-obligations all-suites)))
     (let* ((z3-bin (axadz3:resolve-z3-binary))

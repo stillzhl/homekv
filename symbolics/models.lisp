@@ -1,5 +1,5 @@
-;;;; Load trusted checker code beside this driver. Only trusted AXL models
-;;;; execute. Observations are always parsed as strict bounded EDN.
+;;;; Load trusted checker code beside this driver. All registered relation
+;;;; models and candidate observations are parsed strictly as bounded EDN.
 
 (defpackage #:homekv.symbolics.models
   (:nicknames #:hkv-models)
@@ -26,7 +26,7 @@
     (error "Unknown HomeKV relation ~S" name))
   (merge-pathnames (make-pathname :directory '(:relative "models")
                                   :name name
-                                  :type (if (string= name "architecture") "edn" "axl"))
+                                  :type "edn")
                    *here*))
 
 (defun observation-path (dir name)
@@ -39,18 +39,9 @@
       (axv:invalid! "Observation exceeds EDN limit" nil))
     (axr:read-strict-data (axr:decode-strict-utf8! octets))))
 
-;; Only trusted controller modules may run in the bounded AXL VM.
-;; Candidate observations always go through the strict data reader.
 (defun model (name)
-  "Return a registered relation as strict data. Each AXL model gets a fresh VM."
-  (let ((path (model-path name)))
-    (if (string= (pathname-type path) "edn")
-        (data path)
-        (axl:eval-module-to-data
-         (format nil "~A~%~A"
-                 (uiop:read-file-string (merge-pathnames #P"models/contracts.axl" *here*)
-                                        :external-format :utf-8)
-                 (uiop:read-file-string path :external-format :utf-8))))))
+  "Return a registered relation as strict Canonical v1 data."
+  (data (model-path name)))
 
 (defun check-all (dir)
   (axv:seq->ax-vec

@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: stillzhl/Axiom
-          ref: e6f2a30c0785468534bdf13122a38567902f50f2
+          ref: 46333045fa7366c12453a072dcbe54558d204d9c
           path: engine
           fetch-depth: 0
           persist-credentials: false
@@ -67,6 +67,20 @@ jobs:
           test -f symbolics/formal/gate.lisp
           if [[ "$(git -C ../controller rev-parse HEAD)" != "$GITHUB_SHA" ]] && ! git diff --quiet "$BASE_SHA" HEAD -- symbolics; then
             bash symbolics/run gate "$GITHUB_SHA"
+          fi
+      - name: Publish C4 architecture & failure-injection review summary
+        if: always()
+        run: |
+          set -euo pipefail
+          summary=""
+          for f in candidate/target/axiom-*/visual-review.md controller/target/axiom-*/visual-review.md; do
+            if [[ -s "$f" ]]; then
+              summary="$f"
+              break
+            fi
+          done
+          if [[ -n "$summary" ]]; then
+            cat "$summary" >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Keep proof results and Rust observations
         if: always()

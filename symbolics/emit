@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Authoring-time wrapper around pinned Axiom `scripts/axiom-dsl-emit`.
+# TRUST BOUNDARY: Executes host Common Lisp inside --input.
+# Run ONLY on reviewed, protected contract revisions — NEVER on untrusted PR edits.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+engine=$(cd "${AXIOM_DIR:-"$root/../Axiom"}" && pwd)
+pin=$(sed -n 's/^pin=//p' "$root/symbolics/run" | head -n 1)
+if [[ -z "$pin" ]]; then
+  echo "symbolics/emit: failed to read Axiom pin from symbolics/run" >&2
+  exit 5
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export GIT_NO_REPLACE_OBJECTS=1
+
+mkdir -p "$tmp/engine"
+git -C "$engine" archive "$pin" | tar -x -C "$tmp/engine"
+HOMEKV_ROOT="$root" AXIOM_ROOT="$tmp/engine" bash "$tmp/engine/scripts/axiom-dsl-emit" "$@"

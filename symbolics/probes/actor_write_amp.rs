@@ -876,13 +876,32 @@ fn probe_shared_wal_and_boundaries(sf: &SharedFacts) -> String {
         all_ok
     };
 
-    let axl_macro_parity_ok = match (
-        extract_macro_sha256(Path::new("symbolics/axl/actor_write_amp_defer.axl")),
-        extract_macro_sha256(Path::new("symbolics/axl/actor_write_amp_deny.axl")),
-        extract_macro_sha256(Path::new("symbolics/axl/actor_write_amp_allow.axl")),
-    ) {
-        (Some(a), Some(b), Some(c)) => a == b && b == c,
-        _ => false,
+    let axl_paths = [
+        Path::new("symbolics/axl/actor_write_amp_defer.axl"),
+        Path::new("symbolics/axl/actor_write_amp_deny.axl"),
+        Path::new("symbolics/axl/actor_write_amp_allow.axl"),
+    ];
+    let axl_macro_parity_ok = if axl_paths.iter().any(|p| p.exists()) {
+        match (
+            extract_macro_sha256(axl_paths[0]),
+            extract_macro_sha256(axl_paths[1]),
+            extract_macro_sha256(axl_paths[2]),
+        ) {
+            (Some(a), Some(b), Some(c)) => a == b && b == c,
+            _ => false,
+        }
+    } else {
+        [
+            "symbolics/models/dsl/actor_write_amp.lisp",
+            "symbolics/models/actor_write_amp.edn",
+            "symbolics/dsl/axiom_migration_defer.edn",
+            "symbolics/dsl/axiom_migration_deny.edn",
+            "symbolics/dsl/axiom_migration_allow.edn",
+        ]
+        .iter()
+        .all(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0))
+            && fs::read_to_string("symbolics/models/actor_write_amp.edn")
+                .is_ok_and(|s| s.contains(":id \"homekv/actor-write-amp-contracts\""))
     };
 
     let bench_jsons_count = fs::read_dir("benchmarks/results")
