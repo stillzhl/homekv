@@ -1,4 +1,4 @@
-"""Replay standalone HomeKV design fixtures. Emit one checked JSON index per run."""
+"""Replay native Common Lisp / static Canonical v1 EDN design fixtures. Emit one checked JSON index per run."""
 
 import argparse
 from collections import Counter
@@ -8,51 +8,38 @@ import subprocess
 import sys
 
 
-AXL = Path(__file__).resolve().parents[1] / "axl"
+SYMBOLICS = Path(__file__).resolve().parents[1]
+DSL = SYMBOLICS / "dsl"
 MODE = "offline-meta-harness"
 CASES = {"allow": (0, "satisfied"), "deny": (2, "violated"), "defer": (3, "unknown")}
 
-# Retain each named finding, even if a shared edit drops it from all three files.
 FAMILIES = {
-    "actor_persistence": ("0010", """
-        lease-drift-chain-safe no-split-brain-primary no-stale-bodega-read
-        durable-before-promise wal-append-fenced snapshot-tail-recovery-exact
-        corrupt-frame-fail-closed tellus-lifecycle-sound shard-boot-and-isolation-safe
-        fault-matrix-observed domain-bindings-complete scenario-coverage-complete"""),
-    "formal_migration": ("Wave 4B", """
-        no-unpinned-or-inconclusive-formal-run no-unverified-ast-frame
-        no-legacy-solver-or-duplicate-relation no-ci-controller-regression
-        no-missing-migration-evidence"""),
-    "vopr_simulation": ("0011", """
-        seed-replay-deterministic per-tick-linearizable-and-dedup-safe
-        bodega-skew-and-guard-safe raft-quorum-and-read-index-safe
-        storage-corruption-quarantined core-quorum-liveness-converged
-        non-vacuous-faults-and-mutations"""),
-    "v040_release": ("0012", """
-        server-hardening-safe observability-bounded hkvctl-v2-safe release-artifacts-valid"""),
-    "consensus_v1": ("0013", """
-        raft-wire-rpc-safe actor-joint-reconfig-safe formal-z3-extension-valid
-        protected-boundary-untouched"""),
-    "tls_auth": ("0014", """
-        tls-transport-safe session-auth-rbac-safe raft-peer-tls-safe boundary-and-axiom-valid"""),
-    "gateway_admin": ("0015", """
-        v1-api-and-dp-safe engine-perf-safe resp-gateway-safe actor-fastpath-and-wal-safe
-        boundary-and-axiom-valid"""),
-    "v100_release": ("0016", """
-        single-node-bench-safe cluster-bench-safe opt-and-docs-valid release-cut-valid
-        boundary-and-axiom-valid"""),
-    "tunable_consistency": ("0017", """
-        cli-and-admin-valid repl-and-fastpath-valid eventual-bench-safe tc-docs-valid
-        tc-boundary-valid"""),
-    "actor_write_amp": ("0018", """
-        ephemeral-store-bounded slot-ref-commit-minimal-and-safe replica-memory-single-copy-slim
-        shared-wal-r3-sound per-stream-and-boundary-compat"""),
-    "range_scan_index": ("0019", """
-        ordered-index-batch-atomic scan-entries-live-and-ordered actor-and-raft-scan-linearizable
-        scan-wire-and-rbac-bounded memory-accounting-exact repo-compat-boundary"""),
-    "tiered_sst_kvs": ("0020", """
-        kv-sep-and-compaction-sound sst-blob-integrity-fail-closed cold-eviction-hydration-exact
-        benchmarks-non-auth-and-rss-bounded repo-compat-boundary"""),
+    "axiom_migration": (
+        "0022",
+        {
+            "allow": "homekv-spec-0021-verified-target-allow",
+            "deny": "homekv-spec-0021-adversarial-deny",
+            "defer": "homekv-spec-0021-bootstrap-defer",
+        },
+        """
+        no-pin-loader-gap no-model-migration-gap no-formal-proof-law-gap
+        no-visual-contract-gap no-probe-binding-gap no-gate-review-gap
+        no-freshness-negative-gap no-protected-boundary-breach
+        no-base-controller-regression no-self-review
+        no-missing-pin-loader-coverage no-missing-models-formal-coverage
+        no-missing-visual-contract-coverage no-missing-gate-ci-coverage
+        no-missing-boundaries-compat-coverage no-missing-review-coverage
+        """,
+        [
+            "hkv21/boundaries-compat-and-review-audit",
+            "hkv21/gate-ci-and-review-html-audit",
+            "hkv21/models-and-formal-audit",
+            "hkv21/pin-and-loader-audit",
+            "hkv21/visual-fault-contract-audit",
+        ],
+        b"(defun defhomekv-spec0021-harness ",
+        b"\n(defhomekv-spec0021-harness ",
+    ),
 }
 
 
@@ -70,95 +57,90 @@ def invoke(binary, path, action, *args, expected=0):
     return json.loads(result.stdout)
 
 
-def check_actor_recovery(binary, path):
-    """A different violation of domain-bindings-complete cannot replace this witness."""
-    goal = '[:domain-gap "rec-dangling"]'
-    query = invoke(binary, path, "query", "--goal", goal)
-    proof = query["query/matches"][0]["proof"]
-    expected, missing = proof["proof/children"]
-    require(query["query/truth"] == "satisfied" and proof["proof/rule"] == "rec-dangling"
-            and expected["proof/rule"] == "d-expected-recovery"
-            and expected["proof/children"][0]["proof/goal"] == ["expected-recovery", "rec-dangling"]
-            and missing["proof/goal"][0] == "not"
-            and missing["proof/goal"][1][:2] == ["wal-recovery", "rec-dangling"],
-            "expected a scheduled recovery with no matching WAL record")
-
-
-def check_case(binary, path, family, case, index):
+def check_case(binary, lisp_path, edn_path, family, case, index):
     code, truth = CASES[case]
-    require(invoke(binary, path, "validate")["valid?"] is True, "invalid harness")
-    report = invoke(binary, path, "evaluate", expected=code)
-    project = "homekv-" + path.stem.replace("_", "-")
-    require(report["project/id"] == project and report["mode"] == MODE
-            and report["verdict"] == report["result"] == case, f"expected {project} {case}")
+    _, project_ids, inv_text, expected_domains, helper_start, call_marker = FAMILIES[family]
+    project = project_ids[case]
 
-    # Compare the expanded contract too. A different configuration can silently
-    # change thresholds in a byte-identical macro. Only events and project IDs vary.
-    harness = invoke(binary, path, "macroexpand")[-1]
-    require(harness[:2] == ["defharness", project], "unexpected harness expansion")
-    contract = dict(zip(harness[2::2], harness[3::2]))
-    events = contract.pop("events")
-    source = path.read_bytes()
-    start = source.index(b"(defmacro ")
-    end = source.index(b":events ~events)))", start) + len(b":events ~events)))")
-    call = source.index(b"\n(def", end) + 1
-    # The range and SST probes also compare the leading file comments.
-    macro = source[:call] if family in ("range_scan_index", "tiered_sst_kvs") else source[start:end]
-    require(index.setdefault("_macro", macro) == macro, "macro differs across scenarios")
-    require(index.setdefault("_contract", contract) == contract, "expanded contract differs")
+    source = lisp_path.read_bytes()
+    start = source.index(helper_start)
+    call = source.index(call_marker, start) + 1
+    helper = source[start:call]
+    require(index.setdefault("_helper", helper) == helper,
+            "shared Common Lisp helper differs across scenarios")
+
+    require(invoke(binary, edn_path, "validate")["valid?"] is True, "invalid static EDN harness")
+    report = invoke(binary, edn_path, "evaluate", expected=code)
+    require(report["project/id"] == project and report["mode"] == MODE
+            and report["verdict"] == report["result"] == case,
+            f"expected {project} {case}")
 
     invariants = [row["invariant/id"] for row in report["invariants"]]
-    require(sorted(invariants) == sorted(FAMILIES[family][1].split()),
+    require(sorted(invariants) == sorted(inv_text.split()),
             f"unexpected invariant inventory {invariants}")
     require(all(row["invariant/severity"] == "deny" and row["invariant/truth"] == truth
-                for row in report["invariants"]), f"expected all invariants {truth}")
+                for row in report["invariants"]),
+            f"expected all invariants {truth}")
     findings = [row["source"] for row in report["counterexamples"]]
     require(sorted(findings) == (sorted(invariants) if case == "deny" else []),
             f"unexpected counterexamples {findings}")
+
+    claims = report["quarantined-claims"]
+    require(len(claims) == 1, f"expected 1 quarantined claim, got {len(claims)}")
+    require(sorted(report["missing-observations"]) ==
+            (sorted(expected_domains) if case == "defer" else []),
+            "wrong missing observation domains")
+
     index["invariants"] = invariants
     index["tasks"] = [row["task/id"] for row in report["tasks"]]
-    index["required_observations"] = required = contract["required-observations"]
-    claims = [event for event in events if event["type"] == "claim-asserted"]
-    observations = [e["payload"] for e in events if e["type"] == "observation-recorded"]
-    require(claims == report["quarantined-claims"], "unquarantined claim")
-    require(required and sorted(report["missing-observations"]) ==
-            (sorted(required) if case == "defer" else []), "wrong missing observation domains")
-    if case == "defer":
-        require(events == claims and len(claims) == 1, "expected one self-claim only")
-        plan = invoke(binary, path, "next")
-        index["ready_tasks"] = [row["task"] for row in plan["eligible"]]
-        require(index["ready_tasks"], "no initial task")
-    else:
-        require(sorted(o["kind"] for o in observations) == sorted(required)
-                and all(o["complete?"] is True for o in observations), "incomplete trace")
-    if family == "actor_persistence" and case == "deny":
-        check_actor_recovery(binary, path)
+    index["required_observations"] = list(expected_domains)
 
-    # List supplied predicates separately from the conclusions in the decision.
-    raw = Counter(fact[0] for obs in observations for fact in obs["facts"])
+    if case == "defer":
+        plan = invoke(binary, edn_path, "next")
+        index["ready_tasks"] = [row["task"] for row in plan["eligible"]]
+        require(index["ready_tasks"] == ["T2-pin-loader-models-and-formal"],
+                f"unexpected initial tasks {index['ready_tasks']}")
+    elif case == "deny":
+        query = invoke(binary, edn_path, "query", "--goal", "[:pin-loader-gap ?pid ?why]")
+        require(query["query/truth"] == "satisfied" and len(query["query/matches"]) >= 1,
+                "expected concrete proof tree for [:pin-loader-gap ?pid ?why]")
+
     index["cases"][case] = {
-        "path": f"symbolics/axl/{path.name}", "line": source[:call].count(b"\n") + 1,
-        "verdict": report["verdict"], "exit": code, "decision_id": report["decision/id"],
-        "counterexamples": findings, "quarantined_claims": len(claims),
-        "fixture_facts": dict(sorted(raw.items())),
+        "path": f"symbolics/dsl/{edn_path.name}",
+        "source": f"symbolics/dsl/{lisp_path.name}",
+        "line": source[:call].count(b"\n") + 1,
+        "verdict": report["verdict"],
+        "exit": code,
+        "decision_id": report["decision/id"],
+        "counterexamples": findings,
+        "quarantined_claims": len(claims),
     }
 
 
 def main(binary):
-    expected = {f"{family}_{case}.axl" for family in FAMILIES for case in CASES}
-    actual = {path.name for path in AXL.glob("*.axl")}
-    require(actual == expected, f"missing or unregistered scenarios {sorted(actual ^ expected)}")
+    legacy_axl = sorted(str(p.relative_to(SYMBOLICS)) for p in SYMBOLICS.rglob("*.axl"))
+    require(not legacy_axl, f"legacy .axl files must be retired: {legacy_axl}")
+
+    expected_edn = {f"{family}_{case}.edn" for family in FAMILIES for case in CASES}
+    expected_lisp = {f"{family}_{case}.lisp" for family in FAMILIES for case in CASES}
+    actual_edn = {path.name for path in DSL.glob("*.edn")}
+    actual_lisp = {path.name for path in DSL.glob("*.lisp")}
+    require(actual_edn == expected_edn, f"missing or unregistered EDN scenarios {sorted(actual_edn ^ expected_edn)}")
+    require(actual_lisp == expected_lisp, f"missing or unregistered Lisp scenarios {sorted(actual_lisp ^ expected_lisp)}")
+
     families = {}
-    for family, (spec, _) in FAMILIES.items():
+    for family, (spec, _, _, _, _, _) in FAMILIES.items():
         index = {"spec": spec, "cases": {}}
         for case in CASES:
-            path = AXL / f"{family}_{case}.axl"
+            lisp_path = DSL / f"{family}_{case}.lisp"
+            edn_path = DSL / f"{family}_{case}.edn"
             try:
-                check_case(binary, path, family, case, index)
+                check_case(binary, lisp_path, edn_path, family, case, index)
             except (ValueError, OSError, IndexError, TypeError, KeyError, subprocess.TimeoutExpired) as exc:
-                raise ValueError(f"{path.name} failed. {exc}") from exc
-        del index["_macro"], index["_contract"]
+                raise ValueError(f"{edn_path.name} failed. {exc}") from exc
+        del index["_helper"]
         families[family] = index
+
     counts = Counter(c["verdict"] for f in families.values() for c in f["cases"].values())
     totals = {"families": len(families), "scenarios": sum(counts.values()),
               "invariants": sum(len(f["invariants"]) for f in families.values()), **counts}

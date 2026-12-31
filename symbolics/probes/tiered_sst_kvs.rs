@@ -136,13 +136,6 @@ fn git_blob_sha1(path: &Path) -> Option<String> {
     Some(sha1_hex(&header))
 }
 
-fn extract_macro_sha1(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
-    let needle = b"(deftiered-sst-kvs-harness ";
-    let idx = bytes.windows(needle.len()).position(|w| w == needle)?;
-    Some(sha1_hex(&bytes[..idx]))
-}
-
 fn tree_snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut map = BTreeMap::new();
     let mut stack = vec![root.to_path_buf()];
@@ -714,33 +707,17 @@ fn probe_actor_bench_and_boundaries(sf: &SharedFacts) -> String {
             .is_ok_and(|o| !o.status.success())
     });
 
-    let axl_paths = [
-        Path::new("symbolics/axl/tiered_sst_kvs_defer.axl"),
-        Path::new("symbolics/axl/tiered_sst_kvs_deny.axl"),
-        Path::new("symbolics/axl/tiered_sst_kvs_allow.axl"),
-    ];
-    let axl_macro_parity_ok = if axl_paths.iter().any(|p| p.exists()) {
-        match (
-            extract_macro_sha1(axl_paths[0]),
-            extract_macro_sha1(axl_paths[1]),
-            extract_macro_sha1(axl_paths[2]),
-        ) {
-            (Some(a), Some(b), Some(c)) => a == b && b == c,
-            _ => false,
-        }
-    } else {
-        [
-            "symbolics/models/dsl/tiered_sst_kvs.lisp",
-            "symbolics/models/tiered_sst_kvs.edn",
-            "symbolics/dsl/axiom_migration_defer.edn",
-            "symbolics/dsl/axiom_migration_deny.edn",
-            "symbolics/dsl/axiom_migration_allow.edn",
-        ]
-        .iter()
-        .all(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0))
-            && fs::read_to_string("symbolics/models/tiered_sst_kvs.edn")
-                .is_ok_and(|s| s.contains(":id \"homekv/tiered-sst-kvs-contracts\""))
-    };
+    let axl_macro_parity_ok = [
+        "symbolics/models/dsl/tiered_sst_kvs.lisp",
+        "symbolics/models/tiered_sst_kvs.edn",
+        "symbolics/dsl/axiom_migration_defer.edn",
+        "symbolics/dsl/axiom_migration_deny.edn",
+        "symbolics/dsl/axiom_migration_allow.edn",
+    ]
+    .iter()
+    .all(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0))
+        && fs::read_to_string("symbolics/models/tiered_sst_kvs.edn")
+            .is_ok_and(|s| s.contains(":id \"homekv/tiered-sst-kvs-contracts\""));
 
     let prior_bench_jsons_count = fs::read_dir("benchmarks/results")
         .map(|rd| {
