@@ -984,13 +984,32 @@ fn probe_memory_accounting(sf: &SharedFacts) -> String {
 }
 
 fn probe_repo_compat(sf: &SharedFacts) -> String {
-    let axl_macro_parity_ok = match (
-        macro_prefix_sha256(Path::new("symbolics/axl/range_scan_index_defer.axl")),
-        macro_prefix_sha256(Path::new("symbolics/axl/range_scan_index_deny.axl")),
-        macro_prefix_sha256(Path::new("symbolics/axl/range_scan_index_allow.axl")),
-    ) {
-        (Some(a), Some(b), Some(c)) => a == EXPECTED_MACRO_SHA256 && a == b && b == c,
-        _ => false,
+    let axl_paths = [
+        Path::new("symbolics/axl/range_scan_index_defer.axl"),
+        Path::new("symbolics/axl/range_scan_index_deny.axl"),
+        Path::new("symbolics/axl/range_scan_index_allow.axl"),
+    ];
+    let axl_macro_parity_ok = if axl_paths.iter().any(|p| p.exists()) {
+        match (
+            macro_prefix_sha256(axl_paths[0]),
+            macro_prefix_sha256(axl_paths[1]),
+            macro_prefix_sha256(axl_paths[2]),
+        ) {
+            (Some(a), Some(b), Some(c)) => a == EXPECTED_MACRO_SHA256 && a == b && b == c,
+            _ => false,
+        }
+    } else {
+        [
+            "symbolics/models/dsl/range_scan_index.lisp",
+            "symbolics/models/range_scan_index.edn",
+            "symbolics/dsl/axiom_migration_defer.edn",
+            "symbolics/dsl/axiom_migration_deny.edn",
+            "symbolics/dsl/axiom_migration_allow.edn",
+        ]
+        .iter()
+        .all(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0))
+            && fs::read_to_string("symbolics/models/range_scan_index.edn")
+                .is_ok_and(|s| s.contains(":id \"homekv/range-scan-index-contracts\""))
     };
 
     let bench_jsons_count = fs::read_dir("benchmarks/results")

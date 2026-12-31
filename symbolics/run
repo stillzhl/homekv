@@ -3,7 +3,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 engine=$(cd "${AXIOM_DIR:-"$root/../Axiom"}" && pwd)
-pin=e6f2a30c0785468534bdf13122a38567902f50f2
+pin=46333045fa7366c12453a072dcbe54558d204d9c
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export GIT_NO_REPLACE_OBJECTS=1
@@ -21,18 +21,27 @@ git -C "$engine" archive "$pin" | tar -x -C "$tmp/engine"
 export AXIOM_ENGINE_DIR="$tmp/engine"
 export AXIOM_FASL_CACHE=${AXIOM_FASL_CACHE:-"$engine/.cache/cl-fasl/$pin"}
 sbcl="$tmp/engine/scripts/sbcl"
-# Compile once from the pinned export. The actor witness deadline covers the
-# solver invocation, independently of cold CLI build time on the runner.
-axiom="$tmp/engine/.cache/cl-out/bin/axiom"
-prepare_cli() {
-  if [[ ! -x $axiom ]]; then
-    "$tmp/engine/scripts/axiom" lang-spec --format json > /dev/null
-    test -x "$axiom"
+# Compile once into a pin-isolated persistent cache from the pinned export.
+# The actor witness deadline covers the solver invocation, independently of
+# cold CLI build time on the runner.
+ensure_axiom_bin() {
+  local bin_cache="${AXIOM_BIN_CACHE:-"$engine/.cache/cl-out/$pin"}"
+  axiom="$bin_cache/axiom"
+  if [[ ! -x "$axiom" ]]; then
+    mkdir -p "$bin_cache"
+    local tmp_bin="$bin_cache/axiom.tmp.$$"
+    rm -f "$tmp_bin"
+    if ! AXIOM_ROOT="$tmp/engine" "$sbcl" --disable-debugger --load "$tmp/engine/build.lisp" --end-toplevel-options "$tmp_bin" >"$tmp/build-axiom.log" 2>&1; then
+      cat "$tmp/build-axiom.log" >&2
+      rm -f "$tmp_bin"
+      exit 5
+    fi
+    mv -f "$tmp_bin" "$axiom"
   fi
 }
 design_checks() {
   local controller=$1 dest=$2
-  prepare_cli
+  ensure_axiom_bin
   python3 -I "$controller/tests/design_scenarios.py" "$axiom" > "$dest/design-scenarios.json"
   python3 -I "$controller/tests/conditional_key.py" "$axiom"
 }
@@ -47,7 +56,7 @@ if [[ $1 == design ]]; then
   echo "Local design: $out" >&2
   design_checks "$root/symbolics" "$out"
   rc=0
-  "$axiom" evaluate --input "$root/symbolics/systems/conditional-key.axl" --format json > "$out/conditional-key-decision.json" || rc=$?
+  "$axiom" evaluate --input "$root/symbolics/systems/conditional-key.edn" --format json > "$out/conditional-key-decision.json" || rc=$?
   test "$rc" -eq 3 || { echo "Missing candidate must defer" >&2; exit 4; }
   review "$root/symbolics" "$out"
   exit 0
@@ -58,6 +67,7 @@ if [[ $1 == test || $1 == replay ]]; then
   "$sbcl" --disable-debugger --load "$root/symbolics/check.lisp" --end-toplevel-options "$dir"
   if [[ $1 == test ]]; then
     design_checks "$root/symbolics" "$tmp"
+    AXIOM_DIR="$engine" bash "$root/symbolics/tests/verify_dsl_and_visual.sh" "$root" "$axiom"
   else
     "$sbcl" --disable-debugger --load "$root/symbolics/systems/check.lisp" --end-toplevel-options "$dir" replay
   fi
@@ -83,7 +93,8 @@ fi
 if [[ $1 == check || $1 == prove || $1 == gate ]]; then
   out=$(mktemp -d "$root/target/axiom-XXXXXXXX")
   echo "Local evidence: $out" >&2
-  printf '%s\n' "$pin" "$head" "$(git rev-parse "$head^{tree}")" > "$out/identity"
+  head_tree=$(git rev-parse "$head^{tree}")
+  printf '%s\n' "$pin" "$head" "$head_tree" > "$out/identity"
   checker="$root/symbolics"
   if [[ $1 != check ]]; then
     # Use only committed controller code, independent of the target export.
@@ -103,16 +114,69 @@ if [[ $1 == check || $1 == prove || $1 == gate ]]; then
   cd "$tmp/base"
   if [[ $1 != check ]]; then
     bash "$checker/formal/check" "$out" "$sbcl"
-    prepare_cli
-    python3 -I "$checker/tests/actor_witness.py" "$axiom"
+    ensure_axiom_bin
+    AXIOM_DIR="$engine" python3 -I "$checker/tests/actor_witness.py" "$axiom"
     if [[ $1 == prove ]]; then exit 0; fi
     design_checks "$checker" "$out"
     "$sbcl" --disable-debugger --load "$checker/check.lisp" --end-toplevel-options test
   fi
+  if [[ $1 == gate ]]; then
+    visual_contract="$checker/contracts/actor_authority_visual_fault.edn"
+    ev_rc=0
+    ev_json=$("$axiom" evaluate --input "$visual_contract" --format json) || ev_rc=$?
+    if [[ $ev_rc -ne 0 && $ev_rc -ne 3 ]]; then
+      echo "Failed to extract visual contract digest (exit $ev_rc)" >&2
+      exit "$ev_rc"
+    fi
+    contract_digest=$(python3 -c 'import json, sys; d = json.loads(sys.stdin.read()).get("contract/digest", ""); assert isinstance(d, str) and d.startswith("sha256:"), f"invalid contract/digest: {d!r}"; print(d)' <<< "$ev_json")
+    subject_digest="sha256:$({
+      printf 'tree:%s\n' "$head_tree"
+      sha256sum "$tmp/base/Cargo.lock" | awk '{print "cargo-lock:" $1}'
+      sha256sum "$visual_contract" | awk '{print "visual-contract:" $1}'
+      sha256sum "$checker/probes/actor_authority_visual.rs" | awk '{print "visual-probe:" $1}'
+    } | sha256sum | awk '{print $1}')"
+    printf '"%s"\n' "$subject_digest" > "$out/visual-subject.json"
+    export AXIOM_VISUAL_CONTRACT_DIGEST="$contract_digest"
+    export AXIOM_VISUAL_SUBJECT_DIGEST="$subject_digest"
+  fi
   bash "$checker/probe" "$out" "$sbcl"
   if [[ $1 == gate ]]; then
+    z3_bin=$(command -v z3 || true)
+    if [[ -z "$z3_bin" ]]; then
+      echo "z3 not found on PATH (pinned 4.13.3 required)" >&2
+      exit 5
+    fi
+    visual_rc=0
+    "$axiom" evaluate \
+      --input "$visual_contract" \
+      --blob "subject=$out/visual-subject.json" \
+      --blob "model=$out/visual-model.json" \
+      --blob "faults=$out/visual-faults.json" \
+      --z3 "$z3_bin" \
+      --require-z3-version 4.13.3 \
+      --format json > "$out/visual-decision.json" || visual_rc=$?
+    "$axiom" review \
+      --input "$visual_contract" \
+      --blob "subject=$out/visual-subject.json" \
+      --blob "model=$out/visual-model.json" \
+      --blob "faults=$out/visual-faults.json" \
+      --z3 "$z3_bin" \
+      --require-z3-version 4.13.3 \
+      --format html > "$out/visual-review.html" || true
+    "$axiom" review \
+      --input "$visual_contract" \
+      --blob "subject=$out/visual-subject.json" \
+      --blob "model=$out/visual-model.json" \
+      --blob "faults=$out/visual-faults.json" \
+      --z3 "$z3_bin" \
+      --require-z3-version 4.13.3 \
+      --format markdown > "$out/visual-review.md" || true
     "$sbcl" --disable-debugger --load "$checker/formal/gate.lisp" --end-toplevel-options "$out" "$controller"
     review "$checker" "$out"
+    if [[ $visual_rc -ne 0 ]]; then
+      echo "C4 architecture & failure-injection gate failed (exit $visual_rc); see $out/visual-decision.json and $out/visual-review.html" >&2
+      exit "$visual_rc"
+    fi
   fi
 else
   "$sbcl" --disable-debugger --load "$root/symbolics/drive.lisp" --end-toplevel-options "$root" "$tmp/base" "$pin" "$base" "$head" "$1" "$2" "$sbcl"

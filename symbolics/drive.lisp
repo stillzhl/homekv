@@ -250,13 +250,21 @@
            (recipe-files
              (append
               '("plan.edn" "engine.lisp" "drive.lisp" "run" "propose" "verify"
-                "check.lisp" "models.lisp" "probe" "models/contracts.axl"
+                "check.lisp" "models.lisp" "probe" "emit"
+                "inventory.lisp" "review.py" "architecture.json"
+                "models/dsl/contracts.lisp"
+                "formal/check" "formal/gate.lisp" "formal/obligations.edn"
+                "formal/prove.lisp" "formal/replication.edn"
+                "formal/actor_leases.edn" "formal/admission.lisp"
+                "systems/conditional-key.edn" "systems/evaluate.lisp" "systems/check.lisp"
+                "contracts/actor_authority_visual_fault.edn"
                 "probes/structure/Cargo.toml" "probes/structure/Cargo.lock"
                 "probes/structure/src/imports.rs" "probes/structure/src/main.rs"
+                "probes/structure/examples/admission.rs"
                 "probes/observations.rs" "probes/conditional_key.rs"
-                "systems/conditional-key.axl" "systems/evaluate.lisp" "systems/check.lisp")
+                "probes/actor_authority_visual.rs")
               (loop for name in hkv-models:*models*
-                    collect (concatenate 'string "models/" (file-namestring (hkv-models:model-path name))))
+                    collect (format nil "models/~A.edn" name))
               (loop for name in hkv-models:*models*
                     unless (member name '("architecture" "structure" "requests" "snapshot")
                                    :test #'string=)

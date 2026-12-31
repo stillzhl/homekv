@@ -1,19 +1,21 @@
 # HomeKV observation contracts
 
-Start with [WAL append and reopen](wal.axl). Its `:domains` cross four
-faults with two append widths. Each of the eight rows must contain the
-typed fields in `:observations`. For example, `REQ-M5-WAL-005/no-unacknowledged-suffix`
-requires both the live and reopened log to equal the prior log after a
-rejected append.
+Start with [WAL append and reopen](wal.edn) (authored in [dsl/wal.lisp](dsl/wal.lisp)).
+Its `:domains` cross four faults with two append widths. Each of the eight rows
+must contain the typed fields in `:observations`. For example,
+`REQ-M5-WAL-005/no-unacknowledged-suffix` requires both the live and reopened
+log to equal the prior log after a rejected append.
 
 ## Reading a relation
 
-[The controller](../models.lisp) registers 28 relations. It reads
-[architecture.edn](architecture.edn) as data and prepends
-[contracts.axl](contracts.axl) to each of the 27 AXL models before
-evaluating it in a fresh bounded AXL VM. Each `defrelation` defines a
-schema and a list of invariants. Candidate observations always enter as strict
-EDN and never execute.
+[The controller](../models.lisp) registers 28 relations and loads all 28
+strictly as static bounded EDN via `axr:read-strict-data` (zero runtime `.axl`
+VM or host Lisp evaluation). [architecture.edn](architecture.edn) is maintained
+directly as static EDN; the other 27 models are authored in native Common Lisp
+(`axiom.dsl`) under `dsl/*.lisp` sharing [dsl/contracts.lisp](dsl/contracts.lisp)
+and emitted byte-for-byte into static Canonical v1 `symbolics/models/*.edn` via
+`bash symbolics/emit`. Each `defrelation` defines a schema and a list of
+invariants. Candidate observations always enter as strict EDN and never execute.
 
 | Vocabulary | Meaning for one row |
 | --- | --- |
@@ -35,17 +37,21 @@ establish their own results.
 
 ## Checking the migration
 
-HomeKV `f7b9b22` with Axiom `b02cdee` and the rewritten models with
-Axiom `e6f2a30` produced byte-identical EDN for every loaded declaration.
-The Axiom canonical digest of the model vector in registry order was
+HomeKV `f7b9b22` (Axiom `b02cdee`), `1ccacd2` (Axiom `e6f2a30`), and the Spec
+0022 native Common Lisp -> static `.edn` models (Axiom `46333045`) produce
+byte-identical canonical data for every loaded declaration.
+The Axiom canonical digest of the model vector in registry order is
 `sha256:9117096de4a6b0677dbd0f7f90d750631002c538b081f5349196cf82068a30bc`.
-Replaying the same 341 baseline observations through both controllers
-produced identical `relations.edn` reports with all 28 relations allowed.
-Both versions passed 30 relation tests with 615 assertions.
+Replaying the same 341 baseline observations through the controllers produces
+identical `relations.edn` reports with all 28 relations allowed, and 30
+relation tests pass with 615 assertions.
 
 Run `bash symbolics/run test` from the repository root to exercise the
-[relation tests](../tests/relation_test.lisp). To reproduce the digest in
-either checkout, load its pinned engine and evaluate the registry.
+[relation tests](../tests/relation_test.lisp), design scenario controls, and
+byte-for-byte `.lisp -> .edn` freshness via `symbolics/emit` across all 34
+emitted artifacts (including all 27 `models/dsl/*.lisp -> models/*.edn` pairs).
+To reproduce the model-vector digest, load the pinned engine and evaluate the
+registry:
 
 ```bash
 export AXIOM_ENGINE_DIR=$(mktemp -d)

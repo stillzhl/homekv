@@ -9,7 +9,7 @@ import unittest
 
 HERE = Path(__file__).resolve().parents[1]
 AXIOM = Path(sys.argv.pop(1)).resolve()
-CONTRACT = HERE / "systems/conditional-key.axl"
+CONTRACT = HERE / "systems/conditional-key.edn"
 
 
 def fixture():
