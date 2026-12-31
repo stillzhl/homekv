@@ -294,10 +294,46 @@ if [[ $rev_rc -ne 0 ]]; then
   echo "FAIL: axiom review --format html on surviving fault exited $rev_rc (expected 0)" >&2
   exit 2
 fi
-if ! grep -q "fast-read-view" "$tmp/surviving-review.html" || ! grep -q "src/cluster/actor/shard_actor.rs" "$tmp/surviving-review.html"; then
-  echo "FAIL: surviving-fault HTML review missing fast-read-view or src/cluster/actor/shard_actor.rs" >&2
+rev_md_rc=0
+"$axiom_bin" review \
+  --input "$visual_edn" \
+  --blob "subject=$tmp/subject.json" \
+  --blob "model=$tmp/model-healthy.json" \
+  --blob "faults=$tmp/faults-surviving.json" \
+  "${z3_flags[@]}" \
+  --format markdown > "$tmp/surviving-review.md" || rev_md_rc=$?
+if [[ $rev_md_rc -ne 0 ]]; then
+  echo "FAIL: axiom review --format markdown on surviving fault exited $rev_md_rc (expected 0)" >&2
   exit 2
 fi
+python3 - "$tmp/surviving-review.html" "$tmp/surviving-review.md" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+html = open(sys.argv[1], "r", encoding="utf-8").read()
+md = open(sys.argv[2], "r", encoding="utf-8").read()
+
+assert "Axiom C4 Architecture &amp; Failure Injection Review" in html, "HTML missing C4 Architecture & Failure Injection Review heading"
+assert "http://" not in html.lower() and "https://" not in html.lower(), "HTML review must remain strictly offline with zero http(s):// literals"
+assert '<svg id="c4-svg-ns"' in html, "HTML missing hidden c4-svg-ns namespace probe"
+assert "c4-svg" in html and "c4-arrow-dep" in html and "c4-arrow-fail" in html, "HTML missing interactive vector SVG C4 markers"
+assert "fast-read-view" in html and "src/cluster/actor/shard_actor.rs" in html, "HTML missing fast-read-view or shard_actor.rs attribution"
+assert '"depends-on"' in html and "actor-wal-store" in html, "HTML missing projected inter-component :depends-on edges"
+
+ns_match = re.search(r"<noscript>(.*?)</noscript>", html, re.DOTALL)
+assert ns_match is not None, "HTML missing <noscript> fallback block"
+svg_match = re.search(r"(<svg\b.*?</svg>)", ns_match.group(1), re.DOTALL)
+assert svg_match is not None, "<noscript> fallback missing static <svg> C4 diagram"
+root = ET.fromstring(svg_match.group(1))
+assert root.tag == "svg", f"unexpected <noscript> SVG root tag: {root.tag!r}"
+assert "c4-ns-arrow-dep" in svg_match.group(1), "<noscript> static SVG missing inter-component dependency marker"
+
+assert "# C4 architecture & failure-injection review" in md, "Markdown missing retitled C4 heading"
+assert "### Component dependencies" in md, "Markdown missing Component dependencies table"
+assert "-.->" in md, "Markdown missing dashed Mermaid inter-component dependency edges"
+assert "fast-read-view" in md and "src/cluster/actor/shard_actor.rs" in md, "Markdown missing failure attribution"
+PY
 
 # Negative control 2: stale contract digest -> exit 3 (:defer, :stale-contract).
 stale_rc=0
