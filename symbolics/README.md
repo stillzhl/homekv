@@ -78,11 +78,11 @@ while changing the candidate. Review any scope changes separately.
 In addition to `conditional-key.edn`, HomeKV's flagship Spec 0022 contract
 [`contracts/actor_authority_visual_fault.edn`](contracts/actor_authority_visual_fault.edn)
 (authored in [`contracts/actor_authority_visual_fault.lisp`](contracts/actor_authority_visual_fault.lisp))
-exercises Axiom Specs `0018`–`0021` against real `cluster-actor` Rust code via
+exercises Axiom Specs `0018`–`0022` against real `cluster-actor` Rust code via
 [`probes/actor_authority_visual.rs`](probes/actor_authority_visual.rs):
 
 - **Total deterministic state table (`defcompleteness`)**: `5` states × `7` inputs = `35` transitions with `8` outputs, `2` rejections, `5` effects, `6` model invariants, `6` required/forbidden traces, and `3` explicit `:exclusions`.
-- **C4 architecture (`defarchitecture`)**: `5` `defcomponent` definitions partitioning all `7` inputs unambiguously with verified relative `:code` pointers into `src/cluster/actor/{shard_actor,consensus,persistence}.rs`.
+- **C4 architecture (`defarchitecture`)**: `5` `defcomponent` definitions partitioning all `7` inputs unambiguously with verified relative `:code` pointers into `src/cluster/actor/{shard_actor,consensus,persistence}.rs` and `7` directed inter-component `:depends-on` (`c4-dep`) edges rendered across interactive offline HTML5 `<svg>` C4 zoom levels (`Context`, `Container`, `Components`), a `<noscript>` static `<svg>` fallback, and dashed Mermaid edges in Markdown.
 - **Declarative failure-injection campaign (`deffault-campaign`)**: `6` scenarios (`4` `:detect-fault` + `2` `:tolerate-fault`) achieving `5/5` component coverage and `6/6` required fault-kind coverage with Spec 0018 digest-bound receipts (`visual-subject.json`, `visual-model.json`, `visual-faults.json`).
 - **Embedded `defproof-law` SMT suite**: proves unbounded epoch monotonicity across failover fencing and joint reconfiguration on pinned Z3 `4.13.3` with a non-vacuous premise witness.
 - **Unconditional offline review**: `symbolics/run gate` runs `axiom evaluate` and unconditionally emits `$out/visual-review.html` and `$out/visual-review.md` via `axiom review --format html|markdown --require-z3-version 4.13.3 || true` (even on `:deny` or `:defer`), failing closed on any non-zero evaluation exit. `.github/workflows/safety.yml` appends `visual-review.md` to `$GITHUB_STEP_SUMMARY` (`if: always()`).
@@ -145,7 +145,7 @@ controls (`:fault-survived` exit `2` + HTML, `:stale-contract` exit `3`, and
 `.lisp` non-execution exit `4`).
 
 Set `AXIOM_DIR` to use a different local Axiom clone. The launcher exports
-Axiom commit `46333045fa7366c12453a072dcbe54558d204d9c`, regardless of
+Axiom commit `1a62ee6e68fe49427240abfa88f7d7176b9d345a`, regardless of
 which version is checked out. It uses Axiom's bounded EDN reader, canonical
 digests, dependency and evidence evaluation, process supervisor, patch
 admission, finite relation checker (`axrel`), completeness & failure-injection

@@ -6,7 +6,7 @@ Thank you for contributing to HomeKV. Because HomeKV is a strongly consistent di
 
 - **Rust toolchain**: pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (`1.100.0`, `minimal` profile; add `rustfmt` and `clippy` components for local checks).
 - **Protobuf compiler**: `protoc` and headers (`sudo apt-get install protobuf-compiler libprotobuf-dev` on Ubuntu/Debian).
-- **Formal & Axiom gate tools** (for `symbolics/run`): Bash, Git, `tar`, Python 3.10+, SBCL, `libsqlite3-0`, Z3 `4.13.3` on `PATH`, and a local clone of [`stillzhl/Axiom`](https://github.com/stillzhl/Axiom) (defaults to `../Axiom`; override with `AXIOM_DIR`). `symbolics/run` pins Axiom commit `46333045fa7366c12453a072dcbe54558d204d9c` regardless of your local checkout.
+- **Formal & Axiom gate tools** (for `symbolics/run`): Bash, Git, `tar`, Python 3.10+, SBCL, `libsqlite3-0`, Z3 `4.13.3` on `PATH`, and a local clone of [`stillzhl/Axiom`](https://github.com/stillzhl/Axiom) (defaults to `../Axiom`; override with `AXIOM_DIR`). `symbolics/run` pins Axiom commit `1a62ee6e68fe49427240abfa88f7d7176b9d345a` regardless of your local checkout.
 
 Keep `Cargo.lock` synchronized without adding unreviewed external crates; CI and verification checks run with `--locked`.
 

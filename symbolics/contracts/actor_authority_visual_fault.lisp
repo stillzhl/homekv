@@ -1,13 +1,15 @@
 ;;; HomeKV Spec 0022 Flagship C4 Visual Architecture Review & Declarative Failure-Injection Contract.
 ;;;
-;;; Combines Axiom Specs 0018-0021 in a single static Canonical v1 harness:
+;;; Combines Axiom Specs 0018-0022 in a single static Canonical v1 harness:
 ;;; - `defcompleteness`: total 5x7=35 deterministic transition table for HomeKV
 ;;;   cluster-actor write/read/fencing/reconfiguration/WAL-quarantine authority,
 ;;;   declared `:rejections`, ordered 5-tuple `:effects`, 6 non-vacuous model
 ;;;   invariants, 6 `must-run`/`must-not-run` trace requirements, and explicit
 ;;;   `:exclusions`.
 ;;; - `defarchitecture`: 5 C4 components partitioning all 7 inputs unambiguously
-;;;   with verified relative `:code` pointers into `src/cluster/actor/`.
+;;;   with verified relative `:code` pointers into `src/cluster/actor/` and 7
+;;;   directed inter-component `:depends-on` (`c4-dep`) dependency edges rendered
+;;;   in interactive offline HTML5 SVG and Mermaid Markdown reviews.
 ;;; - `deffault-campaign`: 6 scenarios (4 `:detect-fault` + 2 `:tolerate-fault`)
 ;;;   covering 5/5 C4 components and 6/6 required fault kinds, grounded in
 ;;;   HomeKV's real `VoprBugMutation` hooks and `ActorWalStore` recovery.
@@ -168,6 +170,8 @@
            :relationship "Issues 0-RTT linearizable lease reads"
            :inputs #("lease-read")
            :obligations #("behavior" "faults")
+           :depends-on (vec (c4-dep "shard-consensus" "Checks clean slot state maintained by linearizable commits")
+                            (c4-dep "lease-fencing" "Requires matching primary epoch and active monotonic lease window"))
            :code (dict :file "src/cluster/actor/shard_actor.rs"
                        :symbol "ShardReadFastView::try_read"
                        :lines "L614-L672"))
@@ -178,6 +182,8 @@
            :relationship "Proposes and commits linearizable key slots"
            :inputs #("propose-write" "commit-slot")
            :obligations #("behavior" "faults")
+           :depends-on (vec (c4-dep "lease-fencing" "Verifies active primary epoch authority before committing writes")
+                            (c4-dep "actor-wal-store" "Appends and fsyncs durable key command slots before replying"))
            :code (dict :file "src/cluster/actor/consensus.rs"
                        :symbol "eval_command_on_key_state"
                        :lines "L659-L710"))
@@ -188,6 +194,7 @@
            :relationship "Drives epoch fencing and reboot-guard handovers"
            :inputs #("fence-failover")
            :obligations #("behavior" "faults" "proofs")
+           :depends-on (vec (c4-dep "actor-wal-store" "Durably persists higher promised fence epochs before granting authority"))
            :code (dict :file "src/cluster/actor/consensus.rs"
                        :symbol "compute_grantor_guard_until"
                        :lines "L255-L257"))
@@ -198,6 +205,8 @@
            :relationship "Initiates and finalizes joint membership reconfigurations"
            :inputs #("begin-joint" "finalize-joint")
            :obligations #("behavior" "faults" "proofs")
+           :depends-on (vec (c4-dep "lease-fencing" "Coordinates monotonic config epochs with failover lease fencing")
+                            (c4-dep "actor-wal-store" "Durably persists joint and finalized membership epoch transitions"))
            :code (dict :file "src/cluster/actor/consensus.rs"
                        :symbol "ShardReconfigState::begin_joint"
                        :lines "L418-L441"))

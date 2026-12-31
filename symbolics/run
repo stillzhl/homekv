@@ -3,7 +3,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 engine=$(cd "${AXIOM_DIR:-"$root/../Axiom"}" && pwd)
-pin=46333045fa7366c12453a072dcbe54558d204d9c
+pin=1a62ee6e68fe49427240abfa88f7d7176b9d345a
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export GIT_NO_REPLACE_OBJECTS=1
