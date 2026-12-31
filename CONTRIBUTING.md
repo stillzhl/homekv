@@ -16,7 +16,7 @@ Keep `Cargo.lock` synchronized without adding unreviewed external crates; CI and
    - Any new feature, protocol, consensus/lease change, state-machine change, or storage/persistence change starts with a numbered directory under `specs/` containing `requirements.md`, `design.md`, `tasks.md`, and `verification.md` with stable `REQ-*` IDs.
    - Typos, comments, and behavior-preserving refactors do not require a new numbered spec.
 2. **Model in native Common Lisp (`axiom.dsl`) -> static Canonical v1 `.edn` before writing implementation code**:
-   - Author declarative Common Lisp verification models under `symbolics/dsl/` (and emit static Canonical v1 `.edn` artifacts via `bash symbolics/emit`, never executing `.lisp` on untrusted PR edits; `.axl` is deprecated and legacy `symbolics/axl/` files are archival only) covering:
+   - Author declarative Common Lisp verification models under `symbolics/dsl/` (and emit static Canonical v1 `.edn` artifacts via `bash symbolics/emit`, never executing `.lisp` on untrusted PR edits; legacy `.axl` files have been fully retired) covering:
      - `:defer` bootstrap contract (open-world `:required-observations` non-vacuity, quarantined `:claim-asserted` events, and explicit task DAG);
      - `:deny` adversarial counterexample model (concrete bug traces falsifying safety invariants with recursive `axiom query` proof trees);
      - `:allow` target architecture contract (complete compliant trace facts and obligation/fault-matrix evidence).

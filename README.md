@@ -91,7 +91,7 @@ Significant changes start under [`specs/`](specs/README.md) with a **Requirement
 | [`0019`](specs/0019-range-scan-and-ordered-index/verification.md) | Ordered Range Scanning & Unified Ordered Index | Verified |
 | [`0020`](specs/0020-tiered-sst-kvs-and-cold-storage/verification.md) | Pluggable Tiered KV-Separated SST Checkpoint & Cold Storage | Verified |
 | [`0021`](specs/0021-reviewable-symbolics/verification.md) | Reviewable HomeKV Symbolics | Merged (PR #155) |
-| [`0022`](specs/0022-axiom-cl-dsl-and-c4-review/verification.md) | Native Common Lisp Axiom DSL, C4 Visual Architecture Review & Failure Injection | In Progress |
+| [`0022`](specs/0022-axiom-cl-dsl-and-c4-review/verification.md) | Native Common Lisp Axiom DSL, C4 Visual Architecture Review & Failure Injection | Verified (PR #156) |
 
 See [docs/roadmap.md](docs/roadmap.md) for the completed `v0.1`–`v1.0.0` delivery summary and post-`v1.0.0` bare-metal benchmark follow-up. See [CHANGELOG.md](CHANGELOG.md) for release notes and [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
 
