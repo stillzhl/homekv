@@ -28,14 +28,14 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use md5::{Digest, Md5};
 use serde_derive::{Deserialize, Serialize};
 use tellus::{
-    AppendError, EncodedEvent, EncodedSnapshot, EventStore, PersistenceId, SchemaVersion, SeqNo,
-    SnapshotStore, StoredEvent, StoredSnapshot, Versioned,
+    AppendError, Codec, EncodeError, EncodedEvent, EncodedSnapshot, EventStore, PayloadError,
+    PersistenceId, SchemaVersion, SeqNo, SnapshotStore, StoredEvent, StoredSnapshot, Versioned,
 };
 use tokio::task;
 use xxhash_rust::xxh3::xxh3_64;
@@ -431,44 +431,77 @@ struct SharedLogState {
     poisoned: Option<String>,
 }
 
+/// Micro-coalesce window for `SharedLog` when `fsync=true`, allowing
+/// an entire pipelined client wave to share one `sync_data()` instead of fragmenting
+/// across dozens of tiny fsyncs.
+const SHARED_WAL_FSYNC_COALESCE_WINDOW: Duration = Duration::from_millis(2);
+const SHARED_WAL_FSYNC_COALESCE_TARGET: usize = 512;
+
+/// Returns `true` strictly when `ev` is a CBOR-encoded
+/// `ShardWalEvent::LinearizableSlotCommitted` with an EMPTY `state_bincode`
+/// (`0x40` CBOR 0-byte string).
+///
+/// Safety invariant (Spec 0023): empty `state_bincode` is emitted ONLY when
+/// this node ALREADY durably persisted (`sync_data()`'d) `LinearizableSlotAccepted`
+/// for the exact same `(fence, seq)` AND the primary verified a durable majority
+/// accept quorum before committing. `RF=1` commits (non-empty `state_bincode`),
+/// all `LinearizableSlotAccepted`, `FencePromised`, `FenceRecovered`,
+/// `SnapshotMerged`, `LwwEntryMutated`, and all non-homekv test events return
+/// `false` and ALWAYS invoke `sync_data()` fail-closed.
+#[inline]
+pub(crate) fn is_already_accepted_commit_cbor(ev: &EncodedEvent) -> bool {
+    const PREFIX: &[u8] = b"\xa1\x78\x19LinearizableSlotCommitted";
+    const EMPTY_STATE_SUFFIX: &[u8] = b"\x6dstate_bincode\x40";
+    ev.manifest == ShardWalEvent::MANIFEST
+        && ev.payload.len() >= PREFIX.len() + EMPTY_STATE_SUFFIX.len()
+        && ev.payload.starts_with(PREFIX)
+        && ev.payload.ends_with(EMPTY_STATE_SUFFIX)
+}
+
 struct SharedPendingTicket {
     id: PersistenceId,
     next_seq_no: SeqNo,
     events: Vec<EncodedEvent>,
-    reply: mpsc::SyncSender<Result<(), AppendError<ActorPersistenceError>>>,
+    needs_fsync: bool,
+    reply: tokio::sync::oneshot::Sender<Result<(), AppendError<ActorPersistenceError>>>,
 }
 
 #[derive(Default)]
 struct SharedGroupCommitState {
-    flushing: bool,
+    closed: bool,
     pending: Vec<SharedPendingTicket>,
 }
 
 #[derive(Default)]
 struct SharedGroupCommitter {
     state: Mutex<SharedGroupCommitState>,
+    cvar: Condvar,
 }
 
-struct SharedFlushingResetGuard<'a> {
-    committer: &'a SharedGroupCommitter,
-    active: bool,
+struct SharedWalThreadGuard {
+    committer: Arc<WalInner>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
-impl Drop for SharedFlushingResetGuard<'_> {
+impl Drop for SharedWalThreadGuard {
     fn drop(&mut self) {
-        if !self.active {
-            return;
+        {
+            let mut st = self
+                .committer
+                .shared_group_commit
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.closed = true;
         }
-        let mut st = self
-            .committer
-            .state
+        self.committer.shared_group_commit.cvar.notify_all();
+        if let Some(h) = self
+            .handle
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        st.flushing = false;
-        for ticket in st.pending.drain(..) {
-            let _ = ticket.reply.send(Err(AppendError::Store(
-                ActorPersistenceError::Io("shared group-commit leader panicked".into()),
-            )));
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = h.join();
         }
     }
 }
@@ -678,6 +711,7 @@ struct WalInner {
 #[derive(Clone)]
 pub struct ActorWalStore {
     inner: Arc<WalInner>,
+    _writer_guard: Option<Arc<SharedWalThreadGuard>>,
 }
 
 impl ActorWalStore {
@@ -760,19 +794,38 @@ impl ActorWalStore {
                 &config.checkpoint_engine,
                 &stats,
             )?;
+            let inner = Arc::new(WalInner {
+                root: config.dir,
+                layout: ActorWalLayout::SharedLog,
+                checkpoint_engine: config.checkpoint_engine,
+                fsync: config.fsync,
+                segment_max_bytes: config.segment_max_bytes.max(64),
+                streams: Mutex::new(streams),
+                group_commit: GroupCommitter::default(),
+                shared: Some(Mutex::new(shared_state)),
+                shared_group_commit: SharedGroupCommitter::default(),
+                stats,
+            });
+            let thread_inner = inner.clone();
+            let handle = std::thread::Builder::new()
+                .name("homekv-shared-wal".into())
+                .spawn(move || {
+                    let store = ActorWalStore {
+                        inner: thread_inner,
+                        _writer_guard: None,
+                    };
+                    store.run_shared_writer_loop();
+                })
+                .map_err(|e| {
+                    ActorPersistenceError::Io(format!("spawn shared WAL writer thread: {e}"))
+                })?;
+            let guard = Arc::new(SharedWalThreadGuard {
+                committer: inner.clone(),
+                handle: Mutex::new(Some(handle)),
+            });
             return Ok(Self {
-                inner: Arc::new(WalInner {
-                    root: config.dir,
-                    layout: ActorWalLayout::SharedLog,
-                    checkpoint_engine: config.checkpoint_engine,
-                    fsync: config.fsync,
-                    segment_max_bytes: config.segment_max_bytes.max(64),
-                    streams: Mutex::new(streams),
-                    group_commit: GroupCommitter::default(),
-                    shared: Some(Mutex::new(shared_state)),
-                    shared_group_commit: SharedGroupCommitter::default(),
-                    stats,
-                }),
+                inner,
+                _writer_guard: Some(guard),
             });
         }
 
@@ -818,6 +871,7 @@ impl ActorWalStore {
                 shared_group_commit: SharedGroupCommitter::default(),
                 stats,
             }),
+            _writer_guard: None,
         })
     }
 
@@ -1134,7 +1188,101 @@ impl ActorWalStore {
         Ok(true)
     }
 
-    fn append_shared_group_commit(
+    fn run_shared_writer_loop(&self) {
+        let committer = &self.inner.shared_group_commit;
+        let mut fsync_deadline: Option<Instant> = None;
+        loop {
+            let batch = {
+                let mut st = committer
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                while st.pending.is_empty() && !st.closed {
+                    fsync_deadline = None;
+                    st = committer
+                        .cvar
+                        .wait(st)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                if st.pending.is_empty() && st.closed {
+                    break;
+                }
+                if self.inner.fsync {
+                    // Drain any ready commit-only (`needs_fsync == false`) tickets whose
+                    // stream has no earlier `needs_fsync == true` ticket in FIFO order, so
+                    // already-accepted commits flush to the OS WAL buffer immediately without
+                    // waiting behind an Accept fsync coalesce or blocking sync_data().
+                    let has_fast_commit = st.pending.iter().any(|t| !t.needs_fsync);
+                    if has_fast_commit {
+                        let mut blocked_ids: HashSet<PersistenceId> = HashSet::new();
+                        let mut fast_commits: Vec<SharedPendingTicket> = Vec::new();
+                        let mut remaining: Vec<SharedPendingTicket> =
+                            Vec::with_capacity(st.pending.len());
+                        for ticket in st.pending.drain(..) {
+                            if !ticket.needs_fsync && !blocked_ids.contains(&ticket.id) {
+                                fast_commits.push(ticket);
+                            } else {
+                                if ticket.needs_fsync {
+                                    blocked_ids.insert(ticket.id.clone());
+                                }
+                                remaining.push(ticket);
+                            }
+                        }
+                        st.pending = remaining;
+                        if !fast_commits.is_empty() {
+                            fast_commits
+                        } else {
+                            // All pending non-fsync tickets are behind an fsync ticket on the
+                            // same stream; fall through to flush the batch with fsync.
+                            fsync_deadline = None;
+                            std::mem::take(&mut st.pending)
+                        }
+                    } else {
+                        // Only fsync-requiring tickets remain; coalesce up to 2ms or 512 tickets
+                        // so an entire pipelined accept wave shares one sync_data() syscall.
+                        let deadline =
+                            *fsync_deadline.get_or_insert_with(|| Instant::now() + SHARED_WAL_FSYNC_COALESCE_WINDOW);
+                        while !st.closed
+                            && st.pending.len() < SHARED_WAL_FSYNC_COALESCE_TARGET
+                            && !st.pending.iter().any(|t| !t.needs_fsync)
+                        {
+                            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                break;
+                            };
+                            if rem.is_zero() {
+                                break;
+                            }
+                            let (next_st, timeout_res) = committer
+                                .cvar
+                                .wait_timeout(st, rem)
+                                .unwrap_or_else(|e| e.into_inner());
+                            st = next_st;
+                            if timeout_res.timed_out() {
+                                break;
+                            }
+                        }
+                        // If a fast commit arrived before the fsync deadline expired, loop back
+                        // to flush it immediately without resetting fsync_deadline.
+                        if st.pending.iter().any(|t| !t.needs_fsync)
+                            && Instant::now() < deadline
+                            && st.pending.len() < SHARED_WAL_FSYNC_COALESCE_TARGET
+                        {
+                            continue;
+                        }
+                        fsync_deadline = None;
+                        std::mem::take(&mut st.pending)
+                    }
+                } else {
+                    std::mem::take(&mut st.pending)
+                }
+            };
+            if !batch.is_empty() {
+                self.flush_shared_batch(batch);
+            }
+        }
+    }
+
+    async fn append_shared_async(
         &self,
         id: PersistenceId,
         next_seq_no: SeqNo,
@@ -1173,52 +1321,37 @@ impl ActorWalStore {
             };
         }
 
-        let (tx, rx) = mpsc::sync_channel(1);
+        let needs_fsync = self.inner.fsync && !events.iter().all(is_already_accepted_commit_cbor);
+        let (tx, rx) = tokio::sync::oneshot::channel();
         let ticket = SharedPendingTicket {
             id,
             next_seq_no,
             events,
+            needs_fsync,
             reply: tx,
         };
-        let become_leader = {
+        let notify = {
             let mut st = self
                 .inner
                 .shared_group_commit
                 .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return Err(AppendError::Store(ActorPersistenceError::Io(
+                    "shared WAL writer closed".into(),
+                )));
+            }
+            let prev_len = st.pending.len();
             st.pending.push(ticket);
-            if st.flushing {
-                false
-            } else {
-                st.flushing = true;
-                true
-            }
+            prev_len == 0
+                || (self.inner.fsync && !needs_fsync)
+                || (self.inner.fsync && prev_len + 1 == SHARED_WAL_FSYNC_COALESCE_TARGET)
         };
-        if become_leader {
-            let mut reset = SharedFlushingResetGuard {
-                committer: &self.inner.shared_group_commit,
-                active: true,
-            };
-            loop {
-                let batch = {
-                    let mut st = self
-                        .inner
-                        .shared_group_commit
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if st.pending.is_empty() {
-                        st.flushing = false;
-                        reset.active = false;
-                        break;
-                    }
-                    std::mem::take(&mut st.pending)
-                };
-                self.flush_shared_batch(batch);
-            }
+        if notify {
+            self.inner.shared_group_commit.cvar.notify_one();
         }
-        rx.recv().unwrap_or_else(|_| {
+        rx.await.unwrap_or_else(|_| {
             Err(AppendError::Store(ActorPersistenceError::Io(
                 "shared group-commit channel closed".into(),
             )))
@@ -1271,11 +1404,7 @@ impl ActorWalStore {
         };
 
         let mut regs_to_emit: Vec<(u32, PersistenceId)> = Vec::new();
-        let mut emitted_slots: HashSet<u32> = if rotated {
-            HashSet::new()
-        } else {
-            shared.registered_in_active_seg.clone()
-        };
+        let mut newly_registered: HashSet<u32> = HashSet::new();
 
         for ticket in batch {
             let current_head = if let Some(&h) = tentative_heads.get(&ticket.id) {
@@ -1327,7 +1456,10 @@ impl ActorWalStore {
                 tentative_slots.insert(ticket.id.clone(), sid);
                 sid
             };
-            if emitted_slots.insert(slot_id) {
+            let already_registered =
+                (!rotated && shared.registered_in_active_seg.contains(&slot_id))
+                    || !newly_registered.insert(slot_id);
+            if !already_registered {
                 regs_to_emit.push((slot_id, ticket.id.clone()));
             }
             tentative_heads.insert(ticket.id.clone(), new_head);
@@ -1410,19 +1542,20 @@ impl ActorWalStore {
             None
         };
 
+        let batch_needs_fsync =
+            created_new_seg || accepted.iter().any(|a| a.ticket.needs_fsync);
         let write_sync_res = (|| -> Result<(), ActorPersistenceError> {
             let file = if let Some(ref mut f) = active_file_opt {
                 f
             } else {
                 &mut shared.active_file.as_mut().expect("active file").1
             };
-            file.seek(SeekFrom::Start(pre_write_offset))?;
             file.write_all(&frame)?;
             self.inner
                 .stats
                 .shared_batches_written
                 .fetch_add(1, Ordering::Relaxed);
-            if self.inner.fsync {
+            if self.inner.fsync && batch_needs_fsync {
                 file.sync_data()?;
                 self.inner
                     .stats
@@ -1583,12 +1716,14 @@ impl EventStore for ActorWalStore {
         next_seq_no: SeqNo,
         events: Vec<EncodedEvent>,
     ) -> Result<(), AppendError<Self::Error>> {
+        if self.inner.layout == ActorWalLayout::SharedLog {
+            return self
+                .append_shared_async(id.clone(), next_seq_no, events)
+                .await;
+        }
         let store = self.clone();
         let id = id.clone();
         task::spawn_blocking(move || {
-            if store.inner.layout == ActorWalLayout::SharedLog {
-                return store.append_shared_group_commit(id, next_seq_no, events);
-            }
             let stream_arc = if events.is_empty() {
                 let map = store.inner.streams.lock().expect("streams lock poisoned");
                 match map.get(&id) {
@@ -2384,15 +2519,38 @@ impl SnapshotStore for ActorWalStore {
     }
 }
 
+const EPHEMERAL_STORE_STRIPES: usize = 64;
+
 /// Per-stream in-memory event ring + latest snapshot backing
 /// [`ActorPersistenceConfig::Memory`].
 ///
 /// Unlike `tellus::InMemoryStore`, saving a snapshot drains covered events
 /// `< next_seq_no` and shrinks excess `VecDeque` capacity so long-running
-/// ephemeral nodes stay memory-bounded.
-#[derive(Clone, Default)]
+/// ephemeral nodes stay memory-bounded. Sharded across 64 lock stripes so
+/// concurrent shard actors append without global mutex contention.
+type EphemeralStripeMap = HashMap<
+    PersistenceId,
+    EphemeralStreamState,
+    crate::cluster::actor::coordinator_actor::FxBuildHasher,
+>;
+
+#[derive(Clone)]
 pub struct EphemeralMemoryStore {
-    streams: Arc<Mutex<HashMap<PersistenceId, EphemeralStreamState>>>,
+    stripes: Arc<[Mutex<EphemeralStripeMap>]>,
+}
+
+impl Default for EphemeralMemoryStore {
+    fn default() -> Self {
+        let mut stripes = Vec::with_capacity(EPHEMERAL_STORE_STRIPES);
+        for _ in 0..EPHEMERAL_STORE_STRIPES {
+            stripes.push(Mutex::new(HashMap::with_hasher(
+                crate::cluster::actor::coordinator_actor::FxBuildHasher,
+            )));
+        }
+        Self {
+            stripes: stripes.into(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2417,9 +2575,15 @@ impl Default for EphemeralStreamState {
 }
 
 impl EphemeralMemoryStore {
+    #[inline]
+    fn stripe(&self, id: &PersistenceId) -> &Mutex<EphemeralStripeMap> {
+        let idx = (xxh3_64(id.entity_id().as_bytes()) as usize) & (EPHEMERAL_STORE_STRIPES - 1);
+        &self.stripes[idx]
+    }
+
     /// Number of retained events currently buffered for `id` (0 if absent).
     pub fn retained_event_count(&self, id: &PersistenceId) -> usize {
-        self.streams
+        self.stripe(id)
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
@@ -2428,7 +2592,7 @@ impl EphemeralMemoryStore {
 
     /// Current `VecDeque` backing capacity for `id` (0 if absent).
     pub fn retained_event_capacity(&self, id: &PersistenceId) -> usize {
-        self.streams
+        self.stripe(id)
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
@@ -2445,7 +2609,7 @@ impl EventStore for EphemeralMemoryStore {
         next_seq_no: SeqNo,
         events: Vec<EncodedEvent>,
     ) -> Result<(), AppendError<Self::Error>> {
-        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let mut streams = self.stripe(id).lock().unwrap_or_else(|e| e.into_inner());
         if events.is_empty() {
             return match streams.get(id) {
                 Some(stream) if stream.next_seq_no == next_seq_no => Ok(()),
@@ -2459,7 +2623,11 @@ impl EventStore for EphemeralMemoryStore {
                 next_seq_no.as_u64()
             )))
         })?;
-        let stream = streams.entry(id.clone()).or_default();
+        let stream = if let Some(existing) = streams.get_mut(id) {
+            existing
+        } else {
+            streams.entry(id.clone()).or_default()
+        };
         if stream.next_seq_no != next_seq_no {
             return Err(AppendError::Conflict);
         }
@@ -2485,7 +2653,7 @@ impl EventStore for EphemeralMemoryStore {
         from_seq_no: SeqNo,
         limit: NonZeroUsize,
     ) -> Result<Vec<StoredEvent>, Self::Error> {
-        let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let streams = self.stripe(id).lock().unwrap_or_else(|e| e.into_inner());
         let Some(stream) = streams.get(id) else {
             return Ok(Vec::new());
         };
@@ -2519,7 +2687,7 @@ impl SnapshotStore for EphemeralMemoryStore {
         next_seq_no: SeqNo,
         snapshot: EncodedSnapshot,
     ) -> Result<(), Self::Error> {
-        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let mut streams = self.stripe(id).lock().unwrap_or_else(|e| e.into_inner());
         let stream = streams.entry(id.clone()).or_default();
         if stream.has_events
             && (next_seq_no < stream.base_seq_no || next_seq_no > stream.next_seq_no)
@@ -2554,7 +2722,7 @@ impl SnapshotStore for EphemeralMemoryStore {
     }
 
     async fn load(&self, id: &PersistenceId) -> Result<Option<StoredSnapshot>, Self::Error> {
-        let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let streams = self.stripe(id).lock().unwrap_or_else(|e| e.into_inner());
         Ok(streams.get(id).and_then(|s| s.latest_snapshot.clone()))
     }
 }
@@ -2627,6 +2795,87 @@ impl<S: SnapshotStore> SnapshotStore for MeteredStore<S> {
     }
 }
 
+/// Fast binary [`Codec`] used exclusively by ephemeral in-memory
+/// [`ActorPersistenceConfig::Memory`] shard hosts (`actor-strong-mem`), avoiding
+/// CBOR key/string overhead on transient RAM-only event streams while durable
+/// on-disk [`ActorWalStore`] streams remain strictly on `tellus::Cbor`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BincodePersistenceCodec;
+
+impl Codec for BincodePersistenceCodec {
+    fn encode<T>(&self, value: &T) -> Result<Vec<u8>, EncodeError>
+    where
+        T: serde::Serialize,
+    {
+        bincode::serialize(value).map_err(EncodeError::new)
+    }
+
+    fn decode<T>(&self, payload: &[u8]) -> Result<T, PayloadError>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        bincode::deserialize(payload).map_err(PayloadError::new)
+    }
+}
+
+/// Serializes `Vec<u8>` as a single CBOR byte string (`serialize_bytes`) instead
+/// of a CBOR integer array, while accepting both byte strings and legacy integer
+/// arrays on deserialization for full backward compatibility.
+mod serde_byte_vec {
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S>(bytes: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_bytes(bytes.as_slice())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ByteVecVisitor;
+
+        impl<'de> Visitor<'de> for ByteVecVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a byte string or byte sequence")
+            }
+
+            fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(v.to_vec())
+            }
+
+            fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(v)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_byte_buf(ByteVecVisitor)
+    }
+}
+
 /// Versioned durable event appended to a shard's `tellus::persistence` stream.
 ///
 /// Complex HomeKV enums (`DataResponse`, `DataError`, `EntryRecord`,
@@ -2645,8 +2894,10 @@ pub enum ShardWalEvent {
         seq: u64,
         origin_seq: u64,
         max_stamp: ReplicaStamp,
+        #[serde(with = "serde_byte_vec")]
         key: Vec<u8>,
         as_of_ts_ms: u64,
+        #[serde(with = "serde_byte_vec")]
         state_bincode: Vec<u8>,
     },
     LinearizableSlotCommitted {
@@ -2655,20 +2906,24 @@ pub enum ShardWalEvent {
         seq: u64,
         origin_seq: u64,
         max_stamp: ReplicaStamp,
+        #[serde(with = "serde_byte_vec")]
         key: Vec<u8>,
         as_of_ts_ms: u64,
+        #[serde(with = "serde_byte_vec")]
         state_bincode: Vec<u8>,
     },
     FenceRecovered {
         epoch: u64,
         fence: Ballot,
         max_clock_ms: u64,
+        #[serde(with = "serde_byte_vec")]
         snapshot_bincode: Vec<u8>,
     },
     LwwEntryMutated {
         epoch: u64,
         origin_seq: u64,
         stamp: ReplicaStamp,
+        #[serde(with = "serde_byte_vec")]
         key: Vec<u8>,
         as_of_ts_ms: u64,
         /// `Some` holds `bincode`-serialized `Option<EntryRecord>`; `None` records
@@ -2678,6 +2933,7 @@ pub enum ShardWalEvent {
     },
     SnapshotMerged {
         epoch: u64,
+        #[serde(with = "serde_byte_vec")]
         snapshot_bincode: Vec<u8>,
     },
 }
@@ -2696,6 +2952,7 @@ pub struct ShardDurableSnapshot {
     pub committed_seq: u64,
     pub promised_fence: Ballot,
     pub persisted_event_count: u64,
+    #[serde(with = "serde_byte_vec")]
     pub replica_snapshot_bincode: Vec<u8>,
 }
 
@@ -4924,5 +5181,129 @@ mod tests {
         )
         .is_err());
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn already_accepted_commit_cbor_matcher_is_strict_and_fail_closed() {
+        let cbor = tellus::Cbor;
+        let stamp = ReplicaStamp {
+            hlc_ts_ms: 1_700_000_000_000,
+            origin_node_id: 1,
+            origin_seq: 42,
+        };
+        let fence1 = Ballot::next_fence_above(Ballot::ZERO, 3, 1);
+        let fence2 = Ballot::next_fence_above(fence1, 3, 1);
+        let empty_commit = ShardWalEvent::LinearizableSlotCommitted {
+            epoch: 3,
+            fence: fence1,
+            seq: 9,
+            origin_seq: 42,
+            max_stamp: stamp,
+            key: b"k1".to_vec(),
+            as_of_ts_ms: 1_700_000_000_000,
+            state_bincode: Vec::new(),
+        };
+        let mk_cbor = |ev: &ShardWalEvent| EncodedEvent {
+            manifest: ShardWalEvent::MANIFEST.into(),
+            schema_version: ShardWalEvent::VERSION,
+            payload: cbor.encode(ev).unwrap(),
+        };
+        let encoded_empty_commit = mk_cbor(&empty_commit);
+        assert!(
+            is_already_accepted_commit_cbor(&encoded_empty_commit),
+            "empty-state LinearizableSlotCommitted CBOR must match; payload={:02x?}",
+            encoded_empty_commit.payload
+        );
+
+        let non_empty_commit = ShardWalEvent::LinearizableSlotCommitted {
+            epoch: 3,
+            fence: fence1,
+            seq: 9,
+            origin_seq: 42,
+            max_stamp: stamp,
+            key: b"k1".to_vec(),
+            as_of_ts_ms: 1_700_000_000_000,
+            state_bincode: vec![1, 2, 3],
+        };
+        assert!(!is_already_accepted_commit_cbor(&mk_cbor(&non_empty_commit)));
+
+        let accept = ShardWalEvent::LinearizableSlotAccepted {
+            epoch: 3,
+            fence: fence1,
+            seq: 9,
+            origin_seq: 42,
+            max_stamp: stamp,
+            key: b"k1".to_vec(),
+            as_of_ts_ms: 1_700_000_000_000,
+            state_bincode: Vec::new(),
+        };
+        assert!(!is_already_accepted_commit_cbor(&mk_cbor(&accept)));
+
+        let fence = ShardWalEvent::FencePromised {
+            epoch: 3,
+            fence: fence2,
+            as_of_ts_ms: 1_700_000_000_000,
+        };
+        assert!(!is_already_accepted_commit_cbor(&mk_cbor(&fence)));
+
+        let mut foreign = encoded_empty_commit.clone();
+        foreign.manifest = "foreign.event".into();
+        assert!(!is_already_accepted_commit_cbor(&foreign));
+
+        // BincodePersistenceCodec round-trip on ShardWalEvent
+        let bin = BincodePersistenceCodec;
+        let enc_bin = EncodedEvent {
+            manifest: ShardWalEvent::MANIFEST.into(),
+            schema_version: ShardWalEvent::VERSION,
+            payload: bin.encode(&non_empty_commit).unwrap(),
+        };
+        let dec_bin: ShardWalEvent = bin.decode(&enc_bin.payload).unwrap();
+        assert_eq!(dec_bin, non_empty_commit);
+        // Bincode-encoded commit must NOT match CBOR matcher (fail-closed)
+        assert!(!is_already_accepted_commit_cbor(&enc_bin));
+
+        // Backward compatibility: legacy CBOR integer-array Vec<u8> decodes cleanly via serde_byte_vec
+        #[derive(Serialize, Deserialize)]
+        enum LegacyEvent {
+            LinearizableSlotCommitted {
+                epoch: u64,
+                fence: Ballot,
+                seq: u64,
+                origin_seq: u64,
+                max_stamp: ReplicaStamp,
+                key: Vec<u8>,
+                as_of_ts_ms: u64,
+                state_bincode: Vec<u8>,
+            },
+        }
+        impl Versioned for LegacyEvent {
+            const MANIFEST: &'static str = ShardWalEvent::MANIFEST;
+            const VERSION: SchemaVersion = ShardWalEvent::VERSION;
+        }
+        let legacy = LegacyEvent::LinearizableSlotCommitted {
+            epoch: 3,
+            fence: fence1,
+            seq: 9,
+            origin_seq: 42,
+            max_stamp: stamp,
+            key: b"legacy-key".to_vec(),
+            as_of_ts_ms: 1_700_000_000_000,
+            state_bincode: vec![7, 8, 9],
+        };
+        let encoded_legacy = cbor.encode(&legacy).unwrap();
+        let decoded: ShardWalEvent = cbor.decode(&encoded_legacy).unwrap();
+        assert_eq!(
+            decoded,
+            ShardWalEvent::LinearizableSlotCommitted {
+                epoch: 3,
+                fence: fence1,
+                seq: 9,
+                origin_seq: 42,
+                max_stamp: stamp,
+                key: b"legacy-key".to_vec(),
+                as_of_ts_ms: 1_700_000_000_000,
+                state_bincode: vec![7, 8, 9],
+            }
+        );
     }
 }

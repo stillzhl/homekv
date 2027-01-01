@@ -19,24 +19,29 @@ use std::convert::Infallible;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tellus::{
-    Actor, ActorContext, ActorId, ActorRef, Control, HostConfig, HostEnvelope, Incoming, Unstashed,
-    Untimed,
+    Actor, ActorContext, ActorId, ActorRef, Control, HostConfig, HostEnvelope, Hosted, Incoming,
+    Unstashed, Untimed,
 };
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 use crate::cluster::actor::consensus::{merge_dedup_table, Ballot, CommittedKeyState};
 use crate::cluster::actor::messages::{
-    ActorClusterMetrics, ActorRoutingPolicy, BatchLeaseRenewReplyWire, BatchedReplicaEntryWire,
-    ClusterWireMessage, ClusterWireReply, LeaseRenewReplyWire, PrimaryReadLeaseReplyWire,
+    ActorClusterMetrics, ActorRoutingPolicy, BatchLeaseRenewReplyWire, BatchSlotAcceptReplyWire,
+    BatchedReplicaEntryWire, ClusterWireMessage, ClusterWireReply, LeaseRenewReplyWire,
+    LinearizableSlotAcceptEntryWire, LinearizableSlotCommitEntryWire, PrimaryReadLeaseReplyWire,
     ReplicaAckWire, ReplicaEntryReadWire, ShardFenceReplyWire, SlotAcceptReplyWire,
 };
 use crate::cluster::actor::replication::{
     ReplicaStamp, ReplicationConfig, ShardReplicaSnapshot, WriteConsistency,
 };
-use crate::cluster::actor::shard_actor::{ShardReadFastView, ShardReplicaCommand, SiblingReplica};
+use crate::cluster::actor::shard_actor::{
+    tell_shard_direct_or_host, BatchAcceptReply, DirectShardTable, LinearizableSlotAcceptItem,
+    LinearizableSlotCommitItem, PrimaryWriteBatchItem, PrimaryWriteCoalescer, PrimaryWriteReply,
+    ShardReadFastView, ShardReplicaCommand, SiblingReplica, StrongMemoryShardTable,
+};
 use crate::cluster::actor::sharding::{ActorMemberInfo, ShardPlacementTable, TopologyLocation};
 use crate::cluster::types::{ClusterNodeId, RouteRedirect, ROUTE_REDIRECT_FORMAT_VERSION};
 use crate::data_model::{
@@ -1063,6 +1068,1209 @@ impl AsyncReplicationBatcher {
     }
 }
 
+/// Maximum linearizable slot accepts/commits coalesced per target peer before immediate flush.
+pub const LINEARIZABLE_REPL_BATCH_MAX_ENTRIES: usize = 64;
+
+/// Adaptive micro-batch window for coalescing cross-shard linearizable accepts/commits.
+pub const LINEARIZABLE_REPL_BATCH_FLUSH_WINDOW: Duration = Duration::from_micros(50);
+
+const STRONG_TAG_ACCEPT_BATCH: u8 = 1;
+const STRONG_TAG_ACCEPT_REPLY_BATCH: u8 = 2;
+const STRONG_TAG_COMMIT_BATCH: u8 = 3;
+const STRONG_MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const STRONG_REPLY_WIRE_LEN: usize = 2 + 8 + 1 + 1 + 8 + 16 + 16 + 8 + 8; // 68 bytes
+
+#[inline]
+fn put_ballot(buf: &mut Vec<u8>, b: Ballot) {
+    buf.extend_from_slice(&b.round.to_le_bytes());
+    buf.extend_from_slice(&b.node_id.to_le_bytes());
+}
+
+#[inline]
+fn read_u16_le(src: &[u8], off: &mut usize) -> Option<u16> {
+    let end = off.checked_add(2)?;
+    let bytes: [u8; 2] = src.get(*off..end)?.try_into().ok()?;
+    *off = end;
+    Some(u16::from_le_bytes(bytes))
+}
+
+#[inline]
+fn read_u32_le(src: &[u8], off: &mut usize) -> Option<u32> {
+    let end = off.checked_add(4)?;
+    let bytes: [u8; 4] = src.get(*off..end)?.try_into().ok()?;
+    *off = end;
+    Some(u32::from_le_bytes(bytes))
+}
+
+#[inline]
+fn read_u64_le(src: &[u8], off: &mut usize) -> Option<u64> {
+    let end = off.checked_add(8)?;
+    let bytes: [u8; 8] = src.get(*off..end)?.try_into().ok()?;
+    *off = end;
+    Some(u64::from_le_bytes(bytes))
+}
+
+#[inline]
+fn read_ballot_le(src: &[u8], off: &mut usize) -> Option<Ballot> {
+    let round = read_u64_le(src, off)?;
+    let node_id = read_u64_le(src, off)?;
+    Some(Ballot { round, node_id })
+}
+
+fn encode_strong_accept_batch(batch: &[PendingLinearizableAccept]) -> Vec<u8> {
+    let est_bytes: usize = 5
+        + batch
+            .iter()
+            .map(|p| 90 + p.entry.key.len() + p.entry.state_bincode.len())
+            .sum::<usize>();
+    let mut buf = Vec::with_capacity(est_bytes);
+    buf.push(STRONG_TAG_ACCEPT_BATCH);
+    buf.extend_from_slice(&(batch.len() as u32).to_le_bytes());
+    for item in batch {
+        let e = &item.entry;
+        buf.extend_from_slice(&e.shard_id.to_le_bytes());
+        buf.extend_from_slice(&e.epoch.to_le_bytes());
+        put_ballot(&mut buf, e.fence);
+        buf.extend_from_slice(&e.seq.to_le_bytes());
+        buf.extend_from_slice(&e.as_of_ts_ms.to_le_bytes());
+        buf.extend_from_slice(&item.rpc_seq.to_le_bytes());
+        buf.extend_from_slice(&item.max_stamp.hlc_ts_ms.to_le_bytes());
+        buf.extend_from_slice(&item.max_stamp.origin_node_id.to_le_bytes());
+        buf.extend_from_slice(&item.max_stamp.origin_seq.to_le_bytes());
+        buf.extend_from_slice(&(e.key.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&e.key);
+        buf.extend_from_slice(&(e.state_bincode.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&e.state_bincode);
+    }
+    buf
+}
+
+pub(crate) fn encode_strong_accept_replies(replies: &[(u64, SlotAcceptReplyWire)]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(5 + replies.len() * STRONG_REPLY_WIRE_LEN);
+    buf.push(STRONG_TAG_ACCEPT_REPLY_BATCH);
+    buf.extend_from_slice(&(replies.len() as u32).to_le_bytes());
+    for (rpc_seq, r) in replies {
+        buf.extend_from_slice(&r.shard_id.to_le_bytes());
+        buf.extend_from_slice(&r.from_node_id.to_le_bytes());
+        buf.push(u8::from(r.ok));
+        buf.push(u8::from(r.want_roster_lease));
+        buf.extend_from_slice(&rpc_seq.to_le_bytes());
+        put_ballot(&mut buf, r.promised_fence);
+        put_ballot(&mut buf, r.fence);
+        buf.extend_from_slice(&r.seq.to_le_bytes());
+        buf.extend_from_slice(&r.logical_clock_ms.to_le_bytes());
+    }
+    buf
+}
+
+fn encode_strong_commit_batch(entries: &[LinearizableSlotCommitEntryWire]) -> Vec<u8> {
+    let est_bytes: usize = 5
+        + entries
+            .iter()
+            .map(|e| 58 + e.key.len() + e.state_bincode.len())
+            .sum::<usize>();
+    let mut buf = Vec::with_capacity(est_bytes);
+    buf.push(STRONG_TAG_COMMIT_BATCH);
+    buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for e in entries {
+        buf.extend_from_slice(&e.shard_id.to_le_bytes());
+        buf.extend_from_slice(&e.epoch.to_le_bytes());
+        put_ballot(&mut buf, e.fence);
+        buf.extend_from_slice(&e.seq.to_le_bytes());
+        buf.extend_from_slice(&e.granted_lease_ms.to_le_bytes());
+        buf.extend_from_slice(&(e.key.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&e.key);
+        buf.extend_from_slice(&(e.state_bincode.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&e.state_bincode);
+    }
+    buf
+}
+
+/// Persistent full-duplex multiplexed binary TCP replication hub for
+/// `WriteConsistency::Linearizable` strictly under `ActorQuicTlsMode::InsecureDev`
+/// with passivation disabled (Spec 0023 Wave 3–4).
+///
+/// Production `ActorQuicTlsMode::MutualTls` never binds or dials this listener and
+/// remains strictly on authenticated QUIC via [`LinearizableReplBatcher`].
+/// Eliminates QUIC stream setup, `ClusterNodeActor` mailbox hops, `tellus::Host`
+/// hops, per-shard `tokio::spawn` tasks, and 64-shard `JoinSet` straggler barriers
+/// by streaming each shard's accept replies back directly in-place on persist completion.
+pub struct StrongReplHub {
+    local_addr: std::net::SocketAddr,
+    self_node_id: ClusterNodeId,
+    direct_shards: DirectShardTable,
+    read_views: Arc<[Arc<ShardReadFastView>]>,
+    directory_rx: watch::Receiver<Option<Arc<NodeShardDirectory>>>,
+    touched_bitmap: Arc<TouchedShardBitmap>,
+    peers: RwLock<FxHashMap<ClusterNodeId, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl StrongReplHub {
+    pub async fn start(
+        bind_ip: std::net::IpAddr,
+        self_node_id: ClusterNodeId,
+        direct_shards: DirectShardTable,
+        read_views: Arc<[Arc<ShardReadFastView>]>,
+        directory_rx: watch::Receiver<Option<Arc<NodeShardDirectory>>>,
+        touched_bitmap: Arc<TouchedShardBitmap>,
+    ) -> Result<Arc<Self>, std::io::Error> {
+        let listener = tokio::net::TcpListener::bind((bind_ip, 0)).await?;
+        let local_addr = listener.local_addr()?;
+        let hub = Arc::new(Self {
+            local_addr,
+            self_node_id,
+            direct_shards,
+            read_views,
+            directory_rx,
+            touched_bitmap,
+            peers: RwLock::new(HashMap::with_hasher(FxBuildHasher)),
+            tasks: Mutex::new(Vec::new()),
+        });
+        let accept_hub = Arc::downgrade(&hub);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let _ = stream.set_nodelay(true);
+                let Some(h) = accept_hub.upgrade() else {
+                    break;
+                };
+                let (read_half, write_half) = stream.into_split();
+                let (reply_tx, reply_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                let writer = tokio::spawn(Self::run_writer_loop(write_half, reply_rx, None));
+                let reader = tokio::spawn(Self::run_server_reader_loop(
+                    read_half,
+                    reply_tx,
+                    h.self_node_id,
+                    h.direct_shards.clone(),
+                    h.directory_rx.clone(),
+                    h.touched_bitmap.clone(),
+                ));
+                let mut guard = h.tasks.lock().unwrap_or_else(|e| e.into_inner());
+                guard.push(writer);
+                guard.push(reader);
+            }
+        });
+        hub.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(accept_task);
+        Ok(hub)
+    }
+
+    pub fn local_addr(&self) -> std::net::SocketAddr {
+        self.local_addr
+    }
+
+    async fn run_writer_loop(
+        mut write_half: tokio::net::tcp::OwnedWriteHalf,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        on_disconnect: Option<(std::sync::Weak<Self>, ClusterNodeId)>,
+    ) {
+        use tokio::io::AsyncWriteExt as _;
+        let mut write_buf = Vec::with_capacity(64 * 1024);
+        while let Some(first) = rx.recv().await {
+            write_buf.clear();
+            write_buf.extend_from_slice(&(first.len() as u32).to_le_bytes());
+            write_buf.extend_from_slice(&first);
+            let mut cnt = 1usize;
+            while cnt < 64 {
+                match rx.try_recv() {
+                    Ok(next) => {
+                        write_buf.extend_from_slice(&(next.len() as u32).to_le_bytes());
+                        write_buf.extend_from_slice(&next);
+                        cnt += 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if write_half.write_all(&write_buf).await.is_err() {
+                break;
+            }
+        }
+        if let Some((weak, peer_id)) = on_disconnect {
+            if let Some(h) = weak.upgrade() {
+                h.peers
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&peer_id);
+            }
+        }
+    }
+
+    async fn run_server_reader_loop(
+        mut read_half: tokio::net::tcp::OwnedReadHalf,
+        reply_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        self_node_id: ClusterNodeId,
+        direct_shards: DirectShardTable,
+        directory_rx: watch::Receiver<Option<Arc<NodeShardDirectory>>>,
+        touched_bitmap: Arc<TouchedShardBitmap>,
+    ) {
+        use tokio::io::AsyncReadExt as _;
+        let mut read_buf = vec![0u8; 128 * 1024];
+        let mut read_pos = 0usize;
+        let mut read_end = 0usize;
+        loop {
+            while read_end - read_pos >= 4 {
+                let len_bytes: [u8; 4] = read_buf[read_pos..read_pos + 4].try_into().unwrap();
+                let frame_len = u32::from_le_bytes(len_bytes) as usize;
+                if frame_len == 0 || frame_len > STRONG_MAX_FRAME_BYTES {
+                    return;
+                }
+                let total = 4 + frame_len;
+                if read_end - read_pos < total {
+                    if total > read_buf.len() {
+                        if read_pos > 0 {
+                            read_buf.copy_within(read_pos..read_end, 0);
+                            read_end -= read_pos;
+                            read_pos = 0;
+                        }
+                        read_buf.resize(total, 0);
+                    }
+                    break;
+                }
+                let frame = &read_buf[read_pos + 4..read_pos + total];
+                let Some(dir) = directory_rx.borrow().clone() else {
+                    read_pos += total;
+                    continue;
+                };
+                match frame[0] {
+                    STRONG_TAG_ACCEPT_BATCH => {
+                        Self::handle_accept_batch_frame(
+                            &frame[1..],
+                            self_node_id,
+                            &direct_shards,
+                            dir.strong_memory_shards.as_ref(),
+                            &dir.host,
+                            &touched_bitmap,
+                            &reply_tx,
+                        );
+                    }
+                    STRONG_TAG_COMMIT_BATCH => {
+                        Self::handle_commit_batch_frame(
+                            &frame[1..],
+                            &direct_shards,
+                            dir.strong_memory_shards.as_ref(),
+                            &dir.host,
+                            &touched_bitmap,
+                        );
+                    }
+                    _ => return,
+                }
+                read_pos += total;
+            }
+            if read_pos == read_end {
+                read_pos = 0;
+                read_end = 0;
+            } else if read_pos > read_buf.len() / 2 {
+                read_buf.copy_within(read_pos..read_end, 0);
+                read_end -= read_pos;
+                read_pos = 0;
+            }
+            let Ok(n) = read_half.read(&mut read_buf[read_end..]).await else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            read_end += n;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_accept_batch_frame(
+        body: &[u8],
+        self_node_id: ClusterNodeId,
+        direct_shards: &DirectShardTable,
+        strong_memory_shards: Option<&StrongMemoryShardTable>,
+        host: &ActorRef<HostEnvelope<u16, ShardReplicaCommand>>,
+        touched_bitmap: &TouchedShardBitmap,
+        reply_tx: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    ) {
+        let mut off = 0usize;
+        let Some(count) = read_u32_le(body, &mut off) else {
+            return;
+        };
+        let mut batched_replies: Vec<(u64, SlotAcceptReplyWire)> = Vec::with_capacity(count as usize);
+        let mut per_shard: FxHashMap<
+            u16,
+            (Vec<LinearizableSlotAcceptItem>, Vec<((Ballot, u64), u64)>),
+        > = HashMap::with_hasher(FxBuildHasher);
+
+        for _ in 0..count {
+            let Some(shard_id) = read_u16_le(body, &mut off) else {
+                return;
+            };
+            let Some(epoch) = read_u64_le(body, &mut off) else {
+                return;
+            };
+            let Some(fence) = read_ballot_le(body, &mut off) else {
+                return;
+            };
+            let Some(seq) = read_u64_le(body, &mut off) else {
+                return;
+            };
+            let Some(as_of_ts_ms) = read_u64_le(body, &mut off) else {
+                return;
+            };
+            let Some(rpc_seq) = read_u64_le(body, &mut off) else {
+                return;
+            };
+            let Some(stamp_hlc) = read_u64_le(body, &mut off) else {
+                return;
+            };
+            let Some(stamp_node) = read_u64_le(body, &mut off) else {
+                return;
+            };
+            let Some(stamp_origin) = read_u64_le(body, &mut off) else {
+                return;
+            };
+            let Some(key_len) = read_u32_le(body, &mut off) else {
+                return;
+            };
+            let Some(key_end) = off.checked_add(key_len as usize) else {
+                return;
+            };
+            let Some(key_slice) = body.get(off..key_end) else {
+                return;
+            };
+            off = key_end;
+            let Some(state_len) = read_u32_le(body, &mut off) else {
+                return;
+            };
+            let Some(state_end) = off.checked_add(state_len as usize) else {
+                return;
+            };
+            let Some(state_slice) = body.get(off..state_end) else {
+                return;
+            };
+            off = state_end;
+
+            if shard_id >= LOGICAL_SHARD_COUNT || state_slice.is_empty() {
+                batched_replies.push((
+                    rpc_seq,
+                    SlotAcceptReplyWire {
+                        shard_id,
+                        from_node_id: self_node_id,
+                        ok: false,
+                        promised_fence: Ballot::ZERO,
+                        fence,
+                        seq,
+                        logical_clock_ms: 0,
+                        want_roster_lease: false,
+                    },
+                ));
+                continue;
+            }
+            touched_bitmap.mark(shard_id);
+            let entry = per_shard
+                .entry(shard_id)
+                .or_insert_with(|| (Vec::with_capacity(4), Vec::with_capacity(4)));
+            entry.0.push(LinearizableSlotAcceptItem {
+                epoch,
+                fence,
+                seq,
+                key: key_slice.to_vec(),
+                as_of_ts_ms,
+                state_stamp: ReplicaStamp {
+                    hlc_ts_ms: stamp_hlc,
+                    origin_node_id: stamp_node,
+                    origin_seq: stamp_origin,
+                },
+                state_value: None,
+                state_bincode: state_slice.to_vec(),
+            });
+            entry.1.push(((fence, seq), rpc_seq));
+        }
+
+        // Resident Memory fast path: execute inline and coalesce all shard replies into
+        // ONE TCP reply frame. Disk WAL / unfenced / joint-reconfig fall back to DirectTcp.
+        for (shard_id, (shard_entries, rpc_pairs)) in per_shard {
+            if let Some(cell) = strong_memory_shards.and_then(|t| t[shard_id as usize].get()) {
+                match cell.try_inline_backup_accept_batch(
+                    shard_entries,
+                    rpc_pairs,
+                    &mut batched_replies,
+                ) {
+                    Ok(should_drain) => {
+                        if should_drain {
+                            tell_shard_direct_or_host(
+                                Some(direct_shards),
+                                host,
+                                shard_id,
+                                ShardReplicaCommand::DrainReadyPrimaryWork,
+                            );
+                        }
+                        continue;
+                    }
+                    Err((fallback_entries, fallback_pairs)) => {
+                        tell_shard_direct_or_host(
+                            Some(direct_shards),
+                            host,
+                            shard_id,
+                            ShardReplicaCommand::BatchHandleLinearizableSlotAccept {
+                                entries: fallback_entries,
+                                reply_to: BatchAcceptReply::DirectTcp {
+                                    reply_tx: reply_tx.clone(),
+                                    rpc_pairs: fallback_pairs,
+                                },
+                            },
+                        );
+                        continue;
+                    }
+                }
+            }
+            tell_shard_direct_or_host(
+                Some(direct_shards),
+                host,
+                shard_id,
+                ShardReplicaCommand::BatchHandleLinearizableSlotAccept {
+                    entries: shard_entries,
+                    reply_to: BatchAcceptReply::DirectTcp {
+                        reply_tx: reply_tx.clone(),
+                        rpc_pairs,
+                    },
+                },
+            );
+        }
+
+        if !batched_replies.is_empty() {
+            let _ = reply_tx.send(encode_strong_accept_replies(&batched_replies));
+        }
+    }
+
+    fn handle_commit_batch_frame(
+        body: &[u8],
+        direct_shards: &DirectShardTable,
+        strong_memory_shards: Option<&StrongMemoryShardTable>,
+        host: &ActorRef<HostEnvelope<u16, ShardReplicaCommand>>,
+        touched_bitmap: &TouchedShardBitmap,
+    ) {
+        let mut off = 0usize;
+        let Some(count) = read_u32_le(body, &mut off) else {
+            return;
+        };
+        let mut per_shard: FxHashMap<u16, Vec<LinearizableSlotCommitItem>> =
+            HashMap::with_hasher(FxBuildHasher);
+        for _ in 0..count {
+            let Some(shard_id) = read_u16_le(body, &mut off) else {
+                return;
+            };
+            let Some(epoch) = read_u64_le(body, &mut off) else {
+                return;
+            };
+            let Some(fence) = read_ballot_le(body, &mut off) else {
+                return;
+            };
+            let Some(seq) = read_u64_le(body, &mut off) else {
+                return;
+            };
+            let Some(granted_lease_ms) = read_u64_le(body, &mut off) else {
+                return;
+            };
+            let Some(key_len) = read_u32_le(body, &mut off) else {
+                return;
+            };
+            let Some(key_end) = off.checked_add(key_len as usize) else {
+                return;
+            };
+            let Some(key_slice) = body.get(off..key_end) else {
+                return;
+            };
+            off = key_end;
+            let Some(state_len) = read_u32_le(body, &mut off) else {
+                return;
+            };
+            let Some(state_end) = off.checked_add(state_len as usize) else {
+                return;
+            };
+            let Some(state_slice) = body.get(off..state_end) else {
+                return;
+            };
+            off = state_end;
+            if shard_id >= LOGICAL_SHARD_COUNT {
+                continue;
+            }
+            touched_bitmap.mark(shard_id);
+            per_shard
+                .entry(shard_id)
+                .or_insert_with(|| Vec::with_capacity(4))
+                .push(LinearizableSlotCommitItem {
+                    epoch,
+                    fence,
+                    seq,
+                    key: key_slice.to_vec(),
+                    state_value: None,
+                    state_bincode: state_slice.to_vec(),
+                    granted_lease_ms,
+                });
+        }
+        for (shard_id, shard_entries) in per_shard {
+            if let Some(cell) = strong_memory_shards.and_then(|t| t[shard_id as usize].get()) {
+                let origin_ref = direct_shards[shard_id as usize]
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone());
+                cell.try_inline_backup_commit_batch(shard_entries, origin_ref.as_ref());
+                continue;
+            }
+            tell_shard_direct_or_host(
+                Some(direct_shards),
+                host,
+                shard_id,
+                ShardReplicaCommand::BatchHandleLinearizableSlotCommit {
+                    entries: shard_entries,
+                },
+            );
+        }
+    }
+
+    async fn run_client_reply_reader_loop(
+        mut read_half: tokio::net::tcp::OwnedReadHalf,
+        direct_shards: DirectShardTable,
+        read_views: Arc<[Arc<ShardReadFastView>]>,
+        directory_rx: watch::Receiver<Option<Arc<NodeShardDirectory>>>,
+    ) {
+        use tokio::io::AsyncReadExt as _;
+        let mut read_buf = vec![0u8; 64 * 1024];
+        let mut read_pos = 0usize;
+        let mut read_end = 0usize;
+        loop {
+            while read_end - read_pos >= 4 {
+                let len_bytes: [u8; 4] = read_buf[read_pos..read_pos + 4].try_into().unwrap();
+                let frame_len = u32::from_le_bytes(len_bytes) as usize;
+                if frame_len == 0 || frame_len > STRONG_MAX_FRAME_BYTES {
+                    return;
+                }
+                let total = 4 + frame_len;
+                if read_end - read_pos < total {
+                    if total > read_buf.len() {
+                        if read_pos > 0 {
+                            read_buf.copy_within(read_pos..read_end, 0);
+                            read_end -= read_pos;
+                            read_pos = 0;
+                        }
+                        read_buf.resize(total, 0);
+                    }
+                    break;
+                }
+                let frame = &read_buf[read_pos + 4..read_pos + total];
+                if frame[0] == STRONG_TAG_ACCEPT_REPLY_BATCH {
+                    if let Some(dir) = directory_rx.borrow().clone() {
+                        Self::dispatch_reply_batch_frame(
+                            &frame[1..],
+                            &direct_shards,
+                            dir.strong_memory_shards.as_ref(),
+                            &read_views,
+                            &dir.host,
+                        );
+                    }
+                }
+                read_pos += total;
+            }
+            if read_pos == read_end {
+                read_pos = 0;
+                read_end = 0;
+            } else if read_pos > read_buf.len() / 2 {
+                read_buf.copy_within(read_pos..read_end, 0);
+                read_end -= read_pos;
+                read_pos = 0;
+            }
+            let Ok(n) = read_half.read(&mut read_buf[read_end..]).await else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            read_end += n;
+        }
+    }
+
+    fn dispatch_reply_batch_frame(
+        body: &[u8],
+        direct_shards: &DirectShardTable,
+        strong_memory_shards: Option<&StrongMemoryShardTable>,
+        read_views: &[Arc<ShardReadFastView>],
+        host: &ActorRef<HostEnvelope<u16, ShardReplicaCommand>>,
+    ) {
+        let mut off = 0usize;
+        let Some(count) = read_u32_le(body, &mut off) else {
+            return;
+        };
+        let mut per_shard: FxHashMap<u16, Vec<(u64, u64, SlotAcceptReplyWire)>> =
+            HashMap::with_hasher(FxBuildHasher);
+        for _ in 0..count {
+            let Some(shard_id) = read_u16_le(body, &mut off) else {
+                return;
+            };
+            let Some(from_node_id) = read_u64_le(body, &mut off) else {
+                return;
+            };
+            let Some(&ok_b) = body.get(off) else {
+                return;
+            };
+            off += 1;
+            let Some(&want_b) = body.get(off) else {
+                return;
+            };
+            off += 1;
+            let Some(rpc_seq) = read_u64_le(body, &mut off) else {
+                return;
+            };
+            let Some(promised_fence) = read_ballot_le(body, &mut off) else {
+                return;
+            };
+            let Some(fence) = read_ballot_le(body, &mut off) else {
+                return;
+            };
+            let Some(seq) = read_u64_le(body, &mut off) else {
+                return;
+            };
+            let Some(logical_clock_ms) = read_u64_le(body, &mut off) else {
+                return;
+            };
+            if shard_id >= LOGICAL_SHARD_COUNT {
+                continue;
+            }
+            let ok = ok_b != 0;
+            let want_roster_lease = want_b != 0;
+            // Skip waking the primary shard actor for redundant post-quorum 2nd-backup
+            // accept replies whose slot is already strictly below the minimum inflight seq.
+            // Rejections (`!ok`) and lease-grant requests (`want_roster_lease`) are ALWAYS delivered.
+            if ok
+                && !want_roster_lease
+                && read_views[shard_id as usize].is_slot_already_committed(fence, seq)
+            {
+                continue;
+            }
+            let reply = SlotAcceptReplyWire {
+                shard_id,
+                from_node_id,
+                ok,
+                promised_fence,
+                fence,
+                seq,
+                logical_clock_ms,
+                want_roster_lease,
+            };
+            per_shard
+                .entry(shard_id)
+                .or_insert_with(|| Vec::with_capacity(4))
+                .push((seq, rpc_seq, reply));
+        }
+        for (shard_id, mut shard_replies) in per_shard {
+            if let Some(cell) = strong_memory_shards.and_then(|t| t[shard_id as usize].get()) {
+                let origin_ref = direct_shards[shard_id as usize]
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone());
+                match cell.try_inline_accept_replies(shard_replies, origin_ref.as_ref()) {
+                    Ok(()) => continue,
+                    Err(fallback) => shard_replies = fallback,
+                }
+            }
+            if shard_replies.len() == 1 {
+                let (seq, rpc_seq, reply) = shard_replies.into_iter().next().unwrap();
+                tell_shard_direct_or_host(
+                    Some(direct_shards),
+                    host,
+                    shard_id,
+                    ShardReplicaCommand::SlotAcceptResponded {
+                        seq,
+                        rpc_seq,
+                        reply,
+                    },
+                );
+            } else {
+                tell_shard_direct_or_host(
+                    Some(direct_shards),
+                    host,
+                    shard_id,
+                    ShardReplicaCommand::BatchSlotAcceptResponded {
+                        replies: shard_replies,
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn register_peer(self: &Arc<Self>, peer_id: ClusterNodeId, addr: std::net::SocketAddr) {
+        {
+            let guard = self.peers.read().unwrap_or_else(|e| e.into_inner());
+            if guard.contains_key(&peer_id) {
+                return;
+            }
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        {
+            let mut guard = self.peers.write().unwrap_or_else(|e| e.into_inner());
+            if guard.contains_key(&peer_id) {
+                return;
+            }
+            guard.insert(peer_id, tx);
+        }
+        let hub_weak = Arc::downgrade(self);
+        let direct_shards = self.direct_shards.clone();
+        let read_views = self.read_views.clone();
+        let directory_rx = self.directory_rx.clone();
+        let conn_task = tokio::spawn(async move {
+            let mut connected = None;
+            for _ in 0..20 {
+                match tokio::net::TcpStream::connect(addr).await {
+                    Ok(s) => {
+                        let _ = s.set_nodelay(true);
+                        connected = Some(s);
+                        break;
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            }
+            let Some(stream) = connected else {
+                if let Some(h) = hub_weak.upgrade() {
+                    h.peers
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&peer_id);
+                }
+                return;
+            };
+            let (read_half, write_half) = stream.into_split();
+            let reader_handle = tokio::spawn(Self::run_client_reply_reader_loop(
+                read_half,
+                direct_shards,
+                read_views,
+                directory_rx,
+            ));
+            Self::run_writer_loop(write_half, rx, Some((hub_weak, peer_id))).await;
+            reader_handle.abort();
+        });
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(conn_task);
+    }
+
+    pub(crate) fn send_accept_batch(
+        &self,
+        peer_id: ClusterNodeId,
+        batch: &[PendingLinearizableAccept],
+    ) -> Result<(), ()> {
+        let tx = {
+            let guard = self.peers.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(&peer_id).cloned()
+        };
+        let Some(tx) = tx else {
+            return Err(());
+        };
+        let frame = encode_strong_accept_batch(batch);
+        tx.send(frame).map_err(|_| ())
+    }
+
+    pub fn send_commit_batch(
+        &self,
+        peer_id: ClusterNodeId,
+        entries: &[LinearizableSlotCommitEntryWire],
+    ) -> Result<(), ()> {
+        let tx = {
+            let guard = self.peers.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(&peer_id).cloned()
+        };
+        let Some(tx) = tx else {
+            return Err(());
+        };
+        let frame = encode_strong_commit_batch(entries);
+        tx.send(frame).map_err(|_| ())
+    }
+
+    pub fn shutdown(&self) {
+        self.peers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|e| e.into_inner()));
+        for t in tasks {
+            t.abort();
+        }
+    }
+}
+
+pub(crate) struct PendingLinearizableAccept {
+    entry: LinearizableSlotAcceptEntryWire,
+    max_stamp: ReplicaStamp,
+    origin_shard_ref: ActorRef<Hosted<ShardReplicaCommand>>,
+    rpc_seq: u64,
+}
+
+struct PeerLinearizableQueue {
+    peer_ref: ActorRef<ClusterWireMessage>,
+    accepts: Vec<PendingLinearizableAccept>,
+    commits: Vec<LinearizableSlotCommitEntryWire>,
+}
+
+/// Cross-shard per-peer batcher for 1-RTT linearizable slot accepts and commits
+/// (Spec 0023 Wave 2–4, REQ-SWP-003).
+///
+/// Coalesces outbound `LinearizableSlotAccept` and `LinearizableSlotCommit` across
+/// all shards targeting the same sibling peer into single batched RPCs (over
+/// [`StrongReplHub`] persistent TCP when enabled in `InsecureDev`, or authenticated
+/// QUIC in `MutualTls` / fallback), correlating replies strictly by
+/// `(shard_id, fence, seq)` without per-write temporary `context.reply_to` actors
+/// or synthesized `ok: false` timeouts (`P1-2`).
+#[derive(Clone)]
+pub struct LinearizableReplBatcher {
+    max_entries: usize,
+    flush_window: Duration,
+    ask_timeout: Duration,
+    strong_repl: Option<Arc<StrongReplHub>>,
+    inner: Arc<Mutex<FxHashMap<ClusterNodeId, PeerLinearizableQueue>>>,
+    notify: Arc<Notify>,
+    commit_notify: Arc<Notify>,
+}
+
+impl LinearizableReplBatcher {
+    pub fn new(max_entries: usize, flush_window: Duration, ask_timeout: Duration) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            flush_window,
+            ask_timeout: ask_timeout.max(Duration::from_secs(2)),
+            strong_repl: None,
+            inner: Arc::new(Mutex::new(HashMap::with_hasher(FxBuildHasher))),
+            notify: Arc::new(Notify::new()),
+            commit_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn with_strong_repl(mut self, strong_repl: Option<Arc<StrongReplHub>>) -> Self {
+        self.strong_repl = strong_repl;
+        self
+    }
+
+    pub fn flush_window(&self) -> Duration {
+        self.flush_window
+    }
+
+    pub fn enqueue_accept(
+        &self,
+        peer_id: ClusterNodeId,
+        peer_ref: ActorRef<ClusterWireMessage>,
+        entry: LinearizableSlotAcceptEntryWire,
+        max_stamp: ReplicaStamp,
+        origin_shard_ref: ActorRef<Hosted<ShardReplicaCommand>>,
+        rpc_seq: u64,
+    ) {
+        let mut flush_now: Option<(
+            ActorRef<ClusterWireMessage>,
+            Vec<LinearizableSlotCommitEntryWire>,
+            Vec<PendingLinearizableAccept>,
+        )> = None;
+        let mut wake = false;
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let q = guard.entry(peer_id).or_insert_with(|| PeerLinearizableQueue {
+                peer_ref: peer_ref.clone(),
+                accepts: Vec::with_capacity(self.max_entries),
+                commits: Vec::with_capacity(self.max_entries.max(256)),
+            });
+            q.peer_ref = peer_ref;
+            let was_empty = q.accepts.is_empty();
+            q.accepts.push(PendingLinearizableAccept {
+                entry,
+                max_stamp,
+                origin_shard_ref,
+                rpc_seq,
+            });
+            if q.accepts.len() >= self.max_entries {
+                let drained_commits = if q.commits.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::replace(
+                        &mut q.commits,
+                        Vec::with_capacity(self.max_entries.max(256)),
+                    )
+                };
+                let drained_accepts = std::mem::replace(
+                    &mut q.accepts,
+                    Vec::with_capacity(self.max_entries),
+                );
+                flush_now = Some((q.peer_ref.clone(), drained_commits, drained_accepts));
+            } else if was_empty {
+                wake = true;
+            }
+        }
+        if let Some((target_ref, commits, batch)) = flush_now {
+            if !commits.is_empty() {
+                self.dispatch_commit_batch(peer_id, target_ref.clone(), commits);
+            }
+            self.dispatch_accept_batch(peer_id, target_ref, batch);
+        } else if wake {
+            self.notify.notify_one();
+        }
+    }
+
+    pub fn enqueue_commit(
+        &self,
+        peer_id: ClusterNodeId,
+        peer_ref: ActorRef<ClusterWireMessage>,
+        entry: LinearizableSlotCommitEntryWire,
+    ) {
+        let max_commit_entries = self.max_entries.max(256);
+        let mut flush_now: Option<(
+            ActorRef<ClusterWireMessage>,
+            Vec<LinearizableSlotCommitEntryWire>,
+        )> = None;
+        let mut wake_commit = false;
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let q = guard.entry(peer_id).or_insert_with(|| PeerLinearizableQueue {
+                peer_ref: peer_ref.clone(),
+                accepts: Vec::with_capacity(self.max_entries),
+                commits: Vec::with_capacity(max_commit_entries),
+            });
+            q.peer_ref = peer_ref;
+            let was_empty = q.commits.is_empty();
+            q.commits.push(entry);
+            if q.commits.len() >= max_commit_entries {
+                let drained = std::mem::replace(
+                    &mut q.commits,
+                    Vec::with_capacity(max_commit_entries),
+                );
+                flush_now = Some((q.peer_ref.clone(), drained));
+            } else if was_empty {
+                wake_commit = true;
+            }
+        }
+        if let Some((target_ref, entries)) = flush_now {
+            self.dispatch_commit_batch(peer_id, target_ref, entries);
+        } else if wake_commit {
+            self.commit_notify.notify_one();
+        }
+    }
+
+    fn dispatch_commit_batch(
+        &self,
+        peer_id: ClusterNodeId,
+        peer_ref: ActorRef<ClusterWireMessage>,
+        entries: Vec<LinearizableSlotCommitEntryWire>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        if let Some(ref hub) = self.strong_repl {
+            if hub.send_commit_batch(peer_id, &entries).is_ok() {
+                return;
+            }
+        }
+        peer_ref.tell(ClusterWireMessage::BatchLinearizableSlotCommit { entries });
+    }
+
+    fn dispatch_accept_batch(
+        &self,
+        peer_id: ClusterNodeId,
+        peer_ref: ActorRef<ClusterWireMessage>,
+        batch: Vec<PendingLinearizableAccept>,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        if let Some(ref hub) = self.strong_repl {
+            if hub.send_accept_batch(peer_id, &batch).is_ok() {
+                return;
+            }
+        }
+        let ask_timeout = self.ask_timeout;
+        let mut wire_entries = Vec::with_capacity(batch.len());
+        let mut routing: HashMap<(u16, Ballot, u64), (ActorRef<Hosted<ShardReplicaCommand>>, u64)> =
+            HashMap::with_capacity(batch.len());
+        for item in batch {
+            let key = (item.entry.shard_id, item.entry.fence, item.entry.seq);
+            routing.insert(key, (item.origin_shard_ref, item.rpc_seq));
+            wire_entries.push(item.entry);
+        }
+        tokio::spawn(async move {
+            let Ok(BatchSlotAcceptReplyWire { replies }) = peer_ref
+                .ask(ask_timeout, |reply_to| {
+                    ClusterWireMessage::BatchLinearizableSlotAccept {
+                        entries: wire_entries,
+                        reply_to,
+                    }
+                })
+                .await
+            else {
+                // P1-2: never synthesize ok=false on ask failure/timeout; primary's
+                // per-slot deadline sweeper handles missing sibling replies cleanly.
+                return;
+            };
+            let mut per_shard: HashMap<
+                ActorId,
+                (
+                    ActorRef<Hosted<ShardReplicaCommand>>,
+                    Vec<(u64, u64, SlotAcceptReplyWire)>,
+                ),
+            > = HashMap::new();
+            for reply in replies {
+                let key = (reply.shard_id, reply.fence, reply.seq);
+                if let Some((origin_ref, rpc_seq)) = routing.remove(&key) {
+                    let seq = reply.seq;
+                    per_shard
+                        .entry(origin_ref.actor_id())
+                        .or_insert_with(|| (origin_ref, Vec::with_capacity(4)))
+                        .1
+                        .push((seq, rpc_seq, reply));
+                }
+            }
+            for (_, (shard_ref, shard_replies)) in per_shard {
+                if shard_replies.len() == 1 {
+                    let (seq, rpc_seq, reply) = shard_replies.into_iter().next().unwrap();
+                    shard_ref.tell(Hosted::Message(ShardReplicaCommand::SlotAcceptResponded {
+                        seq,
+                        rpc_seq,
+                        reply,
+                    }));
+                } else {
+                    shard_ref.tell(Hosted::Message(
+                        ShardReplicaCommand::BatchSlotAcceptResponded {
+                            replies: shard_replies,
+                        },
+                    ));
+                }
+            }
+        });
+    }
+
+    pub fn flush_all(&self) -> usize {
+        let max_commit_entries = self.max_entries.max(256);
+        let mut drained_accepts: Vec<(
+            ClusterNodeId,
+            ActorRef<ClusterWireMessage>,
+            Vec<PendingLinearizableAccept>,
+        )> = Vec::new();
+        let mut drained_commits: Vec<(
+            ClusterNodeId,
+            ActorRef<ClusterWireMessage>,
+            Vec<LinearizableSlotCommitEntryWire>,
+        )> = Vec::new();
+        let mut count = 0usize;
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for (&peer_id, q) in guard.iter_mut() {
+                if !q.accepts.is_empty() {
+                    let batch = std::mem::replace(
+                        &mut q.accepts,
+                        Vec::with_capacity(self.max_entries),
+                    );
+                    count += batch.len();
+                    drained_accepts.push((peer_id, q.peer_ref.clone(), batch));
+                }
+                if !q.commits.is_empty() {
+                    let entries = std::mem::replace(
+                        &mut q.commits,
+                        Vec::with_capacity(max_commit_entries),
+                    );
+                    count += entries.len();
+                    drained_commits.push((peer_id, q.peer_ref.clone(), entries));
+                }
+            }
+        }
+        for (peer_id, peer_ref, entries) in drained_commits {
+            self.dispatch_commit_batch(peer_id, peer_ref, entries);
+        }
+        for (peer_id, peer_ref, batch) in drained_accepts {
+            self.dispatch_accept_batch(peer_id, peer_ref, batch);
+        }
+        count
+    }
+
+    fn flush_accepts_only(&self) -> usize {
+        let max_commit_entries = self.max_entries.max(256);
+        let mut drained: Vec<(
+            ClusterNodeId,
+            ActorRef<ClusterWireMessage>,
+            Vec<LinearizableSlotCommitEntryWire>,
+            Vec<PendingLinearizableAccept>,
+        )> = Vec::new();
+        let mut count = 0usize;
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for (&peer_id, q) in guard.iter_mut() {
+                if !q.accepts.is_empty() {
+                    let commits = if q.commits.is_empty() {
+                        Vec::new()
+                    } else {
+                        std::mem::replace(
+                            &mut q.commits,
+                            Vec::with_capacity(max_commit_entries),
+                        )
+                    };
+                    let batch = std::mem::replace(
+                        &mut q.accepts,
+                        Vec::with_capacity(self.max_entries),
+                    );
+                    count += commits.len() + batch.len();
+                    drained.push((peer_id, q.peer_ref.clone(), commits, batch));
+                }
+            }
+        }
+        for (peer_id, peer_ref, commits, batch) in drained {
+            if !commits.is_empty() {
+                self.dispatch_commit_batch(peer_id, peer_ref.clone(), commits);
+            }
+            self.dispatch_accept_batch(peer_id, peer_ref, batch);
+        }
+        count
+    }
+
+    fn flush_commits_only(&self) -> usize {
+        let max_commit_entries = self.max_entries.max(256);
+        let mut drained_commits: Vec<(
+            ClusterNodeId,
+            ActorRef<ClusterWireMessage>,
+            Vec<LinearizableSlotCommitEntryWire>,
+        )> = Vec::new();
+        let mut count = 0usize;
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for (&peer_id, q) in guard.iter_mut() {
+                if !q.commits.is_empty() {
+                    let entries = std::mem::replace(
+                        &mut q.commits,
+                        Vec::with_capacity(max_commit_entries),
+                    );
+                    count += entries.len();
+                    drained_commits.push((peer_id, q.peer_ref.clone(), entries));
+                }
+            }
+        }
+        for (peer_id, peer_ref, entries) in drained_commits {
+            self.dispatch_commit_batch(peer_id, peer_ref, entries);
+        }
+        count
+    }
+
+    pub fn spawn_flusher(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let batcher = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = batcher.notify.notified() => {
+                        // Yield once to coalesce same-tick pipelined shards, flushing any
+                        // queued commits ahead of outbound accepts for each peer.
+                        tokio::task::yield_now().await;
+                        batcher.flush_accepts_only();
+                    }
+                    _ = batcher.commit_notify.notified() => {
+                        tokio::task::yield_now().await;
+                        batcher.flush_commits_only();
+                    }
+                }
+            }
+        })
+    }
+}
+
 /// Mutable in-memory shard state owned by [`EventualMemoryShard`].
 ///
 /// Disjoint partition invariant: a key is either in `fast_bytes` (plain TTL-free
@@ -1672,13 +2880,17 @@ pub struct DirectoryPeer {
 pub struct NodeShardDirectory {
     pub placement: Arc<ShardPlacementTable>,
     pub host: ActorRef<HostEnvelope<u16, ShardReplicaCommand>>,
+    pub direct_shards: Option<DirectShardTable>,
+    pub primary_write_coalescer: Option<Arc<PrimaryWriteCoalescer>>,
     pub peers: Arc<BTreeMap<ClusterNodeId, DirectoryPeer>>,
+    pub siblings_by_shard: Arc<[Arc<[SiblingReplica]>]>,
     pub replication: ReplicationConfig,
     pub routing_policy: ActorRoutingPolicy,
     pub clock: Arc<dyn Clock>,
     pub metrics: Arc<ActorClusterMetrics>,
     pub touched_bitmap: Arc<TouchedShardBitmap>,
     pub read_views: Arc<[Arc<ShardReadFastView>]>,
+    pub strong_memory_shards: Option<StrongMemoryShardTable>,
     pub eventual_shards: Option<Arc<[EventualMemoryShard]>>,
     pub replication_batcher: Option<Arc<AsyncReplicationBatcher>>,
 }
@@ -1708,6 +2920,7 @@ pub struct ClusterNodeActorConfig {
     pub self_info: ActorMemberInfo,
     pub cluster_id: [u8; 16],
     pub replication: ReplicationConfig,
+    pub store_timeout: Duration,
     pub routing_policy: ActorRoutingPolicy,
     pub shard_mailbox_capacity: Option<NonZeroUsize>,
     pub shard_idle_passivation: Option<Duration>,
@@ -1717,9 +2930,13 @@ pub struct ClusterNodeActorConfig {
     pub directory_tx: watch::Sender<Option<Arc<NodeShardDirectory>>>,
     pub touched_bitmap: Arc<TouchedShardBitmap>,
     pub read_views: Arc<[Arc<ShardReadFastView>]>,
+    pub direct_shards: Option<DirectShardTable>,
+    pub primary_write_coalescer: Option<Arc<PrimaryWriteCoalescer>>,
+    pub strong_memory_shards: Option<StrongMemoryShardTable>,
     pub eventual_shards: Option<Arc<[EventualMemoryShard]>>,
     pub replication_batcher: Option<Arc<AsyncReplicationBatcher>>,
     pub fast_repl: Option<Arc<FastReplHub>>,
+    pub strong_repl: Option<Arc<StrongReplHub>>,
     pub metrics: Arc<ActorClusterMetrics>,
     pub initial_touched_shards: BTreeSet<u16>,
     pub spawn_shard_host: ShardHostSpawner,
@@ -1750,16 +2967,39 @@ impl ClusterNodeActor {
                 },
             );
         }
+        let self_id = self.cfg.self_info.node_id;
+        let self_region = &self.cfg.self_info.location.cloud_region;
+        let mut siblings_by_shard: Vec<Arc<[SiblingReplica]>> =
+            Vec::with_capacity(LOGICAL_SHARD_COUNT as usize);
+        for shard_id in 0..LOGICAL_SHARD_COUNT {
+            let sibs: Vec<SiblingReplica> = placement
+                .replicas_ordered_by_locality(shard_id, self_id, &self.cfg.self_info.location)
+                .into_iter()
+                .filter(|&id| id != self_id)
+                .filter_map(|node_id| {
+                    state.peers.get(&node_id).map(|peer| SiblingReplica {
+                        node_id,
+                        same_region: peer.info.location.cloud_region == *self_region,
+                        node_ref: peer.node_ref.clone(),
+                    })
+                })
+                .collect();
+            siblings_by_shard.push(Arc::from(sibs));
+        }
         Arc::new(NodeShardDirectory {
             placement,
             host: state.host.clone(),
+            direct_shards: self.cfg.direct_shards.clone(),
+            primary_write_coalescer: self.cfg.primary_write_coalescer.clone(),
             peers: Arc::new(peers),
+            siblings_by_shard: Arc::from(siblings_by_shard),
             replication: self.cfg.replication,
             routing_policy: self.cfg.routing_policy,
             clock: self.cfg.clock.clone(),
             metrics: self.cfg.metrics.clone(),
             touched_bitmap: self.cfg.touched_bitmap.clone(),
             read_views: self.cfg.read_views.clone(),
+            strong_memory_shards: self.cfg.strong_memory_shards.clone(),
             eventual_shards: self.cfg.eventual_shards.clone(),
             replication_batcher: self.cfg.replication_batcher.clone(),
         })
@@ -2201,20 +3441,45 @@ impl Actor for ClusterNodeActor {
                             shard_id,
                             &self.cfg.self_info.location.cloud_region,
                         );
-                        state.host.tell(HostEnvelope {
-                            key: shard_id,
-                            message: ShardReplicaCommand::Coordinate {
-                                epoch: state.placement.epoch(),
-                                token,
-                                op,
-                                is_primary: true,
-                                primary_peer: None,
-                                siblings,
-                                local_region_replicas,
-                                replication: self.cfg.replication,
-                                reply_to,
-                            },
-                        });
+                        if let Some(ref coalescer) = self.cfg.primary_write_coalescer {
+                            let timeout = self
+                                .cfg
+                                .replication
+                                .write_consistency
+                                .timeout()
+                                .unwrap_or(Duration::from_secs(2));
+                            coalescer.submit(
+                                shard_id,
+                                PrimaryWriteBatchItem {
+                                    epoch: state.placement.epoch(),
+                                    token,
+                                    op,
+                                    siblings: Arc::from(siblings),
+                                    replication: self.cfg.replication,
+                                    deadline: Instant::now() + timeout,
+                                    reply_to: PrimaryWriteReply::Actor(reply_to),
+                                },
+                                self.cfg.direct_shards.clone(),
+                                state.host.clone(),
+                            );
+                        } else {
+                            tell_shard_direct_or_host(
+                                self.cfg.direct_shards.as_ref(),
+                                &state.host,
+                                shard_id,
+                                ShardReplicaCommand::Coordinate {
+                                    epoch: state.placement.epoch(),
+                                    token,
+                                    op,
+                                    is_primary: true,
+                                    primary_peer: None,
+                                    siblings,
+                                    local_region_replicas,
+                                    replication: self.cfg.replication,
+                                    reply_to,
+                                },
+                            );
+                        }
                     } else {
                         let redirect = self.primary_redirect_for(&state.placement, shard_id);
                         self.forward_or_redirect(
@@ -2566,6 +3831,12 @@ impl Actor for ClusterNodeActor {
                             hub.register_peer(node_id, socket_addr);
                         }
                     }
+                } else if node_id != self.cfg.self_info.node_id {
+                    if let Some(ref hub) = self.cfg.strong_repl {
+                        if let Ok(socket_addr) = addr.parse::<std::net::SocketAddr>() {
+                            hub.register_peer(node_id, socket_addr);
+                        }
+                    }
                 }
             }
 
@@ -2822,6 +4093,7 @@ impl Actor for ClusterNodeActor {
                         key,
                         as_of_ts_ms,
                         state_value,
+                        state_bincode,
                         reply_to,
                     },
                 });
@@ -2857,6 +4129,139 @@ impl Actor for ClusterNodeActor {
                                 granted_lease_ms,
                             },
                         });
+                    }
+                }
+            }
+
+            Incoming::Message(ClusterWireMessage::BatchLinearizableSlotAccept {
+                entries,
+                reply_to,
+            }) => {
+                if entries.is_empty() {
+                    reply_to.reply(BatchSlotAcceptReplyWire {
+                        replies: Vec::new(),
+                    });
+                    return Ok(Control::Continue(state));
+                }
+                let self_node_id = self.cfg.self_info.node_id;
+                let mut immediate_replies: Vec<SlotAcceptReplyWire> = Vec::new();
+                let mut per_shard: FxHashMap<u16, Vec<LinearizableSlotAcceptItem>> =
+                    HashMap::with_hasher(FxBuildHasher);
+                for entry in entries {
+                    if entry.shard_id >= LOGICAL_SHARD_COUNT || entry.state_bincode.is_empty() {
+                        immediate_replies.push(SlotAcceptReplyWire {
+                            shard_id: entry.shard_id,
+                            from_node_id: self_node_id,
+                            ok: false,
+                            promised_fence: Ballot::ZERO,
+                            fence: entry.fence,
+                            seq: entry.seq,
+                            logical_clock_ms: 0,
+                            want_roster_lease: false,
+                        });
+                        continue;
+                    }
+                    let state_value = match CommittedKeyState::decode_bincode(&entry.state_bincode)
+                    {
+                        Ok(v) => v,
+                        Err(_) => {
+                            immediate_replies.push(SlotAcceptReplyWire {
+                                shard_id: entry.shard_id,
+                                from_node_id: self_node_id,
+                                ok: false,
+                                promised_fence: Ballot::ZERO,
+                                fence: entry.fence,
+                                seq: entry.seq,
+                                logical_clock_ms: 0,
+                                want_roster_lease: false,
+                            });
+                            continue;
+                        }
+                    };
+                    state.touched_shards.insert(entry.shard_id);
+                    per_shard
+                        .entry(entry.shard_id)
+                        .or_insert_with(|| Vec::with_capacity(4))
+                        .push(LinearizableSlotAcceptItem {
+                            epoch: entry.epoch,
+                            fence: entry.fence,
+                            seq: entry.seq,
+                            key: entry.key,
+                            as_of_ts_ms: entry.as_of_ts_ms,
+                            state_stamp: state_value.stamp,
+                            state_value: Some(state_value),
+                            state_bincode: entry.state_bincode,
+                        });
+                }
+                if per_shard.is_empty() {
+                    reply_to.reply(BatchSlotAcceptReplyWire {
+                        replies: immediate_replies,
+                    });
+                    return Ok(Control::Continue(state));
+                }
+                let ask_timeout = self.cfg.store_timeout.max(Duration::from_secs(2));
+                let mut rxs = Vec::with_capacity(per_shard.len());
+                for (shard_id, shard_entries) in per_shard {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    tell_shard_direct_or_host(
+                        self.cfg.direct_shards.as_ref(),
+                        &state.host,
+                        shard_id,
+                        ShardReplicaCommand::BatchHandleLinearizableSlotAccept {
+                            entries: shard_entries,
+                            reply_to: BatchAcceptReply::Oneshot(tx),
+                        },
+                    );
+                    rxs.push(rx);
+                }
+                tokio::spawn(async move {
+                    let mut all_replies = immediate_replies;
+                    let deadline = tokio::time::Instant::now() + ask_timeout;
+                    for rx in rxs {
+                        // P1-2: omit timed-out/failed shard asks rather than synthesizing ok=false.
+                        if let Ok(Ok(BatchSlotAcceptReplyWire { replies })) =
+                            tokio::time::timeout_at(deadline, rx).await
+                        {
+                            all_replies.extend(replies);
+                        }
+                    }
+                    reply_to.reply(BatchSlotAcceptReplyWire {
+                        replies: all_replies,
+                    });
+                });
+            }
+
+            Incoming::Message(ClusterWireMessage::BatchLinearizableSlotCommit { entries }) => {
+                if !entries.is_empty() {
+                    let mut per_shard: FxHashMap<u16, Vec<LinearizableSlotCommitItem>> =
+                        HashMap::with_hasher(FxBuildHasher);
+                    for entry in entries {
+                        if entry.shard_id >= LOGICAL_SHARD_COUNT {
+                            continue;
+                        }
+                        state.touched_shards.insert(entry.shard_id);
+                        per_shard
+                            .entry(entry.shard_id)
+                            .or_insert_with(|| Vec::with_capacity(4))
+                            .push(LinearizableSlotCommitItem {
+                                epoch: entry.epoch,
+                                fence: entry.fence,
+                                seq: entry.seq,
+                                key: entry.key,
+                                state_value: None,
+                                state_bincode: entry.state_bincode,
+                                granted_lease_ms: entry.granted_lease_ms,
+                            });
+                    }
+                    for (shard_id, shard_entries) in per_shard {
+                        tell_shard_direct_or_host(
+                            self.cfg.direct_shards.as_ref(),
+                            &state.host,
+                            shard_id,
+                            ShardReplicaCommand::BatchHandleLinearizableSlotCommit {
+                                entries: shard_entries,
+                            },
+                        );
                     }
                 }
             }

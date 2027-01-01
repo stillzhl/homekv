@@ -665,8 +665,8 @@ pub fn eval_command_on_key_state(
     token: Option<IdempotencyToken>,
     op: DataCommand,
 ) -> (CommittedKeyState, Result<DataResponse, DataError>) {
-    let command_hash = op.command_hash();
-    if let Some(tok) = token {
+    let token_and_hash = if let Some(tok) = token {
+        let command_hash = op.command_hash();
         if let Some(outcome) = base.lookup_recent_token(tok, command_hash) {
             return (base.clone(), outcome);
         }
@@ -678,9 +678,11 @@ pub fn eval_command_on_key_state(
             DedupLookup::WindowExpired => {
                 return (base.clone(), Err(DataError::IdempotencyWindowExpired));
             }
-            DedupLookup::Miss => {}
+            DedupLookup::Miss => Some((tok, command_hash)),
         }
-    }
+    } else {
+        None
+    };
 
     let key = op.key().to_vec();
     let mut sandbox = ShardData::with_limits(limits);
@@ -699,7 +701,7 @@ pub fn eval_command_on_key_state(
         record: new_record,
         recent_tokens: base.recent_tokens.clone(),
     };
-    if let Some(tok) = token {
+    if let Some((tok, command_hash)) = token_and_hash {
         next_state.push_recent_token(CommittedTokenRecord {
             token: tok,
             command_hash,
