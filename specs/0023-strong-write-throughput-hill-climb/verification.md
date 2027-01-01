@@ -1,6 +1,6 @@
 # Spec 0023 — Verification Record
 
-Status: **T1 Pre-Implementation Gate CLEARED (`spec0023-carbon-reviewer` `gemini-4-carbon-high` `:carbon` `#101` -> `APPROVED_WITH_MINOR_NOTES`, `0 P0`, `3` `P1` Rust implementation guardrails for `T3`/`T4`, `59/59` independent red-team probes blocked); executing `T2`–`T5` hill-climbing waves.**
+Status: **VERIFIED — All 6 Spec 0023 throughput gates + stretch cleared (`5.91×` mem SET, `4.01×` mem 80/20, `3.71×` wal no-fsync SET, `3.09×` wal fsync SET, `2.94×` wal 80/20, `4.9×` lower RSS), `456/456` Rust/VOPR tests passing, dual-controller Axiom gates `:allow`, and independent cross-family frontier audit (`gemini-4-carbon-high` `:carbon`, Round 1 `#103` -> Round 2 `#105`) `APPROVED` (`0 P0 / 0 P1 / 0 P2`). Ready for human PR review/merge.**
 
 ## Locked Baseline (`b1dde1fd17def3ea4d6c1a13cfcca3f37ecaf28b`)
 
@@ -86,6 +86,23 @@ Top-level `benchmarks/results/*.json` remains untouched at exactly `14` files.
 - `cargo test --offline --locked --test m8_idempotency_and_metrics`: **13/13 PASSED**.
 - `cargo test --offline --locked --test m3_linearizable_history`: **2/2 PASSED**.
 
-## Dual-Controller Axiom Verification Gates & Post-Implementation Audit
+## Dual-Controller Axiom Verification Gates (`stillzhl/Axiom` `1a62ee6e`, Z3 `4.13.3`)
 
-- Pending execution on committed candidate `HEAD` (next step).
+- **Candidate Controller (`symbolics/run design`, `test`, `prove`, `gate`):**
+  - `design` & `test`: **PASS** (`5` Python tests + `30` Common Lisp tests / `615` assertions, `0` failures).
+  - `prove 4c9f8cf` & `gate 4c9f8cf`: **`:decision :allow`**, `:theorems 55`, `:controls 17` (`72/72` formal obligations), `:observations 341`, `:conditional-key "sha256:773dd4f075e32ea7413eeef9d3c2281b42f062612c844659e595dae5224e53c8"`.
+  - `gate 8ff4a524e2a593cdf1659a5254f2274f4434c872` (post-audit fixes): **`:decision :allow`**, `:theorems 55`, `:controls 17` (`72/72`), `:observations 341`, `:conditional-key "sha256:773dd4f075e32ea7413eeef9d3c2281b42f062612c844659e595dae5224e53c8"`.
+- **Base Controller (`b1dde1f` detached worktree `symbolics/run gate 4c9f8cf`):**
+  - **`:decision :allow`**, `:theorems 55`, `:controls 17` (`72/72`), `:observations 341`, `:controller "d41d571c9461358070106df21df92610fad1cbbb"` (bit-for-bit identical `:conditional-key`).
+- **Protected Repository Boundaries:** `0` diff across all `16` `symbolics/models/architecture.edn` modules, `4` pinned `requirements.md` files, `Cargo.toml`, `Cargo.lock` (`330` packages, `0` `parking_lot`), `symbolics/`, and `14` untouched top-level `benchmarks/results/*.json` files.
+
+## Independent Post-Implementation Cross-Family Audit (`gemini-4-carbon-high`, `:carbon`)
+
+- **Author:** `gemini-4-neon-high` (`:neon`)
+- **Independent Auditor:** `spec-0023-post-auditor` pinned to **`gemini-4-carbon-high`** (`:carbon`, strictly read-only)
+- **Round 1 (`#103`, auditing `b1dde1f..4c9f8cf`):** **`CHANGES_REQUESTED`** (`0 P0`, `3 P1`, `2 P2`):
+  - `P1-A` (`src/cluster/actor/persistence.rs`): `is_already_accepted_commit_cbor` suffix matching could be spoofed by tokenized user payloads ending in `b"\x6dstate_bincode\x40"` -> fixed in `8ff4a52` with zero-alloc RFC 8949 definite CBOR cursor skip + `schema_version` check + negative regression test.
+  - `P1-B` (`src/cluster/actor/shard_actor.rs`): `StrongMemoryShardCell::try_inline_accept_replies` dropped `!r.ok` rejections when `r.promised_fence <= pf` -> fixed in `8ff4a52` to fall back to `BatchSlotAcceptResponded` on any higher `promised_fence` or matching inflight `rpc_seq`.
+  - `P1-C` (`src/cluster/actor/shard_actor.rs`): `StrongMemoryShardCell::try_inline_primary_set` omitted `1 + siblings.len() >= needed_majority` and `has_quorum_capacity(...)` -> fixed in `8ff4a52` to fail fast via `execute_primary_write_batch`.
+  - `P2-A` / `P2-B`: restored `coordinated_writes_total` increment in `try_inline_primary_set`, hoisted `fast_view.begin_persist()` before outbound accept dispatch in `execute_primary_write_batch`, and corrected header edge/transition counts in `models/strong_write_c4_review.lisp`.
+- **Round 2 (`#105`, auditing `4c9f8cf..8ff4a52`):** **`APPROVED`** (`0 P0`, `0 P1`, `0 P2` remaining; independently verified `already_accepted_commit_cbor_matcher_is_strict_and_fail_closed`, `5/5` targeted Spec 0023 `--lib` tests, `symbolics/emit` byte parity, and protected repo boundaries).
