@@ -4450,6 +4450,7 @@ impl ShardReplicaActor {
         let shard_id = self.shard_id;
         let self_ref = context.self_ref().clone();
         let mut any_replicated = false;
+        let persist_guard = self.fast_view.begin_persist();
 
         for item in runnable {
             let key = item.op.key().to_vec();
@@ -4614,11 +4615,11 @@ impl ShardReplicaActor {
         }
 
         if events.is_empty() {
+            drop(persist_guard);
             drop(permit);
             return Ok(ShardEffect::none());
         }
 
-        let persist_guard = self.fast_view.begin_persist();
         if any_replicated {
             rt.fence_guard_until = Some(compute_grantor_guard_until(
                 send_now,
@@ -8496,7 +8497,7 @@ impl StrongMemoryShardCell {
     ) -> bool {
         let rf = replication.replication_factor.max(1);
         let needed_majority = majority_quorum(rf);
-        if needed_majority <= 1 {
+        if needed_majority <= 1 || 1 + siblings.len() < needed_majority {
             return false;
         }
         let Some(ref batcher) = self.actor.lin_repl_batcher else {
@@ -8509,6 +8510,16 @@ impl StrongMemoryShardCell {
                 .reconfig_state
                 .as_ref()
                 .is_some_and(ShardReconfigState::is_joint)
+            {
+                return false;
+            }
+            if state.reconfig_state.is_some()
+                && !has_quorum_capacity(
+                    state.reconfig_state.as_ref(),
+                    rf,
+                    self.actor.node_id,
+                    &siblings,
+                )
             {
                 return false;
             }
@@ -8671,6 +8682,10 @@ impl StrongMemoryShardCell {
             )
         };
 
+        self.actor
+            .metrics
+            .coordinated_writes_total
+            .fetch_add(1, Ordering::Relaxed);
         let (fence, seq, rpc_seq, ts_ms, next_stamp, key_vec, state_bincode) = dispatch_info;
         let shard_id = self.actor.shard_id;
         for sib in siblings.iter() {
@@ -8875,12 +8890,14 @@ impl StrongMemoryShardCell {
                 .runtime
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            // Step-down rejections must go through the full actor handler.
-            for (_, _, r) in &replies {
+            // Step-down or reconfig rejections must go through the full actor handler.
+            for (seq, rpc_seq, r) in &replies {
                 if !r.ok
-                    && rt
-                        .primary_fence
-                        .is_some_and(|pf| r.promised_fence > pf)
+                    && (r.promised_fence > state.promised_fence
+                        || rt
+                            .inflight_slots
+                            .get(seq)
+                            .is_some_and(|s| s.rpc_seq == *rpc_seq))
                 {
                     return Err(replies);
                 }

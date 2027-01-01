@@ -449,13 +449,113 @@ const SHARED_WAL_FSYNC_COALESCE_TARGET: usize = 512;
 /// `SnapshotMerged`, `LwwEntryMutated`, and all non-homekv test events return
 /// `false` and ALWAYS invoke `sync_data()` fail-closed.
 #[inline]
+fn skip_cbor_item(buf: &[u8], pos: &mut usize, depth: u8) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let Some(&head) = buf.get(*pos) else {
+        return false;
+    };
+    *pos += 1;
+    let major = head >> 5;
+    let ai = head & 0x1f;
+    let arg: u64 = match ai {
+        0..=23 => ai as u64,
+        24 => {
+            let Some(&b) = buf.get(*pos) else {
+                return false;
+            };
+            *pos += 1;
+            b as u64
+        }
+        25 => {
+            let Some(end) = pos.checked_add(2) else {
+                return false;
+            };
+            let Some(slice) = buf.get(*pos..end) else {
+                return false;
+            };
+            *pos = end;
+            u16::from_be_bytes([slice[0], slice[1]]) as u64
+        }
+        26 => {
+            let Some(end) = pos.checked_add(4) else {
+                return false;
+            };
+            let Some(slice) = buf.get(*pos..end) else {
+                return false;
+            };
+            *pos = end;
+            u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as u64
+        }
+        27 => {
+            let Some(end) = pos.checked_add(8) else {
+                return false;
+            };
+            let Some(slice) = buf.get(*pos..end) else {
+                return false;
+            };
+            *pos = end;
+            u64::from_be_bytes([
+                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            ])
+        }
+        // Reject indefinite-length (31) and reserved (28..=30) fail-closed.
+        _ => return false,
+    };
+    match major {
+        0 | 1 | 7 => true,
+        2 | 3 => {
+            let Ok(len) = usize::try_from(arg) else {
+                return false;
+            };
+            let Some(end) = pos.checked_add(len) else {
+                return false;
+            };
+            if end > buf.len() {
+                return false;
+            }
+            *pos = end;
+            true
+        }
+        4 => {
+            for _ in 0..arg {
+                if !skip_cbor_item(buf, pos, depth + 1) {
+                    return false;
+                }
+            }
+            true
+        }
+        5 => {
+            for _ in 0..arg {
+                if !skip_cbor_item(buf, pos, depth + 1) || !skip_cbor_item(buf, pos, depth + 1) {
+                    return false;
+                }
+            }
+            true
+        }
+        6 => skip_cbor_item(buf, pos, depth + 1),
+        _ => false,
+    }
+}
+
+#[inline]
 pub(crate) fn is_already_accepted_commit_cbor(ev: &EncodedEvent) -> bool {
-    const PREFIX: &[u8] = b"\xa1\x78\x19LinearizableSlotCommitted";
-    const EMPTY_STATE_SUFFIX: &[u8] = b"\x6dstate_bincode\x40";
-    ev.manifest == ShardWalEvent::MANIFEST
-        && ev.payload.len() >= PREFIX.len() + EMPTY_STATE_SUFFIX.len()
-        && ev.payload.starts_with(PREFIX)
-        && ev.payload.ends_with(EMPTY_STATE_SUFFIX)
+    const PREFIX: &[u8] = b"\xa1\x78\x19LinearizableSlotCommitted\xa8";
+    const EMPTY_STATE_ENTRY: &[u8] = b"\x6dstate_bincode\x40";
+    if ev.manifest != ShardWalEvent::MANIFEST
+        || ev.schema_version != ShardWalEvent::VERSION
+        || !ev.payload.starts_with(PREFIX)
+    {
+        return false;
+    }
+    let mut pos = PREFIX.len();
+    for _ in 0..7 {
+        if !skip_cbor_item(&ev.payload, &mut pos, 0) || !skip_cbor_item(&ev.payload, &mut pos, 0) {
+            return false;
+        }
+    }
+    ev.payload.get(pos..) == Some(EMPTY_STATE_ENTRY)
 }
 
 struct SharedPendingTicket {
@@ -5226,6 +5326,31 @@ mod tests {
             state_bincode: vec![1, 2, 3],
         };
         assert!(!is_already_accepted_commit_cbor(&mk_cbor(&non_empty_commit)));
+
+        // P1-A regression: non-empty payload whose trailing bytes spoof
+        // b"\x6dstate_bincode\x40" (e.g. tokenized LPOP/SET return_prev) MUST fail closed.
+        let spoof_bytes = [b"prefix-payload".as_slice(), b"\x6dstate_bincode\x40".as_slice()].concat();
+        let spoofed_commit = ShardWalEvent::LinearizableSlotCommitted {
+            epoch: 3,
+            fence: fence1,
+            seq: 9,
+            origin_seq: 42,
+            max_stamp: stamp,
+            key: b"k1".to_vec(),
+            as_of_ts_ms: 1_700_000_000_000,
+            state_bincode: spoof_bytes,
+        };
+        let encoded_spoof = mk_cbor(&spoofed_commit);
+        assert!(encoded_spoof.payload.ends_with(b"\x6dstate_bincode\x40"));
+        assert!(
+            !is_already_accepted_commit_cbor(&encoded_spoof),
+            "suffix-spoofed non-empty LinearizableSlotCommitted MUST NOT skip fdatasync"
+        );
+
+        // Wrong schema_version MUST fail closed.
+        let mut wrong_ver = encoded_empty_commit.clone();
+        wrong_ver.schema_version = SchemaVersion::new(999);
+        assert!(!is_already_accepted_commit_cbor(&wrong_ver));
 
         let accept = ShardWalEvent::LinearizableSlotAccepted {
             epoch: 3,

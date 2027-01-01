@@ -2,7 +2,7 @@
 ;;; Failure-Injection & Formal Proof Contract (Axiom Specs 0018-0022).
 ;;;
 ;;; Models the optimized linearizable write pipeline across 5 C4 components
-;;; connected by 7 directed `:depends-on` (`c4-dep`) edges, 5x7=35 total
+;;; connected by 8 directed `:depends-on` (`c4-dep`) edges, 5x8=40 total
 ;;; deterministic state transitions, 6 non-vacuous system invariants, 6
 ;;; declarative fault-injection scenarios (`4 :detect-fault` + `2 :tolerate-fault`)
 ;;; covering 5/5 components and 6/6 fault kinds, and Z3 `defproof-law` proofs
