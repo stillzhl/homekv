@@ -1,8 +1,8 @@
 # HomeKV
 
-**A memory-first, strongly consistent distributed key-value database in Rust built for predictable low latency, high throughput, and rigorous failure semantics.**
+**Your data's strongly consistent home.**
 
-HomeKV (`v1.0.0`) combines a shared-nothing 1,024-shard storage engine, rich single-shard data types (`Bytes`, `Int64`, `Hash`, `List`, `Set`, `ZSet`, ordered range scans, CAS, deterministic TTL, and replicated idempotency deduplication), four client protocols (Compact Data Plane v2, RESP2/RESP3, `/v1/*` HTTP-JSON, and `homekv.v1` gRPC), `rustls` TLS/mTLS + RBAC authentication with live `SIGHUP` certificate rotation, and feature-isolated `single-node`, `cluster-actor`, and `cluster-raft` runtimes.
+HomeKV (`v1.0.0`) is a memory-first, strongly consistent distributed key-value database in Rust built for predictable low latency, high throughput, and rigorous failure semantics—combining a shared-nothing 1,024-shard storage engine, rich single-shard data types (`Bytes`, `Int64`, `Hash`, `List`, `Set`, `ZSet`, ordered range scans, CAS, deterministic TTL, and replicated idempotency deduplication), four client protocols (Compact Data Plane v2, RESP2/RESP3, `/v1/*` HTTP-JSON, and `homekv.v1` gRPC), `rustls` TLS/mTLS + RBAC authentication with live `SIGHUP` certificate rotation, and feature-isolated `single-node`, `cluster-actor`, and `cluster-raft` runtimes.
 
 ## Architecture & Modes
 
