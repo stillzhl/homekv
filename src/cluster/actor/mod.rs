@@ -33,8 +33,9 @@ pub use consensus::{
 };
 pub use coordinator_actor::{
     allocate_eventual_memory_shards, AsyncReplicationBatcher, EventualMemoryShard,
-    NodeShardDirectory, TouchedShardBitmap, ASYNC_REPLICATION_BATCH_FLUSH_INTERVAL,
-    ASYNC_REPLICATION_BATCH_MAX_ENTRIES,
+    LinearizableReplBatcher, NodeShardDirectory, StrongReplHub, TouchedShardBitmap,
+    ASYNC_REPLICATION_BATCH_FLUSH_INTERVAL, ASYNC_REPLICATION_BATCH_MAX_ENTRIES,
+    LINEARIZABLE_REPL_BATCH_FLUSH_WINDOW, LINEARIZABLE_REPL_BATCH_MAX_ENTRIES,
 };
 pub use messages::{
     ActorClusterMetrics, ActorClusterMetricsSnapshot, ActorNodeError, ActorRoutingPolicy,
@@ -55,7 +56,11 @@ pub use replication::{
     read_quorum_target, write_quorum_target, ReadConsistency, ReadLeaseScope, ReplicaStamp,
     ReplicationConfig, ShardReplicaSnapshot, WriteConsistency,
 };
-pub use shard_actor::{allocate_shard_read_views, ShardReadFastView};
+pub use shard_actor::{
+    allocate_direct_shard_table, allocate_shard_read_views, allocate_strong_memory_shard_table,
+    DirectShardTable, MemoryShardReplicaActor, PrimaryWriteCoalescer, ShardReadFastView,
+    StrongMemoryShardCell, StrongMemoryShardTable,
+};
 pub use sharding::{
     ActorMemberInfo, LocalityTier, ReplicaSpreadPolicy, ShardPlacementTable, TopologyLocation,
 };

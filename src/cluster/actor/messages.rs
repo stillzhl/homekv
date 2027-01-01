@@ -338,6 +338,44 @@ pub struct SlotAcceptReplyWire {
 
 impl Schema for SlotAcceptReplyWire {}
 
+/// One per-slot accept entry inside [`ClusterWireMessage::BatchLinearizableSlotAccept`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearizableSlotAcceptEntryWire {
+    pub shard_id: u16,
+    pub epoch: u64,
+    pub fence: Ballot,
+    pub seq: u64,
+    pub key: Vec<u8>,
+    pub as_of_ts_ms: u64,
+    /// `bincode`-serialized `CommittedKeyState`.
+    pub state_bincode: Vec<u8>,
+}
+
+impl Schema for LinearizableSlotAcceptEntryWire {}
+
+/// Batched reply for [`ClusterWireMessage::BatchLinearizableSlotAccept`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchSlotAcceptReplyWire {
+    pub replies: Vec<SlotAcceptReplyWire>,
+}
+
+impl Schema for BatchSlotAcceptReplyWire {}
+
+/// One per-slot commit notification inside [`ClusterWireMessage::BatchLinearizableSlotCommit`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearizableSlotCommitEntryWire {
+    pub shard_id: u16,
+    pub epoch: u64,
+    pub fence: Ballot,
+    pub seq: u64,
+    pub key: Vec<u8>,
+    /// `bincode`-serialized `CommittedKeyState` (empty when backup already accepted slot).
+    pub state_bincode: Vec<u8>,
+    pub granted_lease_ms: u64,
+}
+
+impl Schema for LinearizableSlotCommitEntryWire {}
+
 /// Remotable reply for [`ClusterWireMessage::PrimaryReadAndLease`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrimaryReadLeaseReplyWire {
@@ -564,6 +602,17 @@ pub enum ClusterWireMessage {
     /// Drain all shards for which this node is primary, handing ownership to
     /// caught-up peers before announcing graceful departure.
     DrainNodeShards { reply_to: ReplyTo<ClusterWireReply> },
+    /// Coalesced cross-shard per-peer batch of 1-RTT linearizable slot accepts
+    /// preserving independent per-entry `(shard_id, epoch, fence, seq)` validation.
+    BatchLinearizableSlotAccept {
+        entries: Vec<LinearizableSlotAcceptEntryWire>,
+        reply_to: ReplyTo<BatchSlotAcceptReplyWire>,
+    },
+    /// Coalesced cross-shard per-peer batch of linearizable slot commit
+    /// notifications clearing dirty-key holds and extending Bodega roster leases.
+    BatchLinearizableSlotCommit {
+        entries: Vec<LinearizableSlotCommitEntryWire>,
+    },
 }
 
 impl Schema for ClusterWireMessage {}

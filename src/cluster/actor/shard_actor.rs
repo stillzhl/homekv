@@ -24,12 +24,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use tellus::{
-    ActorContext, ActorRef, Effect, EventSourced, Hosted, Incoming, PersistenceId, ReplyTo, Timed,
-    Unstashed,
+    Actor, ActorContext, ActorRef, AskError, Control, Effect, EventSourced, HostEnvelope, Hosted,
+    Incoming, PersistenceId, ReplyTo, Timed, Unstashed,
 };
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -40,11 +40,14 @@ use crate::cluster::actor::consensus::{
     LinearizableKeyState, ShardReconfigState, SlotId, DEFAULT_CLOCK_DRIFT_GUARD,
     DEFAULT_LEASE_DURATION,
 };
-use crate::cluster::actor::coordinator_actor::{AsyncReplicationBatcher, FxBuildHasher};
+use crate::cluster::actor::coordinator_actor::{
+    encode_strong_accept_replies, AsyncReplicationBatcher, FxBuildHasher, LinearizableReplBatcher,
+};
 use crate::cluster::actor::messages::{
-    ActorClusterMetrics, BatchedReplicaEntryWire, ClusterWireMessage, ClusterWireReply,
-    LeaseRenewReplyWire, PrimaryReadLeaseReplyWire, PrimaryShardScanReplyWire, ReplicaAckWire,
-    ReplicaEntryReadWire, ShardFenceReplyWire, SlotAcceptReplyWire,
+    ActorClusterMetrics, BatchSlotAcceptReplyWire, BatchedReplicaEntryWire, ClusterWireMessage,
+    ClusterWireReply, LeaseRenewReplyWire, LinearizableSlotAcceptEntryWire,
+    LinearizableSlotCommitEntryWire, PrimaryReadLeaseReplyWire, PrimaryShardScanReplyWire,
+    ReplicaAckWire, ReplicaEntryReadWire, ShardFenceReplyWire, SlotAcceptReplyWire,
 };
 use crate::cluster::actor::persistence::{
     shard_persistence_id, ShardDurableSnapshot, ShardWalEvent,
@@ -55,14 +58,208 @@ use crate::cluster::actor::replication::{
 };
 use crate::cluster::types::ClusterNodeId;
 use crate::data_model::{
-    Clock, DataCommand, DataError, DataResponse, DedupLookup, EntryRecord, IdempotencyToken,
-    ProposalClock, ShardData,
+    Clock, DataCommand, DataError, DataResponse, DataValue, DedupLookup, EntryRecord,
+    IdempotencyToken, MutationResult, ProposalClock, SetCondition, ShardData, TtlSpec,
 };
 use crate::data_plane::{
     compute_effective_scan_range, encode_response_v2, scan_shard_data_at, CodecError,
     CodecLimitsV2, ResponsePayloadV2, ResponseV2, ShardScanPage, ShardScanQuery, Status,
 };
+use crate::data_plane_runtime::{AsyncV2FastSetCompletion, FastSetOutcome, HandlerResponseV2};
 use crate::storage::shard_for_key;
+
+/// Stack-inline small `u64` set avoiding heap allocations on the strong-write
+/// hot path (`RF <= 4` node ack sets and `<= 4` concurrent dirty slot seqs per key).
+#[derive(Clone, Debug, Default)]
+struct SmallU64Set {
+    inline: [u64; 4],
+    inline_len: u8,
+    overflow: Option<Box<BTreeSet<u64>>>,
+}
+
+impl SmallU64Set {
+    #[inline]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.inline_len == 0 && self.overflow.as_ref().is_none_or(|o| o.is_empty())
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.inline_len as usize + self.overflow.as_ref().map_or(0, |o| o.len())
+    }
+
+    #[inline]
+    fn contains(&self, val: &u64) -> bool {
+        let v = *val;
+        if self.inline[..self.inline_len as usize].contains(&v) {
+            return true;
+        }
+        self.overflow.as_ref().is_some_and(|o| o.contains(&v))
+    }
+
+    #[inline]
+    fn insert(&mut self, val: u64) -> bool {
+        if self.contains(&val) {
+            return false;
+        }
+        let n = self.inline_len as usize;
+        if n < 4 {
+            self.inline[n] = val;
+            self.inline_len += 1;
+            true
+        } else {
+            self.overflow
+                .get_or_insert_with(|| Box::new(BTreeSet::new()))
+                .insert(val)
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, val: &u64) -> bool {
+        let v = *val;
+        let n = self.inline_len as usize;
+        if let Some(pos) = self.inline[..n].iter().position(|&x| x == v) {
+            self.inline[pos] = self.inline[n - 1];
+            self.inline_len -= 1;
+            return true;
+        }
+        self.overflow.as_mut().is_some_and(|o| o.remove(&v))
+    }
+
+    #[inline]
+    fn retain(&mut self, mut pred: impl FnMut(&u64) -> bool) {
+        let mut i = 0usize;
+        while i < self.inline_len as usize {
+            if pred(&self.inline[i]) {
+                i += 1;
+            } else {
+                let last = (self.inline_len - 1) as usize;
+                self.inline[i] = self.inline[last];
+                self.inline_len -= 1;
+            }
+        }
+        if let Some(ref mut o) = self.overflow {
+            o.retain(|x| pred(x));
+        }
+    }
+
+    #[inline]
+    fn all_in(&self, other: &SmallU64Set) -> bool {
+        for &v in &self.inline[..self.inline_len as usize] {
+            if !other.contains(&v) {
+                return false;
+            }
+        }
+        if let Some(ref o) = self.overflow {
+            for v in o.iter() {
+                if !other.contains(v) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn to_btree_set(&self) -> BTreeSet<u64> {
+        let mut out = BTreeSet::new();
+        for &v in &self.inline[..self.inline_len as usize] {
+            out.insert(v);
+        }
+        if let Some(ref o) = self.overflow {
+            out.extend(o.iter().copied());
+        }
+        out
+    }
+}
+
+/// Internal effect returned by [`ShardReplicaActor::handle_incoming`] so both
+/// `EventSourced` (Disk WAL / passivating Memory) and direct in-memory
+/// [`MemoryShardReplicaActor`] share 100% of protocol logic without duplicating
+/// handlers.
+struct ShardEffect {
+    events: Vec<ShardWalEvent>,
+    then: Option<Box<dyn FnOnce(&ShardDurableState) + Send>>,
+    stop: bool,
+}
+
+impl ShardEffect {
+    #[inline]
+    fn none() -> Self {
+        Self {
+            events: Vec::new(),
+            then: None,
+            stop: false,
+        }
+    }
+
+    #[inline]
+    fn stop() -> Self {
+        Self {
+            events: Vec::new(),
+            then: None,
+            stop: true,
+        }
+    }
+
+    #[inline]
+    fn persist(event: ShardWalEvent) -> Self {
+        Self {
+            events: vec![event],
+            then: None,
+            stop: false,
+        }
+    }
+
+    #[inline]
+    fn persist_all(events: Vec<ShardWalEvent>) -> Self {
+        Self {
+            events,
+            then: None,
+            stop: false,
+        }
+    }
+
+    #[inline]
+    fn then<F>(mut self, f: F) -> Self
+    where
+        F: FnOnce(&ShardDurableState) + Send + 'static,
+    {
+        self.then = Some(Box::new(f));
+        self
+    }
+
+    #[inline]
+    fn and_stop(mut self) -> Self {
+        self.stop = true;
+        self
+    }
+
+    fn into_tellus_effect(self) -> Effect<ShardReplicaActor> {
+        let mut eff = if self.events.is_empty() {
+            if self.stop {
+                return Effect::stop();
+            }
+            Effect::none()
+        } else if self.events.len() == 1 {
+            let ev = self.events.into_iter().next().expect("len == 1");
+            Effect::persist(ev)
+        } else {
+            Effect::persist_all(self.events)
+        };
+        if let Some(then_fn) = self.then {
+            eff = eff.then(then_fn);
+        }
+        if self.stop {
+            eff = eff.and_stop();
+        }
+        eff
+    }
+}
 
 const DEADLINE_TIMER_KEY: &str = "quorum-deadline";
 const ACK_INSTANT_RETENTION: Duration = Duration::from_millis(270);
@@ -141,6 +338,7 @@ fn quorum_satisfied(
     }
 }
 
+#[cfg(test)]
 fn quorum_and_roster_satisfied(
     reconfig: Option<&ShardReconfigState>,
     rf: usize,
@@ -152,6 +350,23 @@ fn quorum_and_roster_satisfied(
         _ => {
             acked.len() >= majority_quorum(rf) && active_roster.iter().all(|id| acked.contains(id))
         }
+    }
+}
+
+#[inline]
+fn quorum_and_roster_satisfied_small(
+    reconfig: Option<&ShardReconfigState>,
+    rf: usize,
+    acked: &SmallU64Set,
+    active_roster: &SmallU64Set,
+) -> bool {
+    match reconfig {
+        Some(rc) if rc.is_joint() => {
+            let acked_bt = acked.to_btree_set();
+            let roster_bt = active_roster.to_btree_set();
+            rc.is_quorum_and_roster_satisfied(&acked_bt, &roster_bt)
+        }
+        _ => acked.len() >= majority_quorum(rf) && active_roster.all_in(acked),
     }
 }
 
@@ -277,6 +492,7 @@ pub struct ShardReadFastView {
     mirrored_promised_node: AtomicU64,
     mirrored_in_reconfig: AtomicBool,
     local_one_enabled: AtomicBool,
+    contiguous_committed_seq: AtomicU64,
     data: RwLock<Option<Arc<RwLock<ShardData>>>>,
 }
 
@@ -309,6 +525,7 @@ impl ShardReadFastView {
             mirrored_promised_node: AtomicU64::new(0),
             mirrored_in_reconfig: AtomicBool::new(true),
             local_one_enabled: AtomicBool::new(false),
+            contiguous_committed_seq: AtomicU64::new(0),
             data: RwLock::new(None),
         }
     }
@@ -424,13 +641,41 @@ impl ShardReadFastView {
     #[inline]
     pub(crate) fn set_primary_lease_meta(&self, epoch: u64, fence: Ballot, active: bool) {
         if active && epoch > 0 && !fence.is_zero() {
+            let prev_round = self.primary_fence_round.load(Ordering::Relaxed);
+            let prev_node = self.primary_fence_node.load(Ordering::Relaxed);
+            if prev_round != fence.round || prev_node != fence.node_id {
+                self.contiguous_committed_seq.store(0, Ordering::Release);
+            }
             self.primary_epoch.store(epoch, Ordering::Release);
             self.primary_fence_round.store(fence.round, Ordering::Release);
             self.primary_fence_node.store(fence.node_id, Ordering::Release);
             self.primary_lease_active.store(true, Ordering::Release);
         } else {
+            self.contiguous_committed_seq.store(0, Ordering::Release);
             self.primary_lease_active.store(false, Ordering::Release);
         }
+    }
+
+    #[inline]
+    pub(crate) fn set_contiguous_committed_seq(&self, seq: u64) {
+        self.contiguous_committed_seq.store(seq, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn is_slot_already_committed(&self, fence: Ballot, seq: u64) -> bool {
+        if seq == 0 || fence.is_zero() || !self.primary_lease_active.load(Ordering::Acquire) {
+            return false;
+        }
+        let round = self.primary_fence_round.load(Ordering::Acquire);
+        let node = self.primary_fence_node.load(Ordering::Acquire);
+        if round != fence.round || node != fence.node_id {
+            return false;
+        }
+        let committed = self.contiguous_committed_seq.load(Ordering::Acquire);
+        seq <= committed
+            && self.primary_lease_active.load(Ordering::Acquire)
+            && self.primary_fence_round.load(Ordering::Acquire) == fence.round
+            && self.primary_fence_node.load(Ordering::Acquire) == fence.node_id
     }
 
     #[inline]
@@ -490,6 +735,7 @@ impl ShardReadFastView {
     pub(crate) fn invalidate(&self) {
         self.mirrored_in_reconfig.store(true, Ordering::Release);
         self.primary_lease_active.store(false, Ordering::Release);
+        self.contiguous_committed_seq.store(0, Ordering::Release);
         self.eligible.store(false, Ordering::Release);
         self.valid_until_ms.store(0, Ordering::Release);
         std::sync::atomic::fence(Ordering::SeqCst);
@@ -514,6 +760,7 @@ impl ShardReadFastView {
             self.mirrored_promised_round.store(0, Ordering::Release);
             self.mirrored_promised_node.store(0, Ordering::Release);
             self.primary_lease_active.store(false, Ordering::Release);
+            self.contiguous_committed_seq.store(0, Ordering::Release);
             self.eligible.store(false, Ordering::Release);
             self.valid_until_ms.store(0, Ordering::Release);
             self.epoch.store(0, Ordering::Release);
@@ -977,6 +1224,378 @@ pub fn allocate_shard_read_views() -> Arc<[Arc<ShardReadFastView>]> {
     views.into()
 }
 
+/// Per-shard direct `ActorRef` cache bypassing `tellus::Host` strictly when
+/// shard idle passivation is disabled (`P1-1`), with transparent fallback to
+/// `Host` on `None` or `AskError::ActorTerminated`.
+pub type DirectShardTable = Arc<[RwLock<Option<ActorRef<Hosted<ShardReplicaCommand>>>>]>;
+
+/// Allocate an empty [`DirectShardTable`] covering all `LOGICAL_SHARD_COUNT` shards.
+pub fn allocate_direct_shard_table() -> DirectShardTable {
+    let mut slots = Vec::with_capacity(crate::storage::LOGICAL_SHARD_COUNT as usize);
+    for _ in 0..crate::storage::LOGICAL_SHARD_COUNT {
+        slots.push(RwLock::new(None));
+    }
+    slots.into()
+}
+
+/// Look up a cached direct shard actor reference (`None` when passivation is enabled
+/// or the shard has not been spawned by `Host` yet).
+#[inline]
+pub fn lookup_direct_shard(
+    table: Option<&DirectShardTable>,
+    shard_id: u16,
+) -> Option<ActorRef<Hosted<ShardReplicaCommand>>> {
+    let slot = table?.get(shard_id as usize)?;
+    slot.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Deliver a fire-and-forget `ShardReplicaCommand` directly to `DirectShardTable`
+/// when available, transparently falling back to `Host` otherwise (`P1-1`).
+#[inline]
+pub fn tell_shard_direct_or_host(
+    direct_shards: Option<&DirectShardTable>,
+    host: &ActorRef<HostEnvelope<u16, ShardReplicaCommand>>,
+    shard_id: u16,
+    message: ShardReplicaCommand,
+) {
+    if let Some(shard_ref) = lookup_direct_shard(direct_shards, shard_id) {
+        shard_ref.tell(Hosted::Message(message));
+    } else {
+        host.tell(HostEnvelope {
+            key: shard_id,
+            message,
+        });
+    }
+}
+
+/// Ask a shard actor directly via `DirectShardTable` when available, clearing stale
+/// entries and falling back transparently to `Host` on `None` or `AskError::ActorTerminated` (`P1-1`).
+pub async fn ask_shard_direct_or_host<R, F>(
+    direct_shards: Option<&DirectShardTable>,
+    host: &ActorRef<HostEnvelope<u16, ShardReplicaCommand>>,
+    shard_id: u16,
+    timeout: Duration,
+    mut build: F,
+) -> Result<R, AskError>
+where
+    R: Send + 'static,
+    F: FnMut(ReplyTo<R>) -> ShardReplicaCommand,
+{
+    if let Some(shard_ref) = lookup_direct_shard(direct_shards, shard_id) {
+        match shard_ref
+            .ask(timeout, |reply_to| Hosted::Message(build(reply_to)))
+            .await
+        {
+            Ok(reply) => return Ok(reply),
+            Err(AskError::ActorTerminated) => {
+                if let Some(slot) = direct_shards.and_then(|t| t.get(shard_id as usize)) {
+                    *slot.write().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+                // Fall through to Host to respawn cleanly.
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    host.ask(timeout, |reply_to| HostEnvelope {
+        key: shard_id,
+        message: build(reply_to),
+    })
+    .await
+}
+
+/// RAII token for zero-spawn plain `SET` completions. Guarantees that even if
+/// the owning shard actor restarts or drops a write without answering, the
+/// connection loop receives `ClosedOrUnavailable` so `fast_async_inflight` and
+/// `active_ids` never leak.
+pub struct FastSetReplyToken {
+    request_id: u64,
+    tx: Option<tokio::sync::mpsc::UnboundedSender<AsyncV2FastSetCompletion>>,
+}
+
+impl FastSetReplyToken {
+    #[inline]
+    pub fn new(
+        request_id: u64,
+        tx: tokio::sync::mpsc::UnboundedSender<AsyncV2FastSetCompletion>,
+    ) -> Self {
+        Self {
+            request_id,
+            tx: Some(tx),
+        }
+    }
+
+    #[inline]
+    pub fn send_outcome(mut self, outcome: FastSetOutcome) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(AsyncV2FastSetCompletion {
+                request_id: self.request_id,
+                outcome,
+            });
+        }
+    }
+}
+
+impl Drop for FastSetReplyToken {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(AsyncV2FastSetCompletion {
+                request_id: self.request_id,
+                outcome: FastSetOutcome::Response(HandlerResponseV2::empty(
+                    Status::ClosedOrUnavailable,
+                )),
+            });
+        }
+    }
+}
+
+/// Reply sink for primary linearizable writes supporting `tellus::ReplyTo`
+/// (forwarded `CoordinateCommand`), `tokio::sync::oneshot::Sender` (direct
+/// gateway `PrimaryWriteCoalescer`), and zero-spawn [`FastSetReplyToken`]
+/// (plain V2 `SET` pipelining).
+pub enum PrimaryWriteReply {
+    Actor(ReplyTo<ClusterWireReply>),
+    Oneshot(tokio::sync::oneshot::Sender<ClusterWireReply>),
+    FastSet(FastSetReplyToken),
+}
+
+impl PrimaryWriteReply {
+    #[inline]
+    pub fn reply(self, msg: ClusterWireReply) {
+        match self {
+            Self::Actor(r) => r.reply(msg),
+            Self::Oneshot(tx) => {
+                let _ = tx.send(msg);
+            }
+            Self::FastSet(tok) => {
+                use crate::cluster::actor::messages::ShardOutcome;
+                use crate::data_model::MutationResult;
+                let outcome = match msg.into_shard_outcome() {
+                    ShardOutcome::Applied(Ok(DataResponse::Mutation(MutationResult {
+                        applied: true,
+                        version,
+                        prev_value: None,
+                    }))) => FastSetOutcome::OkVersion(version),
+                    ShardOutcome::Applied(Ok(data)) => {
+                        FastSetOutcome::Response(HandlerResponseV2::ok_data(data))
+                    }
+                    ShardOutcome::Applied(Err(err)) => {
+                        FastSetOutcome::Response(HandlerResponseV2::domain_error(err))
+                    }
+                    ShardOutcome::Redirect(r) => {
+                        FastSetOutcome::Response(HandlerResponseV2::redirect(r))
+                    }
+                    ShardOutcome::Overloaded => {
+                        FastSetOutcome::Response(HandlerResponseV2::empty(Status::Overloaded))
+                    }
+                    ShardOutcome::WrongShard => {
+                        FastSetOutcome::Response(HandlerResponseV2::empty(Status::WrongShard))
+                    }
+                    ShardOutcome::QuorumTimeout | ShardOutcome::Unavailable => {
+                        FastSetOutcome::Response(HandlerResponseV2::empty(
+                            Status::ClosedOrUnavailable,
+                        ))
+                    }
+                    ShardOutcome::InternalError(_) => {
+                        FastSetOutcome::Response(HandlerResponseV2::empty(Status::InternalError))
+                    }
+                };
+                tok.send_outcome(outcome);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn reply_data_result(self, result: Result<DataResponse, DataError>) {
+        use crate::data_model::MutationResult;
+        match self {
+            Self::FastSet(tok) => {
+                let outcome = match result {
+                    Ok(DataResponse::Mutation(MutationResult {
+                        applied: true,
+                        version,
+                        prev_value: None,
+                    })) => FastSetOutcome::OkVersion(version),
+                    Ok(data) => FastSetOutcome::Response(HandlerResponseV2::ok_data(data)),
+                    Err(err) => FastSetOutcome::Response(HandlerResponseV2::domain_error(err)),
+                };
+                tok.send_outcome(outcome);
+            }
+            other => other.reply(ClusterWireReply::from_data_result(&result)),
+        }
+    }
+}
+
+/// Reply sink for batched backup slot accepts supporting `tellus::ReplyTo`
+/// (QUIC `ClusterNodeActor`), `tokio::sync::oneshot::Sender`, and zero-task
+/// `DirectTcp` streaming straight into `StrongReplHub`'s TCP writer.
+pub enum BatchAcceptReply {
+    Actor(ReplyTo<BatchSlotAcceptReplyWire>),
+    Oneshot(tokio::sync::oneshot::Sender<BatchSlotAcceptReplyWire>),
+    DirectTcp {
+        reply_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        rpc_pairs: Vec<((Ballot, u64), u64)>,
+    },
+}
+
+impl BatchAcceptReply {
+    #[inline]
+    pub fn reply(self, msg: BatchSlotAcceptReplyWire) {
+        match self {
+            Self::Actor(r) => r.reply(msg),
+            Self::Oneshot(tx) => {
+                let _ = tx.send(msg);
+            }
+            Self::DirectTcp {
+                reply_tx,
+                rpc_pairs,
+            } => {
+                let mut tagged = Vec::with_capacity(msg.replies.len());
+                for r in msg.replies {
+                    if let Some(&(_, rpc_seq)) =
+                        rpc_pairs.iter().find(|&&((f, s), _)| f == r.fence && s == r.seq)
+                    {
+                        tagged.push((rpc_seq, r));
+                    }
+                }
+                if !tagged.is_empty() {
+                    let _ = reply_tx.send(encode_strong_accept_replies(&tagged));
+                }
+            }
+        }
+    }
+}
+
+/// Single linearizable write item submitted into [`PrimaryWriteCoalescer`] and
+/// executed inside [`ShardReplicaCommand::CoordinateLinearizableBatch`].
+pub struct PrimaryWriteBatchItem {
+    pub epoch: u64,
+    pub token: Option<IdempotencyToken>,
+    pub op: DataCommand,
+    pub siblings: Arc<[SiblingReplica]>,
+    pub replication: ReplicationConfig,
+    pub deadline: Instant,
+    pub reply_to: PrimaryWriteReply,
+}
+
+struct ShardWriteCoalesceQueue {
+    in_flight: bool,
+    pending: Vec<PrimaryWriteBatchItem>,
+}
+
+impl Default for ShardWriteCoalesceQueue {
+    fn default() -> Self {
+        Self {
+            in_flight: false,
+            pending: Vec::new(),
+        }
+    }
+}
+
+/// Lock-free-across-shards write coalescer batching concurrent primary linearizable
+/// writes targeting the same shard into one `Effect::persist_all` (`P1-3`).
+///
+/// Uncontended shards dispatch immediately with zero added latency (`in_flight` transitions
+/// `false -> true`); concurrent arrivals while the shard's persist is in-flight accumulate
+/// and flush atomically when [`CoalescerBatchPermit`] drops.
+pub struct PrimaryWriteCoalescer {
+    queues: Box<[Mutex<ShardWriteCoalesceQueue>]>,
+}
+
+impl PrimaryWriteCoalescer {
+    pub fn new() -> Arc<Self> {
+        let mut queues = Vec::with_capacity(crate::storage::LOGICAL_SHARD_COUNT as usize);
+        for _ in 0..crate::storage::LOGICAL_SHARD_COUNT {
+            queues.push(Mutex::new(ShardWriteCoalesceQueue::default()));
+        }
+        Arc::new(Self {
+            queues: queues.into_boxed_slice(),
+        })
+    }
+
+    pub fn submit(
+        self: &Arc<Self>,
+        shard_id: u16,
+        item: PrimaryWriteBatchItem,
+        direct_shards: Option<DirectShardTable>,
+        host: ActorRef<HostEnvelope<u16, ShardReplicaCommand>>,
+    ) {
+        let dispatch_now = {
+            let mut q = self.queues[shard_id as usize]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.in_flight {
+                q.pending.push(item);
+                None
+            } else {
+                q.in_flight = true;
+                Some(vec![item])
+            }
+        };
+        if let Some(items) = dispatch_now {
+            let permit = CoalescerBatchPermit {
+                coalescer: self.clone(),
+                shard_id,
+                direct_shards: direct_shards.clone(),
+                host: host.clone(),
+            };
+            tell_shard_direct_or_host(
+                direct_shards.as_ref(),
+                &host,
+                shard_id,
+                ShardReplicaCommand::CoordinateLinearizableBatch {
+                    items,
+                    permit: Some(permit),
+                },
+            );
+        }
+    }
+}
+
+/// RAII permit guaranteeing atomic `in_flight = false` reset or next-batch drain
+/// under the per-shard queue mutex even on actor restart/drop (`P1-3`).
+pub struct CoalescerBatchPermit {
+    coalescer: Arc<PrimaryWriteCoalescer>,
+    shard_id: u16,
+    direct_shards: Option<DirectShardTable>,
+    host: ActorRef<HostEnvelope<u16, ShardReplicaCommand>>,
+}
+
+impl Drop for CoalescerBatchPermit {
+    fn drop(&mut self) {
+        let next_batch = {
+            let mut q = self.coalescer.queues[self.shard_id as usize]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.pending.is_empty() {
+                q.in_flight = false;
+                None
+            } else {
+                // Keep in_flight = true and drain the accumulated batch.
+                let take_n = q.pending.len().min(64);
+                let items: Vec<PrimaryWriteBatchItem> = q.pending.drain(..take_n).collect();
+                Some(items)
+            }
+        };
+        if let Some(items) = next_batch {
+            let next_permit = CoalescerBatchPermit {
+                coalescer: self.coalescer.clone(),
+                shard_id: self.shard_id,
+                direct_shards: self.direct_shards.clone(),
+                host: self.host.clone(),
+            };
+            tell_shard_direct_or_host(
+                self.direct_shards.as_ref(),
+                &self.host,
+                self.shard_id,
+                ShardReplicaCommand::CoordinateLinearizableBatch {
+                    items,
+                    permit: Some(next_permit),
+                },
+            );
+        }
+    }
+}
+
 /// Descriptor of a sibling replica node hosting the same shard, ordered by
 /// [`LocalityTier`](super::sharding::LocalityTier) (`SameZone` < `SameRegion` < `RemoteRegion`).
 #[derive(Clone)]
@@ -984,6 +1603,30 @@ pub struct SiblingReplica {
     pub node_id: ClusterNodeId,
     pub same_region: bool,
     pub node_ref: ActorRef<ClusterWireMessage>,
+}
+
+/// Single linearizable slot accept item routed inside a per-shard batch (Spec 0023 Wave 2).
+#[derive(Clone)]
+pub struct LinearizableSlotAcceptItem {
+    pub epoch: u64,
+    pub fence: Ballot,
+    pub seq: u64,
+    pub key: Vec<u8>,
+    pub as_of_ts_ms: u64,
+    pub state_stamp: ReplicaStamp,
+    pub state_value: Option<CommittedKeyState>,
+    pub state_bincode: Vec<u8>,
+}
+
+/// Single linearizable slot commit item routed inside a per-shard batch (Spec 0023 Wave 2–5).
+pub struct LinearizableSlotCommitItem {
+    pub epoch: u64,
+    pub fence: Ballot,
+    pub seq: u64,
+    pub key: Vec<u8>,
+    pub state_value: Option<CommittedKeyState>,
+    pub state_bincode: Vec<u8>,
+    pub granted_lease_ms: u64,
 }
 
 /// Local message delivered to a [`ShardReplicaActor`] through `tellus::Host`.
@@ -999,6 +1642,12 @@ pub enum ShardReplicaCommand {
         local_region_replicas: usize,
         replication: ReplicationConfig,
         reply_to: ReplyTo<ClusterWireReply>,
+    },
+    /// Coordinate a coalesced batch of primary linearizable writes on this shard
+    /// in a single `Effect::persist_all` (Spec 0023 Wave 3, `P1-3`).
+    CoordinateLinearizableBatch {
+        items: Vec<PrimaryWriteBatchItem>,
+        permit: Option<CoalescerBatchPermit>,
     },
     /// Merge a single key LWW entry (or tombstone when `None`) received from a sibling.
     ApplyReplicaSync {
@@ -1036,7 +1685,14 @@ pub enum ShardReplicaCommand {
         key: Vec<u8>,
         as_of_ts_ms: u64,
         state_value: CommittedKeyState,
+        state_bincode: Vec<u8>,
         reply_to: ReplyTo<SlotAcceptReplyWire>,
+    },
+    /// Handle a batched group of 1-RTT linearizable write slot accepts for this shard
+    /// in a single `Effect::persist_all` (Spec 0023 Wave 2).
+    BatchHandleLinearizableSlotAccept {
+        entries: Vec<LinearizableSlotAcceptItem>,
+        reply_to: BatchAcceptReply,
     },
     /// Handle an incoming linearizable write slot commit from the primary.
     HandleLinearizableSlotCommit {
@@ -1047,6 +1703,14 @@ pub enum ShardReplicaCommand {
         state_value: Option<CommittedKeyState>,
         granted_lease_ms: u64,
     },
+    /// Handle a batched group of linearizable write slot commits for this shard
+    /// in a single `Effect::persist_all` (Spec 0023 Wave 2).
+    BatchHandleLinearizableSlotCommit {
+        entries: Vec<LinearizableSlotCommitItem>,
+    },
+    /// Arm the shard deadline timer if inline strong-memory writes added an
+    /// earlier inflight deadline (Spec 0023 Wave 7).
+    ArmDeadlineIfNeeded,
     /// Handle a 1-RTT fallback linearizable read / lease grant request on the primary.
     HandlePrimaryReadAndLease {
         epoch: u64,
@@ -1109,6 +1773,11 @@ pub enum ShardReplicaCommand {
         seq: u64,
         rpc_seq: u64,
         reply: SlotAcceptReplyWire,
+    },
+    /// Batched internal callbacks from a sibling during 1-RTT linearizable slot accepts
+    /// (Spec 0023 Wave 2).
+    BatchSlotAcceptResponded {
+        replies: Vec<(u64, u64, SlotAcceptReplyWire)>,
     },
     /// Internal callback from the primary for a backup's `PrimaryReadAndLease`.
     PrimaryReadLeaseResponded {
@@ -1203,10 +1872,10 @@ enum PendingPrimaryAction {
         epoch: u64,
         token: Option<IdempotencyToken>,
         op: DataCommand,
-        siblings: Vec<SiblingReplica>,
+        siblings: Arc<[SiblingReplica]>,
         replication: ReplicationConfig,
         deadline: Instant,
-        reply_to: ReplyTo<ClusterWireReply>,
+        reply_to: PrimaryWriteReply,
     },
     LocalRead {
         epoch: u64,
@@ -1261,7 +1930,10 @@ impl PendingPrimaryAction {
 
     fn fail_timeout(self) {
         match self {
-            Self::Write { reply_to, .. } | Self::LocalRead { reply_to, .. } => {
+            Self::Write { reply_to, .. } => {
+                reply_to.reply(ClusterWireReply::quorum_timeout());
+            }
+            Self::LocalRead { reply_to, .. } => {
                 reply_to.reply(ClusterWireReply::quorum_timeout());
             }
             Self::RemoteReadLease { reply_to, .. } => {
@@ -1300,7 +1972,7 @@ struct HeldRangeScan {
 }
 
 fn range_overlaps_dirty(
-    dirty: &BTreeMap<Vec<u8>, BTreeSet<u64>>,
+    dirty: &BTreeMap<Vec<u8>, SmallU64Set>,
     effective_start: &[u8],
     effective_end: Option<&[u8]>,
 ) -> bool {
@@ -1403,25 +2075,27 @@ struct InflightSlotWrite {
     seq: u64,
     rf: usize,
     key: Vec<u8>,
+    token_client_id: Option<u64>,
     t_send: Instant,
     needed_majority: usize,
-    acked_nodes: BTreeSet<ClusterNodeId>,
-    lease_requesters: BTreeSet<ClusterNodeId>,
-    proposed_state: CommittedKeyState,
+    acked_nodes: SmallU64Set,
+    lease_requesters: SmallU64Set,
+    stamp: ReplicaStamp,
+    state_bincode: Vec<u8>,
     outcome: Result<DataResponse, DataError>,
-    siblings: Vec<SiblingReplica>,
+    siblings: Arc<[SiblingReplica]>,
     deadline: Instant,
-    reply_to: ReplyTo<ClusterWireReply>,
+    reply_to: PrimaryWriteReply,
 }
 
 struct QueuedKeyWrite {
     epoch: u64,
     token: Option<IdempotencyToken>,
     op: DataCommand,
-    siblings: Vec<SiblingReplica>,
+    siblings: Arc<[SiblingReplica]>,
     replication: ReplicationConfig,
     deadline: Instant,
-    reply_to: ReplyTo<ClusterWireReply>,
+    reply_to: PrimaryWriteReply,
 }
 
 enum HeldReadTarget {
@@ -1477,6 +2151,9 @@ pub struct ShardDurableState {
     persisted_event_count: u64,
     /// Monotonic in-memory mutation counter for `data.entries`.
     data_rev: u64,
+    /// Cached copy of `data.logical_clock_ms` so same-millisecond events skip
+    /// exclusive `RwLock::write()` + `SeqCst` seqlock fences.
+    last_clock_ms: u64,
 }
 
 impl Default for ShardDurableState {
@@ -1500,6 +2177,22 @@ impl ShardDurableState {
             reconfig_state: None,
             persisted_event_count: 0,
             data_rev: 0,
+            last_clock_ms: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn logical_clock_ms(&self) -> u64 {
+        self.last_clock_ms
+    }
+
+    #[inline]
+    fn bump_clock_if_needed(&mut self, ts_ms: u64) {
+        if ts_ms > self.last_clock_ms {
+            self.last_clock_ms = ts_ms;
+            self.data.with_write(|d| {
+                d.logical_clock_ms = d.logical_clock_ms.max(ts_ms);
+            });
         }
     }
 
@@ -1677,6 +2370,7 @@ impl ShardDurableState {
         self.data.with_write(|d| {
             d.sync_entry_record(stamp.hlc_ts_ms, key.clone(), record);
         });
+        self.last_clock_ms = self.last_clock_ms.max(stamp.hlc_ts_ms);
         self.data_rev = self.data_rev.saturating_add(1);
         if let Some(cur) = self.key_stamps.get_mut(key.as_slice()) {
             *cur = stamp;
@@ -1752,6 +2446,7 @@ impl ShardDurableState {
             }
             d.sync_entry_record(stamp.hlc_ts_ms, key.clone(), record);
         });
+        self.last_clock_ms = self.last_clock_ms.max(stamp.hlc_ts_ms);
         self.data_rev = self.data_rev.saturating_add(1);
         if stamp > ReplicaStamp::default() {
             if let Some(cur) = self.key_stamps.get_mut(key.as_slice()) {
@@ -1767,6 +2462,7 @@ impl ShardDurableState {
     }
 
     pub(crate) fn install_snapshot_data(&mut self, snapshot: ShardReplicaSnapshot) {
+        self.last_clock_ms = self.last_clock_ms.max(snapshot.logical_clock_ms);
         self.data.with_write(|d| {
             d.logical_clock_ms = d.logical_clock_ms.max(snapshot.logical_clock_ms);
             let limits = d.limits;
@@ -1826,6 +2522,126 @@ impl ShardDurableState {
         }
     }
 
+    /// Evaluate a primary linearizable write with a single `ShardData` read-lock
+    /// acquisition. For unconditional plain `SET` (`SetCondition::Always`,
+    /// `TtlSpec::Clear`, `return_prev == false`, `token.is_none()`) within limits,
+    /// avoids cloning the previous value and avoids constructing a temporary
+    /// `ShardData` sandbox while producing bit-for-bit identical `CommittedKeyState`
+    /// and `DataResponse`.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_primary_command(
+        &self,
+        key: &[u8],
+        ts_ms: u64,
+        running_max_stamp: ReplicaStamp,
+        node_id: ClusterNodeId,
+        next_origin_seq: u64,
+        token: Option<IdempotencyToken>,
+        op: DataCommand,
+    ) -> Result<(ReplicaStamp, CommittedKeyState, Result<DataResponse, DataError>), ShardActorFault>
+    {
+        let data = self.data.read();
+        let lk_opt = self.lin_keys.get(key);
+        let base_stamp = lk_opt
+            .map(|lk| lk.committed_stamp)
+            .or_else(|| self.key_stamps.get(key).copied())
+            .unwrap_or_default();
+        let next_stamp = ReplicaStamp::try_next(
+            running_max_stamp.max(base_stamp),
+            ts_ms,
+            node_id,
+            next_origin_seq,
+        )
+        .ok_or_else(|| ShardActorFault("hlc timestamp overflow".into()))?;
+
+        if token.is_none() {
+            if let DataCommand::Set {
+                key: cmd_key,
+                value,
+                condition: SetCondition::Always,
+                ttl: TtlSpec::Clear,
+                return_prev: false,
+            } = op
+            {
+                if cmd_key.len() <= data.limits.max_key_bytes
+                    && value.len() <= data.limits.max_value_bytes
+                {
+                    let prev_version = data
+                        .entries
+                        .get(key)
+                        .filter(|rec| !rec.is_expired(ts_ms))
+                        .map_or(0, |rec| rec.version);
+                    let version = prev_version + 1;
+                    let recent_tokens = lk_opt
+                        .and_then(|lk| lk.recent_tokens.as_deref())
+                        .cloned()
+                        .unwrap_or_default();
+                    let state = CommittedKeyState {
+                        stamp: next_stamp.max(base_stamp),
+                        record: Some(EntryRecord {
+                            value: DataValue::Bytes(value),
+                            version,
+                            expires_at_ms: None,
+                        }),
+                        recent_tokens,
+                    };
+                    let outcome = Ok(DataResponse::Mutation(MutationResult {
+                        applied: true,
+                        version,
+                        prev_value: None,
+                    }));
+                    return Ok((next_stamp, state, outcome));
+                }
+                let op = DataCommand::Set {
+                    key: cmd_key,
+                    value,
+                    condition: SetCondition::Always,
+                    ttl: TtlSpec::Clear,
+                    return_prev: false,
+                };
+                let base = if let Some(lk) = lk_opt {
+                    lk.reconstruct_committed(&data, key)
+                } else {
+                    CommittedKeyState {
+                        stamp: base_stamp,
+                        record: data.entries.get(key).cloned(),
+                        recent_tokens: Vec::new(),
+                    }
+                };
+                let (proposed, outcome) = eval_command_on_key_state(
+                    &base,
+                    &data.dedup,
+                    data.limits,
+                    ts_ms,
+                    next_stamp,
+                    None,
+                    op,
+                );
+                return Ok((next_stamp, proposed, outcome));
+            }
+        }
+
+        let base = if let Some(lk) = lk_opt {
+            lk.reconstruct_committed(&data, key)
+        } else {
+            CommittedKeyState {
+                stamp: base_stamp,
+                record: data.entries.get(key).cloned(),
+                recent_tokens: Vec::new(),
+            }
+        };
+        let (proposed, outcome) = eval_command_on_key_state(
+            &base,
+            &data.dedup,
+            data.limits,
+            ts_ms,
+            next_stamp,
+            token,
+            op,
+        );
+        Ok((next_stamp, proposed, outcome))
+    }
+
     pub(crate) fn has_any_data(&self) -> bool {
         if !self.key_stamps.is_empty() || !self.lin_keys.is_empty() {
             return true;
@@ -1835,6 +2651,11 @@ impl ShardDurableState {
     }
 
     pub(crate) fn apply_event(mut self, event: ShardWalEvent) -> Self {
+        self.apply_event_in_place(event);
+        self
+    }
+
+    pub(crate) fn apply_event_in_place(&mut self, event: ShardWalEvent) {
         match event {
             ShardWalEvent::FencePromised {
                 epoch,
@@ -1842,9 +2663,7 @@ impl ShardDurableState {
                 as_of_ts_ms,
             } => {
                 self.epoch = self.epoch.max(epoch);
-                self.data.with_write(|d| {
-                    d.logical_clock_ms = d.logical_clock_ms.max(as_of_ts_ms);
-                });
+                self.bump_clock_if_needed(as_of_ts_ms);
                 if fence > self.promised_fence {
                     self.promised_fence = fence;
                     self.next_slot_seq = 0;
@@ -1862,9 +2681,7 @@ impl ShardDurableState {
                 state_bincode,
             } => {
                 self.epoch = self.epoch.max(epoch);
-                self.data.with_write(|d| {
-                    d.logical_clock_ms = d.logical_clock_ms.max(as_of_ts_ms);
-                });
+                self.bump_clock_if_needed(as_of_ts_ms);
                 if fence > self.promised_fence {
                     self.promised_fence = fence;
                     self.next_slot_seq = 0;
@@ -1910,9 +2727,7 @@ impl ShardDurableState {
                 state_bincode,
             } => {
                 self.epoch = self.epoch.max(epoch);
-                self.data.with_write(|d| {
-                    d.logical_clock_ms = d.logical_clock_ms.max(as_of_ts_ms);
-                });
+                self.bump_clock_if_needed(as_of_ts_ms);
                 if fence > self.promised_fence {
                     self.promised_fence = fence;
                     self.next_slot_seq = 0;
@@ -1976,9 +2791,7 @@ impl ShardDurableState {
                 snapshot_bincode,
             } => {
                 self.epoch = self.epoch.max(epoch);
-                self.data.with_write(|d| {
-                    d.logical_clock_ms = d.logical_clock_ms.max(max_clock_ms);
-                });
+                self.bump_clock_if_needed(max_clock_ms);
                 if fence > self.promised_fence {
                     self.promised_fence = fence;
                     self.next_slot_seq = 0;
@@ -1998,8 +2811,10 @@ impl ShardDurableState {
                 token_record_bincode,
             } => {
                 self.epoch = self.epoch.max(epoch);
+                let next_clk = as_of_ts_ms.max(stamp.hlc_ts_ms);
+                self.last_clock_ms = self.last_clock_ms.max(next_clk);
                 self.data.with_write(|d| {
-                    d.logical_clock_ms = d.logical_clock_ms.max(as_of_ts_ms.max(stamp.hlc_ts_ms));
+                    d.logical_clock_ms = d.logical_clock_ms.max(next_clk);
                     if let Some(tok_bytes) = token_record_bincode {
                         if let Ok(rec) = bincode::deserialize::<CommittedTokenRecord>(&tok_bytes) {
                             if matches!(
@@ -2048,7 +2863,6 @@ impl ShardDurableState {
             }
         }
         self.persisted_event_count = self.persisted_event_count.saturating_add(1);
-        self
     }
 }
 
@@ -2071,7 +2885,7 @@ struct ShardEphemeralRuntime {
     lease_renew: Option<LeaseRenewState>,
     pending_primary_actions: VecDeque<PendingPrimaryAction>,
     inflight_slots: BTreeMap<u64, InflightSlotWrite>,
-    primary_dirty_keys: BTreeMap<Vec<u8>, BTreeSet<u64>>,
+    primary_dirty_keys: BTreeMap<Vec<u8>, SmallU64Set>,
     per_key_write_queue: BTreeMap<Vec<u8>, VecDeque<QueuedKeyWrite>>,
     pending_writes: BTreeMap<u64, PendingWriteQuorum>,
     pending_reads: BTreeMap<u64, PendingReadQuorum>,
@@ -2081,12 +2895,14 @@ struct ShardEphemeralRuntime {
     contiguous_committed_seq: u64,
     out_of_order_committed: BTreeSet<u64>,
     roster_lease_until: Option<Instant>,
-    backup_dirty_slots: BTreeMap<Vec<u8>, BTreeSet<u64>>,
+    backup_dirty_slots: HashMap<Vec<u8>, SmallU64Set, FxBuildHasher>,
     ack_sent_instants: BTreeMap<u64, Instant>,
     pending_backup_read_rpcs: BTreeMap<u64, PendingBackupReadRpc>,
     held_reads: BTreeMap<Vec<u8>, Vec<HeldLocalRead>>,
     held_range_scans: Vec<HeldRangeScan>,
     passivate_requested: bool,
+    armed_deadline: Option<Instant>,
+    last_pruned_at: Option<Instant>,
 }
 
 impl ShardEphemeralRuntime {
@@ -2117,13 +2933,34 @@ impl ShardEphemeralRuntime {
             contiguous_committed_seq: 0,
             out_of_order_committed: BTreeSet::new(),
             roster_lease_until: None,
-            backup_dirty_slots: BTreeMap::new(),
+            backup_dirty_slots: HashMap::with_hasher(FxBuildHasher),
             ack_sent_instants: BTreeMap::new(),
             pending_backup_read_rpcs: BTreeMap::new(),
             held_reads: BTreeMap::new(),
             held_range_scans: Vec::new(),
             passivate_requested: false,
+            armed_deadline: None,
+            last_pruned_at: None,
         }
+    }
+
+    #[inline]
+    fn token_client_in_flight(&self, token: Option<IdempotencyToken>) -> bool {
+        token.is_some_and(|tok| {
+            self.inflight_slots
+                .values()
+                .any(|s| s.token_client_id == Some(tok.client_id))
+        })
+    }
+
+    #[inline]
+    fn has_runnable_primary_work(&self) -> bool {
+        !self.pending_primary_actions.is_empty()
+            || self.per_key_write_queue.iter().any(|(k, q)| {
+                !self.primary_dirty_keys.contains_key(k)
+                    && q.front()
+                        .is_some_and(|w| !self.token_client_in_flight(w.token))
+            })
     }
 
     fn fast_view_projection(&self, state: &ShardDurableState) -> (bool, u64, Option<Instant>, u64) {
@@ -2179,6 +3016,16 @@ impl ShardEphemeralRuntime {
                 && state.promised_fence == fence
                 && state.epoch >= self.primary_placement_epoch;
             view.set_primary_lease_meta(self.primary_placement_epoch, fence, active);
+            if active {
+                let contiguous = self
+                    .inflight_slots
+                    .keys()
+                    .next()
+                    .map_or(state.committed_seq, |&min_inflight| {
+                        state.committed_seq.min(min_inflight.saturating_sub(1))
+                    });
+                view.set_contiguous_committed_seq(contiguous);
+            }
         } else {
             view.set_primary_lease_meta(0, Ballot::ZERO, false);
         }
@@ -2186,7 +3033,7 @@ impl ShardEphemeralRuntime {
             epoch,
             valid_until,
             dirty_count,
-            self.hlc.last_stamped_ms().max(state.data().logical_clock_ms),
+            self.hlc.last_stamped_ms().max(state.logical_clock_ms()),
             eligible,
             state,
             force_full,
@@ -2211,6 +3058,7 @@ impl ShardEphemeralRuntime {
     }
 
     fn prune_expired(&mut self, now: Instant) {
+        self.last_pruned_at = Some(now);
         self.roster_guards.retain(|_, &mut until| until > now);
         self.ack_sent_instants.retain(|_, &mut sent_at| {
             now.saturating_duration_since(sent_at) < ACK_INSTANT_RETENTION
@@ -2261,6 +3109,37 @@ impl ShardEphemeralRuntime {
             });
         }
         self.primary_dirty_keys.clear();
+        let prev_held = std::mem::take(&mut self.held_reads);
+        for (k, holds) in prev_held {
+            let mut keep = Vec::new();
+            for h in holds {
+                if h.primary_peer.is_none() {
+                    match h.target {
+                        HeldReadTarget::Client { reply_to } => {
+                            reply_to.reply(ClusterWireReply::quorum_timeout());
+                        }
+                        HeldReadTarget::RemoteLease { reply_to, .. } => {
+                            reply_to.reply(PrimaryReadLeaseReplyWire {
+                                shard_id: 0,
+                                ok: false,
+                                promised_fence: Ballot::ZERO,
+                                active_fence: Ballot::ZERO,
+                                committed_seq: 0,
+                                granted_lease_ms: 0,
+                                logical_clock_ms: 0,
+                                reply: ClusterWireReply::quorum_timeout(),
+                                sync_snapshot_bincode: Vec::new(),
+                            });
+                        }
+                    }
+                } else {
+                    keep.push(h);
+                }
+            }
+            if !keep.is_empty() {
+                self.held_reads.insert(k, keep);
+            }
+        }
         for h in std::mem::take(&mut self.held_range_scans) {
             h.reply_to.reply(PrimaryShardScanReplyWire {
                 shard_id: 0,
@@ -2373,6 +3252,7 @@ pub struct ShardReplicaActor {
     metrics: Arc<ActorClusterMetrics>,
     fast_view: Arc<ShardReadFastView>,
     replication_batcher: Option<Arc<AsyncReplicationBatcher>>,
+    lin_repl_batcher: Option<Arc<LinearizableReplBatcher>>,
     runtime: Arc<Mutex<ShardEphemeralRuntime>>,
 }
 
@@ -2414,6 +3294,7 @@ impl ShardReplicaActor {
             metrics,
             fast_view,
             replication_batcher: None,
+            lin_repl_batcher: None,
             runtime: Arc::new(Mutex::new(ShardEphemeralRuntime::new(0, None))),
         }
     }
@@ -2426,16 +3307,41 @@ impl ShardReplicaActor {
         self
     }
 
+    pub fn with_lin_repl_batcher(
+        mut self,
+        batcher: Option<Arc<LinearizableReplBatcher>>,
+    ) -> Self {
+        self.lin_repl_batcher = batcher;
+        self
+    }
+
     fn arm_next_deadline_timer(
         &self,
         context: &ActorContext<Hosted<ShardReplicaCommand>, Timed, Unstashed>,
-        rt: &ShardEphemeralRuntime,
+        rt: &mut ShardEphemeralRuntime,
+    ) {
+        self.arm_next_deadline_timer_at(context, rt, Instant::now());
+    }
+
+    fn arm_next_deadline_timer_at(
+        &self,
+        context: &ActorContext<Hosted<ShardReplicaCommand>, Timed, Unstashed>,
+        rt: &mut ShardEphemeralRuntime,
+        now: Instant,
     ) {
         let Some(deadline) = rt.earliest_deadline() else {
-            context.cancel_timer(DEADLINE_TIMER_KEY);
+            if rt.armed_deadline.take().is_some() {
+                context.cancel_timer(DEADLINE_TIMER_KEY);
+            }
             return;
         };
-        let delay = deadline.saturating_duration_since(Instant::now());
+        if let Some(armed) = rt.armed_deadline {
+            if armed > now && deadline >= armed {
+                return;
+            }
+        }
+        rt.armed_deadline = Some(deadline);
+        let delay = deadline.saturating_duration_since(now);
         context.start_timer(
             DEADLINE_TIMER_KEY,
             Hosted::Message(ShardReplicaCommand::DeadlineTick),
@@ -2447,19 +3353,27 @@ impl ShardReplicaActor {
         &self,
         context: &ActorContext<Hosted<ShardReplicaCommand>, Timed, Unstashed>,
         rt: &mut ShardEphemeralRuntime,
-        effect: Effect<Self>,
-    ) -> Effect<Self> {
+        effect: ShardEffect,
+    ) -> ShardEffect {
         let now = Instant::now();
-        rt.prune_expired(now);
+        let should_prune = (self.passivation_enabled && rt.passivate_requested)
+            || rt
+                .last_pruned_at
+                .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(1));
+        if should_prune {
+            rt.prune_expired(now);
+        }
         if self.passivation_enabled && rt.passivate_requested && rt.is_idle_for_passivation(now) {
             self.fast_view.reset_and_clear();
             self.metrics
                 .shard_passivations_total
                 .fetch_add(1, Ordering::Relaxed);
-            context.cancel_timer(DEADLINE_TIMER_KEY);
+            if rt.armed_deadline.take().is_some() {
+                context.cancel_timer(DEADLINE_TIMER_KEY);
+            }
             return effect.and_stop();
         }
-        self.arm_next_deadline_timer(context, rt);
+        self.arm_next_deadline_timer_at(context, rt, now);
         effect
     }
 
@@ -2559,10 +3473,36 @@ impl ShardReplicaActor {
         let Some(holds) = rt.held_reads.remove(key) else {
             return;
         };
+        let now = Instant::now();
+        let primary_lease_valid =
+            rt.primary_fence.is_some() && rt.primary_lease_until.is_some_and(|u| u > now);
         for h in holds {
+            if h.primary_peer.is_none() && !primary_lease_valid {
+                metrics
+                    .quorum_timeouts_total
+                    .fetch_add(1, Ordering::Relaxed);
+                match h.target {
+                    HeldReadTarget::Client { reply_to } => {
+                        reply_to.reply(ClusterWireReply::quorum_timeout());
+                    }
+                    HeldReadTarget::RemoteLease { reply_to, .. } => {
+                        reply_to.reply(PrimaryReadLeaseReplyWire {
+                            shard_id,
+                            ok: false,
+                            promised_fence: state.promised_fence,
+                            active_fence: Ballot::ZERO,
+                            committed_seq: 0,
+                            granted_lease_ms: 0,
+                            logical_clock_ms: state.logical_clock_ms(),
+                            reply: ClusterWireReply::quorum_timeout(),
+                            sync_snapshot_bincode: Vec::new(),
+                        });
+                    }
+                }
+                continue;
+            }
             let effective_ts = state
-                .data()
-                .logical_clock_ms
+                .logical_clock_ms()
                 .max(h.as_of_ts_ms)
                 .max(rt.hlc.last_stamped_ms());
             let _ = rt.hlc.observe_floor(effective_ts);
@@ -2584,7 +3524,6 @@ impl ShardReplicaActor {
                     reply_to,
                 } => {
                     // Audit bug #2: single Instant::now() capture for grant_ms and roster_guards.
-                    let now = Instant::now();
                     let grant_ms = if want_roster_lease && rt.inflight_slots.is_empty() {
                         rt.primary_lease_until
                             .and_then(|u| {
@@ -2611,7 +3550,7 @@ impl ShardReplicaActor {
                         active_fence: fence,
                         committed_seq: state.committed_seq,
                         granted_lease_ms: grant_ms,
-                        logical_clock_ms: state.data().logical_clock_ms.max(effective_ts),
+                        logical_clock_ms: state.logical_clock_ms().max(effective_ts),
                         reply: ClusterWireReply::from_data_result(&outcome),
                         sync_snapshot_bincode,
                     });
@@ -2676,7 +3615,7 @@ impl ShardReplicaActor {
         siblings: Vec<SiblingReplica>,
         rf: usize,
         deadline: Instant,
-    ) -> Result<Effect<Self>, ShardActorFault> {
+    ) -> Result<ShardEffect, ShardActorFault> {
         let now = Instant::now();
         let fence = Ballot::try_next_fence_above(
             state.promised_fence.max(floor_ballot),
@@ -2724,7 +3663,7 @@ impl ShardReplicaActor {
             as_of_ts_ms: ts_ms,
         };
         Ok(
-            Effect::persist(event).then(move |new_state: &ShardDurableState| {
+            ShardEffect::persist(event).then(move |new_state: &ShardDurableState| {
                 // Capture immediately before outbound wire sends (preserving t_p_send <= t_a_recv)
                 // so local fsync latency does not burn the lease before fence RPCs leave the node.
                 let send_now = Instant::now();
@@ -2778,7 +3717,7 @@ impl ShardReplicaActor {
         siblings: &[SiblingReplica],
         rf: usize,
         deadline: Instant,
-    ) -> Result<Effect<Self>, ShardActorFault> {
+    ) -> Result<ShardEffect, ShardActorFault> {
         let ts_ms = rt
             .hlc
             .stamp(self.clock.as_ref(), state.data().logical_clock_ms);
@@ -2819,7 +3758,7 @@ impl ShardReplicaActor {
                     reply_to: reply,
                 });
             }
-            return Ok(Effect::none());
+            return Ok(ShardEffect::none());
         }
 
         self.fast_view.invalidate();
@@ -2834,7 +3773,7 @@ impl ShardReplicaActor {
             as_of_ts_ms: ts_ms,
         };
         Ok(
-            Effect::persist(event).then(move |_new_state: &ShardDurableState| {
+            ShardEffect::persist(event).then(move |_new_state: &ShardDurableState| {
                 // Capture immediately before outbound wire sends (preserving t_p_send <= t_a_recv)
                 // so local fsync latency does not burn the lease before renew RPCs leave the node.
                 let send_now = Instant::now();
@@ -2881,7 +3820,7 @@ impl ShardReplicaActor {
         epoch: u64,
         t_send: Instant,
         siblings: Vec<SiblingReplica>,
-    ) -> Result<Effect<Self>, ShardActorFault> {
+    ) -> Result<ShardEffect, ShardActorFault> {
         rt.primary_fence = Some(fence);
         rt.primary_placement_epoch = epoch;
         if let Some(reply_to) = rt.pending_fence_reply.take() {
@@ -2919,17 +3858,21 @@ impl ShardReplicaActor {
         context: &ActorContext<Hosted<ShardReplicaCommand>, Timed, Unstashed>,
         state: &ShardDurableState,
         rt: &mut ShardEphemeralRuntime,
-    ) -> Result<Effect<Self>, ShardActorFault> {
+    ) -> Result<ShardEffect, ShardActorFault> {
         if rt.fence_phase.is_some() {
-            return Ok(Effect::none());
+            return Ok(ShardEffect::none());
         }
 
-        // 1. Drain one ready per-key queued write whose key is clean.
+        // 1. Drain one ready per-key queued write whose key is clean and token client idle.
         let clean_queued_key = rt
             .per_key_write_queue
-            .keys()
-            .find(|k| !rt.primary_dirty_keys.contains_key(*k))
-            .cloned();
+            .iter()
+            .find(|(k, q)| {
+                !rt.primary_dirty_keys.contains_key(*k)
+                    && q.front()
+                        .is_some_and(|w| !rt.token_client_in_flight(w.token))
+            })
+            .map(|(k, _)| k.clone());
         if let Some(key) = clean_queued_key {
             let next_write = if let Some(q) = rt.per_key_write_queue.get_mut(&key) {
                 let item = q.pop_front();
@@ -2957,9 +3900,9 @@ impl ShardReplicaActor {
             }
         }
 
-        // 2. Drain pending primary actions; execute at most one Effect::persist per turn.
+        // 2. Drain pending primary actions; execute at most one ShardEffect::persist per turn.
         let mut deferred = VecDeque::new();
-        let mut chosen_effect: Option<Effect<Self>> = None;
+        let mut chosen_effect: Option<ShardEffect> = None;
         while let Some(action) = rt.pending_primary_actions.pop_front() {
             if chosen_effect.is_some() {
                 deferred.push_back(action);
@@ -3100,7 +4043,7 @@ impl ShardReplicaActor {
                     .tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
             }
         }
-        Ok(chosen_effect.unwrap_or_else(Effect::none))
+        Ok(chosen_effect.unwrap_or_else(ShardEffect::none))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3112,11 +4055,11 @@ impl ShardReplicaActor {
         epoch: u64,
         token: Option<IdempotencyToken>,
         op: DataCommand,
-        siblings: Vec<SiblingReplica>,
+        siblings: Arc<[SiblingReplica]>,
         replication: ReplicationConfig,
         deadline: Instant,
-        reply_to: ReplyTo<ClusterWireReply>,
-    ) -> Result<Effect<Self>, ShardActorFault> {
+        reply_to: PrimaryWriteReply,
+    ) -> Result<ShardEffect, ShardActorFault> {
         let rf = replication.replication_factor.max(1);
         let needed_majority = majority_quorum(rf);
         if !has_quorum_capacity(state.reconfig_state.as_ref(), rf, self.node_id, &siblings) {
@@ -3126,14 +4069,19 @@ impl ShardReplicaActor {
                 .quorum_timeouts_total
                 .fetch_add(1, Ordering::Relaxed);
             reply_to.reply(ClusterWireReply::quorum_timeout());
-            return Ok(Effect::none());
+            return Ok(ShardEffect::none());
         }
         let Some(fence) = rt.primary_fence else {
             reply_to.reply(ClusterWireReply::quorum_timeout());
-            return Ok(Effect::none());
+            return Ok(ShardEffect::none());
         };
         let key = op.key().to_vec();
-        if rt.primary_dirty_keys.contains_key(&key) {
+        let token_conflict = token.is_some_and(|tok| {
+            rt.inflight_slots
+                .values()
+                .any(|s| s.token_client_id == Some(tok.client_id))
+        });
+        if rt.primary_dirty_keys.contains_key(&key) || token_conflict {
             rt.per_key_write_queue
                 .entry(key)
                 .or_default()
@@ -3146,7 +4094,7 @@ impl ShardReplicaActor {
                     deadline,
                     reply_to,
                 });
-            return Ok(Effect::none());
+            return Ok(ShardEffect::none());
         }
 
         let ts_ms = rt
@@ -3157,27 +4105,20 @@ impl ShardReplicaActor {
             .next_slot_seq
             .checked_add(1)
             .ok_or_else(|| ShardActorFault("next_slot_seq overflow".into()))?;
-        let base = state.base_key_state(&key);
         let next_origin_seq = state
             .origin_seq
             .checked_add(1)
             .ok_or_else(|| ShardActorFault("origin_seq overflow".into()))?;
-        let next_stamp = ReplicaStamp::try_next(
-            state.max_stamp.max(base.stamp),
+        let (next_stamp, proposed_state, outcome) = state.eval_primary_command(
+            &key,
             ts_ms,
+            state.max_stamp,
             self.node_id,
             next_origin_seq,
-        )
-        .ok_or_else(|| ShardActorFault("hlc timestamp overflow".into()))?;
-        let (proposed_state, outcome) = eval_command_on_key_state(
-            &base,
-            &state.data().dedup,
-            state.data().limits,
-            ts_ms,
-            next_stamp,
             token,
             op,
-        );
+        )?;
+        let proposed_stamp = proposed_state.stamp;
         let state_bincode = proposed_state.encode_bincode();
 
         let is_joint = state
@@ -3211,12 +4152,13 @@ impl ShardReplicaActor {
             let metrics = self.metrics.clone();
             let self_ref = context.self_ref().clone();
             return Ok(
-                Effect::persist_all(events).then(move |new_state: &ShardDurableState| {
-                    {
+                ShardEffect::persist_all(events).then(move |new_state: &ShardDurableState| {
+                    let should_drain = {
                         let mut rt = runtime.lock().expect("shard runtime lock poisoned");
                         rt.primary_lease_until = Some(now + DEFAULT_LEASE_DURATION);
                         rt.sync_fast_view(&fast_view, new_state, false, Some(&sync_key));
-                    }
+                        rt.has_runnable_primary_work()
+                    };
                     persist_guard.release();
                     metrics
                         .fast_path_writes_total
@@ -3224,95 +4166,525 @@ impl ShardReplicaActor {
                     metrics
                         .quorum_writes_completed
                         .fetch_add(1, Ordering::Relaxed);
-                    reply_to.reply(ClusterWireReply::from_data_result(&outcome));
-                    self_ref.tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
+                    reply_to.reply_data_result(outcome);
+                    if should_drain {
+                        self_ref.tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
+                    }
                 }),
             );
         }
 
         let rpc_seq = rt.next_rpc_seq()?;
-        let mut reply_handlers = Vec::with_capacity(siblings.len());
-        for sib in &siblings {
-            let reply = context.reply_to(move |reply: SlotAcceptReplyWire| {
-                Hosted::Message(ShardReplicaCommand::SlotAcceptResponded {
+        let reply_handlers = if self.lin_repl_batcher.is_none() {
+            let mut handlers = Vec::with_capacity(siblings.len());
+            for sib in siblings.iter() {
+                let reply = context.reply_to(move |reply: SlotAcceptReplyWire| {
+                    Hosted::Message(ShardReplicaCommand::SlotAcceptResponded {
+                        seq,
+                        rpc_seq,
+                        reply,
+                    })
+                });
+                handlers.push((sib.node_ref.clone(), reply));
+            }
+            Some(handlers)
+        } else {
+            None
+        };
+
+        // Spec 0023 Wave 1 & Wave 2 (REQ-SWP-002, REQ-SWP-003): overlap local
+        // LinearizableSlotAccepted persist with outbound sibling accepts. Capture send_now
+        // strictly before wire dispatch (preserving t_p_send <= t_a_recv), arm fast_view
+        // persist fence & dirty hold before dispatch, and leave acked_nodes EMPTY until
+        // local ShardEffect::persist completes!
+        let persist_guard = self.fast_view.begin_persist();
+        let send_now = Instant::now();
+        rt.fence_guard_until = Some(compute_grantor_guard_until(
+            send_now,
+            DEFAULT_LEASE_DURATION,
+            DEFAULT_CLOCK_DRIFT_GUARD,
+        ));
+        rt.primary_dirty_keys
+            .entry(key.clone())
+            .or_default()
+            .insert(seq);
+        rt.inflight_slots.insert(
+            seq,
+            InflightSlotWrite {
+                rpc_seq,
+                epoch,
+                fence,
+                seq,
+                rf,
+                key: key.clone(),
+                token_client_id: token.map(|t| t.client_id),
+                t_send: send_now,
+                needed_majority,
+                acked_nodes: SmallU64Set::new(),
+                lease_requesters: SmallU64Set::new(),
+                stamp: proposed_stamp,
+                state_bincode: state_bincode.clone(),
+                outcome,
+                siblings,
+                deadline,
+                reply_to,
+            },
+        );
+        rt.sync_fast_view(&self.fast_view, state, false, None);
+
+        let shard_id = self.shard_id;
+        let self_ref = context.self_ref().clone();
+        if let Some(ref batcher) = self.lin_repl_batcher {
+            if let Some(slot_ref) = rt.inflight_slots.get(&seq) {
+                for sib in slot_ref.siblings.iter() {
+                    batcher.enqueue_accept(
+                        sib.node_id,
+                        sib.node_ref.clone(),
+                        LinearizableSlotAcceptEntryWire {
+                            shard_id,
+                            epoch,
+                            fence,
+                            seq,
+                            key: key.clone(),
+                            as_of_ts_ms: ts_ms,
+                            state_bincode: state_bincode.clone(),
+                        },
+                        next_stamp,
+                        self_ref.clone(),
+                        rpc_seq,
+                    );
+                }
+            }
+        } else if let Some(handlers) = reply_handlers {
+            for (sib_ref, reply) in handlers {
+                sib_ref.tell(ClusterWireMessage::LinearizableSlotAccept {
+                    shard_id,
+                    epoch,
+                    fence,
                     seq,
-                    rpc_seq,
-                    reply,
-                })
-            });
-            reply_handlers.push((sib.node_ref.clone(), reply));
+                    key: key.clone(),
+                    as_of_ts_ms: ts_ms,
+                    state_bincode: state_bincode.clone(),
+                    reply_to: reply,
+                });
+            }
         }
 
-        let persist_guard = self.fast_view.begin_persist();
         let fast_view = self.fast_view.clone();
         let runtime = self.runtime.clone();
         let self_node_id = self.node_id;
-        let shard_id = self.shard_id;
-        let self_ref = context.self_ref().clone();
         let event = ShardWalEvent::LinearizableSlotAccepted {
             epoch,
             fence,
             seq,
             origin_seq: next_origin_seq,
             max_stamp: next_stamp,
-            key: key.clone(),
+            key,
             as_of_ts_ms: ts_ms,
-            state_bincode: state_bincode.clone(),
+            state_bincode,
         };
         Ok(
-            Effect::persist(event).then(move |new_state: &ShardDurableState| {
-                // Capture immediately before outbound wire sends (preserving t_p_send <= t_a_recv)
-                // so local fsync latency does not burn the lease before accept RPCs leave the node.
-                let send_now = Instant::now();
-                {
+            ShardEffect::persist(event).then(move |new_state: &ShardDurableState| {
+                let should_drain = {
                     let mut rt = runtime.lock().expect("shard runtime lock poisoned");
-                    rt.fence_guard_until = Some(compute_grantor_guard_until(
-                        send_now,
-                        DEFAULT_LEASE_DURATION,
-                        DEFAULT_CLOCK_DRIFT_GUARD,
-                    ));
-                    rt.primary_dirty_keys
-                        .entry(key.clone())
-                        .or_default()
-                        .insert(seq);
-                    let mut acked_nodes = BTreeSet::new();
-                    acked_nodes.insert(self_node_id);
-                    rt.inflight_slots.insert(
-                        seq,
-                        InflightSlotWrite {
-                            rpc_seq,
-                            epoch,
-                            fence,
-                            seq,
-                            rf,
-                            key: key.clone(),
-                            t_send: send_now,
-                            needed_majority,
-                            acked_nodes,
-                            lease_requesters: BTreeSet::new(),
-                            proposed_state,
-                            outcome,
-                            siblings,
-                            deadline,
-                            reply_to,
-                        },
-                    );
+                    if let Some(slot) = rt.inflight_slots.get_mut(&seq) {
+                        if slot.rpc_seq == rpc_seq {
+                            slot.acked_nodes.insert(self_node_id);
+                        }
+                    }
                     rt.sync_fast_view(&fast_view, new_state, false, None);
-                }
+                    rt.has_runnable_primary_work()
+                };
                 persist_guard.release();
-                for (sib_ref, reply) in reply_handlers {
-                    sib_ref.tell(ClusterWireMessage::LinearizableSlotAccept {
-                        shard_id,
-                        epoch,
-                        fence,
-                        seq,
-                        key: key.clone(),
-                        as_of_ts_ms: ts_ms,
-                        state_bincode: state_bincode.clone(),
-                        reply_to: reply,
-                    });
+                if should_drain {
+                    self_ref.tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
                 }
-                self_ref.tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
+            }),
+        )
+    }
+
+    /// Execute a coalesced batch of primary linearizable writes in a single
+    /// `ShardEffect::persist_all` (`Spec 0023 Wave 3`, `P1-3`).
+    ///
+    /// Threads running `(next_slot_seq, origin_seq, max_stamp, logical_clock_ms)`
+    /// across entries, serializes same-key writes via `per_key_write_queue`, and
+    /// serializes tokenized writes (`token.is_some()`) by `client_id` across both
+    /// `inflight_slots` and earlier batch entries so `DedupTable` checks never observe
+    /// stale state.
+    fn execute_primary_write_batch(
+        &self,
+        context: &ActorContext<Hosted<ShardReplicaCommand>, Timed, Unstashed>,
+        state: &ShardDurableState,
+        rt: &mut ShardEphemeralRuntime,
+        items: Vec<PrimaryWriteBatchItem>,
+        permit: Option<CoalescerBatchPermit>,
+    ) -> Result<ShardEffect, ShardActorFault> {
+        if items.is_empty() {
+            drop(permit);
+            return Ok(ShardEffect::none());
+        }
+        let is_joint = state
+            .reconfig_state
+            .as_ref()
+            .is_some_and(ShardReconfigState::is_joint);
+
+        // First validate fencing / quorum capacity across items; if fencing is required,
+        // enqueue into pending_primary_actions and start one fence cleanly.
+        let mut runnable: Vec<PrimaryWriteBatchItem> = Vec::with_capacity(items.len());
+        let mut fence_trigger: Option<(u64, Vec<SiblingReplica>, usize, Instant)> = None;
+        for item in items {
+            let rf = item.replication.replication_factor.max(1);
+            if !has_quorum_capacity(
+                state.reconfig_state.as_ref(),
+                rf,
+                self.node_id,
+                &item.siblings,
+            ) {
+                rt.primary_lease_until = None;
+                self.fast_view.invalidate();
+                self.metrics
+                    .quorum_timeouts_total
+                    .fetch_add(1, Ordering::Relaxed);
+                item.reply_to.reply(ClusterWireReply::quorum_timeout());
+                continue;
+            }
+            let needs_fence = (rf > 1 || is_joint)
+                && (rt.primary_fence.is_none() || rt.primary_placement_epoch < item.epoch);
+            if needs_fence || rt.fence_phase.is_some() {
+                if fence_trigger.is_none() && rt.fence_phase.is_none() {
+                    fence_trigger = Some((item.epoch, item.siblings.to_vec(), rf, item.deadline));
+                }
+                rt.pending_primary_actions.push_back(PendingPrimaryAction::Write {
+                    epoch: item.epoch,
+                    token: item.token,
+                    op: item.op,
+                    siblings: item.siblings,
+                    replication: item.replication,
+                    deadline: item.deadline,
+                    reply_to: item.reply_to,
+                });
+                continue;
+            }
+            if rt.primary_fence.is_none() && rf == 1 && !is_joint {
+                let single_fence =
+                    Ballot::try_next_fence_above(state.promised_fence, item.epoch, self.node_id)
+                        .ok_or_else(|| ShardActorFault("ballot round overflow".into()))?;
+                rt.primary_fence = Some(single_fence);
+                rt.primary_placement_epoch = item.epoch;
+            }
+            runnable.push(item);
+        }
+
+        if let Some((f_epoch, f_siblings, f_rf, f_deadline)) = fence_trigger {
+            // Re-queue any runnable items behind the fence.
+            for item in runnable {
+                rt.pending_primary_actions.push_back(PendingPrimaryAction::Write {
+                    epoch: item.epoch,
+                    token: item.token,
+                    op: item.op,
+                    siblings: item.siblings,
+                    replication: item.replication,
+                    deadline: item.deadline,
+                    reply_to: item.reply_to,
+                });
+            }
+            drop(permit);
+            return self.start_fence(
+                context,
+                state,
+                rt,
+                f_epoch,
+                Ballot::ZERO,
+                f_siblings,
+                f_rf,
+                f_deadline,
+            );
+        }
+
+        if runnable.is_empty() {
+            drop(permit);
+            return Ok(ShardEffect::none());
+        }
+
+        let Some(fence) = rt.primary_fence else {
+            for item in runnable {
+                item.reply_to.reply(ClusterWireReply::quorum_timeout());
+            }
+            drop(permit);
+            return Ok(ShardEffect::none());
+        };
+
+        // Track running protocol counters and collision guards across the batch (P1-3).
+        let mut running_slot_seq = state.next_slot_seq;
+        let mut running_origin_seq = state.origin_seq;
+        let mut running_max_stamp = state.max_stamp;
+        let mut running_clock_ms = state.logical_clock_ms();
+        let track_batch_keys = runnable.len() > 1;
+        let has_any_tokens = runnable.iter().any(|it| it.token.is_some());
+        let mut batch_claimed_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut active_token_clients: BTreeSet<u64> = if has_any_tokens {
+            rt.inflight_slots
+                .values()
+                .filter_map(|s| s.token_client_id)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+
+        let mut events: Vec<ShardWalEvent> = Vec::with_capacity(runnable.len() + 1);
+        let mut single_node_replies: Vec<(PrimaryWriteReply, Result<DataResponse, DataError>)> =
+            Vec::new();
+        let mut single_node_fence_emitted = state.promised_fence >= fence;
+        let mut replicated_slots: Vec<(u64, u64)> = Vec::with_capacity(runnable.len());
+        let mut outbound_single_rpcs: Vec<(
+            ActorRef<ClusterWireMessage>,
+            u64,
+            u64,
+            Vec<u8>,
+            u64,
+            Vec<u8>,
+            ReplyTo<SlotAcceptReplyWire>,
+        )> = Vec::new();
+
+        let send_now = Instant::now();
+        let shard_id = self.shard_id;
+        let self_ref = context.self_ref().clone();
+        let mut any_replicated = false;
+        let persist_guard = self.fast_view.begin_persist();
+
+        for item in runnable {
+            let key = item.op.key().to_vec();
+            let token_conflict = has_any_tokens
+                && item
+                    .token
+                    .is_some_and(|t| active_token_clients.contains(&t.client_id));
+            if rt.primary_dirty_keys.contains_key(&key)
+                || (track_batch_keys && batch_claimed_keys.contains(&key))
+                || token_conflict
+            {
+                rt.per_key_write_queue
+                    .entry(key)
+                    .or_default()
+                    .push_back(QueuedKeyWrite {
+                        epoch: item.epoch,
+                        token: item.token,
+                        op: item.op,
+                        siblings: item.siblings,
+                        replication: item.replication,
+                        deadline: item.deadline,
+                        reply_to: item.reply_to,
+                    });
+                continue;
+            }
+
+            let rf = item.replication.replication_factor.max(1);
+            let needed_majority = majority_quorum(rf);
+            let ts_ms = rt.hlc.stamp(self.clock.as_ref(), running_clock_ms);
+            running_clock_ms = running_clock_ms.max(ts_ms);
+            let seq = running_slot_seq
+                .checked_add(1)
+                .ok_or_else(|| ShardActorFault("next_slot_seq overflow".into()))?;
+            let next_origin_seq = running_origin_seq
+                .checked_add(1)
+                .ok_or_else(|| ShardActorFault("origin_seq overflow".into()))?;
+            let (next_stamp, proposed_state, outcome) = state.eval_primary_command(
+                &key,
+                ts_ms,
+                running_max_stamp,
+                self.node_id,
+                next_origin_seq,
+                item.token,
+                item.op,
+            )?;
+            let proposed_stamp = proposed_state.stamp;
+            let state_bincode = proposed_state.encode_bincode();
+
+            running_slot_seq = seq;
+            running_origin_seq = next_origin_seq;
+            running_max_stamp = next_stamp;
+            if track_batch_keys {
+                batch_claimed_keys.insert(key.clone());
+            }
+            if let Some(tok) = item.token {
+                active_token_clients.insert(tok.client_id);
+            }
+
+            if needed_majority == 1 && !is_joint {
+                if !single_node_fence_emitted {
+                    events.push(ShardWalEvent::FencePromised {
+                        epoch: item.epoch,
+                        fence,
+                        as_of_ts_ms: ts_ms,
+                    });
+                    single_node_fence_emitted = true;
+                }
+                events.push(ShardWalEvent::LinearizableSlotCommitted {
+                    epoch: item.epoch,
+                    fence,
+                    seq,
+                    origin_seq: next_origin_seq,
+                    max_stamp: next_stamp,
+                    key,
+                    as_of_ts_ms: ts_ms,
+                    state_bincode,
+                });
+                single_node_replies.push((item.reply_to, outcome));
+                continue;
+            }
+
+            any_replicated = true;
+            let rpc_seq = rt.next_rpc_seq()?;
+            rt.primary_dirty_keys
+                .entry(key.clone())
+                .or_default()
+                .insert(seq);
+            rt.inflight_slots.insert(
+                seq,
+                InflightSlotWrite {
+                    rpc_seq,
+                    epoch: item.epoch,
+                    fence,
+                    seq,
+                    rf,
+                    key: key.clone(),
+                    token_client_id: item.token.map(|t| t.client_id),
+                    t_send: send_now,
+                    needed_majority,
+                    acked_nodes: SmallU64Set::new(),
+                    lease_requesters: SmallU64Set::new(),
+                    stamp: proposed_stamp,
+                    state_bincode: state_bincode.clone(),
+                    outcome,
+                    siblings: item.siblings,
+                    deadline: item.deadline,
+                    reply_to: item.reply_to,
+                },
+            );
+            if let Some(ref batcher) = self.lin_repl_batcher {
+                if let Some(slot_ref) = rt.inflight_slots.get(&seq) {
+                    for sib in slot_ref.siblings.iter() {
+                        batcher.enqueue_accept(
+                            sib.node_id,
+                            sib.node_ref.clone(),
+                            LinearizableSlotAcceptEntryWire {
+                                shard_id,
+                                epoch: item.epoch,
+                                fence,
+                                seq,
+                                key: key.clone(),
+                                as_of_ts_ms: ts_ms,
+                                state_bincode: state_bincode.clone(),
+                            },
+                            next_stamp,
+                            self_ref.clone(),
+                            rpc_seq,
+                        );
+                    }
+                }
+            } else if let Some(slot_ref) = rt.inflight_slots.get(&seq) {
+                for sib in slot_ref.siblings.iter() {
+                    let reply = context.reply_to(move |reply: SlotAcceptReplyWire| {
+                        Hosted::Message(ShardReplicaCommand::SlotAcceptResponded {
+                            seq,
+                            rpc_seq,
+                            reply,
+                        })
+                    });
+                    outbound_single_rpcs.push((
+                        sib.node_ref.clone(),
+                        item.epoch,
+                        seq,
+                        key.clone(),
+                        ts_ms,
+                        state_bincode.clone(),
+                        reply,
+                    ));
+                }
+            }
+            events.push(ShardWalEvent::LinearizableSlotAccepted {
+                epoch: item.epoch,
+                fence,
+                seq,
+                origin_seq: next_origin_seq,
+                max_stamp: next_stamp,
+                key,
+                as_of_ts_ms: ts_ms,
+                state_bincode,
+            });
+            replicated_slots.push((seq, rpc_seq));
+        }
+
+        if events.is_empty() {
+            drop(persist_guard);
+            drop(permit);
+            return Ok(ShardEffect::none());
+        }
+
+        if any_replicated {
+            rt.fence_guard_until = Some(compute_grantor_guard_until(
+                send_now,
+                DEFAULT_LEASE_DURATION,
+                DEFAULT_CLOCK_DRIFT_GUARD,
+            ));
+            rt.sync_fast_view(&self.fast_view, state, false, None);
+        }
+
+        for (sib_ref, epoch, seq, key, ts_ms, state_bincode, reply) in outbound_single_rpcs {
+            sib_ref.tell(ClusterWireMessage::LinearizableSlotAccept {
+                shard_id,
+                epoch,
+                fence,
+                seq,
+                key,
+                as_of_ts_ms: ts_ms,
+                state_bincode,
+                reply_to: reply,
+            });
+        }
+
+        let fast_view = self.fast_view.clone();
+        let runtime = self.runtime.clone();
+        let metrics = self.metrics.clone();
+        let self_node_id = self.node_id;
+        let has_single_node = !single_node_replies.is_empty();
+        Ok(
+            ShardEffect::persist_all(events).then(move |new_state: &ShardDurableState| {
+                let should_drain = {
+                    let mut rt = runtime.lock().expect("shard runtime lock poisoned");
+                    if has_single_node {
+                        rt.primary_lease_until = Some(send_now + DEFAULT_LEASE_DURATION);
+                    }
+                    for (seq, rpc_seq) in replicated_slots {
+                        if let Some(slot) = rt.inflight_slots.get_mut(&seq) {
+                            if slot.rpc_seq == rpc_seq {
+                                slot.acked_nodes.insert(self_node_id);
+                            }
+                        }
+                    }
+                    if has_single_node {
+                        rt.sync_fast_view(&fast_view, new_state, false, None);
+                    }
+                    rt.has_runnable_primary_work()
+                };
+                persist_guard.release();
+                if has_single_node {
+                    let n = single_node_replies.len() as u64;
+                    metrics
+                        .fast_path_writes_total
+                        .fetch_add(n, Ordering::Relaxed);
+                    metrics
+                        .quorum_writes_completed
+                        .fetch_add(n, Ordering::Relaxed);
+                    for (reply_to, outcome) in single_node_replies {
+                        reply_to.reply_data_result(outcome);
+                    }
+                }
+                // Release permit after persist completes so any concurrent same-shard arrivals
+                // flush immediately as one coalesced batch (P1-3).
+                drop(permit);
+                if should_drain {
+                    self_ref.tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
+                }
             }),
         )
     }
@@ -3331,7 +4703,7 @@ impl ShardReplicaActor {
         let key = op.key().to_vec();
         let ts_ms = rt
             .hlc
-            .stamp(self.clock.as_ref(), state.data().logical_clock_ms);
+            .stamp(self.clock.as_ref(), state.logical_clock_ms());
         if rt.primary_dirty_keys.contains_key(&key) {
             self.metrics
                 .held_reads_total
@@ -3468,134 +4840,214 @@ impl ShardReplicaActor {
         state: &ShardDurableState,
         rt: &mut ShardEphemeralRuntime,
         seq: u64,
-    ) -> Effect<Self> {
-        let now = Instant::now();
-        rt.prune_expired(now);
-        let active_roster: BTreeSet<ClusterNodeId> = rt.roster_guards.keys().copied().collect();
-        let ready = rt.inflight_slots.get(&seq).is_some_and(|slot| {
-            quorum_and_roster_satisfied(
-                state.reconfig_state.as_ref(),
-                slot.rf,
-                &slot.acked_nodes,
-                &active_roster,
-            )
-        });
-        if !ready {
-            return Effect::none();
+    ) -> ShardEffect {
+        self.try_commit_inflight_slots(context, state, rt, &[seq])
+    }
+
+    fn try_commit_inflight_slots(
+        &self,
+        context: &ActorContext<Hosted<ShardReplicaCommand>, Timed, Unstashed>,
+        state: &ShardDurableState,
+        rt: &mut ShardEphemeralRuntime,
+        candidate_seqs: &[u64],
+    ) -> ShardEffect {
+        if candidate_seqs.is_empty() {
+            return ShardEffect::none();
         }
-        let slot = rt.inflight_slots.remove(&seq).expect("checked ready");
-        let slot_id = SlotId {
-            fence: slot.fence,
-            seq: slot.seq,
-        };
-        let has_local_accept = state
-            .lin_keys
-            .get(slot.key.as_slice())
-            .and_then(|lk| lk.pending_accepted.as_deref())
-            .is_some_and(|(s, _)| *s == slot_id);
-        let state_bincode = slot.proposed_state.encode_bincode();
-        let local_state_bincode = if has_local_accept {
-            Vec::new()
-        } else {
-            state_bincode.clone()
-        };
-        let ts_ms = state
-            .data()
-            .logical_clock_ms
-            .max(slot.proposed_state.stamp.hlc_ts_ms);
-        let event = ShardWalEvent::LinearizableSlotCommitted {
-            epoch: slot.epoch,
-            fence: slot.fence,
-            seq: slot.seq,
-            origin_seq: slot.proposed_state.stamp.origin_seq,
-            max_stamp: slot.proposed_state.stamp,
-            key: slot.key.clone(),
-            as_of_ts_ms: ts_ms,
-            state_bincode: local_state_bincode,
-        };
+        let mut active_roster = SmallU64Set::new();
+        if !rt.roster_guards.is_empty() {
+            let now = Instant::now();
+            rt.roster_guards.retain(|_, &mut until| until > now);
+            for &id in rt.roster_guards.keys() {
+                active_roster.insert(id);
+            }
+        }
+        let mut ready_seqs: Vec<u64> = Vec::with_capacity(candidate_seqs.len());
+        for &seq in candidate_seqs {
+            if ready_seqs.contains(&seq) {
+                continue;
+            }
+            let ready = rt.inflight_slots.get(&seq).is_some_and(|slot| {
+                quorum_and_roster_satisfied_small(
+                    state.reconfig_state.as_ref(),
+                    slot.rf,
+                    &slot.acked_nodes,
+                    &active_roster,
+                )
+            });
+            if ready {
+                ready_seqs.push(seq);
+            }
+        }
+        if ready_seqs.is_empty() {
+            return ShardEffect::none();
+        }
+        let mut events = Vec::with_capacity(ready_seqs.len());
+        let mut committed_slots: Vec<(InflightSlotWrite, Vec<u8>)> =
+            Vec::with_capacity(ready_seqs.len());
+        let mut effective_clock_ms = state.logical_clock_ms();
+        for seq in ready_seqs {
+            let mut slot = rt.inflight_slots.remove(&seq).expect("checked ready");
+            let slot_id = SlotId {
+                fence: slot.fence,
+                seq: slot.seq,
+            };
+            let has_local_accept = state
+                .lin_keys
+                .get(slot.key.as_slice())
+                .and_then(|lk| lk.pending_accepted.as_deref())
+                .is_some_and(|(s, _)| *s == slot_id);
+            let needs_full_bincode = !has_local_accept
+                || slot
+                    .siblings
+                    .iter()
+                    .any(|sib| !slot.acked_nodes.contains(&sib.node_id));
+            let state_bincode = if needs_full_bincode {
+                std::mem::take(&mut slot.state_bincode)
+            } else {
+                Vec::new()
+            };
+            let local_state_bincode = if has_local_accept {
+                Vec::new()
+            } else {
+                state_bincode.clone()
+            };
+            let ts_ms = effective_clock_ms.max(slot.stamp.hlc_ts_ms);
+            effective_clock_ms = ts_ms;
+            events.push(ShardWalEvent::LinearizableSlotCommitted {
+                epoch: slot.epoch,
+                fence: slot.fence,
+                seq: slot.seq,
+                origin_seq: slot.stamp.origin_seq,
+                max_stamp: slot.stamp,
+                key: slot.key.clone(),
+                as_of_ts_ms: ts_ms,
+                state_bincode: local_state_bincode,
+            });
+            committed_slots.push((slot, state_bincode));
+        }
+
         let persist_guard = self.fast_view.begin_persist();
         let fast_view = self.fast_view.clone();
         let runtime = self.runtime.clone();
         let metrics = self.metrics.clone();
+        let lin_repl_batcher = self.lin_repl_batcher.clone();
         let shard_id = self.shard_id;
         let self_ref = context.self_ref().clone();
 
-        Effect::persist(event).then(move |new_state: &ShardDurableState| {
+        ShardEffect::persist_all(events).then(move |new_state: &ShardDurableState| {
             let commit_now = Instant::now();
-            let mut sib_msgs = Vec::with_capacity(slot.siblings.len());
-            {
+            let n_committed = committed_slots.len() as u64;
+            let mut sib_msgs: Vec<(
+                ClusterNodeId,
+                ActorRef<ClusterWireMessage>,
+                LinearizableSlotCommitEntryWire,
+            )> = Vec::with_capacity(committed_slots.len().saturating_mul(2));
+            let mut replies: Vec<(PrimaryWriteReply, Result<DataResponse, DataError>)> =
+                Vec::with_capacity(committed_slots.len());
+            let should_drain = {
                 let mut rt = runtime.lock().expect("shard runtime lock poisoned");
-                let new_lease_until = slot.t_send + DEFAULT_LEASE_DURATION;
-                rt.primary_lease_until = Some(
-                    rt.primary_lease_until
-                        .map_or(new_lease_until, |cur| cur.max(new_lease_until)),
-                );
-                let grant_ms = rt
-                    .primary_lease_until
-                    .and_then(|u| {
-                        compute_sublease_grant_ms(commit_now, u, DEFAULT_CLOCK_DRIFT_GUARD)
-                    })
-                    .unwrap_or(0);
-                for sib in &slot.siblings {
-                    let sib_grant = if grant_ms > 0 && slot.lease_requesters.contains(&sib.node_id)
-                    {
-                        rt.roster_guards.insert(
-                            sib.node_id,
-                            commit_now
-                                + Duration::from_millis(grant_ms)
-                                + DEFAULT_CLOCK_DRIFT_GUARD,
-                        );
-                        grant_ms
-                    } else {
-                        0
-                    };
-                    let sib_state = if slot.acked_nodes.contains(&sib.node_id) {
-                        Vec::new()
-                    } else {
-                        state_bincode.clone()
-                    };
-                    sib_msgs.push((sib.node_ref.clone(), sib_grant, sib_state));
-                }
-                let became_clean = if let Some(seqs) = rt.primary_dirty_keys.get_mut(&slot.key) {
-                    seqs.remove(&slot.seq);
-                    if seqs.is_empty() {
-                        rt.primary_dirty_keys.remove(&slot.key);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    true
-                };
-                if became_clean {
-                    Self::answer_held_reads_for_key_in(
-                        shard_id, &metrics, new_state, &mut rt, &slot.key,
+                let mut any_became_clean = false;
+                for (slot, state_bincode) in committed_slots {
+                    let new_lease_until = slot.t_send + DEFAULT_LEASE_DURATION;
+                    rt.primary_lease_until = Some(
+                        rt.primary_lease_until
+                            .map_or(new_lease_until, |cur| cur.max(new_lease_until)),
                     );
+                    let grant_ms = rt
+                        .primary_lease_until
+                        .and_then(|u| {
+                            compute_sublease_grant_ms(commit_now, u, DEFAULT_CLOCK_DRIFT_GUARD)
+                        })
+                        .unwrap_or(0);
+                    for sib in slot.siblings.iter() {
+                        let sib_grant =
+                            if grant_ms > 0 && slot.lease_requesters.contains(&sib.node_id) {
+                                rt.roster_guards.insert(
+                                    sib.node_id,
+                                    commit_now
+                                        + Duration::from_millis(grant_ms)
+                                        + DEFAULT_CLOCK_DRIFT_GUARD,
+                                );
+                                grant_ms
+                            } else {
+                                0
+                            };
+                        let sib_state = if slot.acked_nodes.contains(&sib.node_id) {
+                            Vec::new()
+                        } else {
+                            state_bincode.clone()
+                        };
+                        sib_msgs.push((
+                            sib.node_id,
+                            sib.node_ref.clone(),
+                            LinearizableSlotCommitEntryWire {
+                                shard_id,
+                                epoch: slot.epoch,
+                                fence: slot.fence,
+                                seq: slot.seq,
+                                key: slot.key.clone(),
+                                state_bincode: sib_state,
+                                granted_lease_ms: sib_grant,
+                            },
+                        ));
+                    }
+                    let became_clean = if let Some(seqs) = rt.primary_dirty_keys.get_mut(&slot.key)
+                    {
+                        seqs.remove(&slot.seq);
+                        if seqs.is_empty() {
+                            rt.primary_dirty_keys.remove(&slot.key);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    };
+                    if became_clean {
+                        any_became_clean = true;
+                        Self::answer_held_reads_for_key_in(
+                            shard_id, &metrics, new_state, &mut rt, &slot.key,
+                        );
+                    }
+                    replies.push((slot.reply_to, slot.outcome));
+                }
+                if any_became_clean {
                     Self::answer_ready_held_range_scans(shard_id, &metrics, new_state, &mut rt);
                 }
-                rt.sync_fast_view(&fast_view, new_state, false, Some(&slot.key));
-            }
+                rt.sync_fast_view(&fast_view, new_state, false, None);
+                rt.has_runnable_primary_work()
+            };
             persist_guard.release();
-            for (sib_ref, sib_grant, sib_state) in sib_msgs {
-                sib_ref.tell(ClusterWireMessage::LinearizableSlotCommit {
-                    shard_id,
-                    epoch: slot.epoch,
-                    fence: slot.fence,
-                    seq: slot.seq,
-                    key: slot.key.clone(),
-                    state_bincode: sib_state,
-                    granted_lease_ms: sib_grant,
-                });
+            if let Some(ref batcher) = lin_repl_batcher {
+                for (sib_node_id, sib_ref, entry) in sib_msgs {
+                    batcher.enqueue_commit(sib_node_id, sib_ref, entry);
+                }
+            } else {
+                for (_, sib_ref, entry) in sib_msgs {
+                    sib_ref.tell(ClusterWireMessage::LinearizableSlotCommit {
+                        shard_id: entry.shard_id,
+                        epoch: entry.epoch,
+                        fence: entry.fence,
+                        seq: entry.seq,
+                        key: entry.key,
+                        state_bincode: entry.state_bincode,
+                        granted_lease_ms: entry.granted_lease_ms,
+                    });
+                }
             }
             metrics
                 .fast_path_writes_total
-                .fetch_add(1, Ordering::Relaxed);
+                .fetch_add(n_committed, Ordering::Relaxed);
             metrics
                 .quorum_writes_completed
-                .fetch_add(1, Ordering::Relaxed);
-            slot.reply_to
-                .reply(ClusterWireReply::from_data_result(&slot.outcome));
-            self_ref.tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
+                .fetch_add(n_committed, Ordering::Relaxed);
+            for (reply_to, outcome) in replies {
+                reply_to.reply_data_result(outcome);
+            }
+            if should_drain {
+                self_ref.tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
+            }
         })
     }
 
@@ -3604,7 +5056,7 @@ impl ShardReplicaActor {
         context: &ActorContext<Hosted<ShardReplicaCommand>, Timed, Unstashed>,
         state: &ShardDurableState,
         rt: &mut ShardEphemeralRuntime,
-    ) -> Result<Effect<Self>, ShardActorFault> {
+    ) -> Result<ShardEffect, ShardActorFault> {
         let now = Instant::now();
         rt.prune_expired(now);
 
@@ -3637,7 +5089,7 @@ impl ShardReplicaActor {
             }
         }
 
-        let mut effect = Effect::none();
+        let mut effect = ShardEffect::none();
 
         // Handle FencePhase completion (WaitingGuard) or timeout (Collecting/Sealing).
         let fence_action = match &rt.fence_phase {
@@ -3686,15 +5138,12 @@ impl ShardReplicaActor {
             }
         }
 
-        // Try committing at most one inflight slot that waited only on a now-expired roster guard.
+        // Commit all ready inflight slots that waited only on a now-expired roster guard.
         let inflight_seqs: Vec<u64> = rt.inflight_slots.keys().copied().collect();
-        if effect.events_is_empty() {
-            for seq in inflight_seqs {
-                let candidate = self.try_commit_inflight_slot(context, state, rt, seq);
-                if !candidate.events_is_empty() {
-                    effect = candidate;
-                    break;
-                }
+        if effect.events_is_empty() && !inflight_seqs.is_empty() {
+            let candidate = self.try_commit_inflight_slots(context, state, rt, &inflight_seqs);
+            if !candidate.events_is_empty() {
+                effect = candidate;
             }
         }
 
@@ -3773,6 +5222,19 @@ impl ShardReplicaActor {
                         }
                     }
                 } else if h.hold_until <= now {
+                    if h.primary_peer.is_none()
+                        && rt.primary_fence.is_some()
+                        && (rt.primary_lease_until.is_some_and(|u| u > now)
+                            || rt.primary_dirty_keys.contains_key(&key))
+                    {
+                        let mut extended = h;
+                        extended.hold_until = rt
+                            .primary_lease_until
+                            .filter(|&u| u > now)
+                            .map_or(extended.deadline, |u| u.min(extended.deadline));
+                        keep.push(extended);
+                        continue;
+                    }
                     match h.target {
                         HeldReadTarget::Client { reply_to } => {
                             if let Some(ref primary) = h.primary_peer {
@@ -3805,7 +5267,7 @@ impl ShardReplicaActor {
                                 active_fence: Ballot::ZERO,
                                 committed_seq: 0,
                                 granted_lease_ms: 0,
-                                logical_clock_ms: state.data().logical_clock_ms,
+                                logical_clock_ms: state.logical_clock_ms(),
                                 reply: ClusterWireReply::quorum_timeout(),
                                 sync_snapshot_bincode: Vec::new(),
                             });
@@ -3847,7 +5309,7 @@ impl ShardReplicaActor {
         &self,
         state: &ShardDurableState,
         pending: PendingReadQuorum,
-    ) -> Effect<Self> {
+    ) -> ShardEffect {
         let mut best: Option<(ReplicaStamp, Option<EntryRecord>)> = None;
         for sample in pending.samples.values() {
             if let Some(stamp) = sample.stamp {
@@ -3896,7 +5358,7 @@ impl ShardReplicaActor {
                 let fast_view = self.fast_view.clone();
                 let runtime = self.runtime.clone();
                 let key_for_sync = pending.key.clone();
-                return Effect::persist(event).then(move |new_state: &ShardDurableState| {
+                return ShardEffect::persist(event).then(move |new_state: &ShardDurableState| {
                     {
                         let rt = runtime.lock().expect("shard runtime lock poisoned");
                         rt.sync_fast_view(&fast_view, new_state, false, Some(&key_for_sync));
@@ -3947,7 +5409,7 @@ impl ShardReplicaActor {
         pending
             .reply_to
             .reply(ClusterWireReply::from_data_result(&outcome));
-        Effect::none()
+        ShardEffect::none()
     }
 }
 
@@ -3955,88 +5417,21 @@ trait EffectExt {
     fn events_is_empty(&self) -> bool;
 }
 
-impl EffectExt for Effect<ShardReplicaActor> {
+impl EffectExt for ShardEffect {
     fn events_is_empty(&self) -> bool {
-        self.events().is_empty()
+        self.events.is_empty()
     }
 }
 
-impl EventSourced for ShardReplicaActor {
-    type Command = Hosted<ShardReplicaCommand>;
-    type Timers = Timed;
-    type Stash = Unstashed;
-    type Event = ShardWalEvent;
-    type State = ShardDurableState;
-    type Snapshot = ShardDurableSnapshot;
-    type Error = ShardActorFault;
-
-    fn persistence_id(&self) -> PersistenceId {
-        shard_persistence_id(self.node_id, self.shard_id)
-    }
-
-    fn init(&self) -> Result<Self::State, Self::Error> {
-        Ok(ShardDurableState::new())
-    }
-
-    fn init_from_snapshot(&self, snapshot: Self::Snapshot) -> Result<Self::State, Self::Error> {
-        ShardDurableState::from_durable_snapshot(snapshot)
-    }
-
-    fn recovered(
+impl ShardReplicaActor {
+    fn handle_incoming(
         &self,
-        _context: &ActorContext<Self::Command, Self::Timers, Self::Stash>,
-        mut state: Self::State,
-    ) -> Result<Self::State, Self::Error> {
-        self.metrics
-            .shard_spawns_total
-            .fetch_add(1, Ordering::Relaxed);
-        let has_recovered_state = state.persisted_event_count > 0
-            || !state.promised_fence.is_zero()
-            || state.has_any_data();
-        if has_recovered_state {
-            self.metrics
-                .persistence_recoveries_total
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        // Audit bug #1: after crash/restart with any durable promised_fence,
-        // arm the full quiet guard (lease + drift) immediately.
-        let post_recovery_guard = (!state.promised_fence.is_zero()).then(|| {
-            compute_grantor_guard_until(
-                Instant::now(),
-                DEFAULT_LEASE_DURATION,
-                DEFAULT_CLOCK_DRIFT_GUARD,
-            )
-        });
-        self.fast_view.reset_and_clear();
-        self.fast_view.attach_data(&mut state.data);
-        let mut rt = self.runtime.lock().expect("shard runtime lock poisoned");
-        *rt = ShardEphemeralRuntime::new(state.data().logical_clock_ms, post_recovery_guard);
-        Ok(state)
-    }
-
-    fn apply(&self, state: Self::State, event: Self::Event) -> Self::State {
-        state.apply_event(event)
-    }
-
-    fn snapshot(&self, state: &Self::State) -> Result<Option<Self::Snapshot>, Self::Error> {
-        let should_snap = self.snapshot_every_n_events.is_some_and(|n| {
-            state.persisted_event_count > 0 && state.persisted_event_count % n == 0
-        });
-        if should_snap {
-            Ok(Some(state.to_durable_snapshot()))
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn handle(
-        &self,
-        context: &ActorContext<Self::Command, Self::Timers, Self::Stash>,
-        incoming: Incoming<Self::Command>,
-        state: &Self::State,
-    ) -> Result<Effect<Self>, Self::Error> {
+        context: &ActorContext<Hosted<ShardReplicaCommand>, Timed, Unstashed>,
+        incoming: Incoming<Hosted<ShardReplicaCommand>>,
+        state: &ShardDurableState,
+    ) -> Result<ShardEffect, ShardActorFault> {
         let Incoming::Message(hosted) = incoming else {
-            return Ok(Effect::none());
+            return Ok(ShardEffect::none());
         };
 
         let mut rt = self.runtime.lock().expect("shard runtime lock poisoned");
@@ -4052,12 +5447,14 @@ impl EventSourced for ShardReplicaActor {
                         self.metrics
                             .shard_passivations_total
                             .fetch_add(1, Ordering::Relaxed);
-                        context.cancel_timer(DEADLINE_TIMER_KEY);
-                        return Ok(Effect::stop());
+                        if rt.armed_deadline.take().is_some() {
+                            context.cancel_timer(DEADLINE_TIMER_KEY);
+                        }
+                        return Ok(ShardEffect::stop());
                     }
-                    self.arm_next_deadline_timer(context, &rt);
+                    self.arm_next_deadline_timer(context, &mut rt);
                 }
-                return Ok(Effect::none());
+                return Ok(ShardEffect::none());
             }
             Hosted::Message(cmd) => cmd,
         };
@@ -4065,6 +5462,11 @@ impl EventSourced for ShardReplicaActor {
         let effect = match command {
             ShardReplicaCommand::DrainReadyPrimaryWork => {
                 self.drain_one_pending_primary_action(context, state, &mut rt)?
+            }
+
+            ShardReplicaCommand::ArmDeadlineIfNeeded => {
+                self.arm_next_deadline_timer(context, &mut rt);
+                ShardEffect::none()
             }
 
             ShardReplicaCommand::Coordinate {
@@ -4084,7 +5486,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
                 if op.is_read_only() && token.is_some() {
@@ -4094,7 +5496,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
 
@@ -4111,7 +5513,7 @@ impl EventSourced for ShardReplicaActor {
                             return Ok(self.maybe_finish_with_passivation(
                                 context,
                                 &mut rt,
-                                Effect::none(),
+                                ShardEffect::none(),
                             ));
                         }
                         let rf = replication.replication_factor.max(1);
@@ -4131,7 +5533,7 @@ impl EventSourced for ShardReplicaActor {
                             return Ok(self.maybe_finish_with_passivation(
                                 context,
                                 &mut rt,
-                                Effect::none(),
+                                ShardEffect::none(),
                             ));
                         }
                         if rf == 1
@@ -4162,10 +5564,10 @@ impl EventSourced for ShardReplicaActor {
                                 epoch,
                                 token,
                                 op,
-                                siblings,
+                                Arc::from(siblings),
                                 replication,
                                 deadline,
-                                reply_to,
+                                PrimaryWriteReply::Actor(reply_to),
                             )?;
                             return Ok(self.maybe_finish_with_passivation(context, &mut rt, eff));
                         }
@@ -4178,10 +5580,10 @@ impl EventSourced for ShardReplicaActor {
                                     epoch,
                                     token,
                                     op,
-                                    siblings: siblings.clone(),
+                                    siblings: Arc::from(siblings.clone()),
                                     replication,
                                     deadline,
-                                    reply_to,
+                                    reply_to: PrimaryWriteReply::Actor(reply_to),
                                 });
                             let eff = if rt.fence_phase.is_none() {
                                 self.start_fence(
@@ -4195,7 +5597,7 @@ impl EventSourced for ShardReplicaActor {
                                     deadline,
                                 )?
                             } else {
-                                Effect::none()
+                                ShardEffect::none()
                             };
                             return Ok(self.maybe_finish_with_passivation(context, &mut rt, eff));
                         }
@@ -4207,10 +5609,10 @@ impl EventSourced for ShardReplicaActor {
                             epoch,
                             token,
                             op,
-                            siblings,
+                            Arc::from(siblings),
                             replication,
                             deadline,
-                            reply_to,
+                            PrimaryWriteReply::Actor(reply_to),
                         )?;
                         return Ok(self.maybe_finish_with_passivation(context, &mut rt, eff));
                     }
@@ -4245,7 +5647,7 @@ impl EventSourced for ShardReplicaActor {
                             return Ok(self.maybe_finish_with_passivation(
                                 context,
                                 &mut rt,
-                                Effect::none(),
+                                ShardEffect::none(),
                             ));
                         }
                         if rf == 1
@@ -4261,7 +5663,7 @@ impl EventSourced for ShardReplicaActor {
                             return Ok(self.maybe_finish_with_passivation(
                                 context,
                                 &mut rt,
-                                Effect::none(),
+                                ShardEffect::none(),
                             ));
                         }
                         let needs_fence =
@@ -4289,7 +5691,7 @@ impl EventSourced for ShardReplicaActor {
                                     deadline,
                                 )?
                             } else {
-                                Effect::none()
+                                ShardEffect::none()
                             };
                             return Ok(self.maybe_finish_with_passivation(context, &mut rt, eff));
                         }
@@ -4310,7 +5712,7 @@ impl EventSourced for ShardReplicaActor {
                                     context, state, &mut rt, fence, epoch, &siblings, rf, deadline,
                                 )?
                             } else {
-                                Effect::none()
+                                ShardEffect::none()
                             };
                             return Ok(self.maybe_finish_with_passivation(context, &mut rt, eff));
                         }
@@ -4320,7 +5722,7 @@ impl EventSourced for ShardReplicaActor {
                         return Ok(self.maybe_finish_with_passivation(
                             context,
                             &mut rt,
-                            Effect::none(),
+                            ShardEffect::none(),
                         ));
                     }
 
@@ -4374,12 +5776,12 @@ impl EventSourced for ShardReplicaActor {
                                 deadline,
                                 target: HeldReadTarget::Client { reply_to },
                             });
-                            self.arm_next_deadline_timer(context, &rt);
+                            self.arm_next_deadline_timer(context, &mut rt);
                         }
                         return Ok(self.maybe_finish_with_passivation(
                             context,
                             &mut rt,
-                            Effect::none(),
+                            ShardEffect::none(),
                         ));
                     }
 
@@ -4392,7 +5794,7 @@ impl EventSourced for ShardReplicaActor {
                             return Ok(self.maybe_finish_with_passivation(
                                 context,
                                 &mut rt,
-                                Effect::none(),
+                                ShardEffect::none(),
                             ));
                         }
                         self.send_backup_read_and_lease(
@@ -4408,7 +5810,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
 
@@ -4437,7 +5839,7 @@ impl EventSourced for ShardReplicaActor {
                         return Ok(self.maybe_finish_with_passivation(
                             context,
                             &mut rt,
-                            Effect::none(),
+                            ShardEffect::none(),
                         ));
                     }
 
@@ -4453,7 +5855,7 @@ impl EventSourced for ShardReplicaActor {
                         return Ok(self.maybe_finish_with_passivation(
                             context,
                             &mut rt,
-                            Effect::none(),
+                            ShardEffect::none(),
                         ));
                     }
 
@@ -4512,7 +5914,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
 
@@ -4536,7 +5938,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
 
@@ -4576,7 +5978,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
 
@@ -4621,7 +6023,7 @@ impl EventSourced for ShardReplicaActor {
                         } else {
                             Vec::new()
                         };
-                    Effect::persist(event).then(move |new_state: &ShardDurableState| {
+                    ShardEffect::persist(event).then(move |new_state: &ShardDurableState| {
                         {
                             let rt = runtime.lock().expect("shard runtime lock poisoned");
                             rt.sync_fast_view(&fast_view, new_state, false, Some(&key));
@@ -4686,7 +6088,7 @@ impl EventSourced for ShardReplicaActor {
                     let runtime = self.runtime.clone();
                     let shard_id = self.shard_id;
                     let self_ref = context.self_ref().clone();
-                    Effect::persist(event).then(move |new_state: &ShardDurableState| {
+                    ShardEffect::persist(event).then(move |new_state: &ShardDurableState| {
                         {
                             let mut rt = runtime.lock().expect("shard runtime lock poisoned");
                             rt.pending_writes.insert(
@@ -4717,6 +6119,36 @@ impl EventSourced for ShardReplicaActor {
                 }
             }
 
+            ShardReplicaCommand::CoordinateLinearizableBatch { items, permit } => {
+                let mut valid_items = Vec::with_capacity(items.len());
+                for item in items {
+                    if shard_for_key(item.op.key()).as_u16() != self.shard_id {
+                        item.reply_to.reply(ClusterWireReply::wrong_shard());
+                    } else {
+                        valid_items.push(item);
+                    }
+                }
+                if valid_items.is_empty() {
+                    drop(permit);
+                    return Ok(self.maybe_finish_with_passivation(
+                        context,
+                        &mut rt,
+                        ShardEffect::none(),
+                    ));
+                }
+                self.metrics
+                    .coordinated_writes_total
+                    .fetch_add(valid_items.len() as u64, Ordering::Relaxed);
+                let eff = self.execute_primary_write_batch(
+                    context,
+                    state,
+                    &mut rt,
+                    valid_items,
+                    permit,
+                )?;
+                return Ok(self.maybe_finish_with_passivation(context, &mut rt, eff));
+            }
+
             ShardReplicaCommand::ApplyReplicaSync {
                 epoch,
                 stamp,
@@ -4733,7 +6165,7 @@ impl EventSourced for ShardReplicaActor {
                             ok: false,
                         });
                     }
-                    Effect::none()
+                    ShardEffect::none()
                 } else if state.key_stamps.get(key.as_slice()).is_some_and(|cur| stamp <= *cur) {
                     self.metrics
                         .replica_stale_syncs_ignored_total
@@ -4746,7 +6178,7 @@ impl EventSourced for ShardReplicaActor {
                             ok: true,
                         });
                     }
-                    Effect::none()
+                    ShardEffect::none()
                 } else {
                     let _ = rt.hlc.observe_floor(stamp.hlc_ts_ms);
                     let record_bincode = ReplicaEntryReadWire::encode_record(&record);
@@ -4765,7 +6197,7 @@ impl EventSourced for ShardReplicaActor {
                     let metrics = self.metrics.clone();
                     let shard_id = self.shard_id;
                     let from_node_id = self.node_id;
-                    Effect::persist(event).then(move |new_state: &ShardDurableState| {
+                    ShardEffect::persist(event).then(move |new_state: &ShardDurableState| {
                         {
                             let rt = runtime.lock().expect("shard runtime lock poisoned");
                             rt.sync_fast_view(&fast_view, new_state, false, Some(&key));
@@ -4806,7 +6238,7 @@ impl EventSourced for ShardReplicaActor {
                     stamp,
                     record_bincode: ReplicaEntryReadWire::encode_record(&record),
                 });
-                Effect::none()
+                ShardEffect::none()
             }
 
             ShardReplicaCommand::HandleShardFenceReq {
@@ -4833,7 +6265,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
                 let pre_promised = state.promised_fence;
@@ -4870,7 +6302,7 @@ impl EventSourced for ShardReplicaActor {
                     fence,
                     as_of_ts_ms,
                 };
-                Effect::persist(event).then(move |new_state: &ShardDurableState| {
+                ShardEffect::persist(event).then(move |new_state: &ShardDurableState| {
                     {
                         let mut rt = runtime.lock().expect("shard runtime lock poisoned");
                         if fence > pre_promised && rt.primary_fence.is_some_and(|pf| pf < fence) {
@@ -4924,7 +6356,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
                 if state.promised_fence == fence && state.epoch >= epoch {
@@ -4943,7 +6375,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
                 let persist_guard = self.fast_view.begin_persist();
@@ -4957,7 +6389,7 @@ impl EventSourced for ShardReplicaActor {
                     fence,
                     as_of_ts_ms,
                 };
-                Effect::persist(event).then(move |new_state: &ShardDurableState| {
+                ShardEffect::persist(event).then(move |new_state: &ShardDurableState| {
                     {
                         let mut rt = runtime.lock().expect("shard runtime lock poisoned");
                         rt.fence_guard_until = Some(compute_grantor_guard_until(
@@ -4986,6 +6418,7 @@ impl EventSourced for ShardReplicaActor {
                 key,
                 as_of_ts_ms,
                 state_value,
+                state_bincode,
                 reply_to,
             } => {
                 let _ = rt.hlc.observe_floor(as_of_ts_ms);
@@ -5007,7 +6440,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
                 let pre_promised = state.promised_fence;
@@ -5016,7 +6449,11 @@ impl EventSourced for ShardReplicaActor {
                 }
                 let persist_guard = self.fast_view.begin_persist();
                 let fast_view = self.fast_view.clone();
-                let state_bincode = state_value.encode_bincode();
+                let state_bincode = if state_bincode.is_empty() {
+                    state_value.encode_bincode()
+                } else {
+                    state_bincode
+                };
                 let event = ShardWalEvent::LinearizableSlotAccepted {
                     epoch: state.epoch.max(epoch),
                     fence,
@@ -5031,8 +6468,8 @@ impl EventSourced for ShardReplicaActor {
                 let shard_id = self.shard_id;
                 let from_node_id = self.node_id;
                 let self_ref = context.self_ref().clone();
-                Effect::persist(event).then(move |new_state: &ShardDurableState| {
-                    let want_roster_lease = {
+                ShardEffect::persist(event).then(move |new_state: &ShardDurableState| {
+                    let (want_roster_lease, should_drain) = {
                         let mut rt = runtime.lock().expect("shard runtime lock poisoned");
                         if fence > pre_promised {
                             rt.step_down_primary();
@@ -5049,7 +6486,7 @@ impl EventSourced for ShardReplicaActor {
                         rt.backup_dirty_slots.entry(key).or_default().insert(seq);
                         rt.ack_sent_instants.insert(seq, now);
                         rt.sync_fast_view(&fast_view, new_state, false, None);
-                        rt.backup_wants_lease
+                        (rt.backup_wants_lease, rt.has_runnable_primary_work())
                     };
                     persist_guard.release();
                     reply_to.reply(SlotAcceptReplyWire {
@@ -5062,7 +6499,9 @@ impl EventSourced for ShardReplicaActor {
                         logical_clock_ms: new_state.data().logical_clock_ms,
                         want_roster_lease,
                     });
-                    self_ref.tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
+                    if should_drain {
+                        self_ref.tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
+                    }
                 })
             }
 
@@ -5078,7 +6517,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
                 let slot_id = SlotId { fence, seq };
@@ -5166,14 +6605,14 @@ impl EventSourced for ShardReplicaActor {
                             return Ok(self.maybe_finish_with_passivation(
                                 context,
                                 &mut rt,
-                                Effect::none(),
+                                ShardEffect::none(),
                             ));
                         } else {
                             // Unknown or out-of-order empty hint: safely ignore without mutating state.
                             return Ok(self.maybe_finish_with_passivation(
                                 context,
                                 &mut rt,
-                                Effect::none(),
+                                ShardEffect::none(),
                             ));
                         }
                     }
@@ -5195,11 +6634,11 @@ impl EventSourced for ShardReplicaActor {
                 let metrics = self.metrics.clone();
                 let shard_id = self.shard_id;
                 let self_ref = context.self_ref().clone();
-                Effect::persist(event).then(move |new_state: &ShardDurableState| {
+                ShardEffect::persist(event).then(move |new_state: &ShardDurableState| {
                     metrics
                         .replica_syncs_applied_total
                         .fetch_add(1, Ordering::Relaxed);
-                    {
+                    let should_drain = {
                         let mut rt = runtime.lock().expect("shard runtime lock poisoned");
                         // Audit bug #6: reset backup lease fence for ANY seq when fence advances.
                         if rt.backup_lease_fence < fence {
@@ -5250,9 +6689,439 @@ impl EventSourced for ShardReplicaActor {
                             }
                         }
                         rt.sync_fast_view(&fast_view, new_state, false, Some(&key));
+                        rt.has_runnable_primary_work()
+                    };
+                    persist_guard.release();
+                    if should_drain {
+                        self_ref.tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
+                    }
+                })
+            }
+
+            ShardReplicaCommand::BatchHandleLinearizableSlotAccept { entries, reply_to } => {
+                if entries.is_empty() {
+                    reply_to.reply(BatchSlotAcceptReplyWire {
+                        replies: Vec::new(),
+                    });
+                    return Ok(self.maybe_finish_with_passivation(
+                        context,
+                        &mut rt,
+                        ShardEffect::none(),
+                    ));
+                }
+                let pre_promised = state.promised_fence;
+                let mut effective_promised_fence = state.promised_fence;
+                let mut effective_epoch = state.epoch;
+                let mut effective_clock_ms = state.logical_clock_ms();
+                let mut any_fence_advanced = false;
+                let mut immediate_replies: Vec<SlotAcceptReplyWire> = Vec::new();
+                let mut events: Vec<ShardWalEvent> = Vec::with_capacity(entries.len());
+                let mut accepted_meta: Vec<(u64, Ballot, u64, Vec<u8>)> =
+                    Vec::with_capacity(entries.len());
+
+                let mut any_immediate_ok = false;
+                for item in entries {
+                    let _ = rt.hlc.observe_floor(item.as_of_ts_ms);
+                    let reconfig_rejected = state.reconfig_state.as_ref().is_some_and(|rc| {
+                        (rc.is_joint() && item.epoch < rc.config_epoch())
+                            || (!rc.is_voter(self.node_id) && !rc.is_learner(self.node_id))
+                    });
+                    // P1-2: compare against running effective_promised_fence across entries in the batch.
+                    if item.fence < effective_promised_fence || reconfig_rejected {
+                        immediate_replies.push(SlotAcceptReplyWire {
+                            shard_id: self.shard_id,
+                            from_node_id: self.node_id,
+                            ok: false,
+                            promised_fence: effective_promised_fence,
+                            fence: item.fence,
+                            seq: item.seq,
+                            logical_clock_ms: effective_clock_ms.max(item.as_of_ts_ms),
+                            want_roster_lease: false,
+                        });
+                        continue;
+                    }
+                    let slot_id = SlotId {
+                        fence: item.fence,
+                        seq: item.seq,
+                    };
+                    let already_committed = item.fence <= state.promised_fence
+                        && state
+                            .lin_keys
+                            .get(item.key.as_slice())
+                            .is_some_and(|lk| lk.committed_slot >= slot_id);
+                    if already_committed {
+                        effective_epoch = effective_epoch.max(item.epoch);
+                        effective_clock_ms = effective_clock_ms
+                            .max(item.as_of_ts_ms)
+                            .max(item.state_stamp.hlc_ts_ms);
+                        any_immediate_ok = true;
+                        immediate_replies.push(SlotAcceptReplyWire {
+                            shard_id: self.shard_id,
+                            from_node_id: self.node_id,
+                            ok: true,
+                            promised_fence: effective_promised_fence,
+                            fence: item.fence,
+                            seq: item.seq,
+                            logical_clock_ms: effective_clock_ms,
+                            want_roster_lease: rt.backup_wants_lease,
+                        });
+                        continue;
+                    }
+                    if item.fence > effective_promised_fence {
+                        effective_promised_fence = item.fence;
+                        any_fence_advanced = true;
+                    }
+                    effective_epoch = effective_epoch.max(item.epoch);
+                    effective_clock_ms = effective_clock_ms
+                        .max(item.as_of_ts_ms)
+                        .max(item.state_stamp.hlc_ts_ms);
+                    let state_bincode = if item.state_bincode.is_empty() {
+                        item.state_value
+                            .as_ref()
+                            .map_or_else(Vec::new, CommittedKeyState::encode_bincode)
+                    } else {
+                        item.state_bincode
+                    };
+                    events.push(ShardWalEvent::LinearizableSlotAccepted {
+                        epoch: effective_epoch,
+                        fence: item.fence,
+                        seq: item.seq,
+                        origin_seq: item.state_stamp.origin_seq,
+                        max_stamp: item.state_stamp,
+                        key: item.key.clone(),
+                        as_of_ts_ms: item.as_of_ts_ms,
+                        state_bincode,
+                    });
+                    accepted_meta.push((item.epoch, item.fence, item.seq, item.key));
+                }
+
+                if events.is_empty() {
+                    if any_immediate_ok {
+                        rt.fence_guard_until = Some(compute_grantor_guard_until(
+                            now,
+                            DEFAULT_LEASE_DURATION,
+                            DEFAULT_CLOCK_DRIFT_GUARD,
+                        ));
+                    }
+                    reply_to.reply(BatchSlotAcceptReplyWire {
+                        replies: immediate_replies,
+                    });
+                    return Ok(self.maybe_finish_with_passivation(
+                        context,
+                        &mut rt,
+                        ShardEffect::none(),
+                    ));
+                }
+
+                if any_fence_advanced {
+                    self.fast_view.invalidate();
+                }
+                let persist_guard = self.fast_view.begin_persist();
+                let fast_view = self.fast_view.clone();
+                let runtime = self.runtime.clone();
+                let shard_id = self.shard_id;
+                let from_node_id = self.node_id;
+                let self_ref = context.self_ref().clone();
+
+                ShardEffect::persist_all(events).then(move |new_state: &ShardDurableState| {
+                    let mut replies = immediate_replies;
+                    replies.reserve(accepted_meta.len());
+                    let (want_roster_lease, should_drain) = {
+                        let mut rt = runtime.lock().expect("shard runtime lock poisoned");
+                        for (epoch, fence, seq, key) in accepted_meta {
+                            if fence > pre_promised {
+                                rt.step_down_primary();
+                            }
+                            if rt.backup_lease_fence != fence {
+                                rt.reset_backup_lease_state(fence);
+                            }
+                            rt.backup_lease_epoch = rt.backup_lease_epoch.max(epoch);
+                            rt.backup_dirty_slots.entry(key).or_default().insert(seq);
+                            rt.ack_sent_instants.insert(seq, now);
+                            replies.push(SlotAcceptReplyWire {
+                                shard_id,
+                                from_node_id,
+                                ok: true,
+                                promised_fence: new_state.promised_fence,
+                                fence,
+                                seq,
+                                logical_clock_ms: new_state.logical_clock_ms(),
+                                want_roster_lease: false, // filled below from rt.backup_wants_lease
+                            });
+                        }
+                        rt.fence_guard_until = Some(compute_grantor_guard_until(
+                            now,
+                            DEFAULT_LEASE_DURATION,
+                            DEFAULT_CLOCK_DRIFT_GUARD,
+                        ));
+                        rt.sync_fast_view(&fast_view, new_state, false, None);
+                        (rt.backup_wants_lease, rt.has_runnable_primary_work())
+                    };
+                    if want_roster_lease {
+                        for r in &mut replies {
+                            if r.ok {
+                                r.want_roster_lease = true;
+                            }
+                        }
                     }
                     persist_guard.release();
-                    self_ref.tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
+                    reply_to.reply(BatchSlotAcceptReplyWire { replies });
+                    if should_drain {
+                        self_ref.tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
+                    }
+                })
+            }
+
+            ShardReplicaCommand::BatchHandleLinearizableSlotCommit { entries } => {
+                if entries.is_empty() {
+                    return Ok(self.maybe_finish_with_passivation(
+                        context,
+                        &mut rt,
+                        ShardEffect::none(),
+                    ));
+                }
+                let mut effective_promised_fence = state.promised_fence;
+                let mut effective_epoch = state.epoch;
+                let mut effective_clock_ms = state.logical_clock_ms();
+                let track_batch_slots = entries.len() > 1;
+                let mut batch_committed_slot: HashMap<Vec<u8>, SlotId> = HashMap::new();
+                let mut events: Vec<ShardWalEvent> = Vec::with_capacity(entries.len());
+                // P1-2: defer all runtime updates (including already_committed empty hints)
+                // into `.then(...)` when `events` is non-empty so ordering against WAL apply is exact.
+                let mut applied_meta: Vec<(u64, Ballot, u64, Vec<u8>, u64)> =
+                    Vec::with_capacity(entries.len());
+
+                for item in entries {
+                    if item.fence < effective_promised_fence {
+                        continue;
+                    }
+                    let slot_id = SlotId {
+                        fence: item.fence,
+                        seq: item.seq,
+                    };
+                    let matching_pending_stamp = state
+                        .lin_keys
+                        .get(item.key.as_slice())
+                        .and_then(|lk| lk.pending_accepted.as_deref())
+                        .filter(|(s, _)| *s == slot_id)
+                        .map(|(_, st)| st.stamp);
+                    let already_committed = state
+                        .lin_keys
+                        .get(item.key.as_slice())
+                        .is_some_and(|lk| lk.committed_slot >= slot_id)
+                        || (track_batch_slots
+                            && batch_committed_slot
+                                .get(item.key.as_slice())
+                                .is_some_and(|&s| s >= slot_id));
+
+                    if let Some(stamp) = matching_pending_stamp {
+                        effective_promised_fence = effective_promised_fence.max(item.fence);
+                        effective_epoch = effective_epoch.max(item.epoch);
+                        effective_clock_ms = effective_clock_ms.max(stamp.hlc_ts_ms);
+                        if track_batch_slots {
+                            batch_committed_slot
+                                .entry(item.key.clone())
+                                .and_modify(|s| {
+                                    if slot_id > *s {
+                                        *s = slot_id;
+                                    }
+                                })
+                                .or_insert(slot_id);
+                        }
+                        events.push(ShardWalEvent::LinearizableSlotCommitted {
+                            epoch: effective_epoch,
+                            fence: item.fence,
+                            seq: item.seq,
+                            origin_seq: stamp.origin_seq,
+                            max_stamp: stamp,
+                            key: item.key.clone(),
+                            as_of_ts_ms: effective_clock_ms,
+                            state_bincode: Vec::new(),
+                        });
+                        applied_meta.push((
+                            item.epoch,
+                            item.fence,
+                            item.seq,
+                            item.key,
+                            item.granted_lease_ms,
+                        ));
+                    } else if already_committed && item.fence <= state.promised_fence {
+                        applied_meta.push((
+                            item.epoch,
+                            item.fence,
+                            item.seq,
+                            item.key,
+                            item.granted_lease_ms,
+                        ));
+                    } else {
+                        let resolved = if let Some(sv) = item.state_value {
+                            let raw = if !item.state_bincode.is_empty() {
+                                item.state_bincode
+                            } else {
+                                sv.encode_bincode()
+                            };
+                            Some((sv.stamp, raw))
+                        } else if !item.state_bincode.is_empty() {
+                            CommittedKeyState::decode_bincode(&item.state_bincode)
+                                .ok()
+                                .map(|sv| (sv.stamp, item.state_bincode))
+                        } else {
+                            None
+                        };
+                        if let Some((stamp, state_bincode)) = resolved {
+                            effective_promised_fence = effective_promised_fence.max(item.fence);
+                            effective_epoch = effective_epoch.max(item.epoch);
+                            effective_clock_ms = effective_clock_ms.max(stamp.hlc_ts_ms);
+                            if track_batch_slots {
+                                batch_committed_slot
+                                    .entry(item.key.clone())
+                                    .and_modify(|s| {
+                                        if slot_id > *s {
+                                            *s = slot_id;
+                                        }
+                                    })
+                                    .or_insert(slot_id);
+                            }
+                            events.push(ShardWalEvent::LinearizableSlotCommitted {
+                                epoch: effective_epoch,
+                                fence: item.fence,
+                                seq: item.seq,
+                                origin_seq: stamp.origin_seq,
+                                max_stamp: stamp,
+                                key: item.key.clone(),
+                                as_of_ts_ms: effective_clock_ms,
+                                state_bincode,
+                            });
+                            applied_meta.push((
+                                item.epoch,
+                                item.fence,
+                                item.seq,
+                                item.key,
+                                item.granted_lease_ms,
+                            ));
+                        } else if already_committed {
+                            applied_meta.push((
+                                item.epoch,
+                                item.fence,
+                                item.seq,
+                                item.key,
+                                item.granted_lease_ms,
+                            ));
+                        }
+                    }
+                }
+
+                if applied_meta.is_empty() {
+                    return Ok(self.maybe_finish_with_passivation(
+                        context,
+                        &mut rt,
+                        ShardEffect::none(),
+                    ));
+                }
+
+                let apply_runtime_commits =
+                    |shard_id: u16,
+                     metrics: &ActorClusterMetrics,
+                     fast_view: &ShardReadFastView,
+                     cur_state: &ShardDurableState,
+                     rt: &mut ShardEphemeralRuntime,
+                     items: Vec<(u64, Ballot, u64, Vec<u8>, u64)>| {
+                        let count = items.len() as u64;
+                        metrics
+                            .replica_syncs_applied_total
+                            .fetch_add(count, Ordering::Relaxed);
+                        for (epoch, fence, seq, key, granted_lease_ms) in items {
+                            if rt.backup_lease_fence < fence {
+                                rt.reset_backup_lease_state(fence);
+                            }
+                            if rt.backup_lease_fence == fence {
+                                rt.backup_lease_epoch = rt.backup_lease_epoch.max(epoch);
+                            }
+                            let became_clean =
+                                if let Some(seqs) = rt.backup_dirty_slots.get_mut(&key) {
+                                    seqs.remove(&seq);
+                                    if seqs.is_empty() {
+                                        rt.backup_dirty_slots.remove(&key);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    true
+                                };
+                            if became_clean {
+                                Self::answer_held_reads_for_key_in(
+                                    shard_id, metrics, cur_state, rt, &key,
+                                );
+                            }
+                            if rt.backup_lease_fence == fence && seq > rt.contiguous_committed_seq {
+                                rt.out_of_order_committed.insert(seq);
+                                while let Some(next) = rt.contiguous_committed_seq.checked_add(1) {
+                                    if rt.out_of_order_committed.remove(&next) {
+                                        rt.contiguous_committed_seq = next;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            let t0 = rt.ack_sent_instants.remove(&seq);
+                            if granted_lease_ms > 0
+                                && rt.backup_lease_fence == fence
+                                && rt.contiguous_committed_seq >= seq
+                                && rt.out_of_order_committed.is_empty()
+                            {
+                                if let Some(req_t0) = t0 {
+                                    let valid_until =
+                                        compute_grantee_valid_until(req_t0, granted_lease_ms);
+                                    rt.roster_lease_until = Some(
+                                        rt.roster_lease_until
+                                            .map_or(valid_until, |cur| cur.max(valid_until)),
+                                    );
+                                }
+                            }
+                        }
+                        rt.sync_fast_view(fast_view, cur_state, false, None);
+                    };
+
+                if events.is_empty() {
+                    apply_runtime_commits(
+                        self.shard_id,
+                        &self.metrics,
+                        &self.fast_view,
+                        state,
+                        &mut rt,
+                        applied_meta,
+                    );
+                    return Ok(self.maybe_finish_with_passivation(
+                        context,
+                        &mut rt,
+                        ShardEffect::none(),
+                    ));
+                }
+
+                let persist_guard = self.fast_view.begin_persist();
+                let fast_view = self.fast_view.clone();
+                let runtime = self.runtime.clone();
+                let metrics = self.metrics.clone();
+                let shard_id = self.shard_id;
+                let self_ref = context.self_ref().clone();
+                ShardEffect::persist_all(events).then(move |new_state: &ShardDurableState| {
+                    let should_drain = {
+                        let mut rt = runtime.lock().expect("shard runtime lock poisoned");
+                        apply_runtime_commits(
+                            shard_id,
+                            &metrics,
+                            &fast_view,
+                            new_state,
+                            &mut rt,
+                            applied_meta,
+                        );
+                        rt.has_runnable_primary_work()
+                    };
+                    persist_guard.release();
+                    if should_drain {
+                        self_ref.tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
+                    }
                 })
             }
 
@@ -5291,7 +7160,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
                 let needs_fence = rt.primary_fence.is_none() || rt.primary_placement_epoch < epoch;
@@ -5321,7 +7190,7 @@ impl EventSourced for ShardReplicaActor {
                             deadline,
                         )?
                     } else {
-                        Effect::none()
+                        ShardEffect::none()
                     };
                     return Ok(self.maybe_finish_with_passivation(context, &mut rt, eff));
                 }
@@ -5352,7 +7221,7 @@ impl EventSourced for ShardReplicaActor {
                             context, state, &mut rt, fence, epoch, &siblings, rf, deadline,
                         )?
                     } else {
-                        Effect::none()
+                        ShardEffect::none()
                     };
                     return Ok(self.maybe_finish_with_passivation(context, &mut rt, eff));
                 }
@@ -5369,7 +7238,7 @@ impl EventSourced for ShardReplicaActor {
                     deadline,
                     reply_to,
                 );
-                Effect::none()
+                ShardEffect::none()
             }
 
             ShardReplicaCommand::HandlePrimaryShardScan {
@@ -5400,7 +7269,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
                 let needs_fence = rt.primary_fence.is_none() || rt.primary_placement_epoch < epoch;
@@ -5426,7 +7295,7 @@ impl EventSourced for ShardReplicaActor {
                             deadline,
                         )?
                     } else {
-                        Effect::none()
+                        ShardEffect::none()
                     };
                     return Ok(self.maybe_finish_with_passivation(context, &mut rt, eff));
                 }
@@ -5446,7 +7315,7 @@ impl EventSourced for ShardReplicaActor {
                             context, state, &mut rt, fence, epoch, &siblings, rf, deadline,
                         )?
                     } else {
-                        Effect::none()
+                        ShardEffect::none()
                     };
                     return Ok(self.maybe_finish_with_passivation(context, &mut rt, eff));
                 }
@@ -5460,7 +7329,7 @@ impl EventSourced for ShardReplicaActor {
                     deadline,
                     reply_to,
                 );
-                Effect::none()
+                ShardEffect::none()
             }
 
             ShardReplicaCommand::WriteAcked {
@@ -5486,7 +7355,7 @@ impl EventSourced for ShardReplicaActor {
                         }
                     }
                 }
-                Effect::none()
+                ShardEffect::none()
             }
 
             ShardReplicaCommand::ReadResponded {
@@ -5508,10 +7377,10 @@ impl EventSourced for ShardReplicaActor {
                     if let Some(pending) = rt.pending_reads.remove(&read_seq) {
                         self.finalize_read_quorum(state, pending)
                     } else {
-                        Effect::none()
+                        ShardEffect::none()
                     }
                 } else {
-                    Effect::none()
+                    ShardEffect::none()
                 }
             }
 
@@ -5524,7 +7393,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
                 let phase = rt.fence_phase.take().expect("matched");
@@ -5571,7 +7440,7 @@ impl EventSourced for ShardReplicaActor {
                         return Ok(self.maybe_finish_with_passivation(
                             context,
                             &mut rt,
-                            Effect::none(),
+                            ShardEffect::none(),
                         ));
                     }
                 }
@@ -5602,7 +7471,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
 
@@ -5631,6 +7500,7 @@ impl EventSourced for ShardReplicaActor {
                     d.logical_clock_ms = d.logical_clock_ms.max(max_clock_ms);
                     d.logical_clock_ms
                 });
+                merged.last_clock_ms = merged.last_clock_ms.max(merged_clock_ms);
                 merged.promised_fence = fence;
                 merged.next_slot_seq = 0;
                 merged.committed_seq = 0;
@@ -5671,7 +7541,7 @@ impl EventSourced for ShardReplicaActor {
                     max_clock_ms: merged_clock_ms,
                     snapshot_bincode: snapshot_bincode.clone(),
                 };
-                Effect::persist(event).then(move |new_state: &ShardDurableState| {
+                ShardEffect::persist(event).then(move |new_state: &ShardDurableState| {
                     {
                         let mut rt = runtime.lock().expect("shard runtime lock poisoned");
                         rt.roster_guards.clear();
@@ -5740,14 +7610,14 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
                 if !ack.ok {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
                 let phase = rt.fence_phase.take().expect("matched Sealing");
@@ -5780,7 +7650,7 @@ impl EventSourced for ShardReplicaActor {
                         siblings,
                         deadline,
                     });
-                    Effect::none()
+                    ShardEffect::none()
                 } else if Instant::now() < guard_activate_at {
                     rt.fence_phase = Some(FencePhase::WaitingGuard {
                         fence,
@@ -5790,7 +7660,7 @@ impl EventSourced for ShardReplicaActor {
                         siblings,
                         deadline,
                     });
-                    Effect::none()
+                    ShardEffect::none()
                 } else {
                     self.activate_primary_fence(
                         context, state, &mut rt, fence, epoch, t_send, siblings,
@@ -5807,7 +7677,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
                 let mut renew = rt.lease_renew.take().expect("matched");
@@ -5820,14 +7690,14 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
                 let _ = rt.hlc.observe_floor(reply.logical_clock_ms);
                 renew.ok_nodes.insert(reply.from_node_id);
                 if !quorum_satisfied(state.reconfig_state.as_ref(), renew.rf, &renew.ok_nodes) {
                     rt.lease_renew = Some(renew);
-                    Effect::none()
+                    ShardEffect::none()
                 } else {
                     rt.primary_lease_until = Some(renew.t_send + DEFAULT_LEASE_DURATION);
                     rt.sync_fast_view(&self.fast_view, state, false, None);
@@ -5867,10 +7737,10 @@ impl EventSourced for ShardReplicaActor {
                     if !rt.pending_primary_actions.is_empty() {
                         self.drain_one_pending_primary_action(context, state, &mut rt)?
                     } else {
-                        Effect::none()
+                        ShardEffect::none()
                     }
                 } else {
-                    Effect::none()
+                    ShardEffect::none()
                 }
             }
 
@@ -5887,7 +7757,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
                 if !reply.ok {
@@ -5903,7 +7773,7 @@ impl EventSourced for ShardReplicaActor {
                         let fast_view = self.fast_view.clone();
                         let runtime = self.runtime.clone();
                         let self_ref = context.self_ref().clone();
-                        return Ok(Effect::persist(event).then(
+                        return Ok(ShardEffect::persist(event).then(
                             move |_new_state: &ShardDurableState| {
                                 runtime
                                     .lock()
@@ -5921,7 +7791,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
                 let _ = rt.hlc.observe_floor(reply.logical_clock_ms);
@@ -5934,12 +7804,93 @@ impl EventSourced for ShardReplicaActor {
                 self.try_commit_inflight_slot(context, state, &mut rt, seq)
             }
 
+            ShardReplicaCommand::BatchSlotAcceptResponded { replies } => {
+                // P1-2: process any matching rejection / higher promised_fence step-down
+                // strictly BEFORE committing any sibling slot from the same batch.
+                let mut matched_ok: Vec<(u64, SlotAcceptReplyWire)> =
+                    Vec::with_capacity(replies.len());
+                let mut rejected = false;
+                let mut highest_fence = Ballot::ZERO;
+                let mut max_rejected_clock_ms = 0u64;
+                for (seq, rpc_seq, reply) in replies {
+                    let matches = rt
+                        .inflight_slots
+                        .get(&seq)
+                        .is_some_and(|s| s.rpc_seq == rpc_seq);
+                    if !matches {
+                        continue;
+                    }
+                    if !reply.ok {
+                        rejected = true;
+                        if reply.promised_fence > highest_fence {
+                            highest_fence = reply.promised_fence;
+                        }
+                        max_rejected_clock_ms =
+                            max_rejected_clock_ms.max(reply.logical_clock_ms);
+                    } else {
+                        matched_ok.push((seq, reply));
+                    }
+                }
+                if rejected {
+                    self.fast_view.invalidate();
+                    if highest_fence > state.promised_fence {
+                        let event = ShardWalEvent::FencePromised {
+                            epoch: state.epoch,
+                            fence: highest_fence,
+                            as_of_ts_ms: max_rejected_clock_ms,
+                        };
+                        let persist_guard = self.fast_view.begin_persist();
+                        let fast_view = self.fast_view.clone();
+                        let runtime = self.runtime.clone();
+                        let self_ref = context.self_ref().clone();
+                        return Ok(ShardEffect::persist(event).then(
+                            move |_new_state: &ShardDurableState| {
+                                runtime
+                                    .lock()
+                                    .expect("shard runtime lock poisoned")
+                                    .step_down_primary();
+                                fast_view.invalidate();
+                                persist_guard.release();
+                                self_ref.tell(Hosted::Message(
+                                    ShardReplicaCommand::DrainReadyPrimaryWork,
+                                ));
+                            },
+                        ));
+                    }
+                    rt.step_down_primary();
+                    return Ok(self.maybe_finish_with_passivation(
+                        context,
+                        &mut rt,
+                        ShardEffect::none(),
+                    ));
+                }
+                if matched_ok.is_empty() {
+                    return Ok(self.maybe_finish_with_passivation(
+                        context,
+                        &mut rt,
+                        ShardEffect::none(),
+                    ));
+                }
+                let mut candidate_seqs = Vec::with_capacity(matched_ok.len());
+                for (seq, reply) in matched_ok {
+                    let _ = rt.hlc.observe_floor(reply.logical_clock_ms);
+                    if let Some(slot) = rt.inflight_slots.get_mut(&seq) {
+                        slot.acked_nodes.insert(reply.from_node_id);
+                        if reply.want_roster_lease {
+                            slot.lease_requesters.insert(reply.from_node_id);
+                        }
+                        candidate_seqs.push(seq);
+                    }
+                }
+                self.try_commit_inflight_slots(context, state, &mut rt, &candidate_seqs)
+            }
+
             ShardReplicaCommand::PrimaryReadLeaseResponded { rpc_seq, reply } => {
                 let Some(rpc) = rt.pending_backup_read_rpcs.remove(&rpc_seq) else {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 };
                 if !reply.ok {
@@ -5950,7 +7901,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
                 let _ = rt.hlc.observe_floor(reply.logical_clock_ms);
@@ -5968,7 +7919,7 @@ impl EventSourced for ShardReplicaActor {
                     let metrics = self.metrics.clone();
                     let shard_id = self.shard_id;
                     let self_ref = context.self_ref().clone();
-                    return Ok(Effect::persist(event).then(
+                    return Ok(ShardEffect::persist(event).then(
                         move |new_state: &ShardDurableState| {
                             {
                                 let mut rt = runtime.lock().expect("shard runtime lock poisoned");
@@ -6052,10 +8003,13 @@ impl EventSourced for ShardReplicaActor {
                     .quorum_reads_completed
                     .fetch_add(1, Ordering::Relaxed);
                 rpc.reply_to.reply(reply.reply);
-                Effect::none()
+                ShardEffect::none()
             }
 
-            ShardReplicaCommand::DeadlineTick => self.sweep_expired(context, state, &mut rt)?,
+            ShardReplicaCommand::DeadlineTick => {
+                rt.armed_deadline = None;
+                self.sweep_expired(context, state, &mut rt)?
+            }
 
             ShardReplicaCommand::ExportSnapshot { reply_to } => {
                 let snap = state.build_snapshot();
@@ -6065,7 +8019,7 @@ impl EventSourced for ShardReplicaActor {
                     .snapshots_exported_total
                     .fetch_add(1, Ordering::Relaxed);
                 reply_to.reply(ClusterWireReply::snapshot(state.epoch, snap_bytes));
-                Effect::none()
+                ShardEffect::none()
             }
 
             ShardReplicaCommand::ExportAndPushSnapshot { epoch, target_ref } => {
@@ -6073,7 +8027,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
                 let effective_epoch = state.epoch.max(epoch);
@@ -6089,7 +8043,7 @@ impl EventSourced for ShardReplicaActor {
                     snapshot_bincode,
                     ack_to: None,
                 });
-                Effect::none()
+                ShardEffect::none()
             }
 
             ShardReplicaCommand::InstallSnapshot {
@@ -6115,7 +8069,7 @@ impl EventSourced for ShardReplicaActor {
                 let runtime = self.runtime.clone();
                 let shard_id = self.shard_id;
                 let from_node_id = self.node_id;
-                Effect::persist(event).then(move |new_state: &ShardDurableState| {
+                ShardEffect::persist(event).then(move |new_state: &ShardDurableState| {
                     {
                         let mut rt = runtime.lock().expect("shard runtime lock poisoned");
                         if snap_fence > pre_promised {
@@ -6166,7 +8120,7 @@ impl EventSourced for ShardReplicaActor {
                         return Ok(self.maybe_finish_with_passivation(
                             context,
                             &mut rt,
-                            Effect::none(),
+                            ShardEffect::none(),
                         ));
                     }
                 };
@@ -6205,7 +8159,7 @@ impl EventSourced for ShardReplicaActor {
                 let runtime = self.runtime.clone();
                 let shard_id = self.shard_id;
                 let from_node_id = self.node_id;
-                Effect::persist(event).then(move |new_state: &ShardDurableState| {
+                ShardEffect::persist(event).then(move |new_state: &ShardDurableState| {
                     {
                         let mut rt = runtime.lock().expect("shard runtime lock poisoned");
                         rt.learner_progress.clear();
@@ -6252,7 +8206,7 @@ impl EventSourced for ShardReplicaActor {
                         .and_modify(|cur| *cur = (*cur).max(pushed_seq))
                         .or_insert(pushed_seq);
                 }
-                Effect::none()
+                ShardEffect::none()
             }
 
             ShardReplicaCommand::RecordLearnerProgress {
@@ -6263,7 +8217,7 @@ impl EventSourced for ShardReplicaActor {
                     .entry(learner_id)
                     .and_modify(|cur| *cur = (*cur).max(caught_up_seq))
                     .or_insert(caught_up_seq);
-                Effect::none()
+                ShardEffect::none()
             }
 
             ShardReplicaCommand::FinalizeReconfig {
@@ -6282,7 +8236,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 };
                 let finalized =
@@ -6301,7 +8255,7 @@ impl EventSourced for ShardReplicaActor {
                             return Ok(self.maybe_finish_with_passivation(
                                 context,
                                 &mut rt,
-                                Effect::none(),
+                                ShardEffect::none(),
                             ));
                         }
                     };
@@ -6316,7 +8270,7 @@ impl EventSourced for ShardReplicaActor {
                 let runtime = self.runtime.clone();
                 let shard_id = self.shard_id;
                 let from_node_id = self.node_id;
-                Effect::persist(event).then(move |new_state: &ShardDurableState| {
+                ShardEffect::persist(event).then(move |new_state: &ShardDurableState| {
                     {
                         let mut rt = runtime.lock().expect("shard runtime lock poisoned");
                         rt.learner_progress.clear();
@@ -6351,7 +8305,7 @@ impl EventSourced for ShardReplicaActor {
                         ok: true,
                     });
                 }
-                Effect::none()
+                ShardEffect::none()
             }
 
             ShardReplicaCommand::TriggerPrimaryFence {
@@ -6386,7 +8340,7 @@ impl EventSourced for ShardReplicaActor {
                     return Ok(self.maybe_finish_with_passivation(
                         context,
                         &mut rt,
-                        Effect::none(),
+                        ShardEffect::none(),
                     ));
                 }
                 rt.pending_fence_reply = reply_to;
@@ -6405,6 +8359,972 @@ impl EventSourced for ShardReplicaActor {
         };
 
         Ok(self.maybe_finish_with_passivation(context, &mut rt, effect))
+    }
+}
+
+impl EventSourced for ShardReplicaActor {
+    type Command = Hosted<ShardReplicaCommand>;
+    type Timers = Timed;
+    type Stash = Unstashed;
+    type Event = ShardWalEvent;
+    type State = ShardDurableState;
+    type Snapshot = ShardDurableSnapshot;
+    type Error = ShardActorFault;
+
+    fn persistence_id(&self) -> PersistenceId {
+        shard_persistence_id(self.node_id, self.shard_id)
+    }
+
+    fn init(&self) -> Result<Self::State, Self::Error> {
+        Ok(ShardDurableState::new())
+    }
+
+    fn init_from_snapshot(&self, snapshot: Self::Snapshot) -> Result<Self::State, Self::Error> {
+        ShardDurableState::from_durable_snapshot(snapshot)
+    }
+
+    fn recovered(
+        &self,
+        _context: &ActorContext<Self::Command, Self::Timers, Self::Stash>,
+        mut state: Self::State,
+    ) -> Result<Self::State, Self::Error> {
+        self.metrics
+            .shard_spawns_total
+            .fetch_add(1, Ordering::Relaxed);
+        let has_recovered_state = state.persisted_event_count > 0
+            || !state.promised_fence.is_zero()
+            || state.has_any_data();
+        if has_recovered_state {
+            self.metrics
+                .persistence_recoveries_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        // Audit bug #1: after crash/restart with any durable promised_fence,
+        // arm the full quiet guard (lease + drift) immediately.
+        let post_recovery_guard = (!state.promised_fence.is_zero()).then(|| {
+            compute_grantor_guard_until(
+                Instant::now(),
+                DEFAULT_LEASE_DURATION,
+                DEFAULT_CLOCK_DRIFT_GUARD,
+            )
+        });
+        self.fast_view.reset_and_clear();
+        self.fast_view.attach_data(&mut state.data);
+        let mut rt = self.runtime.lock().expect("shard runtime lock poisoned");
+        *rt = ShardEphemeralRuntime::new(state.data().logical_clock_ms, post_recovery_guard);
+        Ok(state)
+    }
+
+    fn apply(&self, state: Self::State, event: Self::Event) -> Self::State {
+        state.apply_event(event)
+    }
+
+    fn snapshot(&self, state: &Self::State) -> Result<Option<Self::Snapshot>, Self::Error> {
+        let should_snap = self.snapshot_every_n_events.is_some_and(|n| {
+            state.persisted_event_count > 0 && state.persisted_event_count % n == 0
+        });
+        if should_snap {
+            Ok(Some(state.to_durable_snapshot()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn handle(
+        &self,
+        context: &ActorContext<Self::Command, Self::Timers, Self::Stash>,
+        incoming: Incoming<Self::Command>,
+        state: &Self::State,
+    ) -> Result<Effect<Self>, Self::Error> {
+        self.handle_incoming(context, incoming, state)
+            .map(ShardEffect::into_tellus_effect)
+    }
+}
+
+/// Cache-line-aligned resident linearizable shard cell for
+/// `ActorPersistenceConfig::Memory` when passivation is disabled (Spec 0023 Wave 7).
+///
+/// Shares 100% of [`ShardReplicaActor`] protocol semantics (fencing, Bodega
+/// leases, reconfiguration, read holds, idempotency, metrics) under a strict
+/// lock order (`state` -> `actor.runtime`) while eliminating `tellus::EventSourced`
+/// serialization, `EphemeralMemoryStore` retention overhead, and steady-state
+/// per-shard mailbox hops on `actor-strong-mem`.
+#[repr(align(64))]
+pub struct StrongMemoryShardCell {
+    state: Mutex<ShardDurableState>,
+    actor: Arc<ShardReplicaActor>,
+}
+
+/// Lock-free (`OnceLock`) 1,024-entry table of resident [`StrongMemoryShardCell`]s.
+/// Strictly `None` under Disk WAL, passivation-enabled Memory, or Eventual mode.
+pub type StrongMemoryShardTable = Arc<[OnceLock<Arc<StrongMemoryShardCell>>]>;
+
+pub fn allocate_strong_memory_shard_table() -> StrongMemoryShardTable {
+    let mut v = Vec::with_capacity(crate::storage::LOGICAL_SHARD_COUNT as usize);
+    for _ in 0..crate::storage::LOGICAL_SHARD_COUNT {
+        v.push(OnceLock::new());
+    }
+    v.into()
+}
+
+impl StrongMemoryShardCell {
+    pub fn new(actor: ShardReplicaActor) -> Self {
+        let mut state = ShardDurableState::new();
+        actor.fast_view.reset_and_clear();
+        actor.fast_view.attach_data(&mut state.data);
+        Self {
+            state: Mutex::new(state),
+            actor: Arc::new(actor),
+        }
+    }
+
+    /// Zero-mailbox inline primary plain-`SET` fast path for resident `Memory` mode.
+    /// Returns `true` if accepted & dispatched inline; `false` if the caller should
+    /// fall back to `PrimaryWriteCoalescer` / actor mailbox (unfenced, joint reconfig,
+    /// dirty/queued key, RF=1, or out-of-limits).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_inline_primary_set(
+        &self,
+        epoch: u64,
+        request_id: u64,
+        key: &[u8],
+        value: &[u8],
+        siblings: Arc<[SiblingReplica]>,
+        replication: ReplicationConfig,
+        deadline: Instant,
+        reply_tx: &tokio::sync::mpsc::UnboundedSender<AsyncV2FastSetCompletion>,
+        origin_shard_ref: &ActorRef<Hosted<ShardReplicaCommand>>,
+    ) -> bool {
+        let rf = replication.replication_factor.max(1);
+        let needed_majority = majority_quorum(rf);
+        if needed_majority <= 1 || 1 + siblings.len() < needed_majority {
+            return false;
+        }
+        let Some(ref batcher) = self.actor.lin_repl_batcher else {
+            return false;
+        };
+
+        let (dispatch_info, need_arm_deadline) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state
+                .reconfig_state
+                .as_ref()
+                .is_some_and(ShardReconfigState::is_joint)
+            {
+                return false;
+            }
+            if state.reconfig_state.is_some()
+                && !has_quorum_capacity(
+                    state.reconfig_state.as_ref(),
+                    rf,
+                    self.actor.node_id,
+                    &siblings,
+                )
+            {
+                return false;
+            }
+            let mut rt = self
+                .actor
+                .runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if rt.fence_phase.is_some() || !rt.pending_primary_actions.is_empty() {
+                return false;
+            }
+            let Some(fence) = rt.primary_fence else {
+                return false;
+            };
+            if rt.primary_placement_epoch != epoch
+                || state.promised_fence != fence
+                || state.epoch < epoch
+            {
+                return false;
+            }
+            if rt.primary_dirty_keys.contains_key(key) || rt.per_key_write_queue.contains_key(key)
+            {
+                return false;
+            }
+
+            let ts_ms = rt
+                .hlc
+                .stamp(self.actor.clock.as_ref(), state.logical_clock_ms());
+            let Some(seq) = state.next_slot_seq.checked_add(1) else {
+                return false;
+            };
+            let Some(next_origin_seq) = state.origin_seq.checked_add(1) else {
+                return false;
+            };
+
+            let (next_stamp, proposed_state, outcome) = {
+                let data = state.data();
+                if key.len() > data.limits.max_key_bytes
+                    || value.len() > data.limits.max_value_bytes
+                {
+                    return false;
+                }
+                let lk_opt = state.lin_keys.get(key);
+                let base_stamp = lk_opt
+                    .map(|lk| lk.committed_stamp)
+                    .or_else(|| state.key_stamps.get(key).copied())
+                    .unwrap_or_default();
+                let Some(next_stamp) = ReplicaStamp::try_next(
+                    state.max_stamp.max(base_stamp),
+                    ts_ms,
+                    self.actor.node_id,
+                    next_origin_seq,
+                ) else {
+                    return false;
+                };
+                let prev_version = data
+                    .entries
+                    .get(key)
+                    .filter(|rec| !rec.is_expired(ts_ms))
+                    .map_or(0, |rec| rec.version);
+                let version = prev_version + 1;
+                let recent_tokens = lk_opt
+                    .and_then(|lk| lk.recent_tokens.as_deref())
+                    .cloned()
+                    .unwrap_or_default();
+                let proposed = CommittedKeyState {
+                    stamp: next_stamp.max(base_stamp),
+                    record: Some(EntryRecord {
+                        value: DataValue::Bytes(value.to_vec()),
+                        version,
+                        expires_at_ms: None,
+                    }),
+                    recent_tokens,
+                };
+                let outcome = Ok(DataResponse::Mutation(MutationResult {
+                    applied: true,
+                    version,
+                    prev_value: None,
+                }));
+                (next_stamp, proposed, outcome)
+            };
+
+            let Ok(rpc_seq) = rt.next_rpc_seq() else {
+                return false;
+            };
+            let proposed_stamp = proposed_state.stamp;
+            let state_bincode = proposed_state.encode_bincode();
+            let key_vec = key.to_vec();
+
+            // Apply LinearizableSlotAccepted directly into resident state (zero decode_bincode).
+            state.epoch = state.epoch.max(epoch);
+            state.bump_clock_if_needed(ts_ms);
+            state.origin_seq = state.origin_seq.max(next_origin_seq);
+            state.max_stamp = state.max_stamp.max(next_stamp);
+            state.next_slot_seq = state.next_slot_seq.max(seq);
+            let slot_id = SlotId { fence, seq };
+            if let Some(lk) = state.lin_keys.get_mut(key) {
+                if slot_id > lk.committed_slot
+                    && lk
+                        .pending_accepted
+                        .as_deref()
+                        .is_none_or(|(s, _)| slot_id >= *s)
+                {
+                    lk.pending_accepted = Some(Box::new((slot_id, proposed_state)));
+                }
+            } else {
+                state.lin_keys.insert(
+                    key_vec.clone().into_boxed_slice(),
+                    LinearizableKeyState {
+                        pending_accepted: Some(Box::new((slot_id, proposed_state))),
+                        ..LinearizableKeyState::default()
+                    },
+                );
+            }
+            state.persisted_event_count = state.persisted_event_count.saturating_add(1);
+
+            let send_now = Instant::now();
+            rt.fence_guard_until = Some(compute_grantor_guard_until(
+                send_now,
+                DEFAULT_LEASE_DURATION,
+                DEFAULT_CLOCK_DRIFT_GUARD,
+            ));
+            rt.primary_dirty_keys
+                .entry(key_vec.clone())
+                .or_default()
+                .insert(seq);
+            let mut acked_nodes = SmallU64Set::new();
+            // Safe: local accept is already applied to resident `state` above.
+            acked_nodes.insert(self.actor.node_id);
+            rt.inflight_slots.insert(
+                seq,
+                InflightSlotWrite {
+                    rpc_seq,
+                    epoch,
+                    fence,
+                    seq,
+                    rf,
+                    key: key_vec.clone(),
+                    token_client_id: None,
+                    t_send: send_now,
+                    needed_majority,
+                    acked_nodes,
+                    lease_requesters: SmallU64Set::new(),
+                    stamp: proposed_stamp,
+                    state_bincode: state_bincode.clone(),
+                    outcome,
+                    siblings: siblings.clone(),
+                    deadline,
+                    reply_to: PrimaryWriteReply::FastSet(FastSetReplyToken::new(
+                        request_id,
+                        reply_tx.clone(),
+                    )),
+                },
+            );
+            rt.sync_fast_view(&self.actor.fast_view, &state, false, None);
+            let need_arm = rt.armed_deadline.is_none_or(|a| deadline < a);
+            (
+                (fence, seq, rpc_seq, ts_ms, next_stamp, key_vec, state_bincode),
+                need_arm,
+            )
+        };
+
+        self.actor
+            .metrics
+            .coordinated_writes_total
+            .fetch_add(1, Ordering::Relaxed);
+        let (fence, seq, rpc_seq, ts_ms, next_stamp, key_vec, state_bincode) = dispatch_info;
+        let shard_id = self.actor.shard_id;
+        for sib in siblings.iter() {
+            batcher.enqueue_accept(
+                sib.node_id,
+                sib.node_ref.clone(),
+                LinearizableSlotAcceptEntryWire {
+                    shard_id,
+                    epoch,
+                    fence,
+                    seq,
+                    key: key_vec.clone(),
+                    as_of_ts_ms: ts_ms,
+                    state_bincode: state_bincode.clone(),
+                },
+                next_stamp,
+                origin_shard_ref.clone(),
+                rpc_seq,
+            );
+        }
+        if need_arm_deadline {
+            origin_shard_ref.tell(Hosted::Message(ShardReplicaCommand::ArmDeadlineIfNeeded));
+        }
+        true
+    }
+
+    /// Zero-mailbox inline backup accept batch execution for resident `Memory` mode.
+    /// Appends replies directly into `out_replies` so the caller emits one batched TCP
+    /// frame across all shards in the inbound accept batch.
+    pub fn try_inline_backup_accept_batch(
+        &self,
+        entries: Vec<LinearizableSlotAcceptItem>,
+        rpc_pairs: Vec<((Ballot, u64), u64)>,
+        out_replies: &mut Vec<(u64, SlotAcceptReplyWire)>,
+    ) -> Result<bool, (Vec<LinearizableSlotAcceptItem>, Vec<((Ballot, u64), u64)>)> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .reconfig_state
+            .as_ref()
+            .is_some_and(ShardReconfigState::is_joint)
+        {
+            return Err((entries, rpc_pairs));
+        }
+        let mut rt = self
+            .actor
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let shard_id = self.actor.shard_id;
+        let from_node_id = self.actor.node_id;
+        let mut any_accepted = false;
+
+        for (item, ((_, _), rpc_seq)) in entries.into_iter().zip(rpc_pairs.into_iter()) {
+            let _ = rt.hlc.observe_floor(item.as_of_ts_ms);
+            let reconfig_rejected = state.reconfig_state.as_ref().is_some_and(|rc| {
+                !rc.is_voter(from_node_id) && !rc.is_learner(from_node_id)
+            });
+            if item.fence < state.promised_fence || reconfig_rejected {
+                out_replies.push((
+                    rpc_seq,
+                    SlotAcceptReplyWire {
+                        shard_id,
+                        from_node_id,
+                        ok: false,
+                        promised_fence: state.promised_fence,
+                        fence: item.fence,
+                        seq: item.seq,
+                        logical_clock_ms: state.logical_clock_ms().max(item.as_of_ts_ms),
+                        want_roster_lease: false,
+                    },
+                ));
+                continue;
+            }
+            let decoded_state = if let Some(sv) = item.state_value {
+                Some(sv)
+            } else if !item.state_bincode.is_empty() {
+                CommittedKeyState::decode_bincode(&item.state_bincode).ok()
+            } else {
+                None
+            };
+            let Some(state_value) = decoded_state else {
+                out_replies.push((
+                    rpc_seq,
+                    SlotAcceptReplyWire {
+                        shard_id,
+                        from_node_id,
+                        ok: false,
+                        promised_fence: state.promised_fence,
+                        fence: item.fence,
+                        seq: item.seq,
+                        logical_clock_ms: state.logical_clock_ms().max(item.as_of_ts_ms),
+                        want_roster_lease: false,
+                    },
+                ));
+                continue;
+            };
+
+            let pre_promised = state.promised_fence;
+            state.epoch = state.epoch.max(item.epoch);
+            state.bump_clock_if_needed(item.as_of_ts_ms.max(item.state_stamp.hlc_ts_ms));
+            if item.fence > state.promised_fence {
+                state.promised_fence = item.fence;
+                state.next_slot_seq = 0;
+                state.committed_seq = 0;
+                self.actor.fast_view.invalidate();
+                rt.step_down_primary();
+            }
+            state.origin_seq = state.origin_seq.max(item.state_stamp.origin_seq);
+            state.max_stamp = state.max_stamp.max(item.state_stamp);
+            if item.fence == state.promised_fence {
+                state.next_slot_seq = state.next_slot_seq.max(item.seq);
+            }
+            let slot_id = SlotId {
+                fence: item.fence,
+                seq: item.seq,
+            };
+            let already_committed = state
+                .lin_keys
+                .get(item.key.as_slice())
+                .is_some_and(|lk| lk.committed_slot >= slot_id);
+            if !already_committed {
+                if let Some(lk) = state.lin_keys.get_mut(item.key.as_slice()) {
+                    if lk
+                        .pending_accepted
+                        .as_deref()
+                        .is_none_or(|(s, _)| slot_id >= *s)
+                    {
+                        lk.pending_accepted = Some(Box::new((slot_id, state_value)));
+                    }
+                } else {
+                    state.lin_keys.insert(
+                        item.key.clone().into_boxed_slice(),
+                        LinearizableKeyState {
+                            pending_accepted: Some(Box::new((slot_id, state_value))),
+                            ..LinearizableKeyState::default()
+                        },
+                    );
+                }
+                state.persisted_event_count = state.persisted_event_count.saturating_add(1);
+            }
+
+            if item.fence > pre_promised {
+                rt.step_down_primary();
+            }
+            if rt.backup_lease_fence != item.fence {
+                rt.reset_backup_lease_state(item.fence);
+            }
+            rt.backup_lease_epoch = rt.backup_lease_epoch.max(item.epoch);
+            if !already_committed {
+                rt.backup_dirty_slots
+                    .entry(item.key)
+                    .or_default()
+                    .insert(item.seq);
+                rt.ack_sent_instants.insert(item.seq, now);
+            }
+            any_accepted = true;
+            out_replies.push((
+                rpc_seq,
+                SlotAcceptReplyWire {
+                    shard_id,
+                    from_node_id,
+                    ok: true,
+                    promised_fence: state.promised_fence,
+                    fence: item.fence,
+                    seq: item.seq,
+                    logical_clock_ms: state.logical_clock_ms(),
+                    want_roster_lease: rt.backup_wants_lease,
+                },
+            ));
+        }
+
+        if any_accepted {
+            rt.fence_guard_until = Some(compute_grantor_guard_until(
+                now,
+                DEFAULT_LEASE_DURATION,
+                DEFAULT_CLOCK_DRIFT_GUARD,
+            ));
+            rt.sync_fast_view(&self.actor.fast_view, &state, false, None);
+        }
+        Ok(rt.has_runnable_primary_work())
+    }
+
+    /// Zero-mailbox inline primary accept-reply handling & commit execution for
+    /// resident `Memory` mode. Falls back (`Err`) on joint reconfig or step-down.
+    pub fn try_inline_accept_replies(
+        &self,
+        replies: Vec<(u64, u64, SlotAcceptReplyWire)>,
+        origin_shard_ref: Option<&ActorRef<Hosted<ShardReplicaCommand>>>,
+    ) -> Result<(), Vec<(u64, u64, SlotAcceptReplyWire)>> {
+        let (sib_msgs, client_replies, should_drain) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state
+                .reconfig_state
+                .as_ref()
+                .is_some_and(ShardReconfigState::is_joint)
+            {
+                return Err(replies);
+            }
+            let mut rt = self
+                .actor
+                .runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // Step-down or reconfig rejections must go through the full actor handler.
+            for (seq, rpc_seq, r) in &replies {
+                if !r.ok
+                    && (r.promised_fence > state.promised_fence
+                        || rt
+                            .inflight_slots
+                            .get(seq)
+                            .is_some_and(|s| s.rpc_seq == *rpc_seq))
+                {
+                    return Err(replies);
+                }
+            }
+
+            let mut candidate_seqs: Vec<u64> = Vec::with_capacity(replies.len());
+            for (seq, rpc_seq, reply) in replies {
+                let _ = rt.hlc.observe_floor(reply.logical_clock_ms);
+                if !reply.ok {
+                    continue;
+                }
+                if let Some(slot) = rt.inflight_slots.get_mut(&seq) {
+                    if slot.rpc_seq == rpc_seq && slot.fence == reply.fence {
+                        slot.acked_nodes.insert(reply.from_node_id);
+                        if reply.want_roster_lease {
+                            slot.lease_requesters.insert(reply.from_node_id);
+                        }
+                        if !candidate_seqs.contains(&seq) {
+                            candidate_seqs.push(seq);
+                        }
+                    }
+                }
+            }
+
+            if candidate_seqs.is_empty() {
+                return Ok(());
+            }
+
+            let mut active_roster = SmallU64Set::new();
+            if !rt.roster_guards.is_empty() {
+                let now = Instant::now();
+                rt.roster_guards.retain(|_, &mut until| until > now);
+                for &id in rt.roster_guards.keys() {
+                    active_roster.insert(id);
+                }
+            }
+
+            let mut ready_seqs: Vec<u64> = Vec::with_capacity(candidate_seqs.len());
+            for seq in candidate_seqs {
+                let ready = rt.inflight_slots.get(&seq).is_some_and(|slot| {
+                    quorum_and_roster_satisfied_small(
+                        state.reconfig_state.as_ref(),
+                        slot.rf,
+                        &slot.acked_nodes,
+                        &active_roster,
+                    )
+                });
+                if ready {
+                    ready_seqs.push(seq);
+                }
+            }
+            if ready_seqs.is_empty() {
+                return Ok(());
+            }
+
+            let commit_now = Instant::now();
+            let shard_id = self.actor.shard_id;
+            let mut sib_msgs: Vec<(
+                ClusterNodeId,
+                ActorRef<ClusterWireMessage>,
+                LinearizableSlotCommitEntryWire,
+            )> = Vec::with_capacity(ready_seqs.len().saturating_mul(2));
+            let mut client_replies: Vec<(PrimaryWriteReply, Result<DataResponse, DataError>)> =
+                Vec::with_capacity(ready_seqs.len());
+            let mut any_became_clean = false;
+
+            for seq in ready_seqs {
+                let mut slot = rt.inflight_slots.remove(&seq).expect("checked ready");
+                let slot_id = SlotId {
+                    fence: slot.fence,
+                    seq: slot.seq,
+                };
+                // Apply LinearizableSlotCommitted directly into resident state.
+                state.epoch = state.epoch.max(slot.epoch);
+                let ts_ms = state.logical_clock_ms().max(slot.stamp.hlc_ts_ms);
+                state.bump_clock_if_needed(ts_ms);
+                if slot.fence > state.promised_fence {
+                    state.promised_fence = slot.fence;
+                    state.next_slot_seq = 0;
+                    state.committed_seq = 0;
+                }
+                state.origin_seq = state.origin_seq.max(slot.stamp.origin_seq);
+                state.max_stamp = state.max_stamp.max(slot.stamp);
+                if slot.fence == state.promised_fence {
+                    state.next_slot_seq = state.next_slot_seq.max(slot.seq);
+                    state.committed_seq = state.committed_seq.max(slot.seq);
+                }
+                let promoted = state
+                    .lin_keys
+                    .get_mut(slot.key.as_slice())
+                    .and_then(|lk| {
+                        if lk
+                            .pending_accepted
+                            .as_deref()
+                            .is_some_and(|(s, _)| *s == slot_id)
+                        {
+                            lk.pending_accepted.take().map(|b| b.1)
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| CommittedKeyState::decode_bincode(&slot.state_bincode).ok());
+                if let Some(sv) = promoted {
+                    let _ = state.commit_linearizable_key(slot.key.clone(), slot_id, sv);
+                }
+                state.persisted_event_count = state.persisted_event_count.saturating_add(1);
+
+                let new_lease_until = slot.t_send + DEFAULT_LEASE_DURATION;
+                rt.primary_lease_until = Some(
+                    rt.primary_lease_until
+                        .map_or(new_lease_until, |cur| cur.max(new_lease_until)),
+                );
+                let grant_ms = rt
+                    .primary_lease_until
+                    .and_then(|u| {
+                        compute_sublease_grant_ms(commit_now, u, DEFAULT_CLOCK_DRIFT_GUARD)
+                    })
+                    .unwrap_or(0);
+                let state_bincode = std::mem::take(&mut slot.state_bincode);
+                for sib in slot.siblings.iter() {
+                    let sib_grant =
+                        if grant_ms > 0 && slot.lease_requesters.contains(&sib.node_id) {
+                            rt.roster_guards.insert(
+                                sib.node_id,
+                                commit_now
+                                    + Duration::from_millis(grant_ms)
+                                    + DEFAULT_CLOCK_DRIFT_GUARD,
+                            );
+                            grant_ms
+                        } else {
+                            0
+                        };
+                    let sib_state = if slot.acked_nodes.contains(&sib.node_id) {
+                        Vec::new()
+                    } else {
+                        state_bincode.clone()
+                    };
+                    sib_msgs.push((
+                        sib.node_id,
+                        sib.node_ref.clone(),
+                        LinearizableSlotCommitEntryWire {
+                            shard_id,
+                            epoch: slot.epoch,
+                            fence: slot.fence,
+                            seq: slot.seq,
+                            key: slot.key.clone(),
+                            state_bincode: sib_state,
+                            granted_lease_ms: sib_grant,
+                        },
+                    ));
+                }
+                let became_clean = if let Some(seqs) = rt.primary_dirty_keys.get_mut(&slot.key) {
+                    seqs.remove(&slot.seq);
+                    if seqs.is_empty() {
+                        rt.primary_dirty_keys.remove(&slot.key);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                };
+                if became_clean {
+                    any_became_clean = true;
+                    ShardReplicaActor::answer_held_reads_for_key_in(
+                        shard_id,
+                        &self.actor.metrics,
+                        &state,
+                        &mut rt,
+                        &slot.key,
+                    );
+                }
+                client_replies.push((slot.reply_to, slot.outcome));
+            }
+            if any_became_clean {
+                ShardReplicaActor::answer_ready_held_range_scans(
+                    shard_id,
+                    &self.actor.metrics,
+                    &state,
+                    &mut rt,
+                );
+            }
+            rt.sync_fast_view(&self.actor.fast_view, &state, false, None);
+            let should_drain = rt.has_runnable_primary_work();
+            (sib_msgs, client_replies, should_drain)
+        };
+
+        if let Some(ref batcher) = self.actor.lin_repl_batcher {
+            for (sib_node_id, sib_ref, entry) in sib_msgs {
+                batcher.enqueue_commit(sib_node_id, sib_ref, entry);
+            }
+        } else {
+            for (_, sib_ref, entry) in sib_msgs {
+                sib_ref.tell(ClusterWireMessage::LinearizableSlotCommit {
+                    shard_id: entry.shard_id,
+                    epoch: entry.epoch,
+                    fence: entry.fence,
+                    seq: entry.seq,
+                    key: entry.key,
+                    state_bincode: entry.state_bincode,
+                    granted_lease_ms: entry.granted_lease_ms,
+                });
+            }
+        }
+        let n_committed = client_replies.len() as u64;
+        self.actor
+            .metrics
+            .fast_path_writes_total
+            .fetch_add(n_committed, Ordering::Relaxed);
+        self.actor
+            .metrics
+            .quorum_writes_completed
+            .fetch_add(n_committed, Ordering::Relaxed);
+        for (reply_to, outcome) in client_replies {
+            reply_to.reply_data_result(outcome);
+        }
+        if should_drain {
+            if let Some(shard_ref) = origin_shard_ref {
+                shard_ref.tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
+            }
+        }
+        Ok(())
+    }
+
+    /// Zero-mailbox inline backup commit batch execution for resident `Memory` mode.
+    pub fn try_inline_backup_commit_batch(
+        &self,
+        entries: Vec<LinearizableSlotCommitItem>,
+        origin_shard_ref: Option<&ActorRef<Hosted<ShardReplicaCommand>>>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let should_drain = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rt = self
+                .actor
+                .runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let shard_id = self.actor.shard_id;
+            let mut applied_count = 0u64;
+
+            for item in entries {
+                if item.fence < state.promised_fence {
+                    continue;
+                }
+                let slot_id = SlotId {
+                    fence: item.fence,
+                    seq: item.seq,
+                };
+                let promoted_pending = state
+                    .lin_keys
+                    .get_mut(item.key.as_slice())
+                    .and_then(|lk| {
+                        if lk
+                            .pending_accepted
+                            .as_deref()
+                            .is_some_and(|(s, _)| *s == slot_id)
+                        {
+                            lk.pending_accepted.take().map(|b| b.1)
+                        } else {
+                            None
+                        }
+                    });
+                let already_committed = state
+                    .lin_keys
+                    .get(item.key.as_slice())
+                    .is_some_and(|lk| lk.committed_slot >= slot_id);
+
+                let resolved_state = if let Some(sv) = promoted_pending {
+                    Some(sv)
+                } else if let Some(sv) = item.state_value {
+                    Some(sv)
+                } else if !item.state_bincode.is_empty() {
+                    CommittedKeyState::decode_bincode(&item.state_bincode).ok()
+                } else {
+                    None
+                };
+
+                if let Some(sv) = resolved_state {
+                    let stamp = sv.stamp;
+                    state.epoch = state.epoch.max(item.epoch);
+                    let ts_ms = state.logical_clock_ms().max(stamp.hlc_ts_ms);
+                    state.bump_clock_if_needed(ts_ms);
+                    if item.fence > state.promised_fence {
+                        state.promised_fence = item.fence;
+                        state.next_slot_seq = 0;
+                        state.committed_seq = 0;
+                    }
+                    state.origin_seq = state.origin_seq.max(stamp.origin_seq);
+                    state.max_stamp = state.max_stamp.max(stamp);
+                    if item.fence == state.promised_fence {
+                        state.next_slot_seq = state.next_slot_seq.max(item.seq);
+                        state.committed_seq = state.committed_seq.max(item.seq);
+                    }
+                    let _ = state.commit_linearizable_key(item.key.clone(), slot_id, sv);
+                    state.persisted_event_count = state.persisted_event_count.saturating_add(1);
+                } else if !already_committed {
+                    continue;
+                }
+
+                applied_count += 1;
+                if rt.backup_lease_fence < item.fence {
+                    rt.reset_backup_lease_state(item.fence);
+                }
+                if rt.backup_lease_fence == item.fence {
+                    rt.backup_lease_epoch = rt.backup_lease_epoch.max(item.epoch);
+                }
+                let became_clean = if let Some(seqs) = rt.backup_dirty_slots.get_mut(&item.key) {
+                    seqs.remove(&item.seq);
+                    if seqs.is_empty() {
+                        rt.backup_dirty_slots.remove(&item.key);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                };
+                if became_clean {
+                    ShardReplicaActor::answer_held_reads_for_key_in(
+                        shard_id,
+                        &self.actor.metrics,
+                        &state,
+                        &mut rt,
+                        &item.key,
+                    );
+                }
+                if rt.backup_lease_fence == item.fence && item.seq > rt.contiguous_committed_seq {
+                    rt.out_of_order_committed.insert(item.seq);
+                    while let Some(next) = rt.contiguous_committed_seq.checked_add(1) {
+                        if rt.out_of_order_committed.remove(&next) {
+                            rt.contiguous_committed_seq = next;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let t0 = rt.ack_sent_instants.remove(&item.seq);
+                if item.granted_lease_ms > 0
+                    && rt.backup_lease_fence == item.fence
+                    && rt.contiguous_committed_seq >= item.seq
+                    && rt.out_of_order_committed.is_empty()
+                {
+                    if let Some(req_t0) = t0 {
+                        let valid_until =
+                            compute_grantee_valid_until(req_t0, item.granted_lease_ms);
+                        rt.roster_lease_until = Some(
+                            rt.roster_lease_until
+                                .map_or(valid_until, |cur| cur.max(valid_until)),
+                        );
+                    }
+                }
+            }
+
+            if applied_count > 0 {
+                self.actor
+                    .metrics
+                    .replica_syncs_applied_total
+                    .fetch_add(applied_count, Ordering::Relaxed);
+                rt.sync_fast_view(&self.actor.fast_view, &state, false, None);
+            }
+            rt.has_runnable_primary_work()
+        };
+
+        if should_drain {
+            if let Some(shard_ref) = origin_shard_ref {
+                shard_ref.tell(Hosted::Message(ShardReplicaCommand::DrainReadyPrimaryWork));
+            }
+        }
+    }
+}
+
+/// Plain `tellus::Actor` backing resident `ActorPersistenceConfig::Memory` shards
+/// (when passivation is disabled) by sharing [`StrongMemoryShardCell`] with the
+/// zero-mailbox inline fast paths (Spec 0023 Wave 7).
+pub struct MemoryShardReplicaActor {
+    cell: Arc<StrongMemoryShardCell>,
+}
+
+impl MemoryShardReplicaActor {
+    pub fn new(cell: Arc<StrongMemoryShardCell>) -> Self {
+        Self { cell }
+    }
+}
+
+impl Actor for MemoryShardReplicaActor {
+    type Message = Hosted<ShardReplicaCommand>;
+    type State = ();
+    type Error = ShardActorFault;
+    type Timers = Timed;
+    type Stash = Unstashed;
+
+    fn init(
+        &self,
+        _context: &ActorContext<Self::Message, Self::Timers, Self::Stash>,
+    ) -> Result<Self::State, Self::Error> {
+        self.cell
+            .actor
+            .metrics
+            .shard_spawns_total
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn receive(
+        &self,
+        context: &ActorContext<Self::Message, Self::Timers, Self::Stash>,
+        incoming: Incoming<Self::Message>,
+        _state: Self::State,
+    ) -> Result<Control<Self::State>, Self::Error> {
+        let mut state = self.cell.state.lock().unwrap_or_else(|e| e.into_inner());
+        let effect = self.cell.actor.handle_incoming(context, incoming, &state)?;
+        for ev in effect.events {
+            state.apply_event_in_place(ev);
+        }
+        if let Some(then_fn) = effect.then {
+            then_fn(&state);
+        }
+        let stop = effect.stop;
+        drop(state);
+        Ok(if stop {
+            Control::Stop
+        } else {
+            Control::Continue(())
+        })
     }
 }
 
@@ -6498,5 +9418,113 @@ mod reconfig_tests {
             &[1, 2, 3, 4, 5].into_iter().collect(),
             &roster
         ));
+    }
+
+    #[test]
+    fn spec_0023_small_u64_set_inline_and_overflow_semantics() {
+        let mut s = SmallU64Set::new();
+        assert!(s.is_empty());
+        assert_eq!(s.len(), 0);
+        for v in [10u64, 20, 30, 40] {
+            assert!(s.insert(v));
+            assert!(!s.insert(v));
+        }
+        assert!(s.overflow.is_none());
+        assert_eq!(s.len(), 4);
+        assert!(s.insert(50));
+        assert!(s.insert(60));
+        assert!(s.overflow.is_some());
+        assert_eq!(s.len(), 6);
+        assert!(s.contains(&10) && s.contains(&50) && !s.contains(&99));
+
+        let mut sub = SmallU64Set::new();
+        sub.insert(20);
+        sub.insert(50);
+        assert!(sub.all_in(&s));
+        sub.insert(99);
+        assert!(!sub.all_in(&s));
+
+        assert!(s.remove(&20));
+        assert!(!s.remove(&20));
+        assert!(s.remove(&50));
+        assert_eq!(s.len(), 4);
+        s.retain(|&x| x >= 30);
+        assert_eq!(s.to_btree_set(), [30, 40, 60].into_iter().collect());
+    }
+
+    #[test]
+    fn spec_0023_eval_primary_command_matches_sandbox_for_plain_set_and_expiry() {
+        let mut state = ShardDurableState::new();
+        let key = b"k-equiv".to_vec();
+        let make_set = |val: &[u8]| DataCommand::Set {
+            key: key.clone(),
+            value: val.to_vec(),
+            condition: SetCondition::Always,
+            ttl: TtlSpec::Clear,
+            return_prev: false,
+        };
+
+        // 1. Absent key
+        let (st1, prop1, out1) = state
+            .eval_primary_command(&key, 1_000, state.max_stamp, 1, 1, None, make_set(b"v1"))
+            .unwrap();
+        let base1 = state.base_key_state(&key);
+        let ns1 = ReplicaStamp::try_next(state.max_stamp.max(base1.stamp), 1_000, 1, 1).unwrap();
+        let (ref_prop1, ref_out1) = eval_command_on_key_state(
+            &base1,
+            &state.data().dedup,
+            state.data().limits,
+            1_000,
+            ns1,
+            None,
+            make_set(b"v1"),
+        );
+        assert_eq!((st1, prop1.clone(), out1), (ns1, ref_prop1, ref_out1));
+
+        // Commit v1 with TTL expiring at 2_000
+        let mut rec_with_ttl = prop1.clone();
+        rec_with_ttl.record.as_mut().unwrap().expires_at_ms = Some(2_000);
+        assert!(state.commit_linearizable_key(
+            key.clone(),
+            SlotId {
+                fence: Ballot { round: 1, node_id: 1 },
+                seq: 1,
+            },
+            rec_with_ttl,
+        ));
+
+        // 2. Existing live key (ts=1_500 < 2_000) -> version increments to 2
+        let (st2, prop2, out2) = state
+            .eval_primary_command(&key, 1_500, state.max_stamp, 1, 2, None, make_set(b"v2"))
+            .unwrap();
+        let base2 = state.base_key_state(&key);
+        let ns2 = ReplicaStamp::try_next(state.max_stamp.max(base2.stamp), 1_500, 1, 2).unwrap();
+        let (ref_prop2, ref_out2) = eval_command_on_key_state(
+            &base2,
+            &state.data().dedup,
+            state.data().limits,
+            1_500,
+            ns2,
+            None,
+            make_set(b"v2"),
+        );
+        assert_eq!((st2, prop2, out2), (ns2, ref_prop2, ref_out2));
+
+        // 3. Expired key (ts=2_500 >= 2_000) -> version resets to 1
+        let (st3, prop3, out3) = state
+            .eval_primary_command(&key, 2_500, state.max_stamp, 1, 3, None, make_set(b"v3"))
+            .unwrap();
+        let base3 = state.base_key_state(&key);
+        let ns3 = ReplicaStamp::try_next(state.max_stamp.max(base3.stamp), 2_500, 1, 3).unwrap();
+        let (ref_prop3, ref_out3) = eval_command_on_key_state(
+            &base3,
+            &state.data().dedup,
+            state.data().limits,
+            2_500,
+            ns3,
+            None,
+            make_set(b"v3"),
+        );
+        assert_eq!((st3, prop3, out3), (ns3, ref_prop3, ref_out3));
     }
 }

@@ -24,8 +24,9 @@ use crate::cluster::actor::consensus::{
 };
 use crate::cluster::actor::coordinator_actor::{
     allocate_eventual_memory_shards, AsyncReplicationBatcher, ClusterNodeActor,
-    ClusterNodeActorConfig, EventualMemoryShard, FastReplHub, NodeShardDirectory,
-    ShardHostSpawner, TouchedShardBitmap,
+    ClusterNodeActorConfig, EventualMemoryShard, FastReplHub, LinearizableReplBatcher,
+    NodeShardDirectory, ShardHostSpawner, StrongReplHub, TouchedShardBitmap,
+    LINEARIZABLE_REPL_BATCH_FLUSH_WINDOW, LINEARIZABLE_REPL_BATCH_MAX_ENTRIES,
 };
 use crate::cluster::actor::messages::{
     ActorClusterMetrics, ActorClusterMetricsSnapshot, ActorNodeError, ActorRoutingPolicy,
@@ -33,15 +34,17 @@ use crate::cluster::actor::messages::{
     REPLY_SNAPSHOT,
 };
 use crate::cluster::actor::persistence::{
-    ActorPersistenceConfig, ActorWalStatsSnapshot, ActorWalStore, EphemeralMemoryStore,
-    MeteredStore,
+    ActorPersistenceConfig, ActorWalStatsSnapshot, ActorWalStore, BincodePersistenceCodec,
+    EphemeralMemoryStore, MeteredStore,
 };
 use crate::cluster::actor::replication::{
     ReadConsistency, ReadLeaseScope, ReplicationConfig, WriteConsistency,
 };
 use crate::cluster::actor::shard_actor::{
-    allocate_shard_read_views, ShardReadFastView, ShardReplicaActor, ShardReplicaCommand,
-    SiblingReplica,
+    allocate_direct_shard_table, allocate_shard_read_views, allocate_strong_memory_shard_table,
+    ask_shard_direct_or_host, FastSetReplyToken, MemoryShardReplicaActor, PrimaryWriteBatchItem,
+    PrimaryWriteCoalescer, PrimaryWriteReply, ShardReadFastView, ShardReplicaActor,
+    ShardReplicaCommand, SiblingReplica, StrongMemoryShardCell, StrongMemoryShardTable,
 };
 use crate::cluster::actor::sharding::{ActorMemberInfo, ShardPlacementTable, TopologyLocation};
 use crate::cluster::actor::transport::{ActorQuicRemotingConfig, TellusQuicCluster};
@@ -58,8 +61,8 @@ use crate::data_plane::{
     Status, TopologySnapshot,
 };
 use crate::data_plane_runtime::{
-    serve_listener_v2_with_metrics, DataPlaneV2Metrics, HandlerResponse, HandlerResponseV2,
-    RequestHandler, RequestHandlerV2, RuntimeError, RuntimeLimits,
+    serve_listener_v2_with_metrics, AsyncV2FastSetCompletion, DataPlaneV2Metrics, HandlerResponse,
+    HandlerResponseV2, RequestHandler, RequestHandlerV2, RuntimeError, RuntimeLimits,
 };
 use crate::storage::{shard_for_key, LOGICAL_SHARD_COUNT};
 
@@ -406,7 +409,39 @@ impl ActorDataPlaneHandler {
             }
 
             dir.touched_bitmap.mark(shard_id);
+            let epoch = dir.placement.epoch();
+            let replication = dir.replication;
+
+            if is_lin_write {
+                if let Some(ref coalescer) = dir.primary_write_coalescer {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let write_timeout = replication
+                        .write_consistency
+                        .timeout()
+                        .unwrap_or(self.ask_timeout);
+                    coalescer.submit(
+                        shard_id,
+                        PrimaryWriteBatchItem {
+                            epoch,
+                            token,
+                            op,
+                            siblings: dir.siblings_by_shard[shard_id as usize].clone(),
+                            replication,
+                            deadline: Instant::now() + write_timeout,
+                            reply_to: PrimaryWriteReply::Oneshot(tx),
+                        },
+                        dir.direct_shards.clone(),
+                        dir.host.clone(),
+                    );
+                    return match rx.await {
+                        Ok(reply) => reply.into_shard_outcome(),
+                        Err(_) => ShardOutcome::Unavailable,
+                    };
+                }
+            }
+
             let siblings = self.build_siblings(&dir, shard_id);
+
             let primary_peer = if is_lin_write {
                 None
             } else {
@@ -415,26 +450,25 @@ impl ActorDataPlaneHandler {
             let local_region_replicas = dir
                 .placement
                 .replicas_in_region(shard_id, &self.location.cloud_region);
-            let epoch = dir.placement.epoch();
-            let replication = dir.replication;
 
-            return match dir
-                .host
-                .ask(self.ask_timeout, |reply_to| HostEnvelope {
-                    key: shard_id,
-                    message: ShardReplicaCommand::Coordinate {
-                        epoch,
-                        token,
-                        op,
-                        is_primary,
-                        primary_peer,
-                        siblings,
-                        local_region_replicas,
-                        replication,
-                        reply_to,
-                    },
-                })
-                .await
+            return match ask_shard_direct_or_host(
+                dir.direct_shards.as_ref(),
+                &dir.host,
+                shard_id,
+                self.ask_timeout,
+                |reply_to| ShardReplicaCommand::Coordinate {
+                    epoch,
+                    token,
+                    op: op.clone(),
+                    is_primary,
+                    primary_peer: primary_peer.clone(),
+                    siblings: siblings.clone(),
+                    local_region_replicas,
+                    replication,
+                    reply_to,
+                },
+            )
+            .await
             {
                 Ok(reply) => reply.into_shard_outcome(),
                 Err(err) => Self::map_ask_error(err),
@@ -869,6 +903,90 @@ impl RequestHandlerV2 for ActorDataPlaneHandler {
         }
     }
 
+    fn try_submit_v2_set_async(
+        &self,
+        request_id: u64,
+        shard_id: u16,
+        key: &[u8],
+        value: &[u8],
+        reply_tx: &tokio::sync::mpsc::UnboundedSender<AsyncV2FastSetCompletion>,
+    ) -> bool {
+        if shard_id >= LOGICAL_SHARD_COUNT || shard_for_key(key).as_u16() != shard_id {
+            return false;
+        }
+        let borrowed = self.directory_rx.borrow();
+        let Some(ref dir) = *borrowed else {
+            return false;
+        };
+        if dir.eventual_shards.is_some() {
+            return false;
+        }
+        let Some(ref coalescer) = dir.primary_write_coalescer else {
+            return false;
+        };
+        if dir.placement.primary_replica_for(shard_id) != Some(self.node_id) {
+            return false;
+        }
+        let replication = dir.replication;
+        let write_timeout = match replication.write_consistency {
+            WriteConsistency::Linearizable { timeout } => timeout,
+            _ => return false,
+        };
+        dir.touched_bitmap.mark(shard_id);
+        let epoch = dir.placement.epoch();
+        let deadline = Instant::now() + write_timeout;
+        let siblings = dir.siblings_by_shard[shard_id as usize].clone();
+        if let (Some(ref mem_table), Some(ref direct_table)) =
+            (&dir.strong_memory_shards, &dir.direct_shards)
+        {
+            if let Some(cell) = mem_table[shard_id as usize].get() {
+                if let Some(origin_ref) = direct_table[shard_id as usize]
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone())
+                {
+                    if cell.try_inline_primary_set(
+                        epoch,
+                        request_id,
+                        key,
+                        value,
+                        siblings.clone(),
+                        replication,
+                        deadline,
+                        reply_tx,
+                        &origin_ref,
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
+        coalescer.submit(
+            shard_id,
+            PrimaryWriteBatchItem {
+                epoch,
+                token: None,
+                op: DataCommand::Set {
+                    key: key.to_vec(),
+                    value: value.to_vec(),
+                    condition: SetCondition::Always,
+                    ttl: TtlSpec::Clear,
+                    return_prev: false,
+                },
+                siblings,
+                replication,
+                deadline,
+                reply_to: PrimaryWriteReply::FastSet(FastSetReplyToken::new(
+                    request_id,
+                    reply_tx.clone(),
+                )),
+            },
+            dir.direct_shards.clone(),
+            dir.host.clone(),
+        );
+        true
+    }
+
     async fn handle_v1(&self, request: Request) -> HandlerResponse {
         <Self as RequestHandler>::handle(self, request).await
     }
@@ -1123,7 +1241,9 @@ pub struct ActorClusterNode {
     directory_rx: watch::Receiver<Option<Arc<NodeShardDirectory>>>,
     read_views: Arc<[Arc<ShardReadFastView>]>,
     replication_batcher: Option<Arc<AsyncReplicationBatcher>>,
+    lin_repl_batcher: Option<Arc<LinearizableReplBatcher>>,
     fast_repl: Option<Arc<FastReplHub>>,
+    strong_repl: Option<Arc<StrongReplHub>>,
     next_config_epoch: AtomicU64,
     metrics: Arc<ActorClusterMetrics>,
     wal_store: Option<ActorWalStore>,
@@ -1131,6 +1251,7 @@ pub struct ActorClusterNode {
     quic: Mutex<Option<TellusQuicCluster>>,
     lease_heartbeat: Mutex<Option<JoinHandle<()>>>,
     batch_flusher: Mutex<Option<JoinHandle<()>>>,
+    lin_batch_flusher: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ActorClusterNode {
@@ -1215,6 +1336,53 @@ impl ActorClusterNode {
         let passivation_enabled = config.shard_idle_passivation.is_some();
         let snapshot_every_n_events = config.persistence.snapshot_every_n_events();
         let store_timeout = config.persistence.store_timeout();
+        // P1-1: populate DirectShardTable strictly when passivation is disabled so Host
+        // idle tracking is never bypassed while passivation is active.
+        let direct_shards = (!passivation_enabled).then(allocate_direct_shard_table);
+        let primary_write_coalescer = matches!(
+            config.replication.write_consistency,
+            WriteConsistency::Linearizable { .. }
+        )
+        .then(PrimaryWriteCoalescer::new);
+        // Fail-closed security: bind plaintext binary TCP strong replication ONLY for
+        // InsecureDev + Linearizable + !passivation_enabled. MutualTls stays strictly on QUIC.
+        let strong_repl = match (&direct_shards, config.replication.write_consistency, &config.remoting)
+        {
+            (Some(table), WriteConsistency::Linearizable { .. }, Some(remoting_cfg))
+                if matches!(
+                    remoting_cfg.tls_mode,
+                    crate::cluster::actor::transport::ActorQuicTlsMode::InsecureDev
+                ) =>
+            {
+                let hub = StrongReplHub::start(
+                    remoting_cfg.bind_addr.ip(),
+                    node_id,
+                    table.clone(),
+                    read_views.clone(),
+                    directory_rx.clone(),
+                    touched_bitmap.clone(),
+                )
+                .await
+                .map_err(|e| ActorNodeError::Remoting(format!("strong repl bind failed: {e}")))?;
+                Some(hub)
+            }
+            _ => None,
+        };
+        let lin_repl_batcher = if matches!(
+            config.replication.write_consistency,
+            WriteConsistency::Linearizable { .. }
+        ) {
+            Some(Arc::new(
+                LinearizableReplBatcher::new(
+                    LINEARIZABLE_REPL_BATCH_MAX_ENTRIES,
+                    LINEARIZABLE_REPL_BATCH_FLUSH_WINDOW,
+                    store_timeout.max(config.ask_timeout),
+                )
+                .with_strong_repl(strong_repl.clone()),
+            ))
+        } else {
+            None
+        };
         let mailbox = match config.shard_mailbox_capacity {
             Some(cap) => MailboxCapacity::Bounded(cap),
             None => MailboxCapacity::Unbounded,
@@ -1225,29 +1393,90 @@ impl ActorClusterNode {
                 NonZeroU32::new(5).expect("5 is non-zero"),
             )));
 
+        let use_strong_memory_fast = matches!(config.persistence, ActorPersistenceConfig::Memory { .. })
+            && !passivation_enabled
+            && matches!(
+                config.replication.write_consistency,
+                WriteConsistency::Linearizable { .. }
+            );
+        let strong_memory_shards: Option<StrongMemoryShardTable> =
+            use_strong_memory_fast.then(allocate_strong_memory_shard_table);
+
         let (wal_store, initial_touched_shards, spawn_shard_host): (
             Option<ActorWalStore>,
             BTreeSet<u16>,
             ShardHostSpawner,
         ) = match config.persistence {
+            ActorPersistenceConfig::Memory { .. } if use_strong_memory_fast => {
+                let metrics_cb = metrics.clone();
+                let views_cb = read_views.clone();
+                let batcher_cb = replication_batcher.clone();
+                let lin_batcher_cb = lin_repl_batcher.clone();
+                let direct_cb = direct_shards.clone();
+                let strong_mem_cb = strong_memory_shards.clone();
+                let spawner: ShardHostSpawner = Arc::new(move |root_ctx, host_config| {
+                    let clock = clock.clone();
+                    let metrics_cb = metrics_cb.clone();
+                    let views_cb = views_cb.clone();
+                    let batcher_cb = batcher_cb.clone();
+                    let lin_batcher_cb = lin_batcher_cb.clone();
+                    let direct_cb = direct_cb.clone();
+                    let strong_mem_cb = strong_mem_cb.clone();
+                    let host_actor = Host::new(host_config, move |&shard_id: &u16, host_ctx| {
+                        let fast_view = views_cb[shard_id as usize].clone();
+                        let shard_actor = ShardReplicaActor::new_with_fast_view(
+                            node_id,
+                            shard_id,
+                            clock.clone(),
+                            false,
+                            snapshot_every_n_events,
+                            metrics_cb.clone(),
+                            fast_view,
+                        )
+                        .with_replication_batcher(batcher_cb.clone())
+                        .with_lin_repl_batcher(lin_batcher_cb.clone());
+                        let cell = Arc::new(StrongMemoryShardCell::new(shard_actor));
+                        let shard_ref = host_ctx.spawn_with_config(
+                            MemoryShardReplicaActor::new(cell.clone()),
+                            shard_config,
+                        );
+                        if let Some(ref table) = direct_cb {
+                            *table[shard_id as usize]
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(shard_ref.clone());
+                        }
+                        if let Some(ref mem_table) = strong_mem_cb {
+                            let _ = mem_table[shard_id as usize].set(cell);
+                        }
+                        shard_ref
+                    });
+                    root_ctx.spawn(host_actor)
+                });
+                (None, BTreeSet::new(), spawner)
+            }
             ActorPersistenceConfig::Memory { .. } => {
                 let store = MeteredStore::new(EphemeralMemoryStore::default(), metrics.clone());
                 let metrics_cb = metrics.clone();
                 let views_cb = read_views.clone();
                 let batcher_cb = replication_batcher.clone();
+                let lin_batcher_cb = lin_repl_batcher.clone();
+                let direct_cb = direct_shards.clone();
                 let spawner: ShardHostSpawner = Arc::new(move |root_ctx, host_config| {
                     let store = store.clone();
                     let clock = clock.clone();
                     let metrics_cb = metrics_cb.clone();
                     let views_cb = views_cb.clone();
                     let batcher_cb = batcher_cb.clone();
+                    let lin_batcher_cb = lin_batcher_cb.clone();
+                    let direct_cb = direct_cb.clone();
                     let host_actor = Host::new(host_config, move |&shard_id: &u16, host_ctx| {
                         let persistence = Persistence::new(store.clone())
                             .with_snapshot_store(store.clone())
+                            .with_codec(BincodePersistenceCodec)
                             .with_timeout(store_timeout)
                             .expect("validated non-zero store_timeout");
                         let fast_view = views_cb[shard_id as usize].clone();
-                        host_ctx.spawn_event_sourced_with_config(
+                        let shard_ref = host_ctx.spawn_event_sourced_with_config(
                             ShardReplicaActor::new_with_fast_view(
                                 node_id,
                                 shard_id,
@@ -1257,10 +1486,17 @@ impl ActorClusterNode {
                                 metrics_cb.clone(),
                                 fast_view,
                             )
-                            .with_replication_batcher(batcher_cb.clone()),
+                            .with_replication_batcher(batcher_cb.clone())
+                            .with_lin_repl_batcher(lin_batcher_cb.clone()),
                             persistence,
                             shard_config,
-                        )
+                        );
+                        if let Some(ref table) = direct_cb {
+                            *table[shard_id as usize]
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(shard_ref.clone());
+                        }
+                        shard_ref
                     });
                     root_ctx.spawn(host_actor)
                 });
@@ -1274,19 +1510,23 @@ impl ActorClusterNode {
                 let metrics_cb = metrics.clone();
                 let views_cb = read_views.clone();
                 let batcher_cb = replication_batcher.clone();
+                let lin_batcher_cb = lin_repl_batcher.clone();
+                let direct_cb = direct_shards.clone();
                 let spawner: ShardHostSpawner = Arc::new(move |root_ctx, host_config| {
                     let store = store.clone();
                     let clock = clock.clone();
                     let metrics_cb = metrics_cb.clone();
                     let views_cb = views_cb.clone();
                     let batcher_cb = batcher_cb.clone();
+                    let lin_batcher_cb = lin_batcher_cb.clone();
+                    let direct_cb = direct_cb.clone();
                     let host_actor = Host::new(host_config, move |&shard_id: &u16, host_ctx| {
                         let persistence = Persistence::new(store.clone())
                             .with_snapshot_store(store.clone())
                             .with_timeout(store_timeout)
                             .expect("validated non-zero store_timeout");
                         let fast_view = views_cb[shard_id as usize].clone();
-                        host_ctx.spawn_event_sourced_with_config(
+                        let shard_ref = host_ctx.spawn_event_sourced_with_config(
                             ShardReplicaActor::new_with_fast_view(
                                 node_id,
                                 shard_id,
@@ -1296,10 +1536,17 @@ impl ActorClusterNode {
                                 metrics_cb.clone(),
                                 fast_view,
                             )
-                            .with_replication_batcher(batcher_cb.clone()),
+                            .with_replication_batcher(batcher_cb.clone())
+                            .with_lin_repl_batcher(lin_batcher_cb.clone()),
                             persistence,
                             shard_config,
-                        )
+                        );
+                        if let Some(ref table) = direct_cb {
+                            *table[shard_id as usize]
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(shard_ref.clone());
+                        }
+                        shard_ref
                     });
                     root_ctx.spawn(host_actor)
                 });
@@ -1314,22 +1561,30 @@ impl ActorClusterNode {
             routing_policy: config.routing_policy,
             shard_mailbox_capacity: config.shard_mailbox_capacity,
             shard_idle_passivation: config.shard_idle_passivation,
+            store_timeout,
             clock: config.clock,
             placement_tx,
             peers_tx,
             directory_tx,
             touched_bitmap,
             read_views: read_views.clone(),
+            direct_shards: direct_shards.clone(),
+            primary_write_coalescer: primary_write_coalescer.clone(),
+            strong_memory_shards,
             eventual_shards: eventual_shards.clone(),
             replication_batcher: replication_batcher.clone(),
             fast_repl: fast_repl.clone(),
+            strong_repl: strong_repl.clone(),
             metrics: metrics.clone(),
             initial_touched_shards,
             spawn_shard_host,
         });
 
         let has_eventual_shards = eventual_shards.is_some();
-        let fast_repl_addr = fast_repl.as_ref().map(|h| h.local_addr());
+        let fast_repl_addr = fast_repl
+            .as_ref()
+            .map(|h| h.local_addr())
+            .or_else(|| strong_repl.as_ref().map(|h| h.local_addr()));
         let system = ActorSystem::new(root_actor);
         let node_ref = system.root().clone();
 
@@ -1352,6 +1607,7 @@ impl ActorClusterNode {
         let batch_flusher_task = replication_batcher
             .as_ref()
             .map(|batcher| spawn_replication_batch_flusher(batcher.clone(), directory_rx.clone()));
+        let lin_batch_flusher_task = lin_repl_batcher.as_ref().map(|b| b.spawn_flusher());
 
         Ok(Self {
             node_id: config.node_id,
@@ -1364,7 +1620,9 @@ impl ActorClusterNode {
             directory_rx,
             read_views,
             replication_batcher,
+            lin_repl_batcher,
             fast_repl,
+            strong_repl,
             next_config_epoch: AtomicU64::new(2),
             metrics,
             wal_store,
@@ -1372,6 +1630,7 @@ impl ActorClusterNode {
             quic: Mutex::new(quic),
             lease_heartbeat: Mutex::new(lease_heartbeat_task),
             batch_flusher: Mutex::new(batch_flusher_task),
+            lin_batch_flusher: Mutex::new(lin_batch_flusher_task),
         })
     }
 
@@ -1966,15 +2225,21 @@ impl ActorClusterNode {
         Ok(())
     }
 
-    /// Flush all pending outbound `AsyncReplicationBatcher` deltas immediately.
-    /// Returns the total number of entries dispatched to sibling peers.
+    /// Flush all pending outbound `AsyncReplicationBatcher` and `LinearizableReplBatcher`
+    /// deltas immediately. Returns the total number of entries dispatched to sibling peers.
     pub fn flush_replication(&self) -> usize {
-        self.replication_batcher
+        let async_n = self
+            .replication_batcher
             .as_ref()
-            .map_or(0, |b| b.flush_all())
+            .map_or(0, |b| b.flush_all());
+        let lin_n = self
+            .lin_repl_batcher
+            .as_ref()
+            .map_or(0, |b| b.flush_all());
+        async_n + lin_n
     }
 
-    /// Stop this node cleanly (draining pending async replication batches and
+    /// Stop this node cleanly (draining pending replication batches and
     /// leaving the QUIC cluster first if enabled), causing all watchers to receive
     /// `tellus` `Incoming::Terminated` signals.
     pub async fn shutdown(&self) -> Result<(), ActorNodeError> {
@@ -1982,12 +2247,19 @@ impl ActorClusterNode {
             bf.abort();
             let _ = bf.await;
         }
+        if let Some(lbf) = self.lin_batch_flusher.lock().await.take() {
+            lbf.abort();
+            let _ = lbf.await;
+        }
         let _ = self.flush_replication();
         if let Some(ref hub) = self.fast_repl {
             let deadline = Instant::now() + Duration::from_millis(50);
             while hub.inflight() > 0 && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
+            hub.shutdown();
+        }
+        if let Some(ref hub) = self.strong_repl {
             hub.shutdown();
         }
         if let Some(hb) = self.lease_heartbeat.lock().await.take() {
@@ -2968,6 +3240,227 @@ mod reconfig_tests {
 
         node.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spec_0023_passivation_disk_and_tls_guardrails_enforced() {
+        use crate::cluster::actor::persistence::ActorWalConfig;
+
+        // 1. P1-1: Passivation-enabled Memory node MUST disable DirectShardTable,
+        // StrongMemoryShardTable, and StrongReplHub.
+        let passivating = ActorClusterNode::start(ActorNodeConfig {
+            node_id: 1,
+            cluster_id: *b"homekv-p11guard1",
+            data_endpoint: "127.0.0.1:21311".to_string(),
+            location: TopologyLocation::new("us-east-1", "a"),
+            replication: ReplicationConfig::linearizable(1, Duration::from_secs(2)),
+            shard_idle_passivation: Some(Duration::from_secs(5)),
+            ..ActorNodeConfig::default()
+        })
+        .await
+        .unwrap();
+        let mut rx_pass = passivating.directory_rx.clone();
+        let dir_pass = rx_pass
+            .wait_for(|d| d.is_some())
+            .await
+            .unwrap()
+            .clone()
+            .expect("dir");
+        assert!(dir_pass.direct_shards.is_none());
+        assert!(dir_pass.strong_memory_shards.is_none());
+        assert!(passivating.strong_repl.is_none());
+        passivating.shutdown().await.unwrap();
+
+        // 2. Non-passivating Memory linearizable node enables StrongMemoryShardTable,
+        // while remoting=None keeps StrongReplHub strictly None (REQ-SWP-005).
+        let resident_mem = ActorClusterNode::start(ActorNodeConfig {
+            node_id: 1,
+            cluster_id: *b"homekv-memfast01",
+            data_endpoint: "127.0.0.1:21312".to_string(),
+            location: TopologyLocation::new("us-east-1", "a"),
+            replication: ReplicationConfig::linearizable(1, Duration::from_secs(2)),
+            ..ActorNodeConfig::default()
+        })
+        .await
+        .unwrap();
+        let mut rx_mem = resident_mem.directory_rx.clone();
+        let dir_mem = rx_mem
+            .wait_for(|d| d.is_some())
+            .await
+            .unwrap()
+            .clone()
+            .expect("dir");
+        assert!(dir_mem.direct_shards.is_some());
+        assert!(dir_mem.strong_memory_shards.is_some());
+        assert!(resident_mem.strong_repl.is_none());
+        resident_mem.shutdown().await.unwrap();
+
+        // 3. Disk WAL linearizable node MUST keep strong_memory_shards strictly None.
+        let dir = std::env::temp_dir().join(format!(
+            "homekv-disk-guard-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let disk_node = ActorClusterNode::start(ActorNodeConfig {
+            node_id: 1,
+            cluster_id: *b"homekv-diskgrd01",
+            data_endpoint: "127.0.0.1:21313".to_string(),
+            location: TopologyLocation::new("us-east-1", "a"),
+            replication: ReplicationConfig::linearizable(1, Duration::from_secs(2)),
+            persistence: ActorPersistenceConfig::Disk(
+                ActorWalConfig::new(&dir).with_fsync(false),
+            ),
+            ..ActorNodeConfig::default()
+        })
+        .await
+        .unwrap();
+        let mut rx_disk = disk_node.directory_rx.clone();
+        let dir_disk = rx_disk
+            .wait_for(|d| d.is_some())
+            .await
+            .unwrap()
+            .clone()
+            .expect("dir");
+        assert!(dir_disk.strong_memory_shards.is_none());
+        disk_node.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spec_0023_n3_rf3_strong_memory_inline_set_coalescer_and_token_serialization() {
+        let cluster_id = *b"homekv-swp23t001";
+        let mut nodes = Vec::new();
+        for (id, zone) in [(1u64, "a"), (2, "b"), (3, "c")] {
+            let node = Arc::new(
+                ActorClusterNode::start(ActorNodeConfig {
+                    node_id: id,
+                    cluster_id,
+                    data_endpoint: format!("127.0.0.1:{}", 21320 + id),
+                    location: TopologyLocation::new("us-east-1", zone),
+                    replication: ReplicationConfig::linearizable(3, Duration::from_secs(2)),
+                    routing_policy: ActorRoutingPolicy::TransparentForward { max_hops: 2 },
+                    ..ActorNodeConfig::default()
+                })
+                .await
+                .expect("start actor node"),
+            );
+            nodes.push(node);
+        }
+        ActorClusterMesh::form(&nodes, Duration::from_secs(5))
+            .await
+            .expect("form N=3 RF=3 mesh");
+
+        let placement = nodes[0].placement();
+        let (shard_id, warm_key) = find_key_for_primary(&placement, 1);
+
+        // Warm fence for shard_id on primary node 1.
+        let warm_res = nodes[0]
+            .execute(
+                None,
+                DataCommand::Set {
+                    key: warm_key.clone(),
+                    value: b"warm".to_vec(),
+                    condition: SetCondition::Always,
+                    ttl: TtlSpec::Clear,
+                    return_prev: false,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(warm_res.is_applied_mutation());
+
+        // Exercise try_submit_v2_set_async (hitting StrongMemoryShardCell::try_inline_primary_set
+        // on distinct keys AND falling back to PrimaryWriteCoalescer on same-key contention).
+        let handler = nodes[0].data_plane_handler();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut keys_for_shard = Vec::new();
+        for i in 0..10_000u32 {
+            let k = format!("swp-k-{i}").into_bytes();
+            if shard_for_key(&k).as_u16() == shard_id {
+                keys_for_shard.push(k);
+                if keys_for_shard.len() == 8 {
+                    break;
+                }
+            }
+        }
+        let mut submitted = 0usize;
+        for (idx, k) in keys_for_shard.iter().enumerate() {
+            assert!(handler.try_submit_v2_set_async(
+                idx as u64 + 1,
+                shard_id,
+                k,
+                format!("val-{idx}").as_bytes(),
+                &tx
+            ));
+            submitted += 1;
+        }
+        // Fire 4 concurrent writes to the SAME key (must serialize via per_key_write_queue).
+        let hot_key = keys_for_shard[0].clone();
+        for j in 0..4u64 {
+            assert!(handler.try_submit_v2_set_async(
+                100 + j,
+                shard_id,
+                &hot_key,
+                format!("hot-{j}").as_bytes(),
+                &tx
+            ));
+            submitted += 1;
+        }
+        for _ in 0..submitted {
+            let done = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("fast set reply timeout")
+                .expect("fast set channel open");
+            assert!(matches!(
+                done.outcome,
+                crate::data_plane_runtime::FastSetOutcome::OkVersion(v) if v >= 1
+            ));
+        }
+
+        // P1-3: Concurrent tokenized writes with the SAME client_id on different keys
+        // must preserve exact idempotency dedup semantics.
+        let tok1 = IdempotencyToken {
+            client_id: 777,
+            seq_no: 1,
+        };
+        let tok2 = IdempotencyToken {
+            client_id: 777,
+            seq_no: 2,
+        };
+        let (r1, r2) = tokio::join!(
+            nodes[0].execute(
+                Some(tok1),
+                DataCommand::Incr {
+                    key: keys_for_shard[1].clone()
+                }
+            ),
+            nodes[0].execute(
+                Some(tok2),
+                DataCommand::Incr {
+                    key: keys_for_shard[2].clone()
+                }
+            )
+        );
+        assert!(r1.is_ok() && r2.is_ok());
+
+        // Verify linearizable read from a backup sees the committed value.
+        let read_res = nodes[1]
+            .execute(
+                None,
+                DataCommand::Get {
+                    key: keys_for_shard[3].clone(),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_res, DataResponse::OptBytes(Some(b"val-3".to_vec())));
+
+        for n in nodes {
+            n.shutdown().await.unwrap();
+        }
     }
 
     trait DataRespExt {

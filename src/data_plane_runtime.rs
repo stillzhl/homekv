@@ -298,6 +298,35 @@ pub trait RequestHandlerV2: Send + Sync + 'static {
     ) -> Option<Result<u64, Status>> {
         None
     }
+
+    /// Optional zero-spawn asynchronous unconditional `SET` submission hook.
+    ///
+    /// Handlers that return `true` MUST guarantee that exactly one
+    /// [`AsyncV2FastSetCompletion`] carrying `request_id` is sent on `reply_tx`
+    /// (including on actor stop/drop) so the connection loop's in-flight counter
+    /// and active-ID set always stay balanced.
+    fn try_submit_v2_set_async(
+        &self,
+        _request_id: u64,
+        _shard_id: u16,
+        _key: &[u8],
+        _value: &[u8],
+        _reply_tx: &mpsc::UnboundedSender<AsyncV2FastSetCompletion>,
+    ) -> bool {
+        false
+    }
+}
+
+#[derive(Debug)]
+pub enum FastSetOutcome {
+    OkVersion(u64),
+    Response(HandlerResponseV2),
+}
+
+#[derive(Debug)]
+pub struct AsyncV2FastSetCompletion {
+    pub request_id: u64,
+    pub outcome: FastSetOutcome,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -1720,6 +1749,44 @@ fn apply_async_v2_completion(
     metrics.record_v2_completion(done.is_topology, done.status, done.elapsed_ns);
 }
 
+fn apply_fast_set_completion(
+    done: AsyncV2FastSetCompletion,
+    active_ids: &mut LocalActiveIds,
+    write_buf: &mut Vec<u8>,
+    writer_open: bool,
+    codec_limits: CodecLimitsV2,
+    metrics: &DataPlaneV2Metrics,
+) {
+    active_ids.remove(done.request_id);
+    let status = match done.outcome {
+        FastSetOutcome::OkVersion(version) => {
+            if writer_open {
+                write_v2_prefix_and_header(write_buf, 24, done.request_id, Status::Ok, 1);
+                let mut tail = [0u8; 11];
+                tail[0] = 0x04; // DataResponse::Mutation
+                tail[1] = 0x01; // applied = true
+                tail[2..10].copy_from_slice(&version.to_be_bytes());
+                tail[10] = 0x00; // prev_value = None
+                write_buf.extend_from_slice(&tail);
+            }
+            Status::Ok
+        }
+        FastSetOutcome::Response(resp) => {
+            let response = ResponseV2 {
+                request_id: done.request_id,
+                status: resp.status,
+                payload: resp.payload,
+            };
+            if writer_open {
+                encode_v2_response_into(&response, codec_limits, write_buf)
+            } else {
+                resp.status
+            }
+        }
+    };
+    metrics.record_v2_completion(false, status, 0);
+}
+
 pub async fn serve_listener_v2_only_with_metrics<H: RequestHandlerV2>(
     listener: TcpListener,
     handler: Arc<H>,
@@ -1778,6 +1845,9 @@ where
     let mut active_ids = LocalActiveIds::new(runtime_limits.max_in_flight);
     let mut batch_fast_ids = Vec::with_capacity(runtime_limits.max_in_flight.min(64));
     let mut async_inflight: tokio::task::JoinSet<AsyncV2Completion> = tokio::task::JoinSet::new();
+    let (fast_async_tx, mut fast_async_rx) =
+        mpsc::unbounded_channel::<AsyncV2FastSetCompletion>();
+    let mut fast_async_inflight: usize = 0;
     let mut batch_metrics = BatchV2Metrics::default();
     let mut eof = false;
     let mut single_batch_counter: u64 = 0;
@@ -1862,8 +1932,10 @@ where
             if let Some((request_id, shard_id, key)) =
                 try_parse_v2_plain_get(frame_slice, payload_len, codec_limits)
             {
-                let solo_fast =
-                    async_inflight.is_empty() && batch_fast_ids.is_empty() && read_pos == read_end;
+                let solo_fast = async_inflight.is_empty()
+                    && fast_async_inflight == 0
+                    && batch_fast_ids.is_empty()
+                    && read_pos == read_end;
                 if !solo_fast && !active_ids.insert(request_id) {
                     metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
                     metrics
@@ -1994,8 +2066,10 @@ where
             if let Some((request_id, shard_id, key, value)) =
                 try_parse_v2_plain_set(frame_slice, payload_len, codec_limits)
             {
-                let solo_fast =
-                    async_inflight.is_empty() && batch_fast_ids.is_empty() && read_pos == read_end;
+                let solo_fast = async_inflight.is_empty()
+                    && fast_async_inflight == 0
+                    && batch_fast_ids.is_empty()
+                    && read_pos == read_end;
                 if !solo_fast && !active_ids.insert(request_id) {
                     metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
                     metrics
@@ -2076,6 +2150,21 @@ where
                         flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics)
                             .await;
                     }
+                    continue;
+                }
+                if handler.try_submit_v2_set_async(
+                    request_id,
+                    shard_id,
+                    key,
+                    value,
+                    &fast_async_tx,
+                ) {
+                    if solo_fast {
+                        let _ = active_ids.insert(request_id);
+                    }
+                    batch_metrics.v2_frames_accepted += 1;
+                    metrics.request_started();
+                    fast_async_inflight += 1;
                     continue;
                 }
                 if !solo_fast {
@@ -2232,12 +2321,28 @@ where
         // parse window finishes so duplicate IDs within the same batch are
         // rejected fail-closed.
         let released_fast = !batch_fast_ids.is_empty();
-        if async_inflight.is_empty() && batch_fast_ids.len() > 16 {
+        if async_inflight.is_empty() && fast_async_inflight == 0 && batch_fast_ids.len() > 16 {
             batch_fast_ids.clear();
             active_ids.clear_all_fast();
         } else {
             for id in batch_fast_ids.drain(..) {
                 active_ids.remove(id);
+            }
+        }
+        while fast_async_inflight > 0 {
+            match fast_async_rx.try_recv() {
+                Ok(done) => {
+                    fast_async_inflight -= 1;
+                    apply_fast_set_completion(
+                        done,
+                        &mut active_ids,
+                        &mut write_buf,
+                        writer_open,
+                        codec_limits,
+                        &metrics,
+                    );
+                }
+                Err(_) => break,
             }
         }
         flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics).await;
@@ -2248,12 +2353,54 @@ where
         if hit_inflight_limit && released_fast {
             continue 'conn;
         }
-        if hit_inflight_limit && !async_inflight.is_empty() {
-            if let Some(Ok(done)) = async_inflight.join_next().await {
+        if hit_inflight_limit && (!async_inflight.is_empty() || fast_async_inflight > 0) {
+            if !async_inflight.is_empty() && fast_async_inflight > 0 {
+                tokio::select! {
+                    joined = async_inflight.join_next() => {
+                        if let Some(Ok(done)) = joined {
+                            apply_async_v2_completion(done, &mut active_ids, &mut write_buf, writer_open, &metrics);
+                        }
+                    }
+                    fast_done = fast_async_rx.recv() => {
+                        if let Some(done) = fast_done {
+                            fast_async_inflight -= 1;
+                            apply_fast_set_completion(done, &mut active_ids, &mut write_buf, writer_open, codec_limits, &metrics);
+                        }
+                    }
+                }
+            } else if fast_async_inflight > 0 {
+                if let Some(done) = fast_async_rx.recv().await {
+                    fast_async_inflight -= 1;
+                    apply_fast_set_completion(
+                        done,
+                        &mut active_ids,
+                        &mut write_buf,
+                        writer_open,
+                        codec_limits,
+                        &metrics,
+                    );
+                }
+            } else if let Some(Ok(done)) = async_inflight.join_next().await {
                 apply_async_v2_completion(done, &mut active_ids, &mut write_buf, writer_open, &metrics);
             }
             while let Some(Ok(done)) = async_inflight.try_join_next() {
                 apply_async_v2_completion(done, &mut active_ids, &mut write_buf, writer_open, &metrics);
+            }
+            while fast_async_inflight > 0 {
+                match fast_async_rx.try_recv() {
+                    Ok(done) => {
+                        fast_async_inflight -= 1;
+                        apply_fast_set_completion(
+                            done,
+                            &mut active_ids,
+                            &mut write_buf,
+                            writer_open,
+                            codec_limits,
+                            &metrics,
+                        );
+                    }
+                    Err(_) => break,
+                }
             }
             flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics).await;
             continue 'conn;
@@ -2272,7 +2419,71 @@ where
             read_pos = 0;
         }
 
-        let read_outcome = if !async_inflight.is_empty() {
+        let read_outcome = if !async_inflight.is_empty() && fast_async_inflight > 0 {
+            tokio::select! {
+                fast_done = fast_async_rx.recv() => {
+                    if let Some(done) = fast_done {
+                        fast_async_inflight -= 1;
+                        apply_fast_set_completion(done, &mut active_ids, &mut write_buf, writer_open, codec_limits, &metrics);
+                    }
+                    while fast_async_inflight > 0 {
+                        match fast_async_rx.try_recv() {
+                            Ok(done) => {
+                                fast_async_inflight -= 1;
+                                apply_fast_set_completion(done, &mut active_ids, &mut write_buf, writer_open, codec_limits, &metrics);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    while let Some(Ok(done)) = async_inflight.try_join_next() {
+                        apply_async_v2_completion(done, &mut active_ids, &mut write_buf, writer_open, &metrics);
+                    }
+                    flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics).await;
+                    continue 'conn;
+                }
+                joined = async_inflight.join_next() => {
+                    if let Some(Ok(done)) = joined {
+                        apply_async_v2_completion(done, &mut active_ids, &mut write_buf, writer_open, &metrics);
+                    }
+                    while let Some(Ok(done)) = async_inflight.try_join_next() {
+                        apply_async_v2_completion(done, &mut active_ids, &mut write_buf, writer_open, &metrics);
+                    }
+                    while fast_async_inflight > 0 {
+                        match fast_async_rx.try_recv() {
+                            Ok(done) => {
+                                fast_async_inflight -= 1;
+                                apply_fast_set_completion(done, &mut active_ids, &mut write_buf, writer_open, codec_limits, &metrics);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics).await;
+                    continue 'conn;
+                }
+                read_res = stream.read(&mut read_buf[read_end..]) => read_res,
+            }
+        } else if fast_async_inflight > 0 {
+            tokio::select! {
+                fast_done = fast_async_rx.recv() => {
+                    if let Some(done) = fast_done {
+                        fast_async_inflight -= 1;
+                        apply_fast_set_completion(done, &mut active_ids, &mut write_buf, writer_open, codec_limits, &metrics);
+                    }
+                    while fast_async_inflight > 0 {
+                        match fast_async_rx.try_recv() {
+                            Ok(done) => {
+                                fast_async_inflight -= 1;
+                                apply_fast_set_completion(done, &mut active_ids, &mut write_buf, writer_open, codec_limits, &metrics);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics).await;
+                    continue 'conn;
+                }
+                read_res = stream.read(&mut read_buf[read_end..]) => read_res,
+            }
+        } else if !async_inflight.is_empty() {
             tokio::select! {
                 joined = async_inflight.join_next() => {
                     if let Some(Ok(done)) = joined {
@@ -2326,6 +2537,37 @@ where
         active_ids.remove(id);
     }
     flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics).await;
+    while fast_async_inflight > 0 {
+        let Some(done) = fast_async_rx.recv().await else {
+            break;
+        };
+        fast_async_inflight -= 1;
+        apply_fast_set_completion(
+            done,
+            &mut active_ids,
+            &mut write_buf,
+            writer_open,
+            codec_limits,
+            &metrics,
+        );
+        while fast_async_inflight > 0 {
+            match fast_async_rx.try_recv() {
+                Ok(done) => {
+                    fast_async_inflight -= 1;
+                    apply_fast_set_completion(
+                        done,
+                        &mut active_ids,
+                        &mut write_buf,
+                        writer_open,
+                        codec_limits,
+                        &metrics,
+                    );
+                }
+                Err(_) => break,
+            }
+        }
+        flush_write_buf_v2(&mut stream, &mut write_buf, &mut writer_open, &metrics).await;
+    }
     while let Some(joined) = async_inflight.join_next().await {
         if let Ok(done) = joined {
             apply_async_v2_completion(done, &mut active_ids, &mut write_buf, writer_open, &metrics);
