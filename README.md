@@ -5,7 +5,7 @@
 > [!WARNING]
 > **Alpha — Not Production-Ready:** HomeKV is currently in **alpha** (crate `1.0.0`). Storage layouts, wire protocols, CLI flags, and operational defaults remain subject to change, and it has not yet undergone production soak testing or bare-metal qualification. Do not deploy it for critical production workloads yet.
 
-HomeKV is a memory-first, strongly consistent distributed key-value database in Rust built for predictable low latency, high throughput, and rigorous failure semantics—combining a shared-nothing 1,024-shard storage engine, rich single-shard data types (`Bytes`, `Int64`, `Hash`, `List`, `Set`, `ZSet`, ordered range scans, CAS, deterministic TTL, and replicated idempotency deduplication), four client protocols (Compact Data Plane v2, RESP2/RESP3, `/v1/*` HTTP-JSON, and `homekv.v1` gRPC), `rustls` TLS/mTLS + RBAC authentication with live `SIGHUP` certificate rotation, and feature-isolated `single-node`, `cluster-actor`, and `cluster-raft` runtimes.
+HomeKV is a memory-first, strongly consistent distributed key-value database in Rust built for predictable low latency, high throughput, and formally verified failure semantics. It pairs a shared-nothing sharded engine with selectable single-node, actor, and Multi-Raft runtimes over binary, RESP, HTTP, and gRPC protocols.
 
 ## Architecture & Modes
 
