@@ -2,7 +2,10 @@
 
 **Your data's strongly consistent home.**
 
-HomeKV (`v1.0.0`) is a memory-first, strongly consistent distributed key-value database in Rust built for predictable low latency, high throughput, and rigorous failure semantics—combining a shared-nothing 1,024-shard storage engine, rich single-shard data types (`Bytes`, `Int64`, `Hash`, `List`, `Set`, `ZSet`, ordered range scans, CAS, deterministic TTL, and replicated idempotency deduplication), four client protocols (Compact Data Plane v2, RESP2/RESP3, `/v1/*` HTTP-JSON, and `homekv.v1` gRPC), `rustls` TLS/mTLS + RBAC authentication with live `SIGHUP` certificate rotation, and feature-isolated `single-node`, `cluster-actor`, and `cluster-raft` runtimes.
+> [!WARNING]
+> **Alpha — Not Production-Ready:** HomeKV is currently in **alpha** (crate `1.0.0`). Storage layouts, wire protocols, CLI flags, and operational defaults remain subject to change, and it has not yet undergone production soak testing or bare-metal qualification. Do not deploy it for critical production workloads yet.
+
+HomeKV is a memory-first, strongly consistent distributed key-value database in Rust built for predictable low latency, high throughput, and rigorous failure semantics—combining a shared-nothing 1,024-shard storage engine, rich single-shard data types (`Bytes`, `Int64`, `Hash`, `List`, `Set`, `ZSet`, ordered range scans, CAS, deterministic TTL, and replicated idempotency deduplication), four client protocols (Compact Data Plane v2, RESP2/RESP3, `/v1/*` HTTP-JSON, and `homekv.v1` gRPC), `rustls` TLS/mTLS + RBAC authentication with live `SIGHUP` certificate rotation, and feature-isolated `single-node`, `cluster-actor`, and `cluster-raft` runtimes.
 
 ## Architecture & Modes
 
@@ -56,7 +59,7 @@ Measured in `--release` (`lto = "thin"`, `codegen-units = 1`) on a shared 4-vCPU
 Requires Rust `1.100.0` ([`rust-toolchain.toml`](rust-toolchain.toml)) and `protoc`:
 
 ```bash
-# Default combined release build (use --release for benchmarks and production)
+# Default combined release build (use --release for benchmarks and realistic testing)
 cargo build --release --locked
 
 # Fast incremental local build profile (no LTO, parallel codegen)
