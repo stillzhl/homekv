@@ -151,8 +151,13 @@ jobs:
           if gh release view "${TAG}" > /dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --clobber
           else
+            EXTRA_FLAGS=()
+            case "${TAG}" in
+              *-alpha*|*-beta*|*-rc*) EXTRA_FLAGS+=(--prerelease) ;;
+            esac
             gh release create "${TAG}" release-assets/* \
               --verify-tag \
               --title "HomeKV ${TAG}" \
-              --generate-notes
+              --generate-notes \
+              "${EXTRA_FLAGS[@]}"
           fi

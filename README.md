@@ -1,9 +1,13 @@
 # HomeKV
 
+![Status: Alpha](https://img.shields.io/badge/status-alpha%20%28not%20production--ready%29-orange)
+[![release](https://img.shields.io/github/v/release/stillzhl/homekv?include_prereleases&label=release)](https://github.com/stillzhl/homekv/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **Your data's strongly consistent home.**
 
 > [!WARNING]
-> **Alpha — Not Production-Ready:** HomeKV is currently in **alpha** (crate `1.0.0`). Storage layouts, wire protocols, CLI flags, and operational defaults remain subject to change, and it has not yet undergone production soak testing or bare-metal qualification. Do not deploy it for critical production workloads yet.
+> **Alpha — Not Production-Ready:** HomeKV `v1.0.0` is an **alpha** pre-release. Storage layouts, wire protocols, CLI flags, and operational defaults remain subject to change, and it has not yet undergone production soak testing or bare-metal qualification. Do not deploy it for critical production workloads yet.
 
 HomeKV is a memory-first, strongly consistent distributed key-value database in Rust built for predictable low latency, high throughput, and formally verified failure semantics. It pairs a shared-nothing sharded engine with selectable single-node, actor, and Multi-Raft runtimes over binary, RESP, HTTP, and gRPC protocols.
 
