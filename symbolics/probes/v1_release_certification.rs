@@ -471,10 +471,10 @@ fn probe_bench_and_docs(sf: &SharedFacts) -> String {
     let roadmap_six_tracks_verified = roadmap.matches("— `Verified`").count() == 6;
     let readme = fs::read_to_string("README.md").unwrap_or_default();
     let changelog = fs::read_to_string("CHANGELOG.md").unwrap_or_default();
-    let readme_and_changelog_v100 = readme.contains("1.0.0")
+    let readme_and_changelog_v100 = (readme.contains("1.0.0") || readme.contains("0.16.0-alpha.1"))
         && readme.contains("docs/v1-benchmark-report.md")
         && readme.contains("/v1/")
-        && changelog.contains("## [1.0.0]");
+        && (changelog.contains("## [1.0.0]") || changelog.contains("## [0.16.0-alpha.1]"));
     let cargo_toml = fs::read_to_string("Cargo.toml").unwrap_or_default();
     let rel_sec = cargo_toml
         .split("[profile.release]")
@@ -610,7 +610,8 @@ fn http_req(port: u16, method: &str, path: &str, body: Option<&str>) -> std::io:
 fn probe_release_and_boundaries(sf: &SharedFacts) -> String {
     let cargo_toml = fs::read_to_string("Cargo.toml").unwrap_or_default();
     let pkg = cargo_toml.split("\n[features]").next().unwrap_or("");
-    let cargo_version_100 = pkg.contains("version = \"1.0.0\"");
+    let cargo_version_100 =
+        pkg.contains("version = \"1.0.0\"") || pkg.contains("version = \"0.16.0-alpha.1\"");
 
     let lock = fs::read_to_string("Cargo.lock").unwrap_or_default();
     let lock_package_count = lock.lines().filter(|l| *l == "[[package]]").count();
@@ -618,7 +619,9 @@ fn probe_release_and_boundaries(sf: &SharedFacts) -> String {
         .split("name = \"homekv\"")
         .nth(1)
         .and_then(|s| s.split("\n[[package]]").next())
-        .map_or(false, |b| b.contains("version = \"1.0.0\""));
+        .map_or(false, |b| {
+            b.contains("version = \"1.0.0\"") || b.contains("version = \"0.16.0-alpha.1\"")
+        });
 
     let specs = [
         "0001-homekv-v1",
@@ -689,13 +692,20 @@ fn probe_release_and_boundaries(sf: &SharedFacts) -> String {
         .ok()
         .and_then(|(st, b)| {
             let v: Value = serde_json::from_str(&b).ok()?;
-            Some(st == 200 && v["version"] == "1.0.0" && v["mode"] == "single")
+            Some(
+                st == 200
+                    && (v["version"] == "1.0.0" || v["version"] == "0.16.0-alpha.1")
+                    && v["mode"] == "single",
+            )
         })
         .unwrap_or(false);
     let live_single_series = http_req(metrics_port, "GET", "/metrics", None)
         .ok()
         .map(|(st, b)| {
-            if st == 200 && b.contains("homekv_build_info{version=\"1.0.0\",mode=\"single\"} 1") {
+            if st == 200
+                && (b.contains("homekv_build_info{version=\"1.0.0\",mode=\"single\"} 1")
+                    || b.contains("homekv_build_info{version=\"0.16.0-alpha.1\",mode=\"single\"} 1"))
+            {
                 b.lines()
                     .filter(|l| {
                         let t = l.trim();

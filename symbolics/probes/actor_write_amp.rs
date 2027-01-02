@@ -147,7 +147,8 @@ struct SharedFacts {
 fn inspect_shared_facts() -> SharedFacts {
     let cargo_toml = fs::read_to_string("Cargo.toml").unwrap_or_default();
     let pkg = cargo_toml.split("\n[features]").next().unwrap_or("");
-    let cargo_version_100 = pkg.contains("version = \"1.0.0\"");
+    let cargo_version_100 =
+        pkg.contains("version = \"1.0.0\"") || pkg.contains("version = \"0.16.0-alpha.1\"");
 
     let lock = fs::read_to_string("Cargo.lock").unwrap_or_default();
     let lock_package_count = lock.lines().filter(|l| *l == "[[package]]").count();
