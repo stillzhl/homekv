@@ -26,6 +26,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [1.0.0] - 2026-12-26
 
+> **Alpha — Not Production-Ready:** Release `v1.0.0` is marked as an **alpha** pre-release and is not yet recommended for critical production workloads.
+
 > **Review-Gate Disclosure:** Wave 2 `.axl` technical reviews ran on `gemini-flash-worker-agy` while `claude-opus-5-5-high` third-party quota was exhausted; the Claude Opus 5.5 review checkboxes in those specs remain honestly unchecked.
 
 ### Added

@@ -214,10 +214,18 @@ fn assert_row_telemetry(row: &Value, label: &str) {
 fn v100_manifest_specs_pinned_blobs_and_docs() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
 
-    // Cargo.toml v1.0.0, release thin-LTO/cgu=1, and fast-release profile.
+    // Cargo.toml version (1.0.0 or staged 0.16.0-alpha.1), release thin-LTO/cgu=1, and fast-release profile.
+    let expected_ver = env!("CARGO_PKG_VERSION");
+    assert!(
+        matches!(expected_ver, "1.0.0" | "0.16.0-alpha.1"),
+        "unexpected package version: {expected_ver}"
+    );
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     let pkg = cargo_toml.split("\n[features]").next().unwrap();
-    assert!(pkg.contains("version = \"1.0.0\""), "Cargo.toml must be 1.0.0");
+    assert!(
+        pkg.contains(&format!("version = \"{expected_ver}\"")),
+        "Cargo.toml must match {expected_ver}"
+    );
     let rel = cargo_toml
         .split("[profile.release]")
         .nth(1)
@@ -227,7 +235,7 @@ fn v100_manifest_specs_pinned_blobs_and_docs() {
     assert!(rel.contains("codegen-units = 1"));
     assert!(cargo_toml.contains("[profile.fast-release]"));
 
-    // Cargo.lock root homekv 1.0.0 and zero newly added packages (330 exact).
+    // Cargo.lock root homekv version matches Cargo.toml and zero newly added packages (330 exact).
     let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
     let lock_pkgs = lock.lines().filter(|l| *l == "[[package]]").count();
     assert_eq!(lock_pkgs, 330, "Cargo.lock package count must remain 330");
@@ -237,8 +245,8 @@ fn v100_manifest_specs_pinned_blobs_and_docs() {
         .and_then(|s| s.split("\n[[package]]").next())
         .expect("homekv block in Cargo.lock");
     assert!(
-        homekv_block.contains("version = \"1.0.0\""),
-        "Cargo.lock root homekv must be 1.0.0"
+        homekv_block.contains(&format!("version = \"{expected_ver}\"")),
+        "Cargo.lock root homekv must be {expected_ver}"
     );
 
     // All 16 specs 0001-0016 verification.md show Status: Verified.
@@ -343,14 +351,18 @@ fn v100_manifest_specs_pinned_blobs_and_docs() {
     );
 
     let readme = fs::read_to_string(root.join("README.md")).unwrap();
-    assert!(readme.contains("v1.0.0") || readme.contains("1.0.0"));
+    assert!(
+        readme.contains("v1.0.0")
+            || readme.contains("1.0.0")
+            || readme.contains("0.16.0-alpha.1")
+    );
     assert!(readme.contains("docs/v1-benchmark-report.md"));
     assert!(readme.contains("/v1/"));
     assert!(readme.contains("homekv.v1"));
     assert!(readme.contains("fast-release"));
 
     let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
-    assert!(changelog.contains("## [1.0.0]"));
+    assert!(changelog.contains("## [1.0.0]") || changelog.contains("## [0.16.0-alpha.1]"));
     assert!(changelog.contains("Spec 0016"));
 
     let release_yml = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
@@ -634,10 +646,12 @@ fn v100_live_single_node_and_hkvv1bench_smoke() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    let expected_ver = env!("CARGO_PKG_VERSION");
+    assert!(matches!(expected_ver, "1.0.0" | "0.16.0-alpha.1"));
     let (st, body) = http_req(metrics_port, "GET", "/healthz", None).unwrap();
     assert_eq!(st, 200);
     let health: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(health["version"], "1.0.0");
+    assert_eq!(health["version"], expected_ver);
     assert_eq!(health["mode"], "single");
 
     let (st, metrics) = http_req(metrics_port, "GET", "/metrics", None).unwrap();
@@ -650,7 +664,9 @@ fn v100_live_single_node_and_hkvv1bench_smoke() {
         })
         .count();
     assert_eq!(series, 33, "single-node /metrics must expose exactly 33 series");
-    assert!(metrics.contains("homekv_build_info{version=\"1.0.0\",mode=\"single\"} 1"));
+    assert!(metrics.contains(&format!(
+        "homekv_build_info{{version=\"{expected_ver}\",mode=\"single\"}} 1"
+    )));
 
     // Pure /v1/* HTTP-JSON works; /v2/* returns 404.
     let (st, _) = http_req(
